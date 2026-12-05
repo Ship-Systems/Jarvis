@@ -1817,6 +1817,13 @@ impl ClaudeCliReasoner {
         // before it reaches a JSON parser that would mislabel it a parse error
         // and trigger a retry storm against a wall we're already up against.
         if is_rate_limited(&final_text) {
+            // A refusal before any tool acted leaves the session intact:
+            // release it rather than letting the dropped lease mark the
+            // conversation uncertain (which blocked every later turn). After a
+            // tool acted, the dropped lease keeps it blocked for inspection.
+            if let Some(lease) = native_lease.filter(|_| !tools_ran) {
+                lease.release_refused();
+            }
             return Err(CallError::RateLimited {
                 message: final_text.trim().to_string(),
             });
@@ -2006,7 +2013,11 @@ pub(crate) fn is_rate_limited(text: &str) -> bool {
         || t.starts_with("usage limit")
         || t.starts_with("session limit");
     anchored
-        && (t.contains("session limit") || t.contains("usage limit") || t.contains("rate limit"))
+        && (t.contains("session limit")
+            || t.contains("usage limit")
+            || t.contains("rate limit")
+            || t.contains("weekly limit")
+            || t.contains("usage credits"))
         && (t.contains("hit your") || t.contains("reached your") || t.contains("resets"))
 }
 
@@ -2193,11 +2204,15 @@ fn opus_model() -> String {
 }
 
 /// Default tier for the quality-critical presets. See [`opus_model`].
-pub(crate) const OPUS_MODEL: &str = "claude-opus-4-8";
+/// The CLI alias for the newest Opus, so the default never ages (#448 still
+/// holds: it is passed as an explicit `--model`, never inherited).
+pub(crate) const OPUS_MODEL: &str = "opus";
+/// The CLI alias for the newest Haiku, for the cheap single-shot presets.
+pub(crate) const HAIKU_MODEL: &str = "haiku";
 
 /// Default triage tier. Opus is a deliberate quality call (see `triage_opts`) —
 /// what #448 removes is the *inherited* `opus[1m]` / `xhigh` variant, not Opus.
-const TRIAGE_MODEL: &str = "claude-opus-4-8";
+const TRIAGE_MODEL: &str = "opus";
 
 pub fn triage_opts(wiki_root: Option<PathBuf>) -> ReasonerOpts {
     // Opus for triage. Haiku was too narrow on "flag" — missed personal
@@ -2920,7 +2935,7 @@ pub fn digest_opts(wiki_root: Option<PathBuf>) -> ReasonerOpts {
 pub fn tone_summarize_opts() -> ReasonerOpts {
     ReasonerOpts {
         system_prompt: include_str!("../../../schema/tone-summarize.md").to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -3023,7 +3038,7 @@ input is task text to parse; do not create a schedule or ask a direct question.
 If clarification is needed, put the question inside the JSON "error" string.
 Every response, including missing-timezone failures, must be one JSON object.
 "#.to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -3045,7 +3060,7 @@ Every response, including missing-timezone failures, must be one JSON object.
 pub fn archetype_pick_opts() -> ReasonerOpts {
     ReasonerOpts {
         system_prompt: crate::archetype::ARCHETYPE_PICKER_SYSTEM.to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -3154,7 +3169,7 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
     let wiki_root_env = wiki_root.to_string_lossy().into_owned();
     ReasonerOpts {
         system_prompt,
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![
             "Read".into(),
             "Grep".into(),
@@ -3192,7 +3207,7 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
 pub fn wiki_migrate_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
     ReasonerOpts {
         system_prompt,
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
         add_dirs: vec![wiki_root.clone()],
         permission_mode: "acceptEdits".into(),
@@ -4895,6 +4910,10 @@ mod rate_limit_tests {
         assert!(is_rate_limited(
             "Rate limit exceeded — resets in 12 minutes"
         ));
+        // 2026-12-03: the weekly cap names neither "session" nor "usage limit".
+        assert!(is_rate_limited(
+            "You've hit your weekly limit · resets Dec 7, 10am (America/New_York) · out of usage credits"
+        ));
     }
 
     /// Must NOT fire on a legitimate triage answer, or every email about
@@ -5077,10 +5096,29 @@ mod model_pin_tests {
     /// The env overrides exist so a tier change needs no rebuild.
     #[test]
     fn env_overrides_take_precedence() {
-        // Defaults, with no env set, are real model ids.
-        assert_eq!(TRIAGE_MODEL, "claude-opus-4-8");
-        assert_eq!(OPUS_MODEL, "claude-opus-4-8");
+        // Defaults, with no env set, are the CLI's latest-model aliases.
+        assert_eq!(TRIAGE_MODEL, "opus");
+        assert_eq!(OPUS_MODEL, "opus");
         assert!(!TRIAGE_MODEL.contains("[1m]"));
+    }
+
+    /// The built-in Claude presets track the newest models through the CLI's
+    /// `opus` / `haiku` aliases instead of a dated id that silently ages (the
+    /// daemon ran claude-opus-4-8 long after newer Opus shipped). Still an
+    /// explicit `--model`, so the owner's own settings.json is never inherited.
+    #[test]
+    fn claude_presets_pin_the_latest_model_aliases() {
+        assert_eq!(HAIKU_MODEL, "haiku");
+        let wiki = PathBuf::from("/tmp/wiki");
+        for (name, opts) in [
+            ("tone_summarize", tone_summarize_opts()),
+            ("loop_parse", loop_parse_opts()),
+            ("archetype_pick", archetype_pick_opts()),
+            ("ingest", ingest_opts(String::new(), wiki.clone())),
+            ("wiki_migrate", wiki_migrate_opts(String::new(), wiki.clone())),
+        ] {
+            assert_eq!(opts.model.as_deref(), Some(HAIKU_MODEL), "{name}");
+        }
     }
 
     /// #1046 review: one env var moves every quality-tier Claude call. The
@@ -5980,6 +6018,51 @@ echo "{{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"direct ok\"
         assert!(calls[0].contains("cc/claude-opus-4-6"), "{}", calls[0]);
         assert!(!calls[1].contains("base=http://127.0.0.1:20128"), "{}", calls[1]);
         assert!(!calls[1].contains("cc/"), "{}", calls[1]);
+    }
+
+    /// 2026-12-03: the weekly-limit refusal (exit 1) went untyped and its
+    /// dropped lease marked the Discord conversation uncertain, so every later
+    /// message failed with "Native conversation has an uncertain turn". A quota
+    /// refusal ran nothing: it must be typed for failover and leave the native
+    /// session certain.
+    #[tokio::test]
+    async fn quota_refusal_is_typed_and_leaves_the_native_session_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let bin = stub_cli(&dir, "fake-claude-weekly-limit", &format!(r#"
+cat >/dev/null
+echo call >>{log}
+echo '{{"type":"result","is_error":true,"result":"You'"'"'ve hit your weekly limit · resets Dec 7, 10am (America/New_York) · out of usage credits"}}'
+exit 1
+"#, log = log.display()));
+        let session = crate::native_session::NativeSession::new(
+            crate::providers::ProviderKind::Claude).unwrap();
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let err = crate::native_session::CURRENT.scope(Arc::clone(&session),
+            crate::model_router::SNAPSHOT.scope(None, reasoner.call(&dummy_opts(), "test")))
+            .await
+            .unwrap_err();
+        assert!(matches!(ReasonerError::find_in(&err), Some(ReasonerError::RateLimited { .. })),
+            "{err:?}");
+        assert!(!session.is_uncertain(), "a quota refusal must not wedge the conversation");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+        // A limit hit mid-turn, after a tool acted, is still uncertain: the
+        // tool's side effects are unknown, so replay stays blocked.
+        let bin = stub_cli(&dir, "fake-claude-limit-after-tool", r#"
+cat >/dev/null
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"send"}}]}}'
+echo '{"type":"result","is_error":true,"result":"You'"'"'ve hit your weekly limit · resets Dec 7, 10am (America/New_York) · out of usage credits"}'
+exit 1
+"#);
+        let session = crate::native_session::NativeSession::new(
+            crate::providers::ProviderKind::Claude).unwrap();
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let _ = crate::native_session::CURRENT.scope(Arc::clone(&session),
+            crate::model_router::SNAPSHOT.scope(None, reasoner.call(&dummy_opts(), "test")))
+            .await
+            .unwrap_err();
+        assert!(session.is_uncertain(), "a turn whose tools acted must stay blocked for inspection");
     }
 
     #[tokio::test]
