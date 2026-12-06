@@ -33,6 +33,7 @@ mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
 mod web_loop_commands;
+mod web_owner_commands;
 mod conversation_sources;
 mod web_attachments;
 mod uploads_cmd;
@@ -132,6 +133,7 @@ mod socialapi_compose_identity;
 #[cfg(test)]
 mod socialapi_compose_identity_approver_tests;
 mod messages_cmd;
+mod provider_auth_watch;
 mod embeddings_cmd;
 mod triage_prefilter_cmd;
 mod apple_notes;
@@ -3408,6 +3410,34 @@ async fn drain_daemon_tasks(
     })
 }
 
+/// How long the phone transport gets to stop once the other runners have drained: its own
+/// `SHUTDOWN_BUDGET` plus slack for the abort that ends it.
+const PHONE_STOP_BUDGET: Duration =
+    Duration::from_secs(augmentagent_phone::runtime::SHUTDOWN_BUDGET.as_secs() + 2);
+
+/// Drain the runners, then stop the phone transport last. Twilio gives a webhook 15s, and the
+/// drain can take `DRAIN_BUDGET` (20s): stopping the phone listener at SIGTERM left mid-deploy
+/// calls queued in the systemd socket past that timeout. Serving through the drain keeps the
+/// queue for the next process down to its own stop and start.
+async fn drain_then_stop_phone(
+    tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+    shutdown: CancellationToken,
+    budget: Duration,
+    phone: Option<(tokio::task::JoinHandle<Result<()>>, CancellationToken)>,
+) -> Result<()> {
+    let result = drain_daemon_tasks(tasks, shutdown, budget).await;
+    if let Some((handle, stop)) = phone {
+        stop.cancel();
+        match tokio::time::timeout(PHONE_STOP_BUDGET, handle).await {
+            Ok(Ok(Err(e))) => warn!("phone transport stopped with an error: {e:#}"),
+            Ok(Err(e)) => warn!("phone transport task failed: {e}"),
+            Err(_) => warn!("phone transport did not stop within its budget; exiting anyway"),
+            Ok(Ok(Ok(()))) => {}
+        }
+    }
+    result
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -4309,10 +4339,17 @@ async fn main() -> Result<()> {
             });
             // Collect the enabled channels' runners + optional digest scheduler.
             let mut tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>> = Vec::new();
+            // The phone transport is stopped last, after the other runners drain
+            // (`drain_then_stop_phone`), so Twilio webhooks are answered during a stop.
+            let mut phone_task = None;
             let phone = if cli.wiki_dir.is_some() {
                 match phone_runtime::start(Arc::clone(&store), dry_run).await {
                     Ok(Some((endpoint, runtime))) => {
-                        tasks.push(tokio::spawn(phone_runtime::supervise(runtime, shutdown.clone())));
+                        let phone_stop = CancellationToken::new();
+                        phone_task = Some((
+                            tokio::spawn(phone_runtime::supervise(runtime, phone_stop.clone())),
+                            phone_stop,
+                        ));
                         Some(endpoint)
                     }
                     Ok(None) => None,
@@ -4337,6 +4374,7 @@ async fn main() -> Result<()> {
             // Jarvis Dashboard socket: restart sweep, then listen.
             if !dry_run {
                 let web_store = store.clone();
+                let web_journal = journal_ops_from_env(&cli, &build_reasoner()).await;
                 if let Some(worker) = web_surface::start(cli.wiki_dir.as_ref(), store.clone(), |wiki| {
                     Arc::new(wiki_querier(build_reasoner(), wiki,
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), web_store, false))
@@ -4349,6 +4387,12 @@ async fn main() -> Result<()> {
                         store.clone(),
                         Arc::new(LoopReasonerParser { reasoner: build_reasoner() }),
                         web_loop_commands::WebLoopCommands::owner_from_env(),
+                    )) as Arc<dyn web_turn_runner::WebCommand>,
+                    // #3237 — `!journal` and `/crm` typed in a thread.
+                    Arc::new(web_owner_commands::WebOwnerCommands::new(
+                        store.clone(),
+                        cli.wiki_dir.clone(),
+                        web_journal,
                     )) as Arc<dyn web_turn_runner::WebCommand>],
                     conversation_viewer.clone(),
                     shutdown.clone()) {
@@ -4614,6 +4658,13 @@ async fn main() -> Result<()> {
                 let sd = shutdown.clone();
                 tasks.push(tokio::spawn(async move {
                     messages_cmd::drain_loop(store_mi, sd).await;
+                    Ok(())
+                }));
+                // #3277 — tell the owner when a provider login is lost and
+                // retry it as soon as the credentials change.
+                let sd = shutdown.clone();
+                tasks.push(tokio::spawn(async move {
+                    provider_auth_watch::watch_loop(sd).await;
                     Ok(())
                 }));
                 // #1130 — chunks + vectors for the semantic layer; inert
@@ -5086,7 +5137,7 @@ async fn main() -> Result<()> {
                     }
                 });
             }
-            drain_daemon_tasks(tasks, shutdown, DRAIN_BUDGET).await
+            drain_then_stop_phone(tasks, shutdown, DRAIN_BUDGET, phone_task).await
         }
         Cmd::Transcripts { ref op } => match op {
             TranscriptsOp::Sync {
@@ -6684,7 +6735,7 @@ async fn run_gmail_search(
                     emails.len()
                 );
                 for (i, hit) in emails.iter().enumerate() {
-                    print!("{}", format_gmail_search_hit(i + 1, hit, full));
+                    print!("{}", format_gmail_search_hit(i + 1, hit, full, &account.email));
                 }
                 println!();
             }
@@ -6699,10 +6750,23 @@ async fn run_gmail_search(
 /// One `gmail search` result. #2040 — a saved draft reply rendered exactly
 /// like a sent one, so the first line now says UNSENT DRAFT and every hit
 /// lists its Gmail labels.
+/// A Gmail web link to `id` (a thread or message id) in the mailbox `account`.
+/// `authuser` picks the signed-in account by address; `u/0` would open whichever
+/// account happens to be first in the browser, which is usually the wrong one.
+fn gmail_web_link(account: &str, id: &str) -> String {
+    let mut url = reqwest::Url::parse("https://mail.google.com/mail/").expect("static url");
+    if !account.is_empty() {
+        url.query_pairs_mut().append_pair("authuser", account);
+    }
+    url.set_fragment(Some(&format!("all/{id}")));
+    url.to_string()
+}
+
 fn format_gmail_search_hit(
     n: usize,
     hit: &augmentagent_channel_email::gmail::SearchHit,
     full: bool,
+    account: &str,
 ) -> String {
     use std::fmt::Write as _;
     let email = &hit.email;
@@ -6722,6 +6786,9 @@ fn format_gmail_search_hit(
     if !hit.labels.is_empty() {
         let _ = writeln!(out, "     labels: {}", hit.labels.join(", "));
     }
+    // The only link to give the owner for this email: copy it, never build one.
+    let id = email.thread_id.as_deref().unwrap_or(&email.message_id);
+    let _ = writeln!(out, "     link: {}", gmail_web_link(account, id));
     // #629 — the full recipient set, so reply-all / compose callers can
     // enumerate everyone on the chain, not only addresses seen as senders.
     if !email.to.is_empty() {
@@ -6744,6 +6811,23 @@ fn format_gmail_search_hit(
 #[cfg(test)]
 mod gmail_search_hit_format_tests {
     use super::format_gmail_search_hit;
+
+    /// A hand-built `mail.google.com/mail/u/0/#all/<id>` opens whichever Google
+    /// account is first in the browser, not the mailbox that holds the email.
+    /// Every hit carries a link pinned to its own account with `authuser`.
+    #[test]
+    fn every_hit_links_to_its_thread_in_its_own_mailbox() {
+        let out = format_gmail_search_hit(1, &hit(&["INBOX"]), false, "n.second@example.com");
+        assert!(
+            out.contains("     link: https://mail.google.com/mail/?authuser=n.second%40example.com#all/t1\n"),
+            "{out}"
+        );
+        // No thread id: fall back to the message id, which Gmail also opens.
+        let mut lone = hit(&["INBOX"]);
+        lone.email.thread_id = None;
+        let out = format_gmail_search_hit(1, &lone, false, "owner@example.com");
+        assert!(out.contains("link: https://mail.google.com/mail/?authuser=owner%40example.com#all/m1"), "{out}");
+    }
     use augmentagent_channel_email::gmail::SearchHit;
     use augmentagent_store::Email;
 
@@ -6769,11 +6853,11 @@ mod gmail_search_hit_format_tests {
 
     #[test]
     fn a_draft_reply_is_marked_unsent_and_a_sent_reply_is_not() {
-        let draft = format_gmail_search_hit(1, &hit(&["DRAFT"]), false);
+        let draft = format_gmail_search_hit(1, &hit(&["DRAFT"]), false, "owner@example.com");
         assert!(draft.starts_with("[ 1] UNSENT DRAFT (never sent) — from: Owner"), "{draft}");
         assert!(draft.contains("\n     labels: DRAFT\n"), "{draft}");
 
-        let sent = format_gmail_search_hit(1, &hit(&["SENT", "INBOX"]), false);
+        let sent = format_gmail_search_hit(1, &hit(&["SENT", "INBOX"]), false, "owner@example.com");
         assert!(sent.starts_with("[ 1] from: Owner"), "{sent}");
         assert!(!sent.contains("DRAFT"), "{sent}");
         assert!(sent.contains("\n     labels: SENT, INBOX\n"), "{sent}");
@@ -12565,8 +12649,15 @@ impl QueryHandler for WikiQuerier {
         if from_selection_store && matches!(selected, Some(augmentagent_channel_core::ProviderKind::Qwen | augmentagent_channel_core::ProviderKind::Glm)) {
             web::tool::configure(&mut opts, ctx, false, true, &auth_bin);
         }
-        let answer = augmentagent_channel_core::model_selection::SELECTED_PROFILE
-            .scope(selected, self.reasoner.call_transcript(&opts, &prompt)).await;
+        // A channel's stored selection is a preference: set to Claude, the
+        // turn still falls back down the chain while Claude is unavailable.
+        // A native session's provider stays an exact pin.
+        let call = self.reasoner.call_transcript(&opts, &prompt);
+        let answer = if from_selection_store {
+            augmentagent_channel_core::model_selection::scope_preference(selected, call).await
+        } else {
+            augmentagent_channel_core::model_selection::SELECTED_PROFILE.scope(selected, call).await
+        };
         if answer.is_ok() &&
             voice_grant.as_ref().is_some_and(|(_, grant)| grant.final_spoken()) {
             self.final_spoken_turns.insert(ctx.session_id.clone(), ());
@@ -12637,7 +12728,7 @@ impl QueryHandler for WikiQuerier {
         self.conversation_scheduler
             .submit(&conversation, &ctx.session_id, || async {
                 use augmentagent_channel_core::surface_turn::{
-                    run_surface_turn, SurfaceTurnOutcome, SurfaceTurnRequest,
+                    run_surface_turn_with_fallback, SurfaceTurnOutcome, SurfaceTurnRequest,
                 };
                 // #1288 — the same transport-neutral turn Slack runs. A Discord
                 // text channel maps onto the original Discord tables (account =
@@ -12653,7 +12744,7 @@ impl QueryHandler for WikiQuerier {
                 )?;
                 let turn = augmentagent_store::SurfaceTurnRef::new(chat, ctx.session_id.clone())?;
                 let cwd = self.wiki_root.to_string_lossy().into_owned();
-                let outcome = run_surface_turn(
+                let outcome = run_surface_turn_with_fallback(
                     store,
                     SurfaceTurnRequest {
                         turn: &turn,
@@ -12667,8 +12758,13 @@ impl QueryHandler for WikiQuerier {
                         )
                         .selected(Some(&channel))
                     },
+                    // #2812 — a latched native provider (e.g. Claude out of
+                    // credits) falls back to the next provider instead of
+                    // resubmitting to the bound session and failing.
+                    |provider| self.native_provider_ready(provider.name()),
                     Some(&cancel),
                     |prompt| async move { self.answer(ctx, &prompt).await },
+                    || async { Ok(history.to_string()) },
                 )
                 .await?;
                 match outcome {
@@ -13093,8 +13189,10 @@ impl LoopRunner for LoopReasonerRunner {
                     matches!(kind, ProviderKind::Claude | ProviderKind::Qwen | ProviderKind::Glm | ProviderKind::Codex)
                 })
                 .ok_or_else(|| anyhow::anyhow!("invalid stored loop model profile"))?;
-            augmentagent_channel_core::model_selection::SELECTED_PROFILE
-                .scope(Some(kind), self.reasoner.call_transcript(&opts, &prompt))
+            // The loop's profile is its channel's stored selection: a
+            // preference, so a Claude loop still runs while Claude is down.
+            augmentagent_channel_core::model_selection::scope_preference(
+                Some(kind), self.reasoner.call_transcript(&opts, &prompt))
                 .await
         } else {
             self.reasoner.call_transcript(&opts, &prompt).await
@@ -13126,8 +13224,8 @@ impl augmentagent_approval_discord::LoopCommandParser for LoopReasonerParser {
                     matches!(kind, ProviderKind::Claude | ProviderKind::Qwen | ProviderKind::Glm | ProviderKind::Codex)
                 })
                 .ok_or_else(|| "unsupported loop model profile".to_string())?;
-            augmentagent_channel_core::model_selection::SELECTED_PROFILE
-                .scope(Some(kind), self.reasoner.call(&opts, raw))
+            augmentagent_channel_core::model_selection::scope_preference(
+                Some(kind), self.reasoner.call(&opts, raw))
                 .await
         } else {
             self.reasoner.call(&opts, raw).await
@@ -25271,6 +25369,65 @@ async fn a_wedged_runner_cannot_hold_the_stop_open_past_the_budget() {
     // A failing runner still surfaces its error, as it did before the bound.
     let failed = vec![tokio::spawn(async { Err(anyhow::anyhow!("synthetic runner failure")) })];
     assert!(drain_daemon_tasks(failed, CancellationToken::new(), DRAIN_BUDGET).await.is_err());
+}
+
+/// Twilio gives a webhook 15s. Stopping the phone listener at SIGTERM left calls queued in the
+/// systemd socket for the whole drain (~20s), so a call that arrived mid-deploy failed. The phone
+/// transport must keep answering until the other runners have drained, then stop last; a runner
+/// error or a wedged runner must still stop it.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
+    let shutdown = CancellationToken::new();
+    let phone_stop = CancellationToken::new();
+    let (sd, ps) = (shutdown.clone(), phone_stop.clone());
+    let slow_runner = tokio::spawn(async move {
+        sd.cancelled().await;
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        Ok(())
+    });
+    let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
+    let watcher = {
+        let ps = phone_stop.clone();
+        tokio::spawn(async move { ps.cancelled().await; tokio::time::Instant::now() })
+    };
+    let stop = tokio::time::Instant::now();
+    shutdown.cancel();
+    drain_then_stop_phone(vec![slow_runner], shutdown.clone(), DRAIN_BUDGET, Some((phone, phone_stop)))
+        .await
+        .unwrap();
+    let phone_stopped = watcher.await.unwrap();
+    assert!(phone_stopped - stop >= Duration::from_secs(7),
+        "the phone must still answer while the other runners drain");
+
+    // A wedged runner: the phone stops when the drain budget expires, not never.
+    let (shutdown, phone_stop) = (CancellationToken::new(), CancellationToken::new());
+    let ps = phone_stop.clone();
+    let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
+    shutdown.cancel();
+    let stop = tokio::time::Instant::now();
+    drain_then_stop_phone(vec![tokio::spawn(async { std::future::pending().await })],
+        shutdown.clone(), DRAIN_BUDGET, Some((phone, phone_stop.clone()))).await.unwrap();
+    assert!(phone_stop.is_cancelled() && stop.elapsed() >= DRAIN_BUDGET);
+
+    // A failing runner still surfaces its error, and the phone is still stopped.
+    let phone_stop = CancellationToken::new();
+    let ps = phone_stop.clone();
+    let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
+    let failed = vec![tokio::spawn(async { Err(anyhow::anyhow!("synthetic runner failure")) })];
+    assert!(drain_then_stop_phone(failed, CancellationToken::new(), DRAIN_BUDGET, Some((phone, phone_stop.clone())))
+        .await
+        .is_err());
+    assert!(phone_stop.is_cancelled());
+
+    // A phone transport that will not stop cannot hold the exit open past its own budget.
+    let stop = tokio::time::Instant::now();
+    let wedged_phone = tokio::spawn(async { std::future::pending().await });
+    drain_then_stop_phone(vec![], CancellationToken::new(), DRAIN_BUDGET,
+        Some((wedged_phone, CancellationToken::new()))).await.unwrap();
+    assert!(stop.elapsed() <= PHONE_STOP_BUDGET + Duration::from_secs(1));
+    assert!(DRAIN_BUDGET + PHONE_STOP_BUDGET < Duration::from_secs(90),
+        "drain plus phone stop must end before systemd's default TimeoutStopSec");
 }
 
 /// The 2026-09-30 outage: the budget bounded the daemon's whole lifetime, so `serve` returned
