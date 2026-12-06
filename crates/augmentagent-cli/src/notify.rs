@@ -230,6 +230,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("tool_audit", "crates/augmentagent-cli/src/notify.rs", "notify_owner(", 0, routed(C::Audit, D::Origin), "high-risk tool call notices (RoutedAuditNotifier)"),
     p("autopr_health", "crates/augmentagent-cli/src/autopr_health.rs", "notify_owner(", 1, routed(C::Health, D::Webhook), "`autopr-health --notify`: auto-PR health alerts"),
     p("self_improve", "crates/augmentagent-cli/src/self_improve.rs", "notify_owner(", 1, routed(C::Review, D::Webhook), "self-improve / auto-PR review results"),
+    p("provider_auth", "crates/augmentagent-cli/src/provider_auth_watch.rs", "notify_owner(", 1, routed(C::Health, D::Webhook), "a provider login was lost or restored on the daemon host"),
     p("discord_channel_sink", "crates/augmentagent-cli/src/notify.rs", "send_message(&", 1, TRANSPORT, "Discord leg: bot channel / request channel"),
     p("discord_channel_sink", "crates/augmentagent-cli/src/notify.rs", "CreateMessage::new(", 1, TRANSPORT, "Discord leg: bot channel / request channel"),
     p("discord_webhook_sink", "crates/augmentagent-cli/src/notify.rs", "DISCORD_WEBHOOK_URL", 3, TRANSPORT, "Discord leg: webhook"),

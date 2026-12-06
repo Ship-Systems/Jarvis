@@ -133,6 +133,7 @@ mod socialapi_compose_identity;
 #[cfg(test)]
 mod socialapi_compose_identity_approver_tests;
 mod messages_cmd;
+mod provider_auth_watch;
 mod embeddings_cmd;
 mod triage_prefilter_cmd;
 mod apple_notes;
@@ -4657,6 +4658,13 @@ async fn main() -> Result<()> {
                 let sd = shutdown.clone();
                 tasks.push(tokio::spawn(async move {
                     messages_cmd::drain_loop(store_mi, sd).await;
+                    Ok(())
+                }));
+                // #3277 — tell the owner when a provider login is lost and
+                // retry it as soon as the credentials change.
+                let sd = shutdown.clone();
+                tasks.push(tokio::spawn(async move {
+                    provider_auth_watch::watch_loop(sd).await;
                     Ok(())
                 }));
                 // #1130 — chunks + vectors for the semantic layer; inert
@@ -12641,8 +12649,15 @@ impl QueryHandler for WikiQuerier {
         if from_selection_store && matches!(selected, Some(augmentagent_channel_core::ProviderKind::Qwen | augmentagent_channel_core::ProviderKind::Glm)) {
             web::tool::configure(&mut opts, ctx, false, true, &auth_bin);
         }
-        let answer = augmentagent_channel_core::model_selection::SELECTED_PROFILE
-            .scope(selected, self.reasoner.call_transcript(&opts, &prompt)).await;
+        // A channel's stored selection is a preference: set to Claude, the
+        // turn still falls back down the chain while Claude is unavailable.
+        // A native session's provider stays an exact pin.
+        let call = self.reasoner.call_transcript(&opts, &prompt);
+        let answer = if from_selection_store {
+            augmentagent_channel_core::model_selection::scope_preference(selected, call).await
+        } else {
+            augmentagent_channel_core::model_selection::SELECTED_PROFILE.scope(selected, call).await
+        };
         if answer.is_ok() &&
             voice_grant.as_ref().is_some_and(|(_, grant)| grant.final_spoken()) {
             self.final_spoken_turns.insert(ctx.session_id.clone(), ());
@@ -13174,8 +13189,10 @@ impl LoopRunner for LoopReasonerRunner {
                     matches!(kind, ProviderKind::Claude | ProviderKind::Qwen | ProviderKind::Glm | ProviderKind::Codex)
                 })
                 .ok_or_else(|| anyhow::anyhow!("invalid stored loop model profile"))?;
-            augmentagent_channel_core::model_selection::SELECTED_PROFILE
-                .scope(Some(kind), self.reasoner.call_transcript(&opts, &prompt))
+            // The loop's profile is its channel's stored selection: a
+            // preference, so a Claude loop still runs while Claude is down.
+            augmentagent_channel_core::model_selection::scope_preference(
+                Some(kind), self.reasoner.call_transcript(&opts, &prompt))
                 .await
         } else {
             self.reasoner.call_transcript(&opts, &prompt).await
@@ -13207,8 +13224,8 @@ impl augmentagent_approval_discord::LoopCommandParser for LoopReasonerParser {
                     matches!(kind, ProviderKind::Claude | ProviderKind::Qwen | ProviderKind::Glm | ProviderKind::Codex)
                 })
                 .ok_or_else(|| "unsupported loop model profile".to_string())?;
-            augmentagent_channel_core::model_selection::SELECTED_PROFILE
-                .scope(Some(kind), self.reasoner.call(&opts, raw))
+            augmentagent_channel_core::model_selection::scope_preference(
+                Some(kind), self.reasoner.call(&opts, raw))
                 .await
         } else {
             self.reasoner.call(&opts, raw).await
