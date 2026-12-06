@@ -79,3 +79,9 @@ test("the rail renders the envelope recipients, not the owner's sending account"
   assert.equal(to("a-reply"), "To Riley &lt;riley@example.com&gt;");
   assert.equal(to("a-override"), "To ops@vendor.example");
 });
+
+// A SocialAPI sender carries its internal id in angle brackets; the card shows the handle.
+test('social senders show their handle without the internal id', () => {
+  assert.equal(cardRecipients({ fromEmail: 'juliemauskop <socialapi:instagram:1174961678327487>' }), 'To juliemauskop');
+  assert.equal(cardRecipients({ fromEmail: 'Riley <riley@example.com>' }), 'To Riley <riley@example.com>', 'email addresses stay');
+});
