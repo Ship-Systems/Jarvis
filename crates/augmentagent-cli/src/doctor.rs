@@ -229,6 +229,7 @@ pub async fn run(
         crate::tabagent_tool::readiness(&|name| std::env::var(name).ok()).await,
     ));
     findings.push(check_message_index(&store));
+    findings.extend(check_provider_logins(&augmentagent_channel_core::CooldownLatch::system()));
     findings.push(check_linkedin_session(&store));
     findings.push(check_embeddings_provider());
     // 12. calendar — configured (Composio + gmail entities) but unscheduled? (#376)
@@ -983,6 +984,25 @@ fn tabagent_finding(readiness: crate::tabagent_tool::Readiness) -> Finding {
         Readiness::Offline(why) => Finding::warn("tabagent", format!("browser offline: {why}"), Some("tabagent serve (on the Legion)")),
         Readiness::Ready(what) => Finding::ok("tabagent", what),
     }
+}
+
+/// #3277 — a provider the fallback chain has latched on a refused login.
+/// The daemon keeps serving from the next provider, so this is the only
+/// place a lost login shows up before a turn with no fallback fails.
+fn check_provider_logins(latch: &augmentagent_channel_core::CooldownLatch) -> Vec<Finding> {
+    [("claude", "claude auth login"), ("codex", "codex login")]
+        .into_iter()
+        .filter_map(|(provider, fix)| {
+            let (_, reason) = latch.latched_entry(provider)?;
+            augmentagent_channel_core::fallback::is_auth_latch(&reason).then(|| {
+                Finding::warn(
+                    "provider_login",
+                    format!("{provider} login refused; its calls are served by fallback providers ({reason})"),
+                    Some(fix),
+                )
+            })
+        })
+        .collect()
 }
 
 /// #1102 — structured message index coverage. Warn-only: search still
@@ -2412,6 +2432,23 @@ fn print_table(findings: &[Finding], ok: usize, warn: usize, error: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// #3277 — only a refused login is reported, with the command that fixes it.
+    #[test]
+    fn provider_logins_reports_a_provider_latched_on_a_refused_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = augmentagent_channel_core::CooldownLatch::at(dir.path().join("cooldowns.json"));
+        assert!(super::check_provider_logins(&latch).is_empty());
+        let until = chrono::Utc::now() + chrono::Duration::minutes(5);
+        latch.latch("codex", until, "codex unavailable: connection reset by peer");
+        assert!(super::check_provider_logins(&latch).is_empty(), "an outage is not a lost login");
+        latch.latch("claude", until, "claude unavailable: Failed to authenticate: OAuth session expired and could not be refreshed");
+        let findings = super::check_provider_logins(&latch);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].name, "provider_login");
+        assert_eq!(findings[0].suggested_cmd.as_deref(), Some("claude auth login"));
+        assert!(findings[0].message.starts_with("claude login refused"), "{}", findings[0].message);
+    }
+
     use super::*;
 
     /// Write a fake `security` script without this test process holding a
