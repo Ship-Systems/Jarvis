@@ -133,6 +133,7 @@ mod socialapi_compose_identity;
 #[cfg(test)]
 mod socialapi_compose_identity_approver_tests;
 mod messages_cmd;
+mod provider_auth_watch;
 mod embeddings_cmd;
 mod triage_prefilter_cmd;
 mod apple_notes;
@@ -4657,6 +4658,13 @@ async fn main() -> Result<()> {
                 let sd = shutdown.clone();
                 tasks.push(tokio::spawn(async move {
                     messages_cmd::drain_loop(store_mi, sd).await;
+                    Ok(())
+                }));
+                // #3277 — tell the owner when a provider login is lost and
+                // retry it as soon as the credentials change.
+                let sd = shutdown.clone();
+                tasks.push(tokio::spawn(async move {
+                    provider_auth_watch::watch_loop(sd).await;
                     Ok(())
                 }));
                 // #1130 — chunks + vectors for the semantic layer; inert
