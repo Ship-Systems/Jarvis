@@ -344,6 +344,39 @@ func TestMediaAndQuoteMetadataReachTheWire(t *testing.T) {
 	}
 }
 
+func TestEditCarriesOriginalMessageID(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	s := &sidecar{}
+	s.registerConn(server)
+	defer s.unregisterConn(server)
+	chat, _ := types.ParseJID("15551234567@s.whatsapp.net")
+	event := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+			ID: "edit-event", Timestamp: time.Unix(100, 0),
+		},
+		IsEdit: true,
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Key: &waE2E.MessageKey{ID: strptr("original-message")},
+		}},
+	}
+	go s.handleWAEvent(event)
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := bufio.NewReader(client).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame map[string]interface{}
+	if err := json.Unmarshal(line, &frame); err != nil {
+		t.Fatal(err)
+	}
+	if frame["quoted_message_id"] != "original-message" {
+		t.Fatalf("edit target lost: %+v", frame)
+	}
+}
+
 func TestDeliveryReceiptAndDisconnectReachTheWire(t *testing.T) {
 	server, client := net.Pipe()
 	defer server.Close()
