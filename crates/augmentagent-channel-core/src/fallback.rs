@@ -482,6 +482,20 @@ impl FallbackReasoner {
         Ok(self.builder_pin.or(crate::model_selection::current()?))
     }
 
+    /// The one provider a call is confined to, if any. A selected profile
+    /// confines the call to itself, with one exception: a conversation's
+    /// Claude selection (`model_selection::scope_preference`) while no model
+    /// gateway is in use. Claude is the chain's own primary, so that call
+    /// keeps the chain an unselected turn has and an unavailable Claude is
+    /// answered by the next ready provider. A builder pin always confines.
+    fn confined_to(&self, selected: Option<ProviderKind>, routed: bool) -> Option<ProviderKind> {
+        let keeps_chain = selected == Some(ProviderKind::Claude)
+            && !routed
+            && self.builder_pin.is_none()
+            && crate::model_selection::is_preference();
+        if keeps_chain { None } else { selected }
+    }
+
     /// Claude-only composite — behaviorally identical to the pre-#655
     /// `ClaudeCliReasoner` construction it replaces.
     pub fn claude_only() -> Self {
@@ -560,12 +574,13 @@ impl FallbackReasoner {
         let Ok(config) = crate::model_router::current() else { return vec![]; };
         let required=self.workflow_native_only || self.workflow_audit.lock().ok().and_then(|logger|logger.clone()).is_some_and(|logger|logger.run_resources_required());
         let Ok(routing) = crate::model_router::select_profile_for_workflow(config, selected, required) else { return vec![]; };
+        let confined = self.confined_to(selected, routing.as_ref().is_some_and(|r| r.enabled()));
         let mut providers = Vec::new();
         for entry in &self.entries {
-            if selected.is_some_and(|profile| entry.kind != profile) { continue; }
+            if confined.is_some_and(|profile| entry.kind != profile) { continue; }
             if !(self.profile_enabled)(entry.kind) { continue; }
             if routing.as_ref().is_some_and(|r| !r.allows(entry.kind))
-                || (selected.is_none() && !routing.as_ref().is_some_and(|r| r.enabled()) && self.gateway_only.contains(&entry.kind)) {
+                || (confined.is_none() && !routing.as_ref().is_some_and(|r| r.enabled()) && self.gateway_only.contains(&entry.kind)) {
                 continue;
             }
             if required && (self.workflow_native_only || entry.reasoner.defers_model_admission())
@@ -816,13 +831,17 @@ impl FallbackReasoner {
                 }
             }
         }
+        let routed_call = routing.as_ref().is_some_and(|r| r.enabled());
+        let confined = self.confined_to(selected, routed_call);
         let mut dispatch_entries: Vec<_> = self.entries.iter().collect();
-        if routing.as_ref().is_some_and(|r| r.enabled()) {
+        if routed_call || confined != selected {
+            // A conversation's Claude selection keeps the chain, Claude first.
             dispatch_entries.sort_by_key(|e| if e.kind == ProviderKind::Claude { 0 } else { 1 });
-        } else if selected.is_none() {
+        }
+        if !routed_call && confined.is_none() {
             dispatch_entries.retain(|e| !self.gateway_only.contains(&e.kind));
         }
-        if let Some(profile) = selected {
+        if let Some(profile) = confined {
             dispatch_entries.retain(|entry| entry.kind == profile);
         }
         // No other turn ever reaches Yolo, in any routing mode.
@@ -1346,6 +1365,142 @@ mod tests {
                 assert!(secs <= 2 * 60, "other outages keep the short default: {secs}s");
             }
         }
+    }
+
+
+    // ---- A conversation's Claude selection is a preference, not a pin ----
+
+    fn claude_unavailable() -> anyhow::Error {
+        anyhow::Error::new(ReasonerError::Unavailable {
+            provider: "claude".into(),
+            message: "synthetic expired login".into(),
+        })
+    }
+
+    /// A Discord channel set to Claude must still be answered when Claude is
+    /// down: skipped while latched, and failed over when the call itself
+    /// fails provider-side.
+    #[tokio::test]
+    async fn conversation_claude_selection_falls_back_when_claude_is_latched_or_fails() {
+        for latched in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let latch = latch_in(&dir);
+            if latched {
+                latch.latch("claude", Utc::now() + chrono::Duration::minutes(5), "synthetic expired login");
+            }
+            let claude = Scripted::err(claude_unavailable);
+            let codex = Scripted::ok("codex answer");
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+            ], latch);
+            let opts = crate::reasoner::ask_opts(dir.path().into(), dir.path().into());
+            assert_eq!(classify(&opts), crate::providers::CapabilityClass::FullAgentic);
+            let (ready, answer) = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+                crate::model_router::without_router(async {
+                    (chain.provider_ready(ProviderKind::Codex), chain.call(&opts, "synthetic turn").await)
+                })).await;
+            assert!(ready, "codex must count as ready for the conversation (latched={latched})");
+            assert_eq!(answer.unwrap(), "codex answer", "latched={latched}");
+            assert_eq!(claude.count(), usize::from(!latched), "latched={latched}");
+            assert_eq!(codex.count(), 1, "latched={latched}");
+        }
+    }
+
+    /// The selection still means something: Claude is tried first wherever
+    /// the chain lists it.
+    #[tokio::test]
+    async fn conversation_claude_selection_runs_claude_first_when_it_is_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = Scripted::ok("claude answer");
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Codex, codex.clone()), (ProviderKind::Claude, claude.clone()),
+        ], latch_in(&dir));
+        let answer = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert_eq!(answer.unwrap(), "claude answer");
+        assert_eq!((claude.count(), codex.count()), (1, 0));
+    }
+
+    /// The fallback never widens what a turn may reach: Yolo and
+    /// gateway-only adapters stay out, exactly as for an unselected turn.
+    #[tokio::test]
+    async fn conversation_claude_selection_never_reaches_yolo_or_gateway_only_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        latch.latch("claude", Utc::now() + chrono::Duration::minutes(5), "synthetic expired login");
+        let claude = Scripted::ok("must not spawn");
+        let yolo = Scripted::ok("yolo answer");
+        let qwen = Scripted::ok("gateway-only answer");
+        let codex = Scripted::ok("codex answer");
+        let mut chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Yolo, yolo.clone()),
+            (ProviderKind::Qwen, qwen.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch);
+        chain.gateway_only = vec![ProviderKind::Qwen];
+        let answer = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert_eq!(answer.unwrap(), "codex answer");
+        assert_eq!((claude.count(), yolo.count(), qwen.count(), codex.count()), (0, 0, 0, 1));
+    }
+
+    /// Only a conversation's Claude selection keeps the chain. A bare
+    /// selected profile, a builder pin and any other conversation selection
+    /// still run on that provider alone.
+    #[tokio::test]
+    async fn pins_and_other_conversation_selections_still_never_fall_back() {
+        let chain_with = |dir: &tempfile::TempDir, down: &'static str| {
+            let latch = latch_in(dir);
+            latch.latch(down, Utc::now() + chrono::Duration::minutes(5), "synthetic outage");
+            let claude = Scripted::ok("claude answer");
+            let codex = Scripted::ok("codex answer");
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+            ], latch);
+            (chain, claude, codex)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (chain, claude, codex) = chain_with(&dir, "claude");
+        let bare = crate::model_selection::SELECTED_PROFILE.scope(Some(ProviderKind::Claude),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert!(bare.is_err(), "a bare Claude pin fell back");
+        assert_eq!((claude.count(), codex.count()), (0, 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut chain, claude, codex) = chain_with(&dir, "claude");
+        chain.builder_pin = Some(ProviderKind::Claude);
+        let builder = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert!(builder.is_err(), "a builder pinned to Claude fell back");
+        assert_eq!((claude.count(), codex.count()), (0, 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (chain, claude, codex) = chain_with(&dir, "codex");
+        let other = crate::model_selection::scope_preference(Some(ProviderKind::Codex),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert!(other.is_err(), "a conversation set to Codex was answered by Claude");
+        assert_eq!((claude.count(), codex.count()), (0, 0));
+    }
+
+    /// Known limit: with the model gateway enabled, a conversation set to
+    /// Claude is routed to the gateway's Claude accounts and does not fall
+    /// back to another provider.
+    #[tokio::test]
+    async fn conversation_claude_selection_stays_on_claude_under_an_enabled_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = Scripted::err(claude_unavailable);
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch_in(&dir));
+        let mut config = crate::model_router::parse(&crate::model_router::tests::fixture().to_string()).unwrap();
+        config.mode = "claude".into();
+        let result = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+            crate::model_router::SNAPSHOT.scope(Some(config),
+                chain.dispatch_snapshot(&text_only_opts(), "question", false, None))).await;
+        assert!(result.is_err());
+        assert_eq!((claude.count(), codex.count()), (1, 0));
     }
 
     #[test]

@@ -180,7 +180,8 @@ where
 
 /// [`run_surface_turn_with_history`] for a surface that falls back like a
 /// Discord owner turn (#2812). When the conversation has no explicit model
-/// selection and its native provider (bound, else Claude) is not `ready`,
+/// selection, or is set to Claude, and its native provider (bound, else
+/// Claude) is not `ready`,
 /// the turn takes the legacy route: no native session, the fallback history
 /// in the prompt and the full provider chain. A provider other than the
 /// bound one never resumes its session; after such an answer the binding is
@@ -321,8 +322,10 @@ where
         None => Some(ProviderKind::Claude),
     };
     // #2812 — no explicit selection and the native provider is down: fall
-    // back for this turn exactly as the legacy (Discord) route does.
-    let fall_back = selection.is_none()
+    // back for this turn exactly as the legacy (Discord) route does. A
+    // conversation set to Claude falls back the same way; any other
+    // selection keeps the turn on that provider.
+    let fall_back = crate::model_selection::falls_back(selection)
         && ready.zip(native).is_some_and(|(ready, native)| !ready(native));
     let history = if binding.is_none() || fall_back {
         match cancel {
