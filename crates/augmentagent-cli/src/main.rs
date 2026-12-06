@@ -2,6 +2,7 @@
 
 mod approval_context;
 mod crm_cmd;
+mod crm_enrich;
 mod wiki_graph_memory;
 mod team_coverage;
 // #2284 — cross-channel owner-reply rule of the stale-approval sweep.
@@ -2047,6 +2048,21 @@ enum SocialapiOp {
         post: bool,
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         json: bool,
+    },
+    /// Store both sides of every DM conversation (#3273). Reads every
+    /// conversation and every page of its messages; drafts nothing. A run
+    /// that is interrupted, or stopped by `--max-pages`, continues from the
+    /// conversation page it had not finished.
+    BackfillDms {
+        /// Limit the run to one SocialAPI.ai account (see `socialapi list`).
+        #[arg(long)]
+        account_id: Option<String>,
+        /// Stop after this many conversation pages (100 conversations each).
+        #[arg(long)]
+        max_pages: Option<usize>,
+        /// Ignore the saved position and start from the newest conversation.
+        #[arg(long, default_value_t = false)]
+        restart: bool,
     },
 }
 
@@ -5204,7 +5220,16 @@ async fn main() -> Result<()> {
             max_issues,
         } => research::run_research(store, since_hours, post_discord, dry_run, max_issues).await,
         Cmd::RepoDocs { .. } => unreachable!("handled before database initialization"),
-        Cmd::Crm { op: CrmOp::Jobs(ref op) } => crm_cmd::run(op, Arc::clone(&store), cli.wiki_dir.as_deref()).await,
+        Cmd::Crm { op: CrmOp::Jobs(ref op) } => match op {
+            crm_cmd::CrmOp::Enrich { .. } => {
+                // A connection sync always precedes social-enrichment planning so
+                // matching never falls back to per-name LinkedIn searches.
+                let (broker, _) = build_broker(&cli, Arc::clone(&store), true).await?;
+                run_linkedin_connections_sync(&cli, Arc::clone(&store), broker, false, false).await?;
+                crm_cmd::run(op, Arc::clone(&store), cli.wiki_dir.as_deref()).await
+            }
+            _ => crm_cmd::run(op, Arc::clone(&store), cli.wiki_dir.as_deref()).await,
+        },
         Cmd::Crm { .. } => unreachable!("crm mcp is handled before database initialization"),
         Cmd::Team { .. } => unreachable!("handled before database initialization"),
         Cmd::TeamCoverage { op } => team_coverage_cmd(&store, op),
@@ -5979,6 +6004,35 @@ async fn main() -> Result<()> {
                     *json,
                 )
                 .await
+            }
+            SocialapiOp::BackfillDms { account_id, max_pages, restart } => {
+                use augmentagent_channel_socialapi::history::{backfill_dms, BackfillOptions};
+                let auth = augmentagent_channel_socialapi::SocialApiAuth::load_with_store(&store)
+                    .context("load socialapi auth")?;
+                let client = augmentagent_channel_socialapi::SocialApiClient::new(auth);
+                let report = backfill_dms(
+                    &client,
+                    &store,
+                    &BackfillOptions {
+                        account_id: account_id.clone(),
+                        max_pages: *max_pages,
+                        // The provider allows 600 requests a minute.
+                        pause: std::time::Duration::from_millis(150),
+                        restart: *restart,
+                    },
+                )
+                .await
+                .context("socialapi dm backfill (run again to continue)")?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "conversations": report.conversations,
+                        "owner_messages_stored": report.stored.owner,
+                        "inbound_messages_stored": report.stored.inbound,
+                        "complete": report.complete,
+                    })
+                );
+                Ok(())
             }
             SocialapiOp::Comment {
                 post_id,
