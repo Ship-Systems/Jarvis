@@ -5646,16 +5646,30 @@ async fn main() -> Result<()> {
             | WhatsappOp::Devices { .. }
             | WhatsappOp::Unlink { .. }
             | WhatsappOp::ListChats { .. }
-            | WhatsappOp::Subscribe { .. }
-            | WhatsappOp::Subscriptions { .. }
-            | WhatsappOp::Unsubscribe { .. }
-            | WhatsappOp::AllowOutbound { .. }
-            | WhatsappOp::DenyOutbound { .. }
-            | WhatsappOp::AllowInbound { .. }
-            | WhatsappOp::DenyInbound { .. }
             | WhatsappOp::PollOnce { .. } => {
                 unimplemented!("see issue #74 (whatsapp feature PR)")
             }
+            WhatsappOp::Subscribe { chat_jid, mode, name } => {
+                run_whatsapp_subscribe(store, chat_jid.clone(), mode.clone(), name.clone())
+            }
+            WhatsappOp::Subscriptions { json } => run_whatsapp_subscriptions(store, *json),
+            WhatsappOp::Unsubscribe { id } => run_whatsapp_unsubscribe(store, id.clone()),
+            WhatsappOp::AllowOutbound { chat_jid } => whatsapp_history::policy_command(
+                &store,
+                &whatsapp_history::Op::AllowOutbound { jid: chat_jid.clone() },
+            ),
+            WhatsappOp::DenyOutbound { chat_jid } => whatsapp_history::policy_command(
+                &store,
+                &whatsapp_history::Op::DenyOutbound { jid: chat_jid.clone() },
+            ),
+            WhatsappOp::AllowInbound { chat_jid } => whatsapp_history::policy_command(
+                &store,
+                &whatsapp_history::Op::AllowInbound { jid: chat_jid.clone() },
+            ),
+            WhatsappOp::DenyInbound { chat_jid } => whatsapp_history::policy_command(
+                &store,
+                &whatsapp_history::Op::DenyInbound { jid: chat_jid.clone() },
+            ),
             WhatsappOp::Compose(args) => {
                 whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
             }
@@ -20316,6 +20330,66 @@ async fn run_discord_list_guild_channels(guild_id: String, json: bool) -> Result
             println!("  {}  #{}", c.id, c.name);
         }
     }
+    Ok(())
+}
+
+fn run_whatsapp_subscribe(
+    store: Arc<Store>,
+    chat_jid: String,
+    mode: String,
+    name: Option<String>,
+) -> Result<()> {
+    use augmentagent_store::SubscriptionMode;
+    let parsed = SubscriptionMode::parse(&mode)
+        .ok_or_else(|| anyhow::anyhow!("invalid mode: {mode}"))?;
+    anyhow::ensure!(
+        augmentagent_store::whatsapp_default_coverable(&chat_jid),
+        "{chat_jid:?} is not a WhatsApp person or group JID (<digits>@s.whatsapp.net, <digits>@lid, <id>@g.us)"
+    );
+    let display = name.unwrap_or_else(|| chat_jid.clone());
+    let sub = store
+        .upsert_subscription(
+            augmentagent_channel_whatsapp::PLATFORM,
+            &chat_jid,
+            &display,
+            parsed,
+            None,
+        )
+        .context("upsert subscription")?;
+    println!(
+        "subscription id={} platform={} channel_id={} mode={} name={}",
+        sub.id, sub.platform, sub.channel_id, sub.mode.as_str(), sub.display_name
+    );
+    Ok(())
+}
+
+fn run_whatsapp_subscriptions(store: Arc<Store>, json: bool) -> Result<()> {
+    let subs = store
+        .list_active_subscriptions(augmentagent_channel_whatsapp::PLATFORM)
+        .context("list subscriptions")?;
+    if json {
+        println!("{}", serde_json::to_string(&subs)?);
+    } else {
+        println!("{} active whatsapp subscriptions\n", subs.len());
+        for s in &subs {
+            println!(
+                "  {}  mode={}  channel={}  last_seen={:?}  name={}",
+                s.id,
+                s.mode.as_str(),
+                s.channel_id,
+                s.last_seen_message_id,
+                s.display_name,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_whatsapp_unsubscribe(store: Arc<Store>, id: String) -> Result<()> {
+    store
+        .delete_subscription(&id)
+        .context("delete subscription")?;
+    println!("subscription {id} deactivated");
     Ok(())
 }
 
