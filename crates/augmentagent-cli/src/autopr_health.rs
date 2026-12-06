@@ -582,7 +582,10 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     // drop-in that overrides ExecStart turns every deploy into a verified
     // bounce back onto the old binary; the stamp is withheld, so this also
     // EXPLAINS `updater-stalled` and must not be reported next to it.
-    let pinned = i.running_binary.as_ref().filter(|(running, built)| running != built);
+    // #3199 — `augmentagent.service` and its `built-commit` stamp are the
+    // daemon's; a worker-only host runs neither, so these two rules are off.
+    let pinned = i.running_binary.as_ref()
+        .filter(|(running, built)| !i.worker_only && running != built);
     if let Some((running, built)) = pinned {
         let overrides = if i.unit_dropins.is_empty() {
             "no drop-in is listed, so check the unit's ExecStart and its launcher".to_string()
@@ -606,7 +609,7 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
         });
     }
 
-    if i.deployed_is_current == Some(false) && pinned.is_none() {
+    if !i.worker_only && i.deployed_is_current == Some(false) && pinned.is_none() {
         if let Some(lag) = i.deploy_lag_mins.filter(|l| *l >= t.deploy_lag_mins) {
             out.push(Finding {
                 severity: Severity::Alert,
@@ -2371,6 +2374,28 @@ mod tests {
             ..healthy()
         };
         assert!(analyze(&i, &Thresholds::default()).is_empty(), "the reasoner poll is the daemon's");
+    }
+
+    /// #3199 — the GalaxyGate stall (2.5 days, no alert): a worker-only host
+    /// whose worker is alive but held on a stale controller. The stall alert
+    /// is the report; the daemon's deploy rules describe a unit (and a
+    /// `built-commit` stamp) this host does not run, so they stay quiet.
+    #[test]
+    fn worker_only_stalled_worker_raises_the_stall_alert() {
+        let i = HealthInputs {
+            worker_only: true,
+            worker_active: true,
+            daemon_active: false,
+            rollout_pending: Some((t0() - Duration::hours(60), t0() - Duration::minutes(20))),
+            deployed_is_current: Some(false),
+            deploy_lag_mins: Some(60 * 60),
+            running_binary: Some((PathBuf::from("/old/augmentagent"), PathBuf::from("/repo/target/release/augmentagent"))),
+            ..healthy()
+        };
+        let f = analyze(&i, &Thresholds::default());
+        assert_eq!(codes(&f), vec!["controller-rollout-pending"], "{f:?}");
+        assert_eq!(f[0].severity, Severity::Alert);
+        assert!(f[0].detail.contains("3600 min"), "{}", f[0].detail);
     }
 
     /// #3260 — verification deferred on `controller rollout pending` for
