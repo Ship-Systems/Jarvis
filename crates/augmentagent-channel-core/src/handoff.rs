@@ -94,9 +94,16 @@ pub(crate) struct ClaudeHooks {
 
 impl ClaudeHooks {
     pub fn prepare(opts: &ReasonerOpts) -> anyhow::Result<Option<Self>> {
+        Self::prepare_with_path(opts, std::env::var_os("PATH").as_deref())
+    }
+
+    fn prepare_with_path(
+        opts: &ReasonerOpts,
+        path_env: Option<&std::ffi::OsStr>,
+    ) -> anyhow::Result<Option<Self>> {
         let Some(journal) = &opts.handoff_path else { return Ok(None) };
         anyhow::ensure!(journal.is_absolute(), "handoff path must be absolute");
-        let deadline_wrapper = deadline_wrapper(std::env::var_os("PATH").as_deref())?;
+        let deadline_wrapper = deadline_wrapper(path_env)?;
         let directory = tempfile::tempdir()?;
         let script = directory.path().join("handoff-hook.py");
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
@@ -1128,6 +1135,19 @@ for line in sys.stdin:
         assert_eq!(deadline_wrapper(Some(both.as_os_str())).unwrap(), both.join("timeout"));
         assert!(deadline_wrapper(Some(neither.as_os_str())).unwrap_err().to_string().contains("coreutils"));
         assert!(deadline_wrapper(None).unwrap_err().to_string().contains("coreutils"));
+    }
+
+    #[test]
+    fn claude_hooks_refuse_without_timeout_or_gtimeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let mut opts = crate::reasoner::loop_parse_opts();
+        opts.handoff_path = Some(temp.path().join("operations.json"));
+
+        let result = ClaudeHooks::prepare_with_path(&opts, Some(bin.as_os_str()));
+        assert!(result.is_err());
+        assert!(result.err().unwrap().to_string().contains("coreutils"));
     }
 
     #[test]
