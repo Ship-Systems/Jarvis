@@ -1127,6 +1127,7 @@ for line in sys.stdin:
         assert_eq!(deadline_wrapper(Some(only_gtimeout.as_os_str())).unwrap(), only_gtimeout.join("gtimeout"));
         assert_eq!(deadline_wrapper(Some(both.as_os_str())).unwrap(), both.join("timeout"));
         assert!(deadline_wrapper(Some(neither.as_os_str())).unwrap_err().to_string().contains("coreutils"));
+        assert!(deadline_wrapper(None).unwrap_err().to_string().contains("coreutils"));
     }
 
     #[test]
