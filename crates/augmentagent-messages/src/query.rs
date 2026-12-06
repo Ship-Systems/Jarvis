@@ -1325,7 +1325,14 @@ mod tests {
     #[test]
     fn negated_from_me_excludes_owner_messages_and_is_serialized_distinctly() {
         let (_d, _w, s) = fixture();
-        let r = resp(&s, "in:imessage,whatsapp -from:me after:31d sort:newest");
+        let r = resp(&s, "-from:me");
+        let mut got = r
+            .hits
+            .iter()
+            .map(|hit| hit.message_id.as_str())
+            .collect::<Vec<_>>();
+        got.sort();
+        assert_eq!(got, ["a1", "d1", "g1", "s1", "t1"]);
         assert!(r.hits.iter().all(|hit| !hit.from_me));
         assert_eq!(
             serde_json::to_value(&r.interpreted_as).unwrap()["not_from"],
@@ -1333,7 +1340,7 @@ mod tests {
         );
         assert_eq!(r.interpreted_as.from, Vec::<String>::new());
 
-        let r = resp(&s, "in:imessage from:me after:31d");
+        let r = resp(&s, "from:me");
         assert!(!r.hits.is_empty());
         assert!(r.hits.iter().all(|hit| hit.from_me));
         assert_eq!(r.interpreted_as.from, ["me"]);
