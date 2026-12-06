@@ -352,7 +352,7 @@ function fakePanel({ ready = true, recorded = true } = {}) {
   const mk = (extra = {}) => {
     const attrs = {};
     return { hidden: false, textContent: "", dataset: {}, classList: { set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, contains(c) { return this.set.has(c); } },
-      getAttribute: (n) => attrs[n] ?? null, setAttribute: (n, v) => { attrs[n] = v; }, ...extra };
+      getAttribute: (n) => attrs[n] ?? null, setAttribute: (n, v) => { attrs[n] = v; }, removeAttribute: (n) => { delete attrs[n]; }, ...extra };
   };
   const img = mk();
   Object.defineProperty(img, "src", { get() { return this._src; }, set(v) { this._src = v; this.setAttribute("src", v); } });
@@ -522,4 +522,30 @@ test("web-live.js drops the panel on end when the turn has no recording, instead
   assert.equal(w.ajax.length, 0);
   assert.equal(p.panel.hidden, true);
   assert.equal(w.sources[0].closed, true);
+});
+
+// The stream's frame is an object URL: once freed it can only draw as a broken
+// image, so on end the frame leaves the page before the URL is revoked, and the
+// polled recording frame stays aside while the replay loads.
+test("web-live.js hides the stream frame and drops its image before freeing it on end", () => {
+  const p = fakePanel();
+  const w = loadWebLive(p.panel);
+  const es = w.sources[0];
+  es.emit("frame", FRAME);
+  es.emit("end", { seq: 9, reason: "session-ended" });
+  assert.equal(p.fig.hidden, true, "no empty frame left behind");
+  assert.equal(p.img.getAttribute("src"), null, "no revoked blob: URL left on the image");
+  assert.deepEqual(w.revoked, ["blob:fake/1"]);
+  assert.equal(p.recFig.hidden, true, "the recording frame stays aside");
+  assert.equal(p.panel.dataset.liveEnded, "1", "web.js can tell the stream is over");
+});
+
+test("web-live.js hides a stream frame that fails to draw", () => {
+  const p = fakePanel();
+  const w = loadWebLive(p.panel);
+  w.sources[0].emit("frame", FRAME);
+  assert.equal(p.fig.hidden, false);
+  assert.equal(typeof p.img.onerror, "function");
+  p.img.onerror();
+  assert.equal(p.fig.hidden, true);
 });

@@ -348,6 +348,28 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
             debug!(%chat_jid, "whatsapp chat not in inbound allowlist; dropped");
             return Ok(());
         }
+        let original_id = msg.metadata.quoted_message_id.trim();
+        if msg.metadata.is_revoke {
+            if !original_id.is_empty() {
+                let mut email = msg.clone().into_email(&self.config.phone);
+                email.message_id = format!("wa:{}:{original_id}", msg.chat.bare());
+                if self.store.email_first_seen_at(&email.message_id)?.is_some() {
+                    email.body = "[message deleted by sender]".into();
+                    self.store.upsert_email(&email)?;
+                }
+            }
+            return Ok(());
+        }
+        if msg.metadata.is_edit && !original_id.is_empty() {
+            let mut email = msg.clone().into_email(&self.config.phone);
+            email.message_id = format!("wa:{}:{original_id}", msg.chat.bare());
+            if self.store.email_first_seen_at(&email.message_id)?.is_some() {
+                email.body.push_str("\n\n(edited)");
+                self.store.upsert_email(&email)?;
+                return Ok(());
+            }
+        }
+
         // Pure-media (no decoded text) — nothing for the reasoner.
         if msg.text.trim().is_empty() {
             return Ok(());
@@ -940,17 +962,20 @@ mod tests {
 
     struct ScriptedReasoner {
         responses: std::sync::Mutex<std::collections::VecDeque<String>>,
+        calls: std::sync::atomic::AtomicUsize,
     }
     impl ScriptedReasoner {
         fn new<I: IntoIterator<Item = &'static str>>(r: I) -> Self {
             Self {
                 responses: std::sync::Mutex::new(r.into_iter().map(String::from).collect()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
     #[async_trait]
     impl Reasoner for ScriptedReasoner {
         async fn call(&self, _o: &ReasonerOpts, _u: &str) -> anyhow::Result<String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // Evidence selection is tested independently; keep the existing
             // triage/draft script focused on the adapter's transport behavior.
             if _o.system_prompt.starts_with("You select evidence for a messaging draft") {
@@ -1153,6 +1178,118 @@ mod tests {
             assert!(store.email_first_seen_at(&id).unwrap().is_none());
         }
         assert_eq!(r.responses.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn edit_updates_stored_body_without_new_triage() {
+        let (store, _f) = tmp_store();
+        store
+            .allow_whatsapp_inbound("15551234567@s.whatsapp.net")
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        ch.inbox.lock().await.push(msg("original", "before edit"));
+        ch.poll_once().await.unwrap();
+
+        let mut edit = msg("edit-event", "after edit");
+        edit.metadata.is_edit = true;
+        edit.metadata.quoted_message_id = "original".into();
+        ch.inbox.lock().await.push(edit.clone());
+        ch.poll_once().await.unwrap();
+        ch.inbox.lock().await.push(edit);
+        ch.poll_once().await.unwrap();
+
+        let body: String = store
+            .with_conn(|c| c.query_row(
+                "SELECT body FROM emails WHERE messageId = ?1",
+                ["wa:15551234567@s.whatsapp.net:original"],
+                |r| r.get(0),
+            ))
+            .unwrap();
+        assert_eq!(body, "after edit\n\n(edited)");
+        let rows: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM emails", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_edit_is_triaged_as_new_message() {
+        let (store, _f) = tmp_store();
+        store
+            .allow_whatsapp_inbound("15551234567@s.whatsapp.net")
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        let mut edit = msg("edit-event", "edited before delivery");
+        edit.metadata.is_edit = true;
+        edit.metadata.quoted_message_id = "missing-original".into();
+        ch.inbox.lock().await.push(edit);
+        ch.poll_once().await.unwrap();
+
+        assert!(store
+            .email_first_seen_at("wa:15551234567@s.whatsapp.net:edit-event")
+            .unwrap()
+            .is_some());
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn revoke_marks_original_and_never_triages() {
+        let (store, _f) = tmp_store();
+        store
+            .allow_whatsapp_inbound("15551234567@s.whatsapp.net")
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        ch.inbox.lock().await.push(msg("original", "before revoke"));
+        ch.poll_once().await.unwrap();
+
+        let mut revoke = msg("revoke-event", "");
+        revoke.metadata.is_revoke = true;
+        revoke.metadata.quoted_message_id = "original".into();
+        ch.inbox.lock().await.push(revoke.clone());
+        ch.poll_once().await.unwrap();
+        ch.inbox.lock().await.push(revoke);
+        ch.poll_once().await.unwrap();
+        let mut unknown_revoke = msg("unknown-revoke-event", "");
+        unknown_revoke.metadata.is_revoke = true;
+        unknown_revoke.metadata.quoted_message_id = "missing-original".into();
+        ch.inbox.lock().await.push(unknown_revoke);
+        ch.poll_once().await.unwrap();
+
+        let body: String = store
+            .with_conn(|c| c.query_row(
+                "SELECT body FROM emails WHERE messageId = ?1",
+                ["wa:15551234567@s.whatsapp.net:original"],
+                |r| r.get(0),
+            ))
+            .unwrap();
+        assert_eq!(body, "[message deleted by sender]");
+        let rows: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM emails", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
