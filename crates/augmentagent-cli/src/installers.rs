@@ -45,6 +45,11 @@ pub(crate) fn valid_tenant_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_tenant_name(name: &str) -> Result<String, String> {
+    valid_tenant_name(name)?;
+    Ok(name.to_owned())
+}
+
 /// Where the systemd unit templates live (browser-sidecar uses these directly
 /// rather than via a shell installer). Override with `AUGMENTAGENT_SYSTEMD_DIR`.
 fn systemd_dir() -> String {
@@ -142,7 +147,7 @@ pub enum InstallComponent {
     /// must be lowercase `[a-z0-9-]`; the underlying script enforces this.
     Tenant {
         /// Tenant slug (lowercase `[a-z0-9-]`, no leading/trailing `-`).
-        #[arg(long, value_parser = valid_tenant_name)]
+        #[arg(long, value_parser = parse_tenant_name)]
         name: String,
         #[command(flatten)]
         flags: InstallFlags,
@@ -189,7 +194,7 @@ pub enum UninstallComponent {
     /// Multi-tenant daemon (`scripts/uninstall-tenant.sh <name>`).
     Tenant {
         /// Tenant slug (lowercase `[a-z0-9-]`, no leading/trailing `-`).
-        #[arg(long, value_parser = valid_tenant_name)]
+        #[arg(long, value_parser = parse_tenant_name)]
         name: String,
         #[command(flatten)]
         flags: UninstallFlags,
