@@ -1000,7 +1000,7 @@ pub(super) async fn prepare_scoped<R: Replay>(
 /// pair-reproduce locally (PR #2378's diff-dependent `targeted` suite). Before
 /// this, such a round went on with no CI findings at all, so the builder was
 /// never told which check failed and the head never changed.
-fn unpaired_input(observation: &Observation) -> RepairInput {
+pub(super) fn unpaired_input(observation: &Observation) -> RepairInput {
     let mut families: Vec<String> = observation.failures.iter()
         .filter(|failure| matches!(failure.classification, Classification::TestFailure | Classification::Compiler))
         .map(|failure| failure.family.clone())
