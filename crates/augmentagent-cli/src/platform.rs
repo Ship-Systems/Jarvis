@@ -285,6 +285,13 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// launchd resource ceilings for a long-running agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceLimits {
+    pub processes: u32,
+    pub open_files: u32,
+}
+
 /// A long-running launchd agent, rendered to plist XML. Mirrors the shape
 /// `scripts/install-autostart.sh` writes: run at load, restart on crash.
 pub struct AgentPlist<'a> {
@@ -294,6 +301,7 @@ pub struct AgentPlist<'a> {
     pub environment: &'a [(&'a str, String)],
     pub stdout_path: &'a str,
     pub stderr_path: &'a str,
+    pub resource_limits: Option<ResourceLimits>,
 }
 
 impl AgentPlist<'_> {
@@ -337,6 +345,14 @@ impl AgentPlist<'_> {
              \x20   </dict>\n\
              \x20   <key>ThrottleInterval</key>\n    <integer>10</integer>\n",
         );
+        if let Some(limits) = self.resource_limits {
+            for (key, indent) in [("SoftResourceLimits", "    "), ("HardResourceLimits", "    ")] {
+                s.push_str(&format!(
+                    "{indent}<key>{key}</key>\n{indent}<dict>\n{indent}    <key>NumberOfProcesses</key>\n{indent}    <integer>{}</integer>\n{indent}    <key>NumberOfFiles</key>\n{indent}    <integer>{}</integer>\n{indent}</dict>\n",
+                    limits.processes, limits.open_files
+                ));
+            }
+        }
         s.push_str(&format!(
             "    <key>StandardOutPath</key>\n    <string>{}</string>\n",
             xml_escape(self.stdout_path)
@@ -501,6 +517,67 @@ mod tests {
     }
 
     #[test]
+    fn agent_plist_renders_resource_limits_only_when_set() {
+        let args = vec!["/bin/echo".to_string()];
+        let without_limits = AgentPlist {
+            label: "com.nolanmak.augmentagent.test",
+            program_arguments: &args,
+            working_directory: None,
+            environment: &[],
+            stdout_path: "/tmp/out.log",
+            stderr_path: "/tmp/err.log",
+            resource_limits: None,
+        }
+        .render();
+        let with_limits = AgentPlist {
+            label: "com.nolanmak.augmentagent.test",
+            program_arguments: &args,
+            working_directory: None,
+            environment: &[],
+            stdout_path: "/tmp/out.log",
+            stderr_path: "/tmp/err.log",
+            resource_limits: Some(ResourceLimits {
+                processes: 24,
+                open_files: 48,
+            }),
+        }
+        .render();
+
+        assert!(!without_limits.contains("ResourceLimits"));
+        assert!(with_limits.contains("<key>SoftResourceLimits</key>"));
+        assert!(with_limits.contains("<key>HardResourceLimits</key>"));
+        assert_eq!(with_limits.matches("<key>NumberOfProcesses</key>").count(), 2);
+        assert_eq!(with_limits.matches("<integer>24</integer>").count(), 2);
+        assert_eq!(with_limits.matches("<key>NumberOfFiles</key>").count(), 2);
+        assert_eq!(with_limits.matches("<integer>48</integer>").count(), 2);
+
+        let limits = concat!(
+            "    <key>SoftResourceLimits</key>\n",
+            "    <dict>\n",
+            "        <key>NumberOfProcesses</key>\n",
+            "        <integer>24</integer>\n",
+            "        <key>NumberOfFiles</key>\n",
+            "        <integer>48</integer>\n",
+            "    </dict>\n",
+            "    <key>HardResourceLimits</key>\n",
+            "    <dict>\n",
+            "        <key>NumberOfProcesses</key>\n",
+            "        <integer>24</integer>\n",
+            "        <key>NumberOfFiles</key>\n",
+            "        <integer>48</integer>\n",
+            "    </dict>\n",
+        );
+        assert_eq!(
+            with_limits,
+            without_limits.replacen(
+                "    <key>StandardOutPath</key>",
+                &format!("{limits}    <key>StandardOutPath</key>"),
+                1,
+            )
+        );
+    }
+
+    #[test]
     fn plist_renders_escaped_and_complete() {
         let args = vec!["/bin/echo".to_string(), "a&b".to_string()];
         let env = [("PATH", "/usr/bin:/bin".to_string())];
@@ -511,6 +588,7 @@ mod tests {
             environment: &env,
             stdout_path: "/tmp/out.log",
             stderr_path: "/tmp/err.log",
+            resource_limits: None,
         }
         .render();
         assert!(p.contains("<string>com.nolanmak.augmentagent.test</string>"));
