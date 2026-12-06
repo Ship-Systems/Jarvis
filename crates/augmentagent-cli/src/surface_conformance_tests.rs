@@ -43,6 +43,12 @@ pub(crate) fn isolated(test: &str, marker: &str) -> Option<PathBuf> {
             "AUGMENTAGENT_MODEL_SELECTION_CONFIG",
             root.join("selection.json"),
         )
+        // No router file exists here: the operator's own model gateway
+        // configuration must not decide how these turns are routed.
+        .env(
+            "AUGMENTAGENT_MODEL_ROUTER_CONFIG",
+            root.join("model-router.json"),
+        )
         .env("XDG_STATE_HOME", root.join("xdg"))
         .env("AUGMENTAGENT_TOOL_AUDIT_LOG", root.join("audit.jsonl"))
         .env_remove("AUGMENTAGENT_DB")
@@ -200,6 +206,62 @@ async fn discord_conversation_turns_pass_the_shared_session_conformance_scenario
         provider: Arc::clone(&provider),
     };
     native_session_conformance(&adapter, &provider).await;
+}
+
+struct CodexAnswer;
+
+#[async_trait]
+impl Reasoner for CodexAnswer {
+    async fn call(
+        &self,
+        _opts: &augmentagent_channel_core::ReasonerOpts,
+        _prompt: &str,
+    ) -> anyhow::Result<String> {
+        Ok("codex answered".into())
+    }
+}
+
+/// A Discord channel set to Claude with `/model set claude` must still be
+/// answered while Claude is unavailable: the turn falls back to the next
+/// ready provider, as it does in a channel with no selection.
+#[tokio::test]
+async fn discord_channel_set_to_claude_falls_back_to_codex_when_claude_is_latched() {
+    let Some(root) = isolated(
+        "surface_conformance_tests::discord_channel_set_to_claude_falls_back_to_codex_when_claude_is_latched",
+        "SURFACE_DISCORD_CLAUDE_SELECTION_FALLBACK_ROOT",
+    ) else {
+        return;
+    };
+    augmentagent_channel_core::model_selection::SelectionStore::new(
+        augmentagent_channel_core::model_selection::config_path(),
+    )
+    .set(Some("2"), Some(ProviderKind::Claude))
+    .unwrap();
+    let claude = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let latch_path = root.join("cooldowns-selection.json");
+    let mut handler = querier(&root, &claude);
+    handler.reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![
+            (ProviderKind::Claude, Arc::clone(&claude) as Arc<dyn Reasoner>),
+            (ProviderKind::Codex, Arc::new(CodexAnswer) as Arc<dyn Reasoner>),
+        ],
+        augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path.clone()),
+    ));
+    augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path).latch(
+        "claude",
+        chrono::Utc::now() + chrono::Duration::minutes(5),
+        "login expired",
+    );
+    let ctx = augmentagent_approval_discord::AuditCtx {
+        session_id: "2:turn-1".into(),
+        guild_id: Some(1),
+        http: None,
+        channel_id: Some(serenity::model::id::ChannelId::new(2)),
+        owner_authorized: true,
+    };
+    let answer = handler.answer_turn(&ctx, "", "hello").await;
+    assert_eq!(answer.unwrap(), "codex answered");
+    assert!(claude.calls().is_empty(), "a latched claude is never called");
 }
 
 #[tokio::test]
