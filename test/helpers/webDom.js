@@ -88,7 +88,7 @@ function loadWebJs(opts = {}) {
     navigator: opts.navigator || {}, crypto: require("node:crypto").webcrypto, getComputedStyle: () => ({ display: "block" }),
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {},
     setInterval: (fn, ms) => { timers.push({ fn, ms, every: true }); return timers.length; }, clearInterval() {},
-    fetch: opts.fetch, AbortController, Date: opts.Date || Date, Intl, console,
+    fetch: opts.fetch, Image: opts.Image, AbortController, Date: opts.Date || Date, Intl, console,
   };
   window.document = document;
   const src = fs.readFileSync(path.join(__dirname, "..", "..", "public", "web.js"), "utf8");
