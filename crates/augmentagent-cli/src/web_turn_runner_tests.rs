@@ -704,6 +704,55 @@ async fn web_turn_falls_back_to_codex_when_claude_is_latched() {
     );
 }
 
+/// A web thread set to Claude falls back like one with no selection: a
+/// latched Claude is skipped and the next provider answers.
+#[tokio::test]
+async fn web_thread_set_to_claude_falls_back_to_codex_when_claude_is_latched() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_thread_set_to_claude_falls_back_to_codex_when_claude_is_latched",
+        "WEB_TURN_CLAUDE_SELECTION_FALLBACK_ROOT",
+    ) else {
+        return;
+    };
+    let claude = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let codex_prompts = Arc::new(Mutex::new(Vec::new()));
+    let latch_path = root.join("cooldowns-selection.json");
+    let mut handler = querier(&root, &claude);
+    handler.reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![
+            (ProviderKind::Claude, Arc::clone(&claude) as Arc<dyn Reasoner>),
+            (
+                ProviderKind::Codex,
+                Arc::new(PromptCapture(Arc::clone(&codex_prompts))) as Arc<dyn Reasoner>,
+            ),
+        ],
+        augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path.clone()),
+    ));
+    let store = handler.conversation_store.clone().unwrap();
+    let runner = WebTurnRunner::new(
+        Arc::clone(&store),
+        Arc::new(handler),
+        root.display().to_string(),
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+    augmentagent_channel_core::model_selection::SelectionStore::new(
+        augmentagent_channel_core::model_selection::config_path(),
+    )
+    .set(Some(&format!("web:{thread}")), Some(ProviderKind::Claude))
+    .unwrap();
+    augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path).latch(
+        "claude",
+        chrono::Utc::now() + chrono::Duration::minutes(5),
+        "login expired",
+    );
+    runner.submit(&thread, "p1", "hello").unwrap();
+    let done = terminal(&store, "p1").await;
+    assert_eq!(done.status, WebTurnStatus::Done, "{done:?}");
+    assert_eq!(reply(&store, "p1").as_deref(), Some("codex answered"));
+    assert!(claude.calls().is_empty(), "a latched claude is never called");
+    assert_eq!(codex_prompts.lock().unwrap().len(), 1);
+}
+
 /// #2845: TabAgent closes (and uploads) a turn's browser recording only when
 /// the turn's REST session ends. The tabagent-tool child can be killed before
 /// it ends it, so the runner ends it once the turn is over: done, failed or
