@@ -261,7 +261,7 @@ func (s *sidecar) handleWAEvent(rawEvt interface{}) {
 		}
 		protocol := evt.Message.GetProtocolMessage()
 		isRevoke := protocol != nil && protocol.GetType() == waE2E.ProtocolMessage_REVOKE
-		if isRevoke {
+		if isRevoke || evt.IsEdit {
 			quotedID = protocol.GetKey().GetID()
 		}
 		var agentOutbound *bool
