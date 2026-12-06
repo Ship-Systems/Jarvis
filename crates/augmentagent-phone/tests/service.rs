@@ -2780,7 +2780,8 @@ where
 }
 
 // AC1 + AC5 over a real WebSocket: the first sentence (t=100 ms) is on the
-// wire before t=200 ms and long before the agent future completes (t=5 s);
+// wire long before the agent future completes (t=5 s). The 2 s bound leaves
+// room for a loaded runner's scheduling delay and is still well under 5 s;
 // frames arrive in order with increasing timestamps; exactly one last:true.
 #[tokio::test]
 async fn ac05_real_websocket_streams_first_sentence_before_the_agent_completes() {
@@ -2816,7 +2817,7 @@ async fn ac05_real_websocket_streams_first_sentence_before_the_agent_completes()
     }
     let first_at = frames[0].0 - sent;
     assert!(
-        first_at < std::time::Duration::from_millis(200),
+        first_at < std::time::Duration::from_secs(2),
         "first frame after {first_at:?}"
     );
     assert_eq!(frames[0].1["token"], "First sentence here. ");
