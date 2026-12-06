@@ -123,6 +123,7 @@ pub async fn refresh(config: &Config) -> Result<bool> {
 #[derive(Default, Serialize)]
 pub struct Report {
     pub inserted: usize,
+    pub linked: usize,
     pub skipped: usize,
     pub conversations_with_new: usize,
     #[serde(skip)]
@@ -168,6 +169,40 @@ pub fn conversation_delta(root: &Path, jid: &str, tail: usize) -> Result<Delta> 
     let start = entries.len().saturating_sub(tail);
     let entries = entries.into_iter().enumerate().skip(start).collect();
     Ok(Delta { conversation, entries, first_run: false })
+}
+
+fn normalized_body(body: &str) -> String {
+    body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn has_one_matching_live_row(
+    store: &Store,
+    conversation: &str,
+    timestamp_ms: i64,
+    body: &str,
+) -> Result<bool> {
+    let candidates = store.with_conn(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT body, receivedAt FROM emails
+             WHERE threadId = ?1 AND messageId LIKE 'wa:%'",
+        )?;
+        statement
+            .query_map([conversation], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+    })?;
+    let normalized = normalized_body(body);
+    let matching = candidates
+        .into_iter()
+        .filter(|(candidate, received_at)| {
+            DateTime::parse_from_rfc3339(received_at)
+                .is_ok_and(|timestamp| timestamp.timestamp() == timestamp_ms.div_euclid(1_000))
+                && normalized_body(candidate) == normalized
+        })
+        .take(2)
+        .count();
+    Ok(matching == 1)
 }
 
 pub fn email(conv: &Conversation, idx: usize, entry: &MessageEntry) -> Email {
@@ -265,6 +300,10 @@ pub fn poll_once(root: &Path, store: &Store) -> Result<Report> {
                 Ok(ts) => ts.timestamp_millis(),
                 Err(_) => continue,
             };
+            if has_one_matching_live_row(store, &delta.conversation.identifier, ts, &entry.body)? {
+                report.linked += 1;
+                continue;
+            }
             let item = email(&delta.conversation, idx, entry);
             let inserted = store.upsert_email_backfill(&item, ts)?;
             // A reposted group card reloads this row; keep its members (#1764).
