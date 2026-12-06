@@ -554,8 +554,8 @@ mod macos_tenant {
         pub env_file: PathBuf,
         pub plist: PathBuf,
         label: String,
-        plist_body: String,
-        env_body: Option<String>,
+        pub(super) plist_body: String,
+        pub(super) env_body: Option<String>,
     }
 
     fn label(name: &str) -> String {
