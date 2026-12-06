@@ -39,6 +39,7 @@ mod review_history;
 mod process_identity;
 mod process_tree;
 pub mod images;
+pub mod known_contact;
 pub mod link_context;
 pub mod ingest;
 pub mod mcp;

@@ -21,6 +21,8 @@
 //! Any failure yields no excerpt. A link must never stop a draft.
 use std::time::Duration;
 
+use crate::known_contact::KnownContact;
+
 pub const ENABLE_ENV: &str = "AUGMENTAGENT_DRAFT_LINKS";
 /// Links opened per message.
 pub const MAX_LINKS: usize = 3;
@@ -189,7 +191,7 @@ fn excerpt(text: &str) -> String {
 }
 
 /// Fetch one page. `None` on any refusal or failure.
-pub async fn fetch(url: &reqwest::Url) -> Option<Page> {
+async fn fetch(url: &reqwest::Url) -> Option<Page> {
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
         if !openable(&current) {
@@ -249,13 +251,21 @@ pub async fn fetch(url: &reqwest::Url) -> Option<Page> {
     None
 }
 
-/// The prompt section for a message's links, or nothing when the feature is
-/// off, the message has no openable link, or nothing could be read.
-pub async fn prompt_block(message_text: &str) -> String {
+/// Link excerpts approved for inclusion in a draft prompt.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LinkReading {
+    pub excerpt_block: String,
+}
+
+/// Read links shared by a known contact. The contact capability prevents
+/// callers from opening links from unverified senders.
+pub async fn read(_contact: &KnownContact, text: &str, _msg_id: &str) -> LinkReading {
     if !enabled() {
-        return String::new();
+        return LinkReading::default();
     }
-    block_for(message_text).await
+    LinkReading {
+        excerpt_block: block_for(text).await,
+    }
 }
 
 async fn block_for(message_text: &str) -> String {
@@ -434,11 +444,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_is_fetched_unless_the_owner_turned_it_on() {
+    async fn read_returns_empty_when_flag_off() {
         // The process environment of a test run does not set the flag.
         if std::env::var(ENABLE_ENV).is_err() {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let store = augmentagent_store::Store::open(file.path()).unwrap();
+            store
+                .with_conn(|conn| {
+                    conn.execute("CREATE TABLE IF NOT EXISTS address_book_phone (phone TEXT PRIMARY KEY)", [])?;
+                    conn.execute("INSERT INTO address_book_phone (phone) VALUES ('+15551234567')", [])?;
+                    Ok(())
+                })
+                .unwrap();
+            let crate::known_contact::ContactStatus::Known(contact) =
+                crate::known_contact::known_contact("imessage", "+15551234567", &store)
+            else {
+                panic!("test contact must be known");
+            };
             let (base, seen) = serve(vec![("/post", ok("text/html", "<p>hello</p>"))]).await;
-            assert_eq!(prompt_block(&format!("{base}/post")).await, "");
+            assert_eq!(
+                read(&contact, &format!("{base}/post"), "message").await,
+                LinkReading::default()
+            );
             assert!(seen.lock().unwrap().is_empty());
         }
     }
