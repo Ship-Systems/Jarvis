@@ -483,12 +483,14 @@ fn person_refs(c: &Connection, q: &Query) -> augmentagent_store::rusqlite::Resul
         );
     for (reference, slot) in listed {
         let mut matches = resolve_people_and_members(c, reference)?;
-        // #3272 — the query names platforms: a candidate with no messages
-        // on any of them is not who the reference means there.
+        // #3272 — the query names platforms: a person page with no messages
+        // on any of them is not who the reference means there. Only pages
+        // are dropped: a handle no page claims (a LinkedIn archive member,
+        // say) can belong to a conversation without having sent in it.
         if !q.platforms.is_empty() {
             let mut on_platform = Vec::new();
             for m in matches {
-                if messages_on_platforms(c, &m, &q.platforms)? {
+                if !m.resolved || messages_on_platforms(c, &m, &q.platforms)? {
                     on_platform.push(m);
                 }
             }
