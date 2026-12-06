@@ -34,6 +34,7 @@ mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
 mod web_loop_commands;
+mod person_consolidate_cmd;
 mod web_owner_commands;
 mod conversation_sources;
 mod web_attachments;
@@ -1848,6 +1849,19 @@ enum PersonOp {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+    },
+    /// #3319 — fold `## Merged from <slug>` blocks on person pages back into
+    /// one section per heading: the page's own text first, repeated
+    /// paragraphs and bullets once, empty absorbed sections dropped, and a
+    /// `- Merged from <slug>` line in `## Source`. Dry-run JSON report by
+    /// default; `--apply` writes.
+    Consolidate {
+        /// Only this page (`people/<slug>.md`); default every person page.
+        #[arg(long)]
+        slug: Option<String>,
+        /// Rewrite the changed pages.
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -5716,6 +5730,12 @@ async fn main() -> Result<()> {
         Cmd::Person { ref op } => match op {
             PersonOp::Merge { from, into, apply } => {
                 run_person_merge(&cli, store, from, into, *apply)?;
+                Ok(())
+            }
+            PersonOp::Consolidate { slug, apply } => {
+                let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
+                let report = person_consolidate_cmd::consolidate_people(wiki, slug.as_deref(), *apply).await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
                 Ok(())
             }
             PersonOp::Duplicates { json } => {
