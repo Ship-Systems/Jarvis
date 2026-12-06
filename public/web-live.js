@@ -40,6 +40,8 @@
     var noteEl = panel.querySelector(".j-stream-note");
     var state = { url: null, where: "", step: "", status: "", es: null, done: false, retry: null, frames: 0 };
     if (badge) badge.textContent = "Live · " + (panel.dataset.fps || "2") + " fps";
+    // A frame that fails to draw hides the panel instead of a broken image.
+    if (img) img.onerror = function () { fig.hidden = true; };
 
     function caption() {
       if (!cap) return;
@@ -113,6 +115,12 @@
       // A turn that has not reached the browser in TabAgent's 10 minutes of
       // waiting keeps watching; anything else is over: show the replay.
       if (s.reason === "timeout" && !state.frames) { reconnect(1000); return; }
+      // The frame is an object URL that stop() frees, after which it can only
+      // draw as a broken image: take it off the page first. data-live-ended
+      // tells web.js the replay, not the polled frame, shows the browser now.
+      fig.hidden = true;
+      img.removeAttribute("src");
+      panel.dataset.liveEnded = "1";
       stop();
       panel.classList.remove("is-streaming");
       // No frames and no TabAgent recording: there is nothing to replay.
