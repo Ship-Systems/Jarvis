@@ -22,8 +22,9 @@ pub mod auth;
 pub mod client;
 pub mod history;
 pub mod inbound;
-mod media;
 pub mod own_posts;
+#[cfg(test)]
+mod media;
 pub mod types;
 pub mod window;
 
