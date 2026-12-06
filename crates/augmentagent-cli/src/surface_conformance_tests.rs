@@ -264,6 +264,58 @@ async fn discord_channel_set_to_claude_falls_back_to_codex_when_claude_is_latche
     assert!(claude.calls().is_empty(), "a latched claude is never called");
 }
 
+/// A Claude whose login is refused: every call fails provider-side.
+pub(crate) struct RefusedLogin(pub(crate) std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl Reasoner for RefusedLogin {
+    async fn call(
+        &self,
+        _opts: &augmentagent_channel_core::ReasonerOpts,
+        _prompt: &str,
+    ) -> anyhow::Result<String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(augmentagent_channel_core::ReasonerError::Unavailable {
+            provider: "claude".into(),
+            message: "Failed to authenticate: OAuth session expired and could not be refreshed".into(),
+        }
+        .into())
+    }
+}
+
+/// #3276 — Claude is not latched (its cooldown has lapsed) but its call is
+/// refused. The turn must be answered by the next provider, the way it
+/// would have been had the latch still been set, instead of failing.
+#[tokio::test]
+async fn discord_turn_falls_back_when_an_unlatched_claude_fails_provider_side() {
+    let Some(root) = isolated(
+        "surface_conformance_tests::discord_turn_falls_back_when_an_unlatched_claude_fails_provider_side",
+        "SURFACE_DISCORD_UNLATCHED_FAILURE_ROOT",
+    ) else {
+        return;
+    };
+    let recording = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let claude = Arc::new(RefusedLogin(Default::default()));
+    let mut handler = querier(&root, &recording);
+    handler.reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![
+            (ProviderKind::Claude, Arc::clone(&claude) as Arc<dyn Reasoner>),
+            (ProviderKind::Codex, Arc::new(CodexAnswer) as Arc<dyn Reasoner>),
+        ],
+        augmentagent_channel_core::cooldown::CooldownLatch::at(root.join("cooldowns-unlatched.json")),
+    ));
+    let ctx = augmentagent_approval_discord::AuditCtx {
+        session_id: "2:turn-1".into(),
+        guild_id: Some(1),
+        http: None,
+        channel_id: Some(serenity::model::id::ChannelId::new(2)),
+        owner_authorized: true,
+    };
+    let answer = handler.answer_turn(&ctx, "", "hello").await;
+    assert_eq!(answer.unwrap(), "codex answered");
+    assert_eq!(claude.0.load(std::sync::atomic::Ordering::SeqCst), 1, "claude is tried once, not again on the fallback route");
+}
+
 #[tokio::test]
 async fn slack_conversation_turns_pass_the_shared_session_conformance_scenario() {
     let Some(root) = isolated(
