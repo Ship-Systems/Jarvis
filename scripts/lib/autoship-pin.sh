@@ -134,6 +134,11 @@ autoship_pin_build() {
     log "AUTOSHIP PIN BUILD FAILED: could not export $pin; the worker keeps its current binary"
     return 1
   fi
+  # #3207: `disk build --update` admits only <cwd>/target as the target
+  # directory. Point the exported source's target at the pin root's own, so
+  # an already installed pinned binary (which may predate the pin-root
+  # acceptance) can still drive the build.
+  mkdir -p "$root/target" && ln -s ../target "$src.new/target" || return 1
   rm -rf "$src" && mv "$src.new" "$src" || return 1
   log "building pinned autoship worker $pin (source $src, target $root/target)"
   (
