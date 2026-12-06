@@ -387,6 +387,48 @@ func TestDeliveryReceiptAndDisconnectReachTheWire(t *testing.T) {
 	}
 }
 
+func TestMediaCacheOnlyPersonalChats(t *testing.T) {
+	s := &sidecar{media: newMediaCache()}
+	personal, _ := types.ParseJID("15551234567@s.whatsapp.net")
+	group, _ := types.ParseJID("123456789@g.us")
+	image := func(chat types.JID, id string) *events.Message {
+		return &events.Message{
+			Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: chat}, ID: types.MessageID(id)},
+			Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: strptr("image/png")}},
+		}
+	}
+	s.handleWAEvent(image(personal, "personal"))
+	s.handleWAEvent(image(group, "group"))
+	if _, state := s.media.get(mediaKey(personal.ToNonAD().String(), "personal"), time.Now()); state != mediaAvailable {
+		t.Fatal("personal image was not cached")
+	}
+	if _, state := s.media.get(mediaKey(group.ToNonAD().String(), "group"), time.Now()); state != mediaMissing {
+		t.Fatal("group image was cached")
+	}
+}
+
+func TestMediaCacheInsertedBeforeEmit(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	s := &sidecar{media: newMediaCache()}
+	s.registerConn(server)
+	defer s.unregisterConn(server)
+	chat, _ := types.ParseJID("15551234567:3@s.whatsapp.net")
+	event := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: chat}, ID: "image-1"},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: strptr("image/png")}},
+	}
+	go s.handleWAEvent(event)
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := bufio.NewReader(client).ReadBytes('\n'); err != nil {
+		t.Fatal(err)
+	}
+	if _, state := s.media.get(mediaKey(chat.ToNonAD().String(), "image-1"), time.Now()); state != mediaAvailable {
+		t.Fatal("image was absent when received-message event was emitted")
+	}
+}
+
 func strptr(value string) *string    { return &value }
 func uint64ptr(value uint64) *uint64 { return &value }
 
