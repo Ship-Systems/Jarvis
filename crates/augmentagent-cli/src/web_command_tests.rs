@@ -23,6 +23,17 @@ struct Web {
     thread: String,
 }
 
+fn ready_yolo_facts() -> crate::yolo_command::Facts {
+    crate::yolo_command::Facts {
+        readiness: Ok(()),
+        model: "yolo-test".into(),
+        zdr_requested: true,
+        shell: false,
+        web: None,
+        web_caveat: None,
+    }
+}
+
 fn web(root: &Path) -> Web {
     std::env::set_var(
         "AUGMENTAGENT_WEB_PROVIDERS_CONFIG",
@@ -31,10 +42,14 @@ fn web(root: &Path) -> Web {
     let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
     let handler = querier(root, &provider);
     let store = handler.conversation_store.clone().unwrap();
-    let runner = WebTurnRunner::new(
+    let runner = WebTurnRunner::with_commands(
         Arc::clone(&store),
         Arc::new(handler),
         root.display().to_string(),
+        vec![Arc::new(crate::web_owner_commands::WebOwnerCommands::with_yolo_facts(
+            Arc::clone(&store),
+            ready_yolo_facts,
+        ))],
     );
     let thread = store.web_create_thread(None).unwrap().id;
     Web { store, runner, discord: querier(root, &provider), provider, thread }
@@ -155,6 +170,58 @@ async fn web_loops_command_matches_discord_without_a_model_call() {
 }
 
 #[tokio::test]
+async fn web_yolo_opens_an_isolated_thread_without_a_model_call() {
+    let Some(root) = isolated(
+        "web_command_tests::web_yolo_opens_an_isolated_thread_without_a_model_call",
+        "WEB_COMMAND_YOLO_ROOT",
+    ) else {
+        return;
+    };
+    let web = web(&root);
+    let before = web.store.web_threads().unwrap();
+    let reply = web.say("yolo", "/yolo").await;
+    let after = web.store.web_threads().unwrap();
+    assert_eq!(after.len(), before.len() + 1, "{reply}");
+    assert!(reply.contains("unfiltered model"), "{reply}");
+    web.no_model_call();
+}
+
+#[tokio::test]
+async fn web_journal_and_crm_are_dashboard_commands_without_a_model_call() {
+    let Some(root) = isolated(
+        "web_command_tests::web_journal_and_crm_are_dashboard_commands_without_a_model_call",
+        "WEB_COMMAND_JOURNAL_CRM_ROOT",
+    ) else {
+        return;
+    };
+    let web = web(&root);
+    assert_eq!(
+        web.say("journal", "!journal synthetic entry").await,
+        augmentagent_approval_discord::JOURNAL_NOT_CONFIGURED
+    );
+    let crm = web.say("crm", "/crm stats").await;
+    assert!(!crm.is_empty());
+    web.no_model_call();
+}
+
+#[tokio::test]
+async fn web_autoship_is_rejected_without_a_model_call() {
+    let Some(root) = isolated(
+        "web_command_tests::web_autoship_is_rejected_without_a_model_call",
+        "WEB_COMMAND_AUTOSHIP_ROOT",
+    ) else {
+        return;
+    };
+    let web = web(&root);
+    let reply = web.say("autoship", "!autoship").await;
+    assert_eq!(
+        reply,
+        "Autoship is unavailable in the dashboard because verified owner identity is unavailable."
+    );
+    web.no_model_call();
+}
+
+#[tokio::test]
 async fn web_help_lists_the_web_commands_without_a_model_call() {
     let Some(root) = isolated(
         "web_command_tests::web_help_lists_the_web_commands_without_a_model_call",
@@ -165,7 +232,9 @@ async fn web_help_lists_the_web_commands_without_a_model_call() {
     let web = web(&root);
     for (turn, text) in [("help", "help"), ("slash", "/help"), ("sigil", "!help")] {
         let help = web.say(turn, text).await;
-        for command in ["/model", "/search", "!loops", "!journal", "/crm", "help"] {
+        for command in [
+            "/model", "/search", "!loops", "!journal", "/crm", "/yolo", "!autoship", "help",
+        ] {
             assert!(help.contains(command), "{text}: {help}");
         }
     }
