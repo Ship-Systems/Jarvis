@@ -1,6 +1,6 @@
 use augmentagent_channel_whatsapp_history::{capture_email, poll_once, Config};
 use augmentagent_mcp_memory::Server;
-use augmentagent_store::Store;
+use augmentagent_store::{Email, Store};
 use serde_json::json;
 use std::{fs, process::Command};
 
@@ -19,6 +19,126 @@ fn bundle(root: &std::path::Path) {
     .unwrap();
     fs::write(root.join("conversations/Friend/messages.md"),
         "---\ntype: WhatsApp Conversation\n---\n\n### [2026-08-26T12:00:00+00:00] +15550000001\nLet's book the cabin\n\n### [2026-08-26T12:01:00+00:00] me\nAgreed on the cabin\n").unwrap();
+}
+
+fn live_email(id: &str, body: &str, date: &str) -> Email {
+    Email {
+        attachments: Vec::new(),
+        to: String::new(),
+        cc: String::new(),
+        message_id: format!("wa:15550000001@s.whatsapp.net:{id}"),
+        thread_id: Some("15550000001@s.whatsapp.net".into()),
+        from: "Fixture <whatsapp:15550000001@s.whatsapp.net>".into(),
+        subject: String::new(),
+        body: body.into(),
+        date: date.into(),
+        account_entity_id: Some("whatsapp:device:fixture".into()),
+        platform: "whatsapp".into(),
+        kind: "dm".into(),
+    }
+}
+
+#[test]
+fn archive_entry_matching_one_live_row_is_linked_not_duplicated() {
+    let tmp = tempfile::tempdir().unwrap();
+    bundle(tmp.path());
+    let db = tmp.path().join("data.db");
+    let store = Store::open(&db).unwrap();
+    store
+        .upsert_email_backfill(
+            &live_email("one", "  Let's\n book\t the cabin  ", "2026-08-26T12:00:00.500+00:00"),
+            1,
+        )
+        .unwrap();
+
+    let report = poll_once(tmp.path(), &store).unwrap();
+    assert_eq!(report.inserted, 1);
+    assert_eq!(report.linked, 1);
+    assert_eq!(report.deltas[0].entries.len(), 1);
+    let hits = Server::open(&db)
+        .unwrap()
+        .search_conversation_history(Some("cabin"), None, None, Some("whatsapp"), None)
+        .unwrap();
+    // The distinct outbound archive entry remains searchable; only the
+    // matching inbound entry must not be duplicated.
+    assert_eq!(hits.len(), 2);
+    assert!(hits
+        .iter()
+        .any(|hit| hit.message_id.as_deref() == Some("wa:15550000001@s.whatsapp.net:one")));
+    assert!(!hits
+        .iter()
+        .any(|hit| hit.message_id.as_deref() == Some("whatsapp-history:15550000001@s.whatsapp.net:0")));
+}
+
+#[test]
+fn two_live_candidates_keep_the_archive_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    bundle(tmp.path());
+    let store = Store::open(tmp.path().join("data.db")).unwrap();
+    for id in ["one", "two"] {
+        store
+            .upsert_email_backfill(
+                &live_email(id, "Let's book the cabin", "2026-08-26T12:00:00+00:00"),
+                1,
+            )
+            .unwrap();
+    }
+
+    let report = poll_once(tmp.path(), &store).unwrap();
+    assert_eq!(report.inserted, 2);
+    assert_eq!(report.linked, 0);
+    assert!(store
+        .email_exists("whatsapp-history:15550000001@s.whatsapp.net:0")
+        .unwrap());
+}
+
+#[test]
+fn existing_archive_rows_and_cursor_survive_reconciliation() {
+    let tmp = tempfile::tempdir().unwrap();
+    bundle(tmp.path());
+    let path = tmp.path().join("conversations/Friend/messages.md");
+    let store = Store::open(tmp.path().join("data.db")).unwrap();
+    assert_eq!(poll_once(tmp.path(), &store).unwrap().inserted, 2);
+    let archive_id = "whatsapp-history:15550000001@s.whatsapp.net:0";
+    assert!(store.email_exists(archive_id).unwrap());
+    let original_body: String = store
+        .with_conn(|conn| conn.query_row("SELECT body FROM emails WHERE messageId=?1", [archive_id], |row| row.get(0)))
+        .unwrap();
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(b"\n### [2026-08-26T12:02:00+00:00] me\nLater exact message\n")
+        })
+        .unwrap();
+    store
+        .upsert_email_backfill(
+            &live_email("later", "Later exact message", "2026-08-26T12:02:00+00:00"),
+            1,
+        )
+        .unwrap();
+
+    let report = poll_once(tmp.path(), &store).unwrap();
+    assert_eq!(report.inserted, 0);
+    assert_eq!(report.linked, 1);
+    assert!(report.deltas.is_empty());
+    assert!(store.email_exists(archive_id).unwrap());
+    assert_eq!(
+        store
+            .with_conn(|conn| conn.query_row("SELECT body FROM emails WHERE messageId=?1", [archive_id], |row| row.get::<_, String>(0)))
+            .unwrap(),
+        original_body
+    );
+    let entries_seen: i64 = store
+        .with_conn(|conn| conn.query_row(
+            "SELECT entries_seen FROM whatsapp_history_sync_state WHERE conversation=?1",
+            ["15550000001@s.whatsapp.net"],
+            |row| row.get(0),
+        ))
+        .unwrap();
+    assert_eq!(entries_seen, 3);
 }
 
 #[test]
