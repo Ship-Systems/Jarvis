@@ -144,6 +144,7 @@ type rpcResponse struct {
 type sidecar struct {
 	client        *whatsmeow.Client
 	outbound      *outboundLedger
+	history       *historyLedger
 	media         *mediaCache
 	downloadMedia func(context.Context, *waE2E.ImageMessage) ([]byte, error)
 	// writeMu protects clients/lastQR and serializes writes to each socket.
@@ -271,6 +272,18 @@ func (s *sidecar) handleWAEvent(rawEvt interface{}) {
 		chat := evt.Info.Chat.ToNonAD()
 		if image := evt.Message.GetImageMessage(); s.media != nil && image != nil && chat.Server == "s.whatsapp.net" {
 			s.media.insert(mediaKey(chat.String(), string(evt.Info.ID)), image, time.Now())
+		}
+		historyID := string(evt.Info.ID)
+		if (evt.IsEdit || isRevoke) && quotedID != "" {
+			historyID = quotedID
+		}
+		message := historyMessage{ID: historyID, Chat: evt.Info.Chat.ToNonAD().String(), Sender: evt.Info.Sender.ToNonAD().String(), PushName: evt.Info.PushName, Text: text, Timestamp: evt.Info.Timestamp.Unix(), FromMe: evt.Info.IsFromMe, QuotedID: quotedID, Media: mediaDescriptor(evt.Message), IsEdit: evt.IsEdit, IsRevoke: isRevoke}
+		if s.client != nil && s.client.Store.ID != nil && s.history != nil {
+			message.Account = s.client.Store.ID.ToNonAD().String()
+			if err := s.history.store(message); err != nil {
+				if s.logger != nil { s.logger.Errorf("store message history: %v", err) }
+				return
+			}
 		}
 		s.emitEvent(map[string]interface{}{
 			"event":             "received-message",
@@ -460,45 +473,16 @@ func (s *sidecar) opStatus(conn net.Conn, req rpcRequest) {
 }
 
 func (s *sidecar) opListChats(conn net.Conn, req rpcRequest) {
-	var p struct {
-		Limit int `json:"limit"`
-	}
-	_ = json.Unmarshal(req.Params, &p)
-	if p.Limit <= 0 {
-		p.Limit = 50
-	}
+	var p struct { Limit int `json:"limit"` }
+	if err := json.Unmarshal(req.Params, &p); err != nil { s.fail(conn, req.RequestID, "BadRequest", "invalid params"); return }
+	p.Limit = historyLimit(p.Limit)
 	if s.client == nil || s.client.Store.ID == nil {
 		s.fail(conn, req.RequestID, "NotPaired", "no linked device")
 		return
 	}
-	// whatsmeow doesn't expose a server-side chat list; the closest source
-	// is the contact store. We surface known contacts as chat candidates;
-	// the Rust side dedups against the emails table for "active" chats.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	contacts, err := s.client.Store.Contacts.GetAllContacts(ctx)
-	if err != nil {
-		s.fail(conn, req.RequestID, "Internal", "GetAllContacts: "+err.Error())
-		return
-	}
-	chats := make([]map[string]interface{}, 0, len(contacts))
-	for jid, info := range contacts {
-		if jid.Server != types.DefaultUserServer {
-			continue // 1:1 only
-		}
-		name := info.FullName
-		if name == "" {
-			name = info.PushName
-		}
-		chats = append(chats, map[string]interface{}{
-			"jid":             jid.String(),
-			"name":            name,
-			"last_message_at": 0,
-		})
-		if len(chats) >= p.Limit {
-			break
-		}
-	}
+	if s.history == nil { s.fail(conn, req.RequestID, "Unavailable", "chat history is not stored by this sidecar"); return }
+	chats, err := s.history.chats(s.client.Store.ID.ToNonAD().String(), p.Limit)
+	if err != nil { s.fail(conn, req.RequestID, "Internal", "list chat history: "+err.Error()); return }
 	s.ok(conn, req.RequestID, map[string]interface{}{"chats": chats})
 }
 
@@ -506,14 +490,20 @@ func (s *sidecar) opFetchHistory(conn net.Conn, req rpcRequest) {
 	var p struct {
 		ChatJID string `json:"chat_jid"`
 		Limit   int    `json:"limit"`
+		Before string `json:"before"`
 	}
 	if err := json.Unmarshal(req.Params, &p); err != nil || p.ChatJID == "" {
 		s.fail(conn, req.RequestID, "BadRequest", "chat_jid required")
 		return
 	}
-	// This process has no durable history store yet. A successful empty result
-	// would tell the caller that a chat has no messages, which is false.
-	s.fail(conn, req.RequestID, "Unavailable", "chat history is not stored by this sidecar")
+	if s.history == nil { s.fail(conn, req.RequestID, "Unavailable", "chat history is not stored by this sidecar"); return }
+	if s.client == nil || s.client.Store.ID == nil { s.fail(conn, req.RequestID, "NotPaired", "no linked device"); return }
+	chat, err := validChatJID(p.ChatJID)
+	if err != nil { s.fail(conn, req.RequestID, "BadRequest", "bad jid"); return }
+	messages, next, known, exists, err := s.history.page(s.client.Store.ID.ToNonAD().String(), chat, historyLimit(p.Limit), p.Before)
+	if err != nil { s.fail(conn, req.RequestID, "BadRequest", "invalid history cursor"); return }
+	if !exists { s.fail(conn, req.RequestID, "Unavailable", "chat history is not stored by this sidecar"); return }
+	s.ok(conn, req.RequestID, map[string]interface{}{ "messages": messages, "next_before": next, "known_since": known, "complete": false })
 }
 
 func (s *sidecar) opSendText(conn net.Conn, req rpcRequest) {
@@ -645,7 +635,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer outbound.Close()
-	s := &sidecar{client: client, logger: logger, outbound: outbound, media: newMediaCache()}
+	history, err := openHistoryLedger(storePath() + ".outbound.db")
+	if err != nil { logger.Errorf("history store unavailable"); os.Exit(1) }
+	defer history.Close()
+	s := &sidecar{client: client, logger: logger, outbound: outbound, history: history, media: newMediaCache()}
 	client.AddEventHandler(s.handleWAEvent)
 
 	// Pairing vs. reconnect.
