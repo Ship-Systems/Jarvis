@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -359,7 +360,7 @@ func TestEditCarriesOriginalMessageID(t *testing.T) {
 		},
 		IsEdit: true,
 		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
-			Key: &waE2E.MessageKey{ID: strptr("original-message")},
+			Key: &waCommon.MessageKey{ID: strptr("original-message")},
 		}},
 	}
 	go s.handleWAEvent(event)
