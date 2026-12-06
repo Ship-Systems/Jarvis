@@ -75,6 +75,11 @@ class PhoneOfflineCiTest(unittest.TestCase):
             self.assertEqual(environment["AUGMENTAGENT_GH_DISABLE"], "1")
             self.assertEqual(environment["AUGMENTAGENT_PHONE_ENABLED"], "0")
 
+    def test_fast_suite_minimum_tracks_its_offline_test_inventory(self):
+        module = load()
+        fast = next(suite for suite in module.SUITES if suite[:3] == ("augmentagent-phone", "--test", "fast"))
+        self.assertEqual(fast[3], 32)
+
     def test_unrunnable_required_target_fails_with_a_local_error_and_is_recorded(self):
         module = load()
         with tempfile.TemporaryDirectory() as directory:

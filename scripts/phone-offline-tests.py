@@ -32,7 +32,7 @@ SUITES = [
     ("augmentagent-phone", "--test", "service", 52),
     ("augmentagent-phone", "--test", "inbound", 10),
     ("augmentagent-phone", "--test", "speech", 14),
-    ("augmentagent-phone", "--test", "fast", 30),
+    ("augmentagent-phone", "--test", "fast", 32),
     ("augmentagent-phone", "--test", "metrics", 4),
     ("augmentagent-phone", "--test", "recovery", 7),
     ("augmentagent-phone", "--test", "mcp", 2),
