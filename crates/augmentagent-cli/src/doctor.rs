@@ -145,6 +145,7 @@ pub async fn run(
     findings.push(check_sqlite_migrated().await);
     // 3. keyring_reachable — secret-tool present + libsecret reachable
     findings.push(check_keyring_reachable().await);
+    findings.push(check_provider_supervision());
     if keychain_probe {
         findings.push(if cfg!(target_os = "macos") {
             check_keychain_probe_with(std::path::Path::new("security"), Duration::from_secs(30))
@@ -315,6 +316,37 @@ pub async fn run(
 // ---------------------------------------------------------------------------
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn provider_supervision_finding(os: &str, children_readable: bool) -> Finding {
+    const NAME: &str = "provider_supervision";
+    if os != "linux" {
+        return Finding::error(
+            NAME,
+            "provider supervision needs Linux subreaper and /proc support; provider calls cannot run on this host yet (#1252)",
+            None,
+        );
+    }
+    if children_readable {
+        Finding::ok(NAME, "subreaper supervision available")
+    } else {
+        Finding::error(
+            NAME,
+            "provider calls fail: kernel lacks /proc/<pid>/task/<tid>/children",
+            None,
+        )
+    }
+}
+
+fn check_provider_supervision() -> Finding {
+    let os = std::env::consts::OS;
+    let children_readable = if os == "linux" {
+        let pid = std::process::id();
+        std::fs::read(format!("/proc/self/task/{pid}/children")).is_ok()
+    } else {
+        false
+    };
+    provider_supervision_finding(os, children_readable)
+}
 
 async fn check_sqlite_open() -> Finding {
     let db_path = std::env::var("AUGMENTAGENT_DB").unwrap_or_else(|_| "data.db".to_string());
@@ -2496,6 +2528,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn provider_supervision_finding_covers_linux_and_other_hosts() {
+        let available = provider_supervision_finding("linux", true);
+        assert_eq!(available.name, "provider_supervision");
+        assert_eq!(available.severity, Severity::Ok);
+        assert_eq!(available.message, "subreaper supervision available");
+
+        let unavailable = provider_supervision_finding("linux", false);
+        assert_eq!(unavailable.severity, Severity::Error);
+        assert!(unavailable.message.contains("provider calls fail"));
+        assert!(unavailable.message.contains("/proc/<pid>/task/<tid>/children"));
+
+        let macos = provider_supervision_finding("macos", true);
+        assert_eq!(macos.severity, Severity::Error);
+        assert!(macos.message.contains("#1252"));
+    }
+
+    #[test]
+    fn provider_supervision_finding_never_suggests_bypassing_the_supervisor() {
+        for finding in [
+            provider_supervision_finding("linux", false),
+            provider_supervision_finding("macos", true),
+        ] {
+            let text = format!("{} {}", finding.message, finding.suggested_cmd.unwrap_or_default())
+                .to_lowercase();
+            assert!(!text.contains("bypass"));
+            assert!(!text.contains("unsupervised"));
+            assert!(!text.contains("disable"));
+        }
+    }
 
     /// Write a fake `security` script without this test process holding a
     /// write descriptor on it: tests on other threads fork, a child forked
