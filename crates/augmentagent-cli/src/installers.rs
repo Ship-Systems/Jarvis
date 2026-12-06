@@ -536,14 +536,15 @@ mod macos_browser {
     }
 }
 
-/// Rendering-only macOS tenant launchd agent. Installation is deliberately
-/// left to the tenant installer once it supports launchd.
+/// macOS tenant launchd agent with isolated data, state, and resource limits.
 mod macos_tenant {
     use std::path::Path;
 
-    use anyhow::{bail, Result};
+    use anyhow::{bail, Context, Result};
 
-    use crate::platform::{AgentPlist, ResourceLimits};
+    use crate::platform::{
+        self, gui_domain, launchd_job, plist_path, service_target, AgentPlist, ResourceLimits,
+    };
 
     const DEFAULT_PROCESSES: u32 = 2048;
     const DEFAULT_OPEN_FILES: u32 = 4096;
@@ -609,6 +610,44 @@ mod macos_tenant {
             resource_limits: Some(limits),
         }
         .render()
+    }
+
+    pub fn install(name: &str, notes: &mut Vec<String>) -> Result<bool> {
+        let repo_root = std::env::current_dir().context("resolving the repo root (cwd)")?;
+        let bin = repo_root.join("target/release/augmentagent");
+        if !bin.is_file() {
+            bail!("{} missing — run cargo build --release -p augmentagent-cli first", bin.display());
+        }
+        let home = std::env::var("HOME").context("HOME unset")?;
+        let data = format!("{home}/.local/share/augmentagent-tenant-{name}");
+        let state = format!("{home}/.local/state/augmentagent-tenant-{name}");
+        std::fs::create_dir_all(format!("{data}/wiki"))
+            .with_context(|| format!("creating {data}/wiki"))?;
+        std::fs::create_dir_all(&state).with_context(|| format!("creating {state}"))?;
+        let limits = resource_limits_from_env()?;
+        let label = format!("com.nolanmak.augmentagent.tenant-{name}");
+        let plist = plist_path(&label).context("HOME unset")?;
+        let parent = plist.parent().context("launchd plist has no parent")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        if launchd_job(&label).loaded {
+            let target = service_target(&label);
+            let (ok, stderr) = platform::launchctl(&["bootout", &target])?;
+            if !ok {
+                notes.push(format!("launchctl bootout failed: {stderr}"));
+                return Ok(false);
+            }
+        }
+        std::fs::write(&plist, render(name, &repo_root, &bin.to_string_lossy(), &home, limits))
+            .with_context(|| format!("writing {}", plist.display()))?;
+        notes.push(format!("wrote {}", plist.display()));
+        let plist_s = plist.to_string_lossy().to_string();
+        let domain = gui_domain();
+        let (ok, stderr) = platform::launchctl(&["bootstrap", &domain, &plist_s])?;
+        if !ok {
+            notes.push(format!("launchctl bootstrap failed: {stderr}"));
+        }
+        Ok(ok)
     }
 
     #[cfg(test)]
@@ -788,7 +827,16 @@ pub async fn run_install(component: InstallComponent) -> Result<()> {
             run_script("install-calendar.sh", &[], flags.json, &mut cap).await?
         }
         InstallComponent::Tenant { name, .. } => {
-            run_script("install-tenant.sh", &[name.as_str()], flags.json, &mut cap).await?
+            if crate::platform::ServiceManager::detect().is_launchd() {
+                let mut notes = Vec::new();
+                let ok = macos_tenant::install(name, &mut notes)?;
+                for note_text in notes {
+                    note(flags.json, &mut cap, "install tenant", note_text);
+                }
+                ok
+            } else {
+                run_script("install-tenant.sh", &[name.as_str()], flags.json, &mut cap).await?
+            }
         }
         InstallComponent::BrowserSidecar { .. } => {
             install_browser_sidecar(flags.json, &mut cap).await?
@@ -918,6 +966,14 @@ mod tests {
         assert!(beta.contains("com.nolanmak.augmentagent.tenant-beta"));
         assert!(alpha.contains("augmentagent-tenant-alpha/data.db"));
         assert!(beta.contains("augmentagent-tenant-beta/data.db"));
+        assert!(alpha.contains(
+            "<key>WorkingDirectory</key>
+    <string>/Users/tenant.example/Space &amp; Å/.local/share/augmentagent-tenant-alpha</string>"
+        ));
+        assert!(beta.contains(
+            "<key>WorkingDirectory</key>
+    <string>/Users/tenant.example/Space &amp; Å/.local/share/augmentagent-tenant-beta</string>"
+        ));
         assert!(alpha.contains("augmentagent-tenant-alpha/wiki"));
         assert!(beta.contains("augmentagent-tenant-beta/wiki"));
         assert!(alpha.contains("augmentagent-tenant-alpha/stdout.log"));
