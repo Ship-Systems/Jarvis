@@ -905,30 +905,41 @@ fn yolo_profile_finding(readiness: Result<(), augmentagent_channel_core::yolo::N
 }
 
 fn check_socialapi(store: &Store) -> Finding {
-    let key_present = socialapi_key_present();
-    let accounts = store
-        .active_socialapi_account_ids()
-        .map(|v| v.len())
-        .unwrap_or(0);
+    let active = store.active_socialapi_account_ids().map(|v| v.len()).unwrap_or(0);
+    let handles = store.socialapi_account_handles().map(|v| v.len()).unwrap_or(0);
+    socialapi_finding(socialapi_key_present(), active, handles)
+}
 
+/// #3274 — a pushed DM is attributed against the registered account
+/// handles; with none, every push waits for the poll.
+fn socialapi_finding(key_present: bool, active: usize, handles: usize) -> Finding {
     let connect_hint = "augmentagent socialapi connect (or connect via the dashboard)";
-
-    match (key_present, accounts) {
-        (true, n) if n > 0 => Finding::ok(
-            "socialapi",
-            format!("SocialAPI.ai key set, {n} active account(s)"),
-        ),
-        (true, _) => Finding::warn(
-            "socialapi",
-            "SocialAPI.ai key set but no active accounts".to_string(),
-            Some(connect_hint),
-        ),
-        (false, _) => Finding::warn(
+    match (key_present, active, handles) {
+        (false, _, _) => Finding::warn(
             "socialapi",
             "no SocialAPI.ai key in env, keyring, or dashboard config \
              (SocialAPI.ai integration inactive)"
                 .to_string(),
             Some(connect_hint),
+        ),
+        (true, 0, _) => Finding::warn(
+            "socialapi",
+            "SocialAPI.ai key set but no active accounts: pushed DMs wait for the poll. \
+             The daemon registers the provider's accounts on its next DM poll"
+                .to_string(),
+            Some(connect_hint),
+        ),
+        (true, n, 0) => Finding::warn(
+            "socialapi",
+            format!(
+                "SocialAPI.ai key set, {n} active account(s), but no account handle is registered: \
+                 pushed DMs wait for the poll"
+            ),
+            Some(connect_hint),
+        ),
+        (true, n, _) => Finding::ok(
+            "socialapi",
+            format!("SocialAPI.ai key set, {n} active account(s), DM webhook path usable"),
         ),
     }
 }
@@ -2412,6 +2423,21 @@ fn print_table(findings: &[Finding], ok: usize, warn: usize, error: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// #3274 — the finding says whether a pushed DM can be attributed.
+    #[test]
+    fn socialapi_finding_reports_whether_the_dm_webhook_path_is_usable() {
+        let usable = super::socialapi_finding(true, 2, 1);
+        assert_eq!(usable.severity, Severity::Ok);
+        assert!(usable.message.contains("DM webhook path usable"), "{}", usable.message);
+        let no_handle = super::socialapi_finding(true, 1, 0);
+        assert_eq!(no_handle.severity, Severity::Warn);
+        assert!(no_handle.message.contains("no account handle"), "{}", no_handle.message);
+        let empty = super::socialapi_finding(true, 0, 0);
+        assert_eq!(empty.severity, Severity::Warn);
+        assert!(empty.message.contains("wait for the poll"), "{}", empty.message);
+        assert_eq!(super::socialapi_finding(false, 0, 0).severity, Severity::Warn);
+    }
+
     use super::*;
 
     /// Write a fake `security` script without this test process holding a
