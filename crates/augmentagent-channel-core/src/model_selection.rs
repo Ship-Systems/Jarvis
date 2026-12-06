@@ -118,6 +118,36 @@ tokio::task_local! {
     pub static CONVERSATION_SELECTION: Option<ProviderKind>;
 }
 
+tokio::task_local! {
+    /// Set while a call runs under a conversation's stored selection, which
+    /// is a preference rather than a pin. See [`scope_preference`].
+    static PREFERENCE: bool;
+}
+
+/// Run `call` under a conversation's stored model selection.
+///
+/// Unlike a bare [`SELECTED_PROFILE`] scope, which pins the call to exactly
+/// that provider, a conversation's Claude selection is a preference: with no
+/// model gateway in use, the call keeps the provider chain behind Claude, so
+/// an unavailable Claude is answered by the next ready provider just as it
+/// is in a conversation with no selection. Every other selection still runs
+/// on that provider alone.
+pub async fn scope_preference<F: std::future::Future>(selected: Option<ProviderKind>, call: F) -> F::Output {
+    PREFERENCE.scope(true, SELECTED_PROFILE.scope(selected, call)).await
+}
+
+/// Whether the current call runs under [`scope_preference`].
+pub fn is_preference() -> bool {
+    PREFERENCE.try_with(|preference| *preference).unwrap_or(false)
+}
+
+/// Whether a conversation with this stored selection falls back down the
+/// provider chain when its native provider is unavailable: no selection, or
+/// Claude, the chain's own primary.
+pub fn falls_back(selection: Option<ProviderKind>) -> bool {
+    matches!(selection, None | Some(ProviderKind::Claude))
+}
+
 /// `Some(selection)` inside a surface turn that resolved one (the inner
 /// `None` meaning "no selection: use the route"), `None` outside.
 pub fn conversation_selection() -> Option<Option<ProviderKind>> {

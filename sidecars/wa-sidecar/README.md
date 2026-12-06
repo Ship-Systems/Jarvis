@@ -27,18 +27,20 @@ LaunchAgent keeps the linked-device store across restarts and removal. See
 sidecars/wa-sidecar/
   go.mod      # pinned whatsmeow + sqlite dependencies
   go.sum      # committed dependency checksums
-  main.go     # UDS NDJSON server, 4 ops, lifecycle events, QR pairing
+  main.go     # UDS NDJSON server, RPCs, lifecycle events, QR pairing
   setup.sh    # one-shot: verified go build -> ./wa-sidecar
   README.md   # this file
 ```
 
 ## Wire protocol
 
+`download_media` accepts `{"key":"<bare-chat-jid>|<message-id>"}` and returns `{"path":"...","mime":"image/png"}` for a private `0600` file. Failures use `NotCached`, `Expired`, `DownloadFailed`, or `TooLarge`.
+
 NDJSON over a Unix stream socket. See the `main.go` package doc and
 `crates/augmentagent-channel-whatsapp/src/api.rs` for the exact envelope.
 
 **Methods (request/response):** `status`, `list_chats`, `fetch_history`,
-`send_text`.
+`send_text`, `download_media`.
 
 **Events (sidecar-initiated):** `qr`, `pair-success`, `connected`,
 `logged-out`, `received-message`, `receipt`. Message events include optional
