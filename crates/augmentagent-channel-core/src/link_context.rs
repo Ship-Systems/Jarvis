@@ -93,7 +93,7 @@ fn excerpt(text: &str) -> String {
 }
 
 /// Fetch one page. `None` on any refusal or failure.
-pub async fn fetch(url: &reqwest::Url) -> Option<Page> {
+async fn fetch(url: &reqwest::Url) -> Option<Page> {
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
         if !openable(&current) { return None; }
@@ -129,14 +129,6 @@ pub async fn read(_contact: &KnownContact, text: &str, _msg_id: &str) -> LinkRea
     }
     LinkReading {
         excerpt_block: block_for(text).await,
-    }
-}
-
-pub async fn prompt_block(message_text: &str) -> String {
-    if !enabled() {
-        String::new()
-    } else {
-        block_for(message_text).await
     }
 }
 
