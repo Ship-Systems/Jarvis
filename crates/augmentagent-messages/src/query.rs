@@ -37,6 +37,7 @@ pub enum Sort {
 pub struct Query {
     pub with: Vec<String>,
     pub from: Vec<String>,
+    pub not_from: Vec<String>,
     pub to: Vec<String>,
     pub platforms: Vec<String>,
     pub not_platforms: Vec<String>,
@@ -171,7 +172,13 @@ pub fn parse_at(input: &str, now_ms: i64) -> Result<Query, ParseError> {
                 }
                 match name.as_str() {
                     "with" => q.with.push(value),
-                    "from" => q.from.push(value),
+                    "from" => {
+                        if negated {
+                            q.not_from.push(value);
+                        } else {
+                            q.from.push(value);
+                        }
+                    }
                     "to" => q.to.push(value),
                     "in" => {
                         let list = value
@@ -361,6 +368,8 @@ enum Slot {
     Conversation,
     /// `from:` — messages this person sent.
     Sender,
+    /// `-from:` — messages this person did not send.
+    NotSender,
 }
 
 /// One person reference with its candidate matches, before narrowing.
@@ -480,6 +489,13 @@ fn person_refs(c: &Connection, q: &Query) -> augmentagent_store::rusqlite::Resul
                 // `from:me` is the owner, not a person page.
                 .filter(|r| !r.eq_ignore_ascii_case("me"))
                 .map(|r| (r, Slot::Sender)),
+        )
+        .chain(
+            q.not_from
+                .iter()
+                // `-from:me` is the owner, not a person page.
+                .filter(|r| !r.eq_ignore_ascii_case("me"))
+                .map(|r| (r, Slot::NotSender)),
         );
     for (reference, slot) in listed {
         let mut matches = resolve_people_and_members(c, reference)?;
@@ -812,7 +828,8 @@ pub fn plan(
                     conversation_clause(&mut sql, &handles);
                 } else {
                     let list = sql.in_list(&handles);
-                    sql.filters.push(format!("mi.sender_handle IN ({list})"));
+                    let op = if r.slot == Slot::Sender { "IN" } else { "NOT IN" };
+                    sql.filters.push(format!("mi.sender_handle {op} ({list})"));
                 }
             }
             Err(candidates) => ambiguous.push(Ambiguity {
@@ -823,6 +840,9 @@ pub fn plan(
     }
     if !q.to.is_empty() || q.from.iter().any(|r| r.eq_ignore_ascii_case("me")) {
         sql.filters.push("mi.from_me = 1".into());
+    }
+    if q.not_from.iter().any(|r| r.eq_ignore_ascii_case("me")) {
+        sql.filters.push("mi.from_me = 0".into());
     }
     if !q.platforms.is_empty() {
         let clause = platform_clause(&mut sql, &q.platforms);
@@ -1300,6 +1320,23 @@ mod tests {
         got.sort();
         assert_eq!(got, ["a1", "d1", "d2", "g1", "t1", "t2"]);
         assert!(!ids(&s, "with:\"alex kim\"").contains(&"s1".to_string()));
+    }
+
+    #[test]
+    fn negated_from_me_excludes_owner_messages_and_is_serialized_distinctly() {
+        let (_d, _w, s) = fixture();
+        let r = resp(&s, "in:imessage,whatsapp -from:me after:31d sort:newest");
+        assert!(r.hits.iter().all(|hit| !hit.from_me));
+        assert_eq!(
+            serde_json::to_value(&r.interpreted_as).unwrap()["not_from"],
+            serde_json::json!(["me"])
+        );
+        assert_eq!(r.interpreted_as.from, Vec::<String>::new());
+
+        let r = resp(&s, "in:imessage from:me after:31d");
+        assert!(!r.hits.is_empty());
+        assert!(r.hits.iter().all(|hit| hit.from_me));
+        assert_eq!(r.interpreted_as.from, ["me"]);
     }
 
     #[test]
