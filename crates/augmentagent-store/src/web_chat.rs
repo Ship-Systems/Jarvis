@@ -19,6 +19,15 @@ const HISTORY_BYTES: usize = 16 * 1024;
 const DEFAULT_TITLE: &str = "New thread";
 /// Turn id prefix of a notice Jarvis posts outside any turn (#2876).
 const NOTICE_PREFIX: &str = "notice:";
+/// #3232 — the pinned thread that mirrors Discord-only notices (flags, digests,
+/// owner alerts, autonomy and trust notices) into the app. A fixed id shaped
+/// like the UUIDv7 thread ids, so every thread-id check accepts it.
+pub const INBOX_THREAD_ID: &str = "00000000-0000-7000-8000-000000000001";
+/// #3236 — the app thread phone call transcripts are mirrored into. Not the
+/// Inbox: a call is many lines, and Inbox posts are pushed to the phone.
+pub const PHONE_THREAD_ID: &str = "00000000-0000-7000-8000-000000000002";
+const PHONE_TITLE: &str = "Phone calls";
+const INBOX_TITLE: &str = "Inbox";
 
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
@@ -652,6 +661,89 @@ impl Store {
             Ok(())
         })?;
         Ok(turn_id)
+    }
+
+    /// #3232 — post a notice into the Inbox thread, creating it (pinned) on first
+    /// use. A new notice unarchives the inbox so it is seen, but keeps a title
+    /// the owner set. Returns the notice's turn id.
+    pub fn web_post_inbox(&self, text: &str) -> WebChatResult<String> {
+        if text.trim().is_empty() {
+            return Err(WebChatError::BadRequest("text is empty".into()));
+        }
+        self.web_ensure_inbox()?;
+        self.web_post_notice(INBOX_THREAD_ID, text)
+    }
+
+    /// #3235 — a loop report or reminder from a loop created in another
+    /// surface, posted into the Inbox; a reminder carries Acknowledge /
+    /// Dismiss controls for its `(loop_id, cycle_ms)`. Returns the turn id.
+    pub fn web_post_inbox_loop_message(
+        &self,
+        text: &str,
+        control: Option<(&str, i64)>,
+    ) -> WebChatResult<String> {
+        self.web_ensure_inbox()?;
+        self.web_post_loop_message(INBOX_THREAD_ID, text, control)
+    }
+
+    /// Create the Inbox thread (pinned) on first use; unarchive it so a new
+    /// post is seen, keeping a title the owner set.
+    fn web_ensure_inbox(&self) -> WebChatResult<()> {
+        let now = now_millis();
+        self.web_tx(|conn| {
+            conn.execute(
+                "INSERT INTO web_threads (id, title, title_set, created_at, updated_at, changed_at, pinned, archived)
+                 VALUES (?1, ?2, 1, ?3, ?3, ?3, 1, 0)
+                 ON CONFLICT(id) DO UPDATE SET archived = 0, changed_at = ?3 WHERE archived = 1",
+                params![INBOX_THREAD_ID, INBOX_TITLE, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// #3236 — post one phone transcript part into the Phone calls thread
+    /// (created on first use), once per `key`: a retried mirror of the same
+    /// part is a no-op. True when it was posted now.
+    pub fn web_post_phone_transcript(&self, key: &str, text: &str) -> WebChatResult<bool> {
+        if text.trim().is_empty() {
+            return Err(WebChatError::BadRequest("text is empty".into()));
+        }
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(WebChatError::TextTooLarge);
+        }
+        let now = now_millis();
+        let turn_id = format!("phone-{}", &sha256_hex(key)[..32]);
+        self.web_tx(|conn| {
+            conn.execute(
+                "INSERT INTO web_threads (id, title, title_set, created_at, updated_at, changed_at, pinned, archived)
+                 VALUES (?1, ?2, 1, ?3, ?3, ?3, 0, 0)
+                 ON CONFLICT(id) DO UPDATE SET archived = 0, changed_at = ?3 WHERE archived = 1",
+                params![PHONE_THREAD_ID, PHONE_TITLE, now],
+            )?;
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM web_turns WHERE turn_id = ?1)",
+                [&turn_id],
+                |r| r.get(0),
+            )?;
+            if exists {
+                return Ok(false);
+            }
+            conn.execute(
+                "INSERT INTO web_turns (turn_id, thread_id, text_sha256, status, created_at, updated_at, finished_at)
+                 VALUES (?1, ?2, ?3, 'done', ?4, ?4, ?4)",
+                params![turn_id, PHONE_THREAD_ID, sha256_hex(text), now],
+            )?;
+            conn.execute(
+                "INSERT INTO web_chat_messages (thread_id, turn_id, role, text, created_at)
+                 VALUES (?1, ?2, 'jarvis', ?3, ?4)",
+                params![PHONE_THREAD_ID, turn_id, text, now],
+            )?;
+            conn.execute(
+                "UPDATE web_threads SET updated_at = ?2, changed_at = ?2 WHERE id = ?1",
+                params![PHONE_THREAD_ID, now],
+            )?;
+            Ok(true)
+        })
     }
 
     /// `thread.reset_session`: refused with `ThreadBusy` while the thread has
