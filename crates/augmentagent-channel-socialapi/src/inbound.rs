@@ -219,7 +219,7 @@ pub fn platform_label(sub_platform: &str) -> Option<String> {
 }
 
 impl SocialApiDmPayload {
-    fn new(conv: &Conversation, msg: &DmMessage) -> Self {
+    pub(crate) fn new(conv: &Conversation, msg: &DmMessage) -> Self {
         // Display fallback mirrors the webhook receiver's: the poll only ever
         // emits positively-incoming messages, so the sender IS the
         // counterparty when the conversation carries no participant name.
@@ -247,7 +247,7 @@ impl SocialApiDmPayload {
     /// draft → approval-card path as every other channel. `kind` is stamped
     /// `dm`; `thread_id` carries the conversation id so a later reply targets
     /// the right thread.
-    fn into_email(self) -> Email {
+    pub(crate) fn into_email(self) -> Email {
         // Name the network in BOTH the from-line and the subject. The card
         // renders the subject as its title, and the triage/draft prompts see
         // both — the model should know it is writing an Instagram DM rather
@@ -319,7 +319,7 @@ pub(crate) fn body_with_media(text: String, attachment_url: Option<&str>) -> Str
 /// a draft that replies to ourselves (#526's invariant, now provider-stated).
 /// Anything behind that boundary was already answered; we draft nothing for
 /// it.
-fn unanswered_incoming_tail(msgs: &[DmMessage]) -> &[DmMessage] {
+pub(crate) fn unanswered_incoming_tail(msgs: &[DmMessage]) -> &[DmMessage] {
     let end = msgs
         .iter()
         .position(|m| !m.is_incoming())
@@ -333,7 +333,7 @@ fn unanswered_incoming_tail(msgs: &[DmMessage]) -> &[DmMessage] {
 /// is no longer bounded by the seen-ledger (an errored DM is deliberately
 /// left unseen), so the bound on repeated work is
 /// [`DM_MAX_TRIAGE_RETRIES`] in `handle_dm`, not this horizon.
-fn within_horizon(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+pub(crate) fn within_horizon(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     match chrono::DateTime::parse_from_rfc3339(created_at) {
         Ok(t) => {
             now.signed_duration_since(t.with_timezone(&chrono::Utc))
@@ -404,7 +404,12 @@ pub struct SocialApiDmSource {
     /// Per-tick cap on emitted work items — a cheap pre-filter so a flood of
     /// DMs can't enqueue hundreds of LLM calls in a single tick.
     max_per_tick: u32,
+    /// When the provider's account list was last read (#3274).
+    accounts_synced: std::sync::Mutex<Option<std::time::Instant>>,
 }
+
+/// How often the poll re-reads the provider's account list (#3274).
+const ACCOUNT_SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 impl SocialApiDmSource {
     pub fn new(client: Arc<SocialApiClient>, store: Arc<Store>, max_per_tick: u32) -> Self {
@@ -412,6 +417,52 @@ impl SocialApiDmSource {
             client,
             store,
             max_per_tick: max_per_tick.max(1),
+            accounts_synced: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// #3274 — fill the account registry from the provider. On an install
+    /// that never used the dashboard's connect flow the registry is empty:
+    /// a pushed DM cannot be attributed and waits for the poll, the
+    /// own-handle backstop does nothing, and the poll reads one whole-inbox
+    /// scope. Read once per [`ACCOUNT_SYNC_EVERY`]; a failure is retried on
+    /// the next poll and never blocks it.
+    async fn sync_accounts(&self) {
+        let due = self
+            .accounts_synced
+            .lock()
+            .expect("account sync mutex poisoned")
+            .is_none_or(|at| at.elapsed() >= ACCOUNT_SYNC_EVERY);
+        if !due {
+            return;
+        }
+        let listed = match self.client.list_accounts().await {
+            Ok(listed) => listed,
+            Err(e) => {
+                warn!("socialapi account sync: listing accounts failed: {e}");
+                return;
+            }
+        };
+        let text = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+        let accounts: Vec<augmentagent_store::SocialapiAccount> = listed
+            .iter()
+            .map(|a| augmentagent_store::SocialapiAccount {
+                id: a.id.trim().to_string(),
+                brand_id: text(&a.brand_id),
+                platform: a.platform.trim().to_string(),
+                display_name: text(&a.name),
+                account_handle: text(&a.username),
+                active: a.status.trim().is_empty() || a.status.trim().eq_ignore_ascii_case("active"),
+            })
+            .collect();
+        match self.store.sync_socialapi_accounts(&accounts, chrono::Utc::now().timestamp_millis()) {
+            Ok(added) => {
+                if added > 0 {
+                    info!(added, "socialapi account sync: registered accounts from the provider");
+                }
+                *self.accounts_synced.lock().expect("account sync mutex poisoned") = Some(std::time::Instant::now());
+            }
+            Err(e) => warn!("socialapi account sync: storing accounts failed: {e}"),
         }
     }
 
@@ -546,6 +597,7 @@ impl InboundSource for SocialApiDmSource {
         // keeps the webhook drain and the API poll below from both emitting the
         // same message id within a single tick.
         let mut emitted: HashSet<(String, String)> = HashSet::new();
+        self.sync_accounts().await;
         // #249 fast-path: drain webhook-delivered DM events AHEAD of the API
         // poll so near-real-time pushes don't wait for the next tick. Shares
         // the `socialapi_seen_dms` dedup ledger with the poll below, so a
@@ -619,6 +671,12 @@ impl InboundSource for SocialApiDmSource {
                 // written after (which the supersede below can't see).
                 for m in msgs.iter().filter(|m| m.is_outgoing()) {
                     record_owner_dm(&self.store, &conv.id, &m.id, &m.created_at, "socialapi-poll");
+                }
+                // #3273 — keep both sides of the fetched thread as history,
+                // so the agent can read what was said. Best effort: a store
+                // error must not block inbound work.
+                if let Err(e) = crate::history::store_thread(&self.store, conv, &msgs, now) {
+                    warn!(conversation = %conv.id, "socialapi dm source: storing thread history failed: {e}");
                 }
                 if msgs.first().is_some_and(|m| m.is_outgoing()) {
                     match self.store.mark_pending_drafts_superseded_by_thread(
@@ -1209,6 +1267,87 @@ mod tests {
             now
         ));
         assert!(within_horizon("not-a-time", now));
+    }
+
+    /// #3273 — the poll stores the thread it fetched: the owner's replies
+    /// and the messages they answered, not only the one it drafts for.
+    #[tokio::test]
+    async fn the_poll_stores_the_owners_messages_and_answered_inbound_ones() {
+        let (store, _f) = tmp_store();
+        let server = MockServer::start().await;
+        mount_conversations(
+            &server,
+            serde_json::json!({"data": [{
+                "id": "conv_1", "account_id": "acc_1", "platform": "instagram",
+                "participant_id": "900", "participant_name": "jane"
+            }]}),
+        )
+        .await;
+        mount_messages(
+            &server,
+            "conv_1",
+            serde_json::json!({"data": [
+                {"id":"m3","direction":"incoming","sender_id":"900","text":"and now?","created_at": rfc3339_ago(1)},
+                {"id":"m2","direction":"outgoing","sender_id":"1","text":"not today","created_at": rfc3339_ago(2)},
+                {"id":"m1","direction":"incoming","sender_id":"900","text":"you around?","created_at": rfc3339_ago(3)}
+            ]}),
+        )
+        .await;
+        let src = SocialApiDmSource::new(client(&server), store.clone(), 10);
+        let items = src.fetch_new().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].external_id, "m3");
+        let from = |id: &str| -> Option<String> {
+            use augmentagent_store::rusqlite::OptionalExtension;
+            store
+                .with_conn(|c| c.query_row("SELECT fromEmail FROM emails WHERE messageId = ?1", [id], |r| r.get(0)).optional())
+                .unwrap()
+        };
+        assert_eq!(from("m2").as_deref(), Some("me"));
+        assert_eq!(from("m1").as_deref(), Some("jane <socialapi:instagram:900>"));
+        // The message being drafted is stored by its handler, not here.
+        assert_eq!(from("m3"), None);
+    }
+
+    /// #3274 — nothing else on a daemon-only install fills the account
+    /// registry, and without it a pushed DM cannot be attributed. The poll
+    /// reads the provider's account list.
+    #[tokio::test]
+    async fn the_poll_registers_the_providers_accounts() {
+        let (store, _f) = tmp_store();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": [
+                {"id": "acc_1", "platform": "instagram", "name": "Acme", "username": "Acme", "status": "active"},
+                {"id": "acc_2", "platform": "linkedin", "name": "Acme Co", "username": "", "status": "active"}
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_conversations(&server, serde_json::json!({"data": []})).await;
+        let src = SocialApiDmSource::new(client(&server), store.clone(), 10);
+        assert!(store.socialapi_account_handles().unwrap().is_empty());
+        src.fetch_new().await.unwrap();
+        assert_eq!(store.active_socialapi_account_ids().unwrap(), vec!["acc_1".to_string(), "acc_2".to_string()]);
+        assert_eq!(store.socialapi_account_handles().unwrap(), vec!["acme".to_string()]);
+        // The list is read once per interval, not on every poll.
+        src.fetch_new().await.unwrap();
+    }
+
+    /// A failed account list never blocks the DM poll.
+    #[tokio::test]
+    async fn a_failed_account_list_does_not_block_the_poll() {
+        let (store, _f) = tmp_store();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        mount_single_incoming(&server).await;
+        let src = SocialApiDmSource::new(client(&server), store.clone(), 10);
+        assert_eq!(src.fetch_new().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
