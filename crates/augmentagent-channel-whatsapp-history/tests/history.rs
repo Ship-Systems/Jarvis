@@ -59,7 +59,15 @@ fn archive_entry_matching_one_live_row_is_linked_not_duplicated() {
         .unwrap()
         .search_conversation_history(Some("cabin"), None, None, Some("whatsapp"), None)
         .unwrap();
-    assert_eq!(hits.len(), 1);
+    // The distinct outbound archive entry remains searchable; only the
+    // matching inbound entry must not be duplicated.
+    assert_eq!(hits.len(), 2);
+    assert!(hits
+        .iter()
+        .any(|hit| hit.message_id.as_deref() == Some("wa:15550000001@s.whatsapp.net:one")));
+    assert!(!hits
+        .iter()
+        .any(|hit| hit.message_id.as_deref() == Some("whatsapp-history:15550000001@s.whatsapp.net:0")));
 }
 
 #[test]
