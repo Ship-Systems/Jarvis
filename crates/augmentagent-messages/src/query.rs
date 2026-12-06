@@ -483,9 +483,35 @@ fn person_refs(c: &Connection, q: &Query) -> augmentagent_store::rusqlite::Resul
         );
     for (reference, slot) in listed {
         let mut matches = resolve_people_and_members(c, reference)?;
-        if matches.is_empty() {
-            // #1980 — no page claims this name; try social sender labels.
-            matches = label_matches(c, reference)?;
+        // #3272 — the query names platforms: a person page with no messages
+        // on any of them is not who the reference means there. A handle no
+        // page claims (a LinkedIn archive member, say) can belong to a
+        // conversation without having sent in it, so it is kept unless it
+        // is a handle on a network the query did not name.
+        if !q.platforms.is_empty() {
+            let mut on_platform = Vec::new();
+            for m in matches {
+                let keep = if m.resolved {
+                    messages_on_platforms(c, &m, &q.platforms)?
+                } else {
+                    handle_fits_platforms(&m.key, &q.platforms)
+                };
+                if keep {
+                    on_platform.push(m);
+                }
+            }
+            matches = on_platform;
+        }
+        // #1980 — no page claims this name; try social sender labels.
+        // #3272 — a reference that is already ambiguous lists them as well,
+        // so a contact no page describes can be chosen. One page settles a
+        // name without consulting labels.
+        if matches.len() != 1 {
+            for m in label_matches(c, reference, &q.platforms)? {
+                if !matches.iter().any(|known| known.key == m.key) {
+                    matches.push(m);
+                }
+            }
         }
         refs.push(PersonRef {
             matches,
@@ -495,6 +521,22 @@ fn person_refs(c: &Connection, q: &Query) -> augmentagent_store::rusqlite::Resul
     }
     narrow_to_households(c, &mut refs)?;
     Ok(refs)
+}
+
+/// Whether an unclaimed handle can be a party on any of `platforms`. A
+/// handle in a network's own namespace (`linkedin:…`, `instagram:…`) only
+/// fits that network, or SocialAPI where SocialAPI fronts it. Any other
+/// handle (an address, a number) is not tied to one platform and fits.
+fn handle_fits_platforms(handle: &str, platforms: &[String]) -> bool {
+    const NETWORKS: [&str; 7] = ["linkedin", "instagram", "x", "twitter", "discord", "slack", "telegram"];
+    let Some(namespace) = handle.split_once(':').map(|(ns, _)| ns).filter(|ns| NETWORKS.contains(ns)) else {
+        return true;
+    };
+    let network = canonical_platform(namespace);
+    let fronted = SOCIALAPI_NETWORKS.iter().any(|(name, _)| *name == network);
+    platforms
+        .iter()
+        .any(|p| canonical_platform(p) == network || (fronted && p == "socialapi"))
 }
 
 /// #1980 — `in:` spellings agents reach for, folded to one name.
@@ -582,44 +624,112 @@ fn expand_social_usernames(
     Ok(handles)
 }
 
-/// #1980 — a bare name no page claims: match social DM senders by label
-/// (exact username or display name first, then a username prefix or a
-/// whole word of the display name). Distinct senders, newest first.
+/// Shortest bare name allowed to match inside a sender label.
+const MIN_LABEL_INFIX: usize = 4;
+
+/// A name or label reduced to its letters and digits, lowercased, so
+/// `First Last`, `first.last` and `firstlast` compare equal (#3272).
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether `m` has any message on one of `platforms` (#3272).
+fn messages_on_platforms(
+    c: &Connection,
+    m: &PersonMatch,
+    platforms: &[String],
+) -> augmentagent_store::rusqlite::Result<bool> {
+    let handles = if m.kind == MatchKind::Handle && !m.resolved {
+        vec![m.key.clone()]
+    } else {
+        expand_social_usernames(c, people::handles_for(c, &m.key)?)?
+    };
+    if handles.is_empty() {
+        return Ok(false);
+    }
+    let mut sql = Sql {
+        filters: Vec::new(),
+        params: Vec::new(),
+    };
+    let list = sql.in_list(&handles);
+    let on_platform = platform_clause(&mut sql, platforms);
+    c.prepare(&format!(
+        "SELECT EXISTS(SELECT 1 FROM message_index mi \
+         WHERE (mi.sender_handle IN ({list}) OR mi.counterpart_handle IN ({list})) AND {on_platform})"
+    ))?
+    .query_row(augmentagent_store::rusqlite::params_from_iter(sql.params.iter()), |r| r.get(0))
+}
+
+/// #1980 — a bare name no page claims: match social DM senders by label.
+/// The closest non-empty tier answers: an exact username or display name;
+/// then a username prefix or a whole word of the display name; then
+/// (#3272) the name found inside a label. Labels also compare with spaces
+/// and punctuation removed, so `first last` matches `firstlast`. Every
+/// label a sender has carried counts, apart from a bare numeric id, so a
+/// newer row stored under the id does not hide the username. `platforms`
+/// limits the senders to those networks. Distinct senders, newest first.
 fn label_matches(
     c: &Connection,
     reference: &str,
+    platforms: &[String],
 ) -> augmentagent_store::rusqlite::Result<Vec<PersonMatch>> {
     let needle = reference.trim().to_lowercase();
     if needle.is_empty() || needle == crate::handles::ME || needle.contains(':') {
         return Ok(Vec::new());
     }
+    let squashed = squash(&needle);
     let plats = LABELLED_SOCIAL_PLATFORMS
         .iter()
         .map(|p| format!("'{p}'"))
         .collect::<Vec<_>>()
         .join(",");
+    let mut sql = Sql {
+        filters: Vec::new(),
+        params: Vec::new(),
+    };
+    let on_platform = if platforms.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {}", platform_clause(&mut sql, platforms))
+    };
     let mut stmt = c.prepare(&format!(
-        "SELECT sender_handle, sender_label, conversation_title, MAX(ts_ms) FROM message_index \
-         WHERE platform IN ({plats}) AND from_me = 0 AND conv_kind = 'dm' \
-         AND sender_handle NOT LIKE 'raw:%' \
-         GROUP BY sender_handle ORDER BY MAX(ts_ms) DESC"
+        "SELECT mi.sender_handle, mi.sender_label, mi.conversation_title, MAX(mi.ts_ms) FROM message_index mi \
+         WHERE mi.platform IN ({plats}) AND mi.from_me = 0 AND mi.conv_kind = 'dm' \
+         AND mi.sender_handle NOT LIKE 'raw:%'{on_platform} \
+         GROUP BY mi.sender_handle, mi.sender_label, mi.conversation_title ORDER BY MAX(mi.ts_ms) DESC"
     ))?;
-    let rows = stmt.query_map([], |r| {
+    let rows = stmt.query_map(augmentagent_store::rusqlite::params_from_iter(sql.params.iter()), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?,
             r.get::<_, Option<String>>(2)?,
         ))
     })?;
-    let (mut exact, mut loose) = (Vec::new(), Vec::new());
+    // Per sender, newest label first.
+    let mut senders: Vec<(String, Vec<String>)> = Vec::new();
     for row in rows {
         let (handle, label, title) = row?;
-        let names: Vec<String> = [label, title]
-            .into_iter()
-            .flatten()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let at = match senders.iter().position(|(h, _)| *h == handle) {
+            Some(at) => at,
+            None => {
+                senders.push((handle, Vec::new()));
+                senders.len() - 1
+            }
+        };
+        let names = &mut senders[at].1;
+        for name in [label, title].into_iter().flatten() {
+            let name = name.trim().to_lowercase();
+            let numeric_id = name.bytes().all(|b| b.is_ascii_digit());
+            if !name.is_empty() && !numeric_id && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    let (mut exact, mut loose, mut inside) = (Vec::new(), Vec::new(), Vec::new());
+    for (handle, names) in senders {
         let Some(display) = names.first().cloned() else { continue };
         let m = PersonMatch {
             key: handle,
@@ -628,17 +738,28 @@ fn label_matches(
             resolved: false,
             last_seen: None,
         };
-        if names.iter().any(|n| *n == needle) {
+        let any = |test: &dyn Fn(&str, &str) -> bool| names.iter().any(|n| test(n, &squash(n)));
+        if squashed.is_empty() {
+            continue;
+        }
+        if any(&|n, sq| n == needle || sq == squashed) {
             exact.push(m);
         } else if needle.chars().count() >= MIN_LABEL_PREFIX
-            && names.iter().any(|n| {
-                n.starts_with(&needle) || n.split_whitespace().any(|w| w == needle)
+            && any(&|n, sq| {
+                n.starts_with(&needle)
+                    || sq.starts_with(&squashed)
+                    || n.split_whitespace().any(|w| w == needle)
             })
         {
             loose.push(m);
+        } else if squashed.chars().count() >= MIN_LABEL_INFIX && any(&|_, sq| sq.contains(&squashed)) {
+            inside.push(m);
         }
     }
-    Ok(if exact.is_empty() { loose } else { exact })
+    Ok([exact, loose, inside]
+        .into_iter()
+        .find(|tier| !tier.is_empty())
+        .unwrap_or_default())
 }
 
 /// Build the SQL for a parsed query. Every value is bound.
@@ -1640,8 +1761,11 @@ mod tests {
         assert_eq!(resp(&s, "in:ig").interpreted_as.platforms, ["instagram"]);
     }
 
+    /// A name one page answers is settled by that page: label matches are
+    /// not consulted. Only a reference that is already ambiguous lists them
+    /// too (#3272), so the owner can pick a contact no page describes.
     #[test]
-    fn a_name_backed_by_a_page_never_pulls_in_label_matches() {
+    fn a_page_settles_a_name_and_an_ambiguous_one_also_lists_label_matches() {
         let (_d, _w, s) = fixture();
         put_social(&s, "ig9", "alexk_ig <socialapi:instagram:321>", "conv-a", "Instagram", "alexk_ig", "hello");
         drain(&s, 100, Duration::ZERO).unwrap();
@@ -1649,8 +1773,120 @@ mod tests {
         got.sort();
         assert_eq!(got, ["a1", "d1", "d2", "g1", "t1", "t2"]);
         let r = resp(&s, "with:alex");
+        assert!(r.hits.is_empty(), "still ambiguous, never a silent pick");
         let keys: Vec<&str> = r.ambiguous[0].candidates.iter().map(|c| c.key.as_str()).collect();
-        assert!(!keys.contains(&"instagram:321"), "pages answer; labels are a fallback only");
+        assert!(keys.contains(&"instagram:321"), "{keys:?}");
+        assert!(keys.len() >= 3, "the page candidates stay listed: {keys:?}");
+    }
+
+    // ---- #3272: an Instagram contact no person page describes ---------------
+
+    /// Two pages named Jane, neither with any Instagram messages, plus an
+    /// Instagram contact `firstlast` and `janedoe_ig` from [`social`].
+    fn two_janes_and_social_contacts() -> (tempfile::TempDir, tempfile::TempDir, Store) {
+        let (dir, wiki, store) = social("");
+        for (slug, name, mail) in [("jane-doe", "Jane Doe", "jd@example.com"), ("jane-roe", "Jane Roe", "jr@example.com")] {
+            std::fs::write(
+                wiki.path().join(format!("people/{slug}.md")),
+                format!("---\nkind: person\nname: {name}\nidentities:\n  email: {mail}\n---\n"),
+            )
+            .unwrap();
+        }
+        put_social(&store, "ig7", "firstlast <socialapi:instagram:777>", "conv-f", "Instagram", "firstlast", "back in town");
+        drain(&store, 100, Duration::ZERO).unwrap();
+        crate::people::resolve_people(&store, wiki.path()).unwrap();
+        (dir, wiki, store)
+    }
+
+    #[test]
+    fn a_spaced_name_matches_a_username_written_without_the_space() {
+        let (_d, _w, s) = two_janes_and_social_contacts();
+        let r = resp(&s, "with:\"first last\"");
+        assert_eq!(sorted_ids(&r), ["ig7"]);
+        assert_eq!(r.unresolved, ["first last"], "no wiki page backs the match");
+        assert_eq!(sorted_ids(&resp(&s, "with:First.Last")), ["ig7"], "punctuation and case are ignored");
+    }
+
+    #[test]
+    fn a_surname_inside_a_username_matches_when_nothing_closer_does() {
+        let (_d, _w, s) = two_janes_and_social_contacts();
+        assert_eq!(sorted_ids(&resp(&s, "with:last")), ["ig7"]);
+        assert!(resp(&s, "with:ast").hits.is_empty(), "too short to match inside a username");
+        // A closer match (prefix) is never widened by a substring one.
+        put_social(&s, "ig8", "lastminute <socialapi:instagram:888>", "conv-l", "Instagram", "lastminute", "hi");
+        drain(&s, 100, Duration::ZERO).unwrap();
+        assert_eq!(sorted_ids(&resp(&s, "with:last")), ["ig8"]);
+    }
+
+    #[test]
+    fn naming_the_platform_drops_people_with_no_messages_there() {
+        let (_d, _w, s) = two_janes_and_social_contacts();
+        // Without a platform the two pages are ambiguous, and the Instagram
+        // contact whose username starts with the name is offered with them.
+        let r = resp(&s, "with:jane");
+        assert!(r.hits.is_empty());
+        let mut keys: Vec<&str> = r.ambiguous[0].candidates.iter().map(|c| c.key.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["instagram:123", "jane-doe", "jane-roe"]);
+        // Neither page has Instagram messages, so only the contact remains.
+        for q in ["with:jane in:instagram", "in:ig with:jane"] {
+            let r = resp(&s, q);
+            assert!(r.ambiguous.is_empty(), "{q}: {:?}", r.ambiguous);
+            assert_eq!(sorted_ids(&r), ["ig1"], "{q}");
+            assert_eq!(r.unresolved, ["jane"], "{q}");
+        }
+        // A platform nobody named Jane writes on resolves to nobody.
+        assert!(resp(&s, "with:jane in:x").hits.is_empty());
+    }
+
+    /// A LinkedIn archive member who shares the first name is a handle on
+    /// another network. Naming Instagram must not leave it as the only
+    /// candidate and hide the Instagram contact.
+    #[test]
+    fn a_handle_on_another_network_does_not_settle_a_platform_query() {
+        let (_d, _w, s) = two_janes_and_social_contacts();
+        s.with_conn(|c| {
+            c.execute(
+                "INSERT INTO linkedin_archive_participants(account,conversation,urn,name,observed_at_ms) \
+                 VALUES('acct','urn:li:conv:1','urn:li:fsd_profile:J1','Jane Archive',1)",
+                [],
+            )
+        })
+        .unwrap();
+        let r = resp(&s, "with:jane");
+        let mut keys: Vec<&str> = r.ambiguous[0].candidates.iter().map(|c| c.key.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["instagram:123", "jane-doe", "jane-roe", "linkedin:urn:li:fsd_profile:J1"]);
+        let r = resp(&s, "with:jane in:instagram");
+        assert!(r.ambiguous.is_empty(), "{:?}", r.ambiguous);
+        assert_eq!(sorted_ids(&r), ["ig1"]);
+        // The archive member is still who the name means on LinkedIn.
+        let r = resp(&s, "with:jane in:linkedin");
+        assert!(r.ambiguous.is_empty(), "{:?}", r.ambiguous);
+        assert!(r.unresolved.is_empty() || r.unresolved == ["jane"], "{:?}", r.unresolved);
+    }
+
+    #[test]
+    fn a_username_stays_findable_after_a_newer_row_labelled_with_the_numeric_id() {
+        let (_d, _w, s) = social("");
+        s.upsert_email(&Email {
+            message_id: "ig1b".into(),
+            thread_id: Some("conv-j".into()),
+            from: "123 <socialapi:instagram:123>".into(),
+            to: String::new(),
+            cc: String::new(),
+            attachments: vec![],
+            subject: "[Instagram DM from 123]".into(),
+            body: "one more thing".into(),
+            date: "2025-12-06T10:00:00Z".into(),
+            account_entity_id: Some("acc-1".into()),
+            platform: "socialapi".into(),
+            kind: "dm".into(),
+        })
+        .unwrap();
+        drain(&s, 100, Duration::ZERO).unwrap();
+        let r = resp(&s, "with:janedoe_ig");
+        assert_eq!(sorted_ids(&r), ["ig1", "ig1b"]);
     }
 
     #[test]
