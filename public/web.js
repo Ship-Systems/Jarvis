@@ -458,11 +458,17 @@
     }
     if (!live && a.finishedAt) stats.appendChild(chip("took " + fmtDur(a.finishedAt - a.createdAt)));
     if (!a.steps.length && !live) stats.appendChild(chip("No activity recorded for this turn"));
-    // The browser, as of its latest frame (left alone while the live stream shows it).
+    // The browser, as of its latest frame. Left to the live stream while it
+    // shows frames, and once it has ended, to the replay that takes its place,
+    // so the two never show side by side.
     var fig = panel.querySelector(".j-live-screen");
     var b = a.browser;
-    if (fig && b && b.frameUrl && !panel.querySelector(".j-stream.is-streaming")) {
+    var streamOwns = panel.querySelector(".j-stream.is-streaming") ||
+      panel.querySelector(".j-stream[data-live-ended]") || panel.querySelector(".j-replay-slot");
+    if (fig && b && b.frameUrl && !streamOwns) {
       var img = fig.querySelector("img");
+      // A frame that fails to draw hides the panel instead of a broken image.
+      if (!img.onerror) img.onerror = function () { fig.hidden = true; };
       if (img.dataset.src !== b.frameUrl) {
         var next = new Image();
         next.onload = function () {
