@@ -186,11 +186,12 @@ fn has_one_matching_live_row(
             "SELECT body, receivedAt FROM emails
              WHERE threadId = ?1 AND messageId LIKE 'wa:%'",
         )?;
-        statement
+        let candidates = statement
             .query_map([conversation], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
-            .collect::<std::result::Result<Vec<_>, _>>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(candidates)
     })?;
     let normalized = normalized_body(body);
     let matching = candidates
