@@ -145,6 +145,7 @@ pub async fn run(
     findings.push(check_sqlite_migrated().await);
     // 3. keyring_reachable — secret-tool present + libsecret reachable
     findings.push(check_keyring_reachable().await);
+    findings.push(check_provider_supervision());
     if keychain_probe {
         findings.push(if cfg!(target_os = "macos") {
             check_keychain_probe_with(std::path::Path::new("security"), Duration::from_secs(30))
@@ -229,6 +230,7 @@ pub async fn run(
         crate::tabagent_tool::readiness(&|name| std::env::var(name).ok()).await,
     ));
     findings.push(check_message_index(&store));
+    findings.extend(check_provider_logins(&augmentagent_channel_core::CooldownLatch::system()));
     findings.push(check_linkedin_session(&store));
     findings.push(check_embeddings_provider());
     // 12. calendar — configured (Composio + gmail entities) but unscheduled? (#376)
@@ -314,6 +316,37 @@ pub async fn run(
 // ---------------------------------------------------------------------------
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn provider_supervision_finding(os: &str, children_readable: bool) -> Finding {
+    const NAME: &str = "provider_supervision";
+    if os != "linux" {
+        return Finding::error(
+            NAME,
+            "provider supervision needs Linux subreaper and /proc support; provider calls cannot run on this host yet (#1252)",
+            None,
+        );
+    }
+    if children_readable {
+        Finding::ok(NAME, "subreaper supervision available")
+    } else {
+        Finding::error(
+            NAME,
+            "provider calls fail: kernel lacks /proc/<pid>/task/<tid>/children",
+            None,
+        )
+    }
+}
+
+fn check_provider_supervision() -> Finding {
+    let os = std::env::consts::OS;
+    let children_readable = if os == "linux" {
+        let pid = std::process::id();
+        std::fs::read(format!("/proc/self/task/{pid}/children")).is_ok()
+    } else {
+        false
+    };
+    provider_supervision_finding(os, children_readable)
+}
 
 async fn check_sqlite_open() -> Finding {
     let db_path = std::env::var("AUGMENTAGENT_DB").unwrap_or_else(|_| "data.db".to_string());
@@ -905,30 +938,41 @@ fn yolo_profile_finding(readiness: Result<(), augmentagent_channel_core::yolo::N
 }
 
 fn check_socialapi(store: &Store) -> Finding {
-    let key_present = socialapi_key_present();
-    let accounts = store
-        .active_socialapi_account_ids()
-        .map(|v| v.len())
-        .unwrap_or(0);
+    let active = store.active_socialapi_account_ids().map(|v| v.len()).unwrap_or(0);
+    let handles = store.socialapi_account_handles().map(|v| v.len()).unwrap_or(0);
+    socialapi_finding(socialapi_key_present(), active, handles)
+}
 
+/// #3274 — a pushed DM is attributed against the registered account
+/// handles; with none, every push waits for the poll.
+fn socialapi_finding(key_present: bool, active: usize, handles: usize) -> Finding {
     let connect_hint = "augmentagent socialapi connect (or connect via the dashboard)";
-
-    match (key_present, accounts) {
-        (true, n) if n > 0 => Finding::ok(
-            "socialapi",
-            format!("SocialAPI.ai key set, {n} active account(s)"),
-        ),
-        (true, _) => Finding::warn(
-            "socialapi",
-            "SocialAPI.ai key set but no active accounts".to_string(),
-            Some(connect_hint),
-        ),
-        (false, _) => Finding::warn(
+    match (key_present, active, handles) {
+        (false, _, _) => Finding::warn(
             "socialapi",
             "no SocialAPI.ai key in env, keyring, or dashboard config \
              (SocialAPI.ai integration inactive)"
                 .to_string(),
             Some(connect_hint),
+        ),
+        (true, 0, _) => Finding::warn(
+            "socialapi",
+            "SocialAPI.ai key set but no active accounts: pushed DMs wait for the poll. \
+             The daemon registers the provider's accounts on its next DM poll"
+                .to_string(),
+            Some(connect_hint),
+        ),
+        (true, n, 0) => Finding::warn(
+            "socialapi",
+            format!(
+                "SocialAPI.ai key set, {n} active account(s), but no account handle is registered: \
+                 pushed DMs wait for the poll"
+            ),
+            Some(connect_hint),
+        ),
+        (true, n, _) => Finding::ok(
+            "socialapi",
+            format!("SocialAPI.ai key set, {n} active account(s), DM webhook path usable"),
         ),
     }
 }
@@ -983,6 +1027,25 @@ fn tabagent_finding(readiness: crate::tabagent_tool::Readiness) -> Finding {
         Readiness::Offline(why) => Finding::warn("tabagent", format!("browser offline: {why}"), Some("tabagent serve (on the Legion)")),
         Readiness::Ready(what) => Finding::ok("tabagent", what),
     }
+}
+
+/// #3277 — a provider the fallback chain has latched on a refused login.
+/// The daemon keeps serving from the next provider, so this is the only
+/// place a lost login shows up before a turn with no fallback fails.
+fn check_provider_logins(latch: &augmentagent_channel_core::CooldownLatch) -> Vec<Finding> {
+    [("claude", "claude auth login"), ("codex", "codex login")]
+        .into_iter()
+        .filter_map(|(provider, fix)| {
+            let (_, reason) = latch.latched_entry(provider)?;
+            augmentagent_channel_core::fallback::is_auth_latch(&reason).then(|| {
+                Finding::warn(
+                    "provider_login",
+                    format!("{provider} login refused; its calls are served by fallback providers ({reason})"),
+                    Some(fix),
+                )
+            })
+        })
+        .collect()
 }
 
 /// #1102 — structured message index coverage. Warn-only: search still
@@ -1434,6 +1497,7 @@ fn check_build_vm() -> Finding {
     use augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config;
     let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
     check_build_vm_with(
+        std::env::consts::OS,
         &augmentagent_channel_core::codex_tools::build_runner(),
         sandbox_for_config,
         || probe_kvm(std::path::Path::new(KVM_DEVICE)),
@@ -1445,12 +1509,20 @@ fn check_build_vm() -> Finding {
 /// from the shared probe and cache, and `/dev/kvm` is never examined. A v1
 /// (QEMU) config keeps today's KVM finding until Stage 9b removes it.
 fn check_build_vm_with(
+    os: &str,
     runner: &augmentagent_channel_core::codex_tools::BuildRunner,
     sandbox: impl FnOnce(&std::path::Path) -> Option<String>,
     kvm: impl FnOnce() -> KvmProbe,
     user: &str,
 ) -> Finding {
     use augmentagent_channel_core::codex_tools::BuildRunner;
+    if os != "linux" {
+        return build_vm_finding(os, runner, &VmConfigProbe::Missing, &KvmProbe {
+            exists: false,
+            read_write: false,
+            durable: false,
+        }, user);
+    }
     if let BuildRunner::Vm(path) = runner {
         if let Some(status) = sandbox(path) {
             return sandbox_finding(&status);
@@ -1468,7 +1540,7 @@ fn check_build_vm_with(
         BuildRunner::Vm(path) => probe_vm_config(path),
         _ => VmConfigProbe::Missing,
     };
-    build_vm_finding(runner, &config, &kvm(), user)
+    build_vm_finding(os, runner, &config, &kvm(), user)
 }
 
 /// True when the file parses as a JSON object whose `version` is present and
@@ -1667,6 +1739,7 @@ fn durable_kvm_access(
 }
 
 fn build_vm_finding(
+    os: &str,
     runner: &augmentagent_channel_core::codex_tools::BuildRunner,
     config: &VmConfigProbe,
     kvm: &KvmProbe,
@@ -1675,6 +1748,16 @@ fn build_vm_finding(
     use augmentagent_channel_core::codex_tools::BuildRunner;
     const NAME: &str = "build_vm";
     const DOCS: &str = "see docs/BUILD-VM.md";
+    if os != "linux" {
+        return Finding::error(
+            NAME,
+            format!(
+                "{}; Codex build commands fail closed (JARVIS_READINESS:build_vm_unavailable)",
+                augmentagent_channel_core::codex_tools::BUILD_VM_UNAVAILABLE_REASON,
+            ),
+            None,
+        );
+    }
     let group_cmd = format!("sudo usermod -aG kvm {user}  # then log out fully (or reboot) and restart augmentagent.service");
     match runner {
         BuildRunner::Host => return Finding::warn(NAME,
@@ -2412,7 +2495,70 @@ fn print_table(findings: &[Finding], ok: usize, warn: usize, error: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// #3274 — the finding says whether a pushed DM can be attributed.
+    #[test]
+    fn socialapi_finding_reports_whether_the_dm_webhook_path_is_usable() {
+        let usable = super::socialapi_finding(true, 2, 1);
+        assert_eq!(usable.severity, Severity::Ok);
+        assert!(usable.message.contains("DM webhook path usable"), "{}", usable.message);
+        let no_handle = super::socialapi_finding(true, 1, 0);
+        assert_eq!(no_handle.severity, Severity::Warn);
+        assert!(no_handle.message.contains("no account handle"), "{}", no_handle.message);
+        let empty = super::socialapi_finding(true, 0, 0);
+        assert_eq!(empty.severity, Severity::Warn);
+        assert!(empty.message.contains("wait for the poll"), "{}", empty.message);
+        assert_eq!(super::socialapi_finding(false, 0, 0).severity, Severity::Warn);
+    }
+
+    /// #3277 — only a refused login is reported, with the command that fixes it.
+    #[test]
+    fn provider_logins_reports_a_provider_latched_on_a_refused_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = augmentagent_channel_core::CooldownLatch::at(dir.path().join("cooldowns.json"));
+        assert!(super::check_provider_logins(&latch).is_empty());
+        let until = chrono::Utc::now() + chrono::Duration::minutes(5);
+        latch.latch("codex", until, "codex unavailable: connection reset by peer");
+        assert!(super::check_provider_logins(&latch).is_empty(), "an outage is not a lost login");
+        latch.latch("claude", until, "claude unavailable: Failed to authenticate: OAuth session expired and could not be refreshed");
+        let findings = super::check_provider_logins(&latch);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].name, "provider_login");
+        assert_eq!(findings[0].suggested_cmd.as_deref(), Some("claude auth login"));
+        assert!(findings[0].message.starts_with("claude login refused"), "{}", findings[0].message);
+    }
+
     use super::*;
+
+    #[test]
+    fn provider_supervision_finding_covers_linux_and_other_hosts() {
+        let available = provider_supervision_finding("linux", true);
+        assert_eq!(available.name, "provider_supervision");
+        assert_eq!(available.severity, Severity::Ok);
+        assert_eq!(available.message, "subreaper supervision available");
+
+        let unavailable = provider_supervision_finding("linux", false);
+        assert_eq!(unavailable.severity, Severity::Error);
+        assert!(unavailable.message.contains("provider calls fail"));
+        assert!(unavailable.message.contains("/proc/<pid>/task/<tid>/children"));
+
+        let macos = provider_supervision_finding("macos", true);
+        assert_eq!(macos.severity, Severity::Error);
+        assert!(macos.message.contains("#1252"));
+    }
+
+    #[test]
+    fn provider_supervision_finding_never_suggests_bypassing_the_supervisor() {
+        for finding in [
+            provider_supervision_finding("linux", false),
+            provider_supervision_finding("macos", true),
+        ] {
+            let text = format!("{} {}", finding.message, finding.suggested_cmd.unwrap_or_default())
+                .to_lowercase();
+            assert!(!text.contains("bypass"));
+            assert!(!text.contains("unsupervised"));
+            assert!(!text.contains("disable"));
+        }
+    }
 
     /// Write a fake `security` script without this test process holding a
     /// write descriptor on it: tests on other threads fork, a child forked
@@ -2957,6 +3103,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn build_vm_finding_on_macos_names_the_missing_backend_without_kvm_hints() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        let finding = build_vm_finding(
+            "macos",
+            &BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json")),
+            &VmConfigProbe::Missing,
+            &KvmProbe { exists: false, read_write: false, durable: false },
+            "synthetic-user",
+        );
+
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(finding.message.contains("JARVIS_READINESS:build_vm_unavailable"), "{}", finding.message);
+        assert!(finding.message.contains("#1253"), "{}", finding.message);
+        for forbidden in ["modprobe", "usermod", "kvm group", "BUILD_VM=host", "provision"] {
+            assert!(!finding.message.contains(forbidden), "{}", finding.message);
+            assert!(!finding.suggested_cmd.as_deref().unwrap_or_default().contains(forbidden));
+        }
+    }
+
     /// D8 — a v2 (gVisor) config reports the preflight sandbox status.
     #[test]
     fn build_vm_finding_reports_sandbox_status_for_v2_config() {
@@ -2964,7 +3130,7 @@ mod tests {
         let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
         let durable = KvmProbe { exists: true, read_write: true, durable: true };
         for status in ["unsupported-os", "config-invalid", "launcher-unavailable", "smoke-failed", "ready"] {
-            let finding = check_build_vm_with(&vm, |_| Some(status.to_owned()), || durable.clone(), "u");
+            let finding = check_build_vm_with("linux", &vm, |_| Some(status.to_owned()), || durable.clone(), "u");
             assert!(finding.message.starts_with(&format!("sandbox:{status}")), "{}", finding.message);
             assert!(!finding.message.contains("kvm"), "{}", finding.message);
             assert_eq!(finding.severity, if status == "ready" { Severity::Ok } else { Severity::Error }, "{status}");
@@ -2976,7 +3142,7 @@ mod tests {
             "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
         std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         let shared = augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config(&config).unwrap();
-        let finding = check_build_vm_with(&BuildRunner::Vm(config.clone()),
+        let finding = check_build_vm_with("linux", &BuildRunner::Vm(config.clone()),
             augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config, || durable.clone(), "u");
         assert!(finding.message.starts_with(&format!("sandbox:{shared} ")), "{}", finding.message);
     }
@@ -2987,13 +3153,13 @@ mod tests {
         use augmentagent_channel_core::codex_tools::BuildRunner;
         let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
         for status in ["config-invalid", "ready"] {
-            check_build_vm_with(&vm, |_| Some(status.to_owned()), || panic!("v2 config probed /dev/kvm"), "u");
+            check_build_vm_with("linux", &vm, |_| Some(status.to_owned()), || panic!("v2 config probed /dev/kvm"), "u");
         }
         let probed = std::cell::Cell::new(false);
         let missing = KvmProbe { exists: false, read_write: false, durable: false };
-        let finding = check_build_vm_with(&vm, |_| None, || { probed.set(true); missing.clone() }, "u");
+        let finding = check_build_vm_with("linux", &vm, |_| None, || { probed.set(true); missing.clone() }, "u");
         assert!(probed.get(), "v1 config skipped its KVM check");
-        assert_eq!(finding.message, build_vm_finding(&vm, &VmConfigProbe::Missing, &missing, "u").message);
+        assert_eq!(finding.message, build_vm_finding("linux", &vm, &VmConfigProbe::Missing, &missing, "u").message);
     }
 
     /// D8 — a config that declares v2 but is not owner-private is still a
@@ -3008,7 +3174,7 @@ mod tests {
         std::fs::write(&config, serde_json::json!({"version": 2, "gvisor_dir": "/opt/gvisor",
             "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let finding = check_build_vm_with(&BuildRunner::Vm(config.clone()), sandbox_for_config,
+        let finding = check_build_vm_with("linux", &BuildRunner::Vm(config.clone()), sandbox_for_config,
             || panic!("a v2 config probed /dev/kvm"), "u");
         assert!(finding.message.starts_with("sandbox:config-invalid"), "{}", finding.message);
         assert!(finding.message.contains("runtime.json must be owner-private (0600)"), "{}", finding.message);
@@ -3022,13 +3188,13 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             let probed = std::cell::Cell::new(false);
             let runner = BuildRunner::Vm(path.clone());
-            let finding = check_build_vm_with(&runner, sandbox_for_config, || { probed.set(true); missing.clone() }, "u");
+            let finding = check_build_vm_with("linux", &runner, sandbox_for_config, || { probed.set(true); missing.clone() }, "u");
             assert!(probed.get(), "{name}: v1 config skipped its KVM check");
             assert!(!finding.message.starts_with("sandbox:"), "{name}: {}", finding.message);
-            assert_eq!(finding.message, build_vm_finding(&runner, &probe_vm_config(&path), &missing, "u").message, "{name}");
+            assert_eq!(finding.message, build_vm_finding("linux", &runner, &probe_vm_config(&path), &missing, "u").message, "{name}");
         }
         let absent = BuildRunner::Vm(root.path().join("absent.json"));
-        let finding = check_build_vm_with(&absent, sandbox_for_config, || missing.clone(), "u");
+        let finding = check_build_vm_with("linux", &absent, sandbox_for_config, || missing.clone(), "u");
         assert!(finding.message.starts_with("config missing"), "{}", finding.message);
     }
 
@@ -3043,7 +3209,7 @@ mod tests {
             read_write: true,
             durable: true,
         };
-        let ok = build_vm_finding(&vm, &loaded, &durable, "synthetic-user");
+        let ok = build_vm_finding("linux", &vm, &loaded, &durable, "synthetic-user");
         assert_eq!(ok.severity, Severity::Ok, "{}", ok.message);
         assert!(ok.message.starts_with("ok"), "{}", ok.message);
 
@@ -3051,8 +3217,8 @@ mod tests {
             reason: "build VM runtime configuration is missing",
         };
         for finding in [
-            build_vm_finding(&unavailable, &VmConfigProbe::Missing, &durable, "u"),
-            build_vm_finding(&vm, &VmConfigProbe::Missing, &durable, "u"),
+            build_vm_finding("linux", &unavailable, &VmConfigProbe::Missing, &durable, "u"),
+            build_vm_finding("linux", &vm, &VmConfigProbe::Missing, &durable, "u"),
         ] {
             assert_eq!(finding.severity, Severity::Error);
             assert!(
@@ -3061,7 +3227,7 @@ mod tests {
                 finding.message
             );
         }
-        let host = build_vm_finding(&BuildRunner::Host, &VmConfigProbe::Missing, &durable, "u");
+        let host = build_vm_finding("linux", &BuildRunner::Host, &VmConfigProbe::Missing, &durable, "u");
         assert_eq!(host.severity, Severity::Warn);
         assert!(
             host.message.contains("AUGMENTAGENT_BUILD_VM=host"),
@@ -3070,6 +3236,7 @@ mod tests {
         );
 
         let no_qemu = build_vm_finding(
+            "linux",
             &vm,
             &VmConfigProbe::Loaded {
                 missing: vec!["qemu"],
@@ -3083,6 +3250,7 @@ mod tests {
                 && no_qemu.message.contains("qemu")
         );
         let no_kernel = build_vm_finding(
+            "linux",
             &vm,
             &VmConfigProbe::Loaded {
                 missing: vec!["kernel"],
@@ -3107,7 +3275,7 @@ mod tests {
                 durable: false,
             },
         ] {
-            let finding = build_vm_finding(&vm, &loaded, &kvm, "u");
+            let finding = build_vm_finding("linux", &vm, &loaded, &kvm, "u");
             assert_eq!(finding.severity, Severity::Error, "{kvm:?}");
             assert!(
                 finding.message.starts_with("kvm not accessible"),
@@ -3127,6 +3295,7 @@ mod tests {
             durable: false,
         };
         let finding = build_vm_finding(
+            "linux",
             &vm,
             &VmConfigProbe::Loaded { missing: vec![] },
             &acl_only,
