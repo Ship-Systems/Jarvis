@@ -142,8 +142,10 @@ type rpcResponse struct {
 // ---------------------------------------------------------------------------
 
 type sidecar struct {
-	client   *whatsmeow.Client
-	outbound *outboundLedger
+	client        *whatsmeow.Client
+	outbound      *outboundLedger
+	media         *mediaCache
+	downloadMedia func(context.Context, *waE2E.ImageMessage) ([]byte, error)
 	// writeMu protects clients/lastQR and serializes writes to each socket.
 	writeMu sync.Mutex
 	clients map[net.Conn]struct{}
@@ -265,6 +267,10 @@ func (s *sidecar) handleWAEvent(rawEvt interface{}) {
 		var agentOutbound *bool
 		if s.client != nil && s.client.Store.ID != nil && s.outbound != nil && evt.Info.Timestamp.Unix() > s.outbound.since {
 			agentOutbound = s.agentOutbound(s.client.Store.ID.ToNonAD().String(), evt.Info.Chat.ToNonAD().String(), string(evt.Info.ID))
+		}
+		chat := evt.Info.Chat.ToNonAD()
+		if image := evt.Message.GetImageMessage(); s.media != nil && image != nil && chat.Server == "s.whatsapp.net" {
+			s.media.insert(mediaKey(chat.String(), string(evt.Info.ID)), image, time.Now())
 		}
 		s.emitEvent(map[string]interface{}{
 			"event":             "received-message",
@@ -426,6 +432,8 @@ func (s *sidecar) dispatch(conn net.Conn, req rpcRequest) {
 		s.opSendText(conn, req)
 	case "lookup_delivery":
 		s.opLookupDelivery(conn, req)
+	case "download_media":
+		s.opDownloadMedia(conn, req)
 	default:
 		s.fail(conn, req.RequestID, "BadRequest", "unknown op: "+req.Op)
 	}
@@ -637,7 +645,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer outbound.Close()
-	s := &sidecar{client: client, logger: logger, outbound: outbound}
+	s := &sidecar{client: client, logger: logger, outbound: outbound, media: newMediaCache()}
 	client.AddEventHandler(s.handleWAEvent)
 
 	// Pairing vs. reconnect.
