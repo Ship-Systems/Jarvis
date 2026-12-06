@@ -406,6 +406,7 @@ mod macos_browser {
             environment: &chromium_env,
             stdout_path: &chromium_log,
             stderr_path: &chromium_log,
+            resource_limits: None,
         }
         .render();
 
@@ -437,6 +438,7 @@ mod macos_browser {
             environment: &sidecar_env,
             stdout_path: &sidecar_log,
             stderr_path: &sidecar_log,
+            resource_limits: None,
         }
         .render();
         vec![(CHROMIUM_LABEL, chromium_plist), (SIDECAR_LABEL, sidecar_plist)]
@@ -530,6 +532,96 @@ mod macos_browser {
             assert!(sidecar.contains("/Users/op/AugmentAgent/scripts/start-sidecar.py"));
             assert!(sidecar.contains("<key>AUGMENTAGENT_BROWSER_SOCK</key>"));
             assert!(sidecar.contains("/Users/op/.local/state/augmentagent/browser-sidecar.log"));
+        }
+    }
+}
+
+/// Rendering-only macOS tenant launchd agent. Installation is deliberately
+/// left to the tenant installer once it supports launchd.
+mod macos_tenant {
+    use std::path::Path;
+
+    use anyhow::{bail, Result};
+
+    use crate::platform::{AgentPlist, ResourceLimits};
+
+    const DEFAULT_PROCESSES: u32 = 2048;
+    const DEFAULT_OPEN_FILES: u32 = 4096;
+
+    pub fn resource_limits_from_env() -> Result<ResourceLimits> {
+        Ok(ResourceLimits {
+            processes: resource_limit("AUGMENTAGENT_UNIT_TASKS_MAX", DEFAULT_PROCESSES)?,
+            open_files: resource_limit("AUGMENTAGENT_UNIT_NOFILE", DEFAULT_OPEN_FILES)?,
+        })
+    }
+
+    fn resource_limit(variable: &str, default: u32) -> Result<u32> {
+        match std::env::var(variable) {
+            Ok(value) => parse_resource_limit(variable, Some(&value), default),
+            Err(std::env::VarError::NotPresent) => parse_resource_limit(variable, None, default),
+            Err(std::env::VarError::NotUnicode(_)) => bail!("{variable} must be a positive integer"),
+        }
+    }
+
+    fn parse_resource_limit(variable: &str, value: Option<&str>, default: u32) -> Result<u32> {
+        match value {
+            None => Ok(default),
+            Some(value) => match value.parse::<u32>() {
+                Ok(value) if value > 0 => Ok(value),
+                _ => bail!("{variable} must be a positive integer"),
+            },
+        }
+    }
+
+    pub fn render(
+        name: &str,
+        _repo_root: &Path,
+        bin: &str,
+        home: &str,
+        limits: ResourceLimits,
+    ) -> String {
+        let data = format!("{home}/.local/share/augmentagent-tenant-{name}");
+        let state = format!("{home}/.local/state/augmentagent-tenant-{name}");
+        let args = vec![
+            bin.to_string(),
+            "--db".to_string(),
+            format!("{data}/data.db"),
+            "--wiki-dir".to_string(),
+            format!("{data}/wiki"),
+            "serve".to_string(),
+            "--no-email".to_string(),
+            "true".to_string(),
+            "--dry-run".to_string(),
+            "false".to_string(),
+            "--interval-secs".to_string(),
+            "120".to_string(),
+        ];
+        let label = format!("com.nolanmak.augmentagent.tenant-{name}");
+        let stdout = format!("{state}/stdout.log");
+        let stderr = format!("{state}/stderr.log");
+        AgentPlist {
+            label: &label,
+            program_arguments: &args,
+            working_directory: Some(&data),
+            environment: &[],
+            stdout_path: &stdout,
+            stderr_path: &stderr,
+            resource_limits: Some(limits),
+        }
+        .render()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn resource_limit_rejects_invalid_overrides() {
+            assert_eq!(parse_resource_limit("TEST_LIMIT", None, 12).unwrap(), 12);
+            assert_eq!(parse_resource_limit("TEST_LIMIT", Some("24"), 12).unwrap(), 24);
+            for value in ["", "zero", "0"] {
+                assert!(parse_resource_limit("TEST_LIMIT", Some(value), 12).is_err());
+            }
         }
     }
 }
@@ -791,6 +883,49 @@ mod tests {
         let t = tail(&s, 10);
         assert!(t.starts_with('…'));
         assert_eq!(t.chars().filter(|&c| c == 'a').count(), 10);
+    }
+
+    #[test]
+    fn macos_tenant_plist_isolates_paths_disables_email_and_bounds_resources() {
+        let limits = crate::platform::ResourceLimits {
+            processes: 2048,
+            open_files: 4096,
+        };
+        let alpha = macos_tenant::render(
+            "alpha",
+            std::path::Path::new("/repo"),
+            "/repo/target/release/augmentagent",
+            "/Users/tenant.example/Space & Å",
+            limits,
+        );
+        let beta = macos_tenant::render(
+            "beta",
+            std::path::Path::new("/repo"),
+            "/repo/target/release/augmentagent",
+            "/Users/tenant.example/Space & Å",
+            limits,
+        );
+
+        for plist in [&alpha, &beta] {
+            assert!(plist.contains("<string>--no-email</string>\n        <string>true</string>"));
+            assert!(plist.contains("<key>SoftResourceLimits</key>"));
+            assert!(plist.contains("<key>HardResourceLimits</key>"));
+            assert!(plist.contains("<integer>2048</integer>"));
+            assert!(plist.contains("<integer>4096</integer>"));
+            assert!(plist.contains("/Users/tenant.example/Space &amp; Å"));
+        }
+        assert!(alpha.contains("com.nolanmak.augmentagent.tenant-alpha"));
+        assert!(beta.contains("com.nolanmak.augmentagent.tenant-beta"));
+        assert!(alpha.contains("augmentagent-tenant-alpha/data.db"));
+        assert!(beta.contains("augmentagent-tenant-beta/data.db"));
+        assert!(alpha.contains("augmentagent-tenant-alpha/wiki"));
+        assert!(beta.contains("augmentagent-tenant-beta/wiki"));
+        assert!(alpha.contains("augmentagent-tenant-alpha/stdout.log"));
+        assert!(alpha.contains("augmentagent-tenant-alpha/stderr.log"));
+        assert!(beta.contains("augmentagent-tenant-beta/stdout.log"));
+        assert!(beta.contains("augmentagent-tenant-beta/stderr.log"));
+        assert!(!alpha.contains("augmentagent-tenant-beta"));
+        assert!(!beta.contains("augmentagent-tenant-alpha"));
     }
 
     #[test]
