@@ -37,6 +37,8 @@ pub struct PreparedDraftContext {
     /// #2332 — excerpts of the pages the message links to, ready to append
     /// to a prompt. Empty unless the owner enabled link reading.
     pub linked_pages: String,
+    /// Images from OpenGraph link previews, held until drafting finishes.
+    pub link_images: Vec<crate::link_context::TempImage>,
 }
 
 impl PreparedDraftContext {
@@ -175,7 +177,9 @@ async fn prepare_at(
     .await?;
     // Every messaging drafter passes through here, so this is the one place
     // that reads links for all channels.
-    context.linked_pages = crate::link_context::prompt_block(&email.body).await;
+    let links = crate::link_context::read(&email.message_id, &email.body).await;
+    context.linked_pages = links.rendered;
+    context.link_images = links.link_images;
     if context.enabled {
         context.receipt_id = store.save_draft_context_receipt(
             &email.message_id,
@@ -204,6 +208,7 @@ async fn gather_unsaved(
             receipt_id: String::new(),
             timings: StageTimings::default(),
             linked_pages: String::new(),
+            link_images: Vec::new(),
         });
     }
     let baseline_at = std::time::Instant::now();
@@ -227,6 +232,7 @@ async fn gather_unsaved(
             recovery_ms: ms(recovery_at),
         },
         linked_pages: String::new(),
+        link_images: Vec::new(),
     })
 }
 
