@@ -1,6 +1,7 @@
 //! `augmentagent` binary.
 
 mod approval_context;
+mod contacts_snapshot;
 mod crm_cmd;
 mod crm_enrich;
 mod wiki_graph_memory;
@@ -2228,6 +2229,12 @@ enum GdriveOp {
 
 #[derive(Subcommand)]
 enum ContactsOp {
+    /// Record a full address-book phone snapshot without changing wiki data.
+    Snapshot {
+        /// Backend to snapshot (`google` or `carddav`). Repeat for multiple backends.
+        #[arg(long, value_parser = ["google", "carddav"])]
+        backend: Vec<String>,
+    },
     /// Sync contacts → wiki + phone index. Dry-run JSON by default; pass
     /// `--apply` to write fill-blanks pages + index phones.
     Sync {
@@ -4028,6 +4035,23 @@ async fn main() -> Result<()> {
             dry_run,
             no_email,
         } => {
+            let snapshot_backends: Vec<String> = std::env::var("AUGMENTAGENT_CONTACTS_BACKENDS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|backend| !backend.is_empty())
+                .map(str::to_string)
+                .collect();
+            if snapshot_backends.is_empty() {
+                tracing::debug!("address-book snapshot skipped; AUGMENTAGENT_CONTACTS_BACKENDS is empty");
+            } else {
+                let snapshot_store = Arc::clone(&store);
+                tokio::spawn(async move {
+                    if let Err(error) = run_contacts_snapshot(snapshot_store, &snapshot_backends).await {
+                        warn!("address-book startup snapshot failed: {error:#}");
+                    }
+                });
+            }
             // #2275 — auto-ship has one execution path, the separately
             // supervised `auto-pr-worker` (systemd on Linux, launchd on
             // macOS). The daemon never hosts the loop; the old mode flag
@@ -4355,6 +4379,24 @@ async fn main() -> Result<()> {
             });
             // Collect the enabled channels' runners + optional digest scheduler.
             let mut tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>> = Vec::new();
+            {
+                let warning_store = Arc::clone(&store);
+                let warning_shutdown = shutdown.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut gate = contacts_snapshot::EmptyBookWarning::default();
+                    let mut tick = tokio::time::interval(Duration::from_secs(60 * 60));
+                    loop {
+                        tokio::select! {
+                            _ = warning_shutdown.cancelled() => return Ok(()),
+                            _ = tick.tick() => {
+                                if gate.due(chrono::Utc::now(), warning_store.address_book_count()?) {
+                                    warn!("address book empty; link reading inactive");
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
             // The phone transport is stopped last, after the other runners drain
             // (`drain_then_stop_phone`), so Twilio webhooks are answered during a stop.
             let mut phone_task = None;
@@ -6133,6 +6175,7 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Contacts { ref op } => match op {
+            ContactsOp::Snapshot { backend } => run_contacts_snapshot(store, backend).await,
             ContactsOp::Sync {
                 backend,
                 entity_id,
@@ -19237,6 +19280,44 @@ async fn imessage_poll_loop(
                 augmentagent_channel_core::ingest::IngestTrigger::ImessageHistory,
             );
         }
+    }
+}
+
+async fn run_contacts_snapshot(store: Arc<Store>, backends: &[String]) -> Result<()> {
+    if backends.is_empty() {
+        anyhow::bail!("at least one --backend google|carddav is required");
+    }
+    let mut failures = Vec::new();
+    for backend in backends {
+        let source: Box<dyn ContactsSource> = match backend.as_str() {
+            "google" => match std::env::var("COMPOSIO_API_KEY") {
+                Ok(key) => Box::new(GooglePeopleSource::new(key, "default".to_string())),
+                Err(error) => {
+                    failures.push(format!("{backend}: COMPOSIO_API_KEY env var required ({error})"));
+                    continue;
+                }
+            },
+            "carddav" => match CardDavSource::from_env() {
+                Ok(source) => Box::new(source),
+                Err(error) => {
+                    failures.push(format!("{backend}: {error}"));
+                    continue;
+                }
+            },
+            other => {
+                failures.push(format!("unknown contacts backend '{other}' (use google|carddav)"));
+                continue;
+            },
+        };
+        match contacts_snapshot::snapshot_source(&store, source.as_ref()).await {
+            Ok(result) => println!("{}", serde_json::to_string(&result)?),
+            Err(error) => failures.push(format!("{backend}: {error:#}")),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("contacts snapshot failed: {}", failures.join("; "))
     }
 }
 
