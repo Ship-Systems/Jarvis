@@ -103,6 +103,7 @@ impl ClaudeHooks {
     ) -> anyhow::Result<Option<Self>> {
         let Some(journal) = &opts.handoff_path else { return Ok(None) };
         anyhow::ensure!(journal.is_absolute(), "handoff path must be absolute");
+        // Refuse before staging the hook: a missing wrapper must never leave an unbounded command.
         let deadline_wrapper = deadline_wrapper(path_env)?;
         let directory = tempfile::tempdir()?;
         let script = directory.path().join("handoff-hook.py");
