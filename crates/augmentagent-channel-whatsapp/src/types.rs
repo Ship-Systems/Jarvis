@@ -23,9 +23,8 @@ use augmentagent_store::Email;
 use crate::{ACCOUNT_ENTITY_ID_PREFIX, PLATFORM};
 
 /// A WhatsApp JID (Jabber ID). Personal contacts are `<number>@s.whatsapp.net`,
-/// groups are `<id>@g.us`, broadcast lists `<id>@broadcast`. We only triage
-/// 1:1 (`s.whatsapp.net`) chats in v1; groups are surfaced so the channel can
-/// drop them explicitly.
+/// groups are `<id>@g.us`, broadcast lists `<id>@broadcast`. Groups are
+/// surfaced so the channel can admit only explicitly subscribed chats.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Jid(pub String);
 
@@ -174,11 +173,18 @@ impl WaMessage {
     /// the right sidecar device.
     pub fn into_email(self, phone: &str) -> Email {
         let display = if self.push_name.trim().is_empty() {
-            self.chat.user().to_string()
+            self.sender.user().to_string()
         } else {
             self.push_name.clone()
         };
         let from = format!("{} <whatsapp:{}>", display, self.sender.bare());
+        let mut body = self.text.clone();
+        if self.chat.is_group() && !self.metadata.quoted_message_id.trim().is_empty() {
+            body.push_str(&format!("\n\n[reply to {}]", self.metadata.quoted_message_id));
+        }
+        if self.chat.is_group() && !self.metadata.mentioned_jids.is_empty() {
+            body.push_str(&format!("\n\n[mentions {}]", self.metadata.mentioned_jids.join(", ")));
+        }
         Email {
             attachments: Vec::new(),
             to: String::new(),
@@ -187,11 +193,11 @@ impl WaMessage {
             thread_id: Some(self.chat.bare()),
             from,
             subject: String::new(),
-            body: self.text,
+            body,
             date: secs_to_rfc3339(self.timestamp),
             account_entity_id: Some(format!("{ACCOUNT_ENTITY_ID_PREFIX}:device:{phone}")),
             platform: PLATFORM.to_string(),
-            kind: "dm".into(),
+            kind: if self.chat.is_group() { "group" } else { "dm" }.into(),
         }
     }
 }
@@ -301,6 +307,29 @@ mod tests {
         assert_eq!(first, message.stable_id());
         message.id = "synthetic-turn-two".into();
         assert_ne!(first, message.stable_id());
+    }
+
+    #[test]
+    fn group_email_uses_sender_and_keeps_context() {
+        let email = WaMessage {
+            id: "synthetic-group-message".into(),
+            chat: Jid::new("120363001234567890@g.us"),
+            sender: Jid::new("15557654321@s.whatsapp.net"),
+            push_name: String::new(),
+            text: "group update".into(),
+            timestamp: 1,
+            from_me: false,
+            metadata: WaMessageMetadata {
+                quoted_message_id: "quoted-message".into(),
+                mentioned_jids: vec!["15550000000@s.whatsapp.net".into()],
+                ..Default::default()
+            },
+        }
+        .into_email("15559998888");
+
+        assert_eq!(email.kind, "group");
+        assert_eq!(email.from, "15557654321 <whatsapp:15557654321@s.whatsapp.net>");
+        assert_eq!(email.body, "group update\n\n[reply to quoted-message]\n\n[mentions 15550000000@s.whatsapp.net]");
     }
 
     #[test]
