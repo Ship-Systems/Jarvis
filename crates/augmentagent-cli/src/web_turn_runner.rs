@@ -268,6 +268,8 @@ impl WebTurnRunner {
         let store = &self.store;
         let failed_flag = AtomicBool::new(false);
         let answer_failed = &failed_flag;
+        let started_flag = AtomicBool::new(false);
+        let started = &started_flag;
         let result = run_surface_turn_with_fallback(
             store,
             request,
@@ -282,7 +284,9 @@ impl WebTurnRunner {
             Some(&token),
             |prompt: String| async move {
                 let _permit = self.permits.acquire().await?;
-                if !store.web_start_turn(turn_id)? {
+                // #3276 — a turn that falls back after its provider failed
+                // answers twice; it starts once.
+                if !started.swap(true, Ordering::SeqCst) && !store.web_start_turn(turn_id)? {
                     anyhow::bail!("web turn was cancelled before it started");
                 }
                 let ctx = web_audit_ctx(thread_id, turn_id);
