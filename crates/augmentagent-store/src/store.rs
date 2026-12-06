@@ -2937,6 +2937,7 @@ impl Store {
         crate::owner_alerts::migrate(conn)?;
         crate::alert_schedule::migrate(conn)?;
         crate::slack_contact::migrate(conn)?;
+        crate::address_book::migrate(conn)?;
         // #1296 — one record per Slack message across live/poll/catch-up.
         crate::slack_ingest::migrate(conn)?;
         conn.execute_batch(include_str!("linkedin_archive.sql"))?;
