@@ -111,6 +111,18 @@ pub fn enqueue_stale(
     Ok(queued)
 }
 
+/// #3275 — queue whatever the index is missing or holds from an older
+/// extractor, so a deploy that bumps [`EXTRACTOR_VERSION`] needs no manual
+/// `messages reindex`. A complete index is not scanned. Returns how many ids
+/// were queued; the drain loop does the rest.
+pub fn queue_incomplete(store: &Store, pause: std::time::Duration) -> anyhow::Result<usize> {
+    let health = check(store)?;
+    if health.missing == 0 && health.stale == 0 {
+        return Ok(0);
+    }
+    enqueue_stale(store, None, pause)
+}
+
 /// Pause between write batches that lets other processes' busy handlers win
 /// the lock (their backoff tops out around 100 ms).
 pub const YIELD_PAUSE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -407,6 +419,30 @@ mod tests {
         .unwrap();
         assert_eq!(enqueue_stale(&s, None, Z).unwrap(), n);
         drain(&s, 1000, Z).unwrap();
+        assert!(check(&s).unwrap().is_complete());
+    }
+
+    /// #3275 — rows left behind by an older extractor, and rows the index
+    /// never saw, are queued without anyone running `messages reindex`.
+    #[test]
+    fn queue_incomplete_queues_stale_and_missing_rows_and_nothing_when_complete() {
+        let (_d, s) = store();
+        for i in 0..4 {
+            s.upsert_email(&email(&format!("m{i}"), "gmail", "a@example.com", "t", "s")).unwrap();
+        }
+        drain(&s, 100, Z).unwrap();
+        assert!(check(&s).unwrap().is_complete());
+        assert_eq!(queue_incomplete(&s, Z).unwrap(), 0, "a complete index queues nothing");
+
+        s.with_conn(|c| {
+            c.execute("UPDATE message_index SET extractor_version = ?1 - 1 WHERE message_id IN ('m0','m1')", [EXTRACTOR_VERSION])?;
+            c.execute("DELETE FROM message_index WHERE message_id = 'm2'", [])
+        })
+        .unwrap();
+        let before = check(&s).unwrap();
+        assert_eq!((before.stale, before.missing, before.queued), (2, 1, 0));
+        assert_eq!(queue_incomplete(&s, Z).unwrap(), 3);
+        drain(&s, 100, Z).unwrap();
         assert!(check(&s).unwrap().is_complete());
     }
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use augmentagent_messages::{check, drain, enqueue_stale, index::drain_batch, YIELD_PAUSE};
+use augmentagent_messages::{check, drain, enqueue_stale, index::drain_batch, queue_incomplete, YIELD_PAUSE};
 use augmentagent_store::{approval_cards::ActionRefMatch, Store};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -338,15 +338,15 @@ fn pending_by_platform(store: &Store, platform: Option<&str>) -> Result<serde_js
 /// Small batches with a yield between them so other store users never wait
 /// long on the lock.
 pub async fn drain_loop(store: Arc<Store>, shutdown: CancellationToken) {
-    let health = check(&store);
-    match &health {
-        Ok(h) if h.missing > 0 || h.stale > 0 => warn!(
-            missing = h.missing,
-            stale = h.stale,
-            "message index incomplete — run `augmentagent messages reindex`"
-        ),
-        Ok(_) => {}
-        Err(e) => warn!("message index health check failed: {e:#}"),
+    // #3275 — rows the index is missing, or holds from an older extractor
+    // (a deploy bumped `EXTRACTOR_VERSION`), are queued here so nobody has to
+    // run `messages reindex` by hand. The loop below drains them.
+    let s = Arc::clone(&store);
+    match tokio::task::spawn_blocking(move || queue_incomplete(&s, YIELD_PAUSE)).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(queued)) => info!(queued, "message index incomplete; queued the missing and stale rows"),
+        Ok(Err(e)) => warn!("message index health check failed: {e:#}"),
+        Err(e) => warn!("message index health check task failed: {e}"),
     }
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

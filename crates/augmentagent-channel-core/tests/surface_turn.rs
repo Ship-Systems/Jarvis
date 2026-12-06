@@ -697,3 +697,89 @@ async fn a_host_signal_interrupts_a_discord_turn_without_wedging_the_channel() {
 async fn a_host_signal_interrupts_a_slack_turn_without_wedging_the_thread() {
     a_host_signal_interrupts_without_wedging(slack("C00000010", Some("1700000000.001000"))).await;
 }
+
+// #3276 — which failures of a ready provider retry on the fallback route.
+async fn fail_ready_provider(
+    store: &Store,
+    turn: &SurfaceTurnRef,
+    selected: Option<ProviderKind>,
+    submitted: bool,
+    error: fn() -> anyhow::Error,
+) -> (anyhow::Result<SurfaceTurnOutcome>, usize) {
+    use augmentagent_channel_core::native_session::CURRENT;
+    use augmentagent_channel_core::surface_turn::run_surface_turn_with_fallback;
+    let calls = AtomicUsize::new(0);
+    let calls = &calls;
+    let outcome = run_surface_turn_with_fallback(
+        store,
+        SurfaceTurnRequest { turn, history: "", current: "hello", cwd: "/w" },
+        || Ok(selected),
+        |_| true,
+        None,
+        |_prompt| async move {
+            if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Ok("fallback answered".to_string());
+            }
+            if submitted {
+                let session = CURRENT.with(Arc::clone);
+                let lease = session.begin(ProviderKind::Claude)?;
+                lease.mark_submitting();
+            }
+            Err(error())
+        },
+        || async { Ok("earlier history".to_string()) },
+    )
+    .await;
+    (outcome, calls.load(Ordering::SeqCst))
+}
+
+fn unavailable() -> anyhow::Error {
+    augmentagent_channel_core::ReasonerError::Unavailable {
+        provider: "claude".into(),
+        message: "OAuth session expired".into(),
+    }
+    .into()
+}
+
+#[tokio::test]
+async fn a_ready_provider_that_fails_provider_side_is_retried_once_on_the_fallback_route() {
+    let (_dir, store) = store();
+    let turn = SurfaceTurnRef::new(slack("C1", None), "u1").unwrap();
+    let (outcome, calls) = fail_ready_provider(&store, &turn, None, false, unavailable).await;
+    assert_eq!(answered(outcome.unwrap()), "fallback answered");
+    assert_eq!(calls, 2);
+    // The turn is consumed and the conversation is free for the next one.
+    let provider = RecordingNativeProvider::new(ProviderKind::Claude);
+    let next = SurfaceTurnRef::new(slack("C1", None), "u2").unwrap();
+    answered(run(&store, &provider, &next, "", "again", None, None).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_failure_that_may_have_done_work_is_not_retried() {
+    let (_dir, store) = store();
+    // A timeout: the call ran for as long as the watchdog allowed.
+    let turn = SurfaceTurnRef::new(slack("C1", None), "u1").unwrap();
+    let (outcome, calls) = fail_ready_provider(&store, &turn, None, false, || {
+        augmentagent_channel_core::ReasonerError::Timeout { provider: "claude".into(), secs: 600 }.into()
+    })
+    .await;
+    assert!(outcome.is_err());
+    assert_eq!(calls, 1);
+    // Not a provider failure at all.
+    let turn = SurfaceTurnRef::new(slack("C2", None), "u1").unwrap();
+    let (outcome, calls) =
+        fail_ready_provider(&store, &turn, None, false, || anyhow::anyhow!("tool crashed")).await;
+    assert!(outcome.is_err());
+    assert_eq!(calls, 1);
+    // Submitted to the native CLI: the session is uncertain.
+    let turn = SurfaceTurnRef::new(slack("C3", None), "u1").unwrap();
+    let (outcome, calls) = fail_ready_provider(&store, &turn, None, true, unavailable).await;
+    assert!(outcome.is_err());
+    assert_eq!(calls, 1);
+    // A conversation set to another provider stays on it.
+    let turn = SurfaceTurnRef::new(slack("C4", None), "u1").unwrap();
+    let (outcome, calls) =
+        fail_ready_provider(&store, &turn, Some(ProviderKind::Codex), false, unavailable).await;
+    assert!(outcome.is_err());
+    assert_eq!(calls, 1);
+}
