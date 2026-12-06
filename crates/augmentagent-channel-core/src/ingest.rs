@@ -126,6 +126,51 @@ pub fn ingest_user_message(
     )
 }
 
+/// Local parts of a mailbox that belongs to a company or a mailing system
+/// rather than a person (`noreply@`, `newsletter@`, `receipts@` …).
+const AUTOMATED_LOCAL_PARTS: &[&str] = &[
+    "noreply", "no-reply", "donotreply", "do-not-reply", "notifications", "notification", "notify",
+    "newsletter", "newsletters", "news", "digest", "mailer", "marketing", "promo", "promotions",
+    "offers", "deals", "updates", "update", "alerts", "alert", "receipts", "receipt", "billing",
+    "invoice", "invoices", "support", "hello", "info", "team", "bounce", "bounces", "etickets",
+    "orders", "shipping", "account", "accounts", "security", "events", "rewards", "membership",
+];
+
+/// Sending platforms whose addresses are always a publication or a bulk sender.
+const AUTOMATED_DOMAINS: &[&str] = &[
+    "substack.com", "beehiiv.com", "mailchimp.com", "mcsv.net", "sendgrid.net", "hubspotemail.net",
+    "luma-mail.com", "convertkit.com", "kit-mail.com", "ghost.io", "sailthru.com", "braze.com",
+];
+
+/// #3319 — an automated or shared company sender (a newsletter, a no-reply,
+/// a store's marketing list) is an organization, never a person: without this
+/// the ingest model filed hundreds of them as `people/` pages. `None` for any
+/// other sender, and for chat platforms, where an address is a person.
+pub fn automated_sender_note(platform: &str, from: &str) -> Option<String> {
+    if !matches!(platform, "gmail" | "email" | "outlook" | "test") {
+        return None;
+    }
+    let from = from.trim();
+    let address = match (from.rfind('<'), from.strip_suffix('>')) {
+        (Some(open), Some(inner)) => &inner[open + 1..],
+        _ => from,
+    }
+    .to_ascii_lowercase();
+    let (local, domain) = address.split_once('@')?;
+    let local_hit = AUTOMATED_LOCAL_PARTS.iter().any(|p| {
+        local == *p || local.starts_with(&format!("{p}-")) || local.starts_with(&format!("{p}.")) || local.starts_with(&format!("{p}_"))
+    }) || local.contains("noreply") || local.contains("no-reply") || local.contains("donotreply");
+    let domain_hit = AUTOMATED_DOMAINS.iter().any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
+        || domain.split('.').any(|label| matches!(label, "newsletter" | "newsletters" | "mail" | "email" | "e" | "em" | "mailer" | "news" | "info"))
+            && domain.split('.').count() > 2;
+    if !(local_hit || domain_hit) {
+        return None;
+    }
+    Some(format!(
+        "\n\n<sender_note>\nThe sender address {address} is an automated, marketing, newsletter or shared company address, not a person's own. Put durable facts in orgs/<slug>.md. Do not create or update a people/ page for this sender unless the message is clearly written and signed by a named individual.\n</sender_note>\n"
+    ))
+}
+
 /// #3183 — resolve before create for LLM ingest. When the sender's identity
 /// (normalized: any phone format, a WhatsApp number JID, address case) is
 /// already on a person page, tell the ingest model which page it is, so it
@@ -524,7 +569,7 @@ pub fn spawn_ingest_on<R>(
             (wiki_root.clone(), email.platform.clone(), email.from.clone());
         let note = tokio::task::spawn_blocking(move || {
             let index = IdentityIndex::build(&WikiLayout::new(root)).ok()?;
-            known_person_note(&index, &platform, &from)
+            known_person_note(&index, &platform, &from).or_else(|| automated_sender_note(&platform, &from))
         })
         .await
         .ok()
@@ -588,6 +633,32 @@ mod tests {
         assert_eq!(known_person_note(&index, "whatsapp", "123456789012345@lid"), None);
         assert_eq!(known_person_note(&index, "gmail", "Stranger <s@example.org>"), None);
         assert_eq!(known_person_note(&index, "imessage", "me"), None);
+    }
+
+    #[test]
+    fn automated_company_senders_get_an_orgs_note() {
+        for from in [
+            "Petal <hello@example.com>",
+            "noreply@example.com",
+            "Rail <etickets@example.org>",
+            "Letter <letter@substack.com>", // pii-ok synthetic
+            "Research <account@example.net>",
+            "Store <deals@e.example.com>",
+            "Bank <alerts-noreply@example.com>",
+        ] {
+            let note = automated_sender_note("gmail", from).unwrap_or_default();
+            assert!(note.contains("orgs/<slug>.md") && note.contains("people/"), "{from}: {note:?}");
+        }
+        for (platform, from) in [
+            ("gmail", "Pat Doe <pat@example.com>"),
+            ("gmail", "jane.smith@example.org"),
+            ("gmail", "Chris <chris@example.net>"),
+            ("imessage", "+14155550123"),
+            ("whatsapp", "info@example.com"),
+            ("gmail", "not an address"),
+        ] {
+            assert_eq!(automated_sender_note(platform, from), None, "{platform} {from}");
+        }
     }
 
     #[test]
