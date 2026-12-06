@@ -9345,6 +9345,38 @@ impl Store {
         Ok(rows)
     }
 
+    /// #3274 — record the provider's connected accounts. Returns how many
+    /// were new. A new account takes `active` from the caller; a known one
+    /// keeps its `active` gate, so an account the owner disabled stays
+    /// disabled, and only its metadata follows the provider. An account
+    /// without an id is skipped. Accounts the provider no longer lists are
+    /// left alone: their handles still identify past outbound messages.
+    pub fn sync_socialapi_accounts(&self, accounts: &[SocialapiAccount], now_ms: i64) -> StoreResult<usize> {
+        let mut guard = self.conn.lock().expect("store mutex poisoned");
+        let tx = guard.transaction()?;
+        let mut added = 0;
+        for account in accounts.iter().filter(|a| !a.id.trim().is_empty()) {
+            let known: bool = tx
+                .query_row("SELECT 1 FROM socialapi_accounts WHERE id = ?1", params![account.id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if known {
+                tx.execute(
+                    "UPDATE socialapi_accounts SET platform = ?2, brand_id = COALESCE(?3, brand_id),                         display_name = COALESCE(?4, display_name),                         account_handle = COALESCE(?5, account_handle), updated_at_ms = ?6                       WHERE id = ?1",
+                    params![account.id, account.platform, account.brand_id, account.display_name, account.account_handle, now_ms],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO socialapi_accounts                         (id, brand_id, platform, display_name, account_handle, active, created_at_ms, updated_at_ms)                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    params![account.id, account.brand_id, account.platform, account.display_name, account.account_handle, account.active as i64, now_ms],
+                )?;
+                added += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
     /// Toggle a SocialAPI.ai account's `active` gate. Returns the number of
     /// rows touched (0 when `id` is unknown) so the CLI `socialapi disable`
     /// verb can tell the operator whether the id matched. Also bumps
@@ -12699,6 +12731,31 @@ mod tests {
         drop(guard);
         let ids = s.active_socialapi_account_ids().unwrap();
         assert_eq!(ids, vec!["acc_a".to_string(), "acc_c".to_string()]);
+    }
+
+    /// #3274 — the provider's account list fills the registry. A new
+    /// account starts active; an account the owner disabled stays disabled
+    /// and only its metadata follows the provider.
+    #[test]
+    fn sync_socialapi_accounts_adds_new_and_keeps_the_owners_disable() {
+        let (s, _f) = fresh_store();
+        let account = |id: &str, handle: &str| SocialapiAccount {
+            id: id.into(),
+            brand_id: None,
+            platform: "instagram".into(),
+            display_name: Some("Acme".into()),
+            account_handle: Some(handle.into()),
+            active: true,
+        };
+        assert_eq!(s.sync_socialapi_accounts(&[account("acc_a", "acme"), account("", "ghost")], 10).unwrap(), 1);
+        assert_eq!(s.active_socialapi_account_ids().unwrap(), vec!["acc_a".to_string()]);
+        assert_eq!(s.socialapi_account_handles().unwrap(), vec!["acme".to_string()]);
+        s.set_socialapi_account_active("acc_a", false, 20).unwrap();
+        assert_eq!(s.sync_socialapi_accounts(&[account("acc_a", "acme_renamed"), account("acc_b", "other")], 30).unwrap(), 1);
+        assert_eq!(s.active_socialapi_account_ids().unwrap(), vec!["acc_b".to_string()]);
+        let mut handles = s.socialapi_account_handles().unwrap();
+        handles.sort();
+        assert_eq!(handles, vec!["acme_renamed".to_string(), "other".to_string()]);
     }
 
     #[test]

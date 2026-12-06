@@ -74,6 +74,26 @@ fn default_ratelimit_cooldown() -> chrono::Duration {
 /// hard no-service window, so one transient non-zero exit must cost ~a
 /// minute of fast-fails, not five — real outages just re-latch on the next
 /// probe, which still caps spawn pressure at ~1/min instead of every call.
+/// Whether a cooldown latch's recorded reason is a lost or refused login
+/// (#3277) rather than an outage.
+pub fn is_auth_latch(reason: &str) -> bool {
+    crate::turn_failure::classify(reason, false) == crate::turn_failure::FailureClass::Auth
+}
+
+/// How long a provider whose login was refused stays latched (#3277). A
+/// lost login does not heal on its own, so re-probing on the outage default
+/// only spawns a call that fails. `AUGMENTAGENT_COOLDOWN_AUTH_SECS`, default
+/// ten minutes; the daemon's login watch clears the latch as soon as the
+/// provider's credentials change.
+fn auth_cooldown() -> chrono::Duration {
+    let secs = std::env::var("AUGMENTAGENT_COOLDOWN_AUTH_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(600);
+    chrono::Duration::seconds(secs)
+}
+
 fn default_unavailable_cooldown() -> chrono::Duration {
     let secs = std::env::var("AUGMENTAGENT_COOLDOWN_UNAVAILABLE_SECS")
         .ok()
@@ -965,6 +985,7 @@ impl FallbackReasoner {
                                 ReasonerError::RateLimited { .. } => {
                                     Utc::now() + default_ratelimit_cooldown()
                                 }
+                                _ if is_auth_latch(&re.to_string()) => Utc::now() + auth_cooldown(),
                                 _ => Utc::now() + default_unavailable_cooldown(),
                             };
                             warn!(
@@ -1314,6 +1335,38 @@ mod tests {
         assert!(paused.unwrap_err().to_string().contains("paused by the operator"));
         assert_eq!((yolo.count(), claude.count()), (1, 0));
     }
+
+    /// #3277 — a lost login does not heal in a minute. It is latched for
+    /// the auth cooldown, so the daemon stops spawning a CLI call that can
+    /// only fail every time the outage default lapses; any other
+    /// provider-side failure keeps the outage default.
+    #[tokio::test]
+    async fn an_auth_failure_latches_for_the_auth_cooldown_not_the_outage_default() {
+        for (message, auth) in [
+            ("Failed to authenticate: OAuth session expired and could not be refreshed", true),
+            ("connection reset by peer", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let claude = Scripted::err(move || anyhow::Error::new(ReasonerError::Unavailable {
+                provider: "claude".into(), message: message.into(),
+            }));
+            let codex = Scripted::ok("codex answer");
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+            ], latch_in(&dir));
+            let answer = crate::model_router::without_router(chain.call(&text_only_opts(), "question")).await;
+            assert_eq!(answer.unwrap(), "codex answer");
+            let (until, reason) = chain.latch.latched_entry("claude").expect("claude is latched");
+            let secs = until - Utc::now().timestamp();
+            assert_eq!(is_auth_latch(&reason), auth, "{reason}");
+            if auth {
+                assert!(secs > 5 * 60, "an auth failure must outlast the outage default: {secs}s");
+            } else {
+                assert!(secs <= 2 * 60, "other outages keep the short default: {secs}s");
+            }
+        }
+    }
+
 
     // ---- A conversation's Claude selection is a preference, not a pin ----
 
