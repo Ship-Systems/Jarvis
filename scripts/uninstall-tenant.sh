@@ -15,6 +15,10 @@ die() { printf '\033[1;31m[uninstall-tenant] ERROR:\033[0m %s\n' "$*" >&2; exit 
 TENANT="${1:-}"
 PURGE="${2:-}"
 [ -n "$TENANT" ] || die "usage: ./scripts/uninstall-tenant.sh <tenant-name> [--purge]"
+case "$TENANT" in
+  *[!a-z0-9-]*|-*|*-) die "tenant name must be lowercase [a-z0-9-], not start/end with '-' (got: $TENANT)" ;;
+esac
+[ "${#TENANT}" -le 63 ] || die "tenant name must be at most 63 characters (got: $TENANT)"
 
 UNIT_NAME="augmentagent-tenant-${TENANT}.service"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
