@@ -44,6 +44,8 @@ use augmentagent_channel_core::{build_workflow_reasoner as build_reasoner, Fallb
 mod shared_ci;
 #[path = "self_improve_ci_repair.rs"]
 mod ci_repair;
+#[path = "self_improve_resume_gate.rs"]
+mod resume_gate;
 #[path = "self_improve_hosted_ci.rs"]
 mod hosted_ci;
 #[path = "self_improve_integration_checks.rs"]
@@ -4535,6 +4537,16 @@ async fn find_resumable_draft(
         if held { info!(pr=candidate.pr, issue=?candidate.source_issue, "skip: draft inside a deterministic-refusal backoff"); }
         !held
     });
+    // #3280: an approved head waiting on CI, or a red head already parked
+    // with its one comment, is not handed out again until something changes.
+    let main = resume_gate::local_main(repo_root).await;
+    adopted.retain(|candidate| {
+        let row = prs.as_array().and_then(|rows| rows.iter().find(|row| row.get("number").and_then(|n| n.as_u64()) == Some(candidate.pr)));
+        let decision = row.map_or(resume_gate::Decision::Resume, |row| resume_gate::decide_row(candidate.pr, row, &main));
+        let skip = matches!(decision, resume_gate::Decision::SkipApproved | resume_gate::Decision::SkipParked);
+        if skip { info!(pr=candidate.pr, ?decision, "skip: resume gate"); }
+        !skip
+    });
     let select = |cursor| {
         if let Some(finishing) = adoption::select_finishing(&adopted, &ledger, utc_day_now(), only, &retries, &plan.tiers) {
             return Some(finishing);
@@ -7423,6 +7435,19 @@ async fn resume_draft_pr(
         return Ok(RunReport::held(format!("PR #{pr}: resume controls require owner input or remote-effect reconciliation")));
     }
 
+    // #3280: one LGTM per head. An approved head waiting on CI, or a red head
+    // already parked, spends nothing: no review, no comment, no attempt.
+    let gate_row = resume_gate::pr_row(repo_root, pr).await;
+    if let (Some(row), None) = (&gate_row, expected_head) {
+        match resume_gate::decide_row(pr, row, &resume_gate::local_main(repo_root).await) {
+            resume_gate::Decision::SkipApproved => return Ok(RunReport::held(format!(
+                "PR #{pr}: LGTM already recorded on this head against current main; awaiting CI"))),
+            resume_gate::Decision::SkipParked => return Ok(RunReport::held(format!(
+                "PR #{pr}: required check red on a parked head; awaiting a new head"))),
+            _ => {}
+        }
+    }
+
     // Whatever happens next counts as today's attempt on this issue, so a
     // failing resume moves on to other work instead of re-running every tick.
     AttemptLedger::mark_persist(&attempt_ledger_path(), utc_day_now(), issue_no);
@@ -7813,6 +7838,25 @@ async fn resume_draft_pr(
     // Carry remote failures into the revision loop, not only the local gate.
     // Consume this snapshot once: after a push it describes the previous head.
     ci_findings = ci_repair::current_input(&worktree, &workflow, ci_findings).await?;
+    // #3280: a required check red on the bound head is repaired, never
+    // re-reviewed; without a diagnosis it parks once, with one comment.
+    if ci_findings.is_none() {
+        let head = workflow.binding().head.clone();
+        match resume_gate::red_repair(&worktree, pr, &head, gate_row.as_ref()).await {
+            resume_gate::Red::Green => {}
+            resume_gate::Red::Repair(input) => ci_findings = Some(input),
+            resume_gate::Red::Park => {
+                workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
+                if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
+                        &format!("Auto-resume: a required check failed on head `{}` and no CI diagnosis is available to repair it. \
+                                  Parked: no further review until the head changes or the check passes.", short_sha(&head))).await? {
+                    return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
+                }
+                resume_gate::record_parked(pr, &head);
+                return Ok(RunReport::held(format!("PR #{pr}: required check red on {}; parked for repair", short_sha(&head))));
+            }
+        }
+    }
     let mut notes_log: Vec<String> = Vec::new();
     // #889 — the reviewer's previous round's findings, fed back so it judges
     // convergence instead of re-scoping every round.
@@ -8334,6 +8378,7 @@ async fn resume_draft_pr(
                            truncate(&independent.notes, 2500))).await? {
                 return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
             }
+            resume_gate::record_lgtm(pr, reviewed_head, &resume_gate::local_main(&worktree).await);
             if !policy_allows {
                 workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
                 notify_review_unless(workflow.legacy_notice_suppressed(), &format!(

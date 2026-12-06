@@ -9122,6 +9122,34 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// #3271 — give the SocialAPI DM rows of one conversation that are
+    /// labelled with a sender's numeric id (`<id> <socialapi:<network>:<id>>`,
+    /// subject `[… DM from <id>]`) that sender's `name` instead. The handle
+    /// is untouched. Rows from other senders, and rows already named, do not
+    /// match. Returns how many rows changed; the index re-reads them through
+    /// the `emails` update trigger.
+    pub fn relabel_socialapi_dm_sender(
+        &self,
+        conversation_id: &str,
+        sender_id: &str,
+        name: &str,
+    ) -> StoreResult<usize> {
+        let (id, name) = (sender_id.trim(), name.trim());
+        if conversation_id.is_empty() || id.is_empty() || name.is_empty() || name == id
+            || name.contains(['<', '>', '[', ']'])
+        {
+            return Ok(0);
+        }
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let prefix = format!("{id} <socialapi:");
+        let suffix = format!(":{id}>");
+        let n = guard.execute(
+            "UPDATE emails                 SET fromEmail = ?1 || substr(fromEmail, ?2),                     subject = CASE WHEN subject LIKE '[%DM from ' || ?3 || ']'                                    THEN substr(subject, 1, length(subject) - length(?3) - 1) || ?1 || ']'                                    ELSE subject END               WHERE platform = 'socialapi' AND threadId = ?4                 AND substr(fromEmail, 1, length(?5)) = ?5                 AND substr(fromEmail, -length(?6)) = ?6",
+            params![name, id.len() as i64 + 1, id, conversation_id, prefix, suffix],
+        )?;
+        Ok(n)
+    }
+
     /// True iff `(conversation_id, message_id)` is already in the
     /// `socialapi_seen_dms` ledger. Read-only counterpart of
     /// [`Store::record_seen_socialapi_dm`]: the DM source gates emission on
