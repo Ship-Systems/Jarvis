@@ -219,7 +219,7 @@ pub fn platform_label(sub_platform: &str) -> Option<String> {
 }
 
 impl SocialApiDmPayload {
-    fn new(conv: &Conversation, msg: &DmMessage) -> Self {
+    pub(crate) fn new(conv: &Conversation, msg: &DmMessage) -> Self {
         // Display fallback mirrors the webhook receiver's: the poll only ever
         // emits positively-incoming messages, so the sender IS the
         // counterparty when the conversation carries no participant name.
@@ -247,7 +247,7 @@ impl SocialApiDmPayload {
     /// draft → approval-card path as every other channel. `kind` is stamped
     /// `dm`; `thread_id` carries the conversation id so a later reply targets
     /// the right thread.
-    fn into_email(self) -> Email {
+    pub(crate) fn into_email(self) -> Email {
         // Name the network in BOTH the from-line and the subject. The card
         // renders the subject as its title, and the triage/draft prompts see
         // both — the model should know it is writing an Instagram DM rather
@@ -319,7 +319,7 @@ pub(crate) fn body_with_media(text: String, attachment_url: Option<&str>) -> Str
 /// a draft that replies to ourselves (#526's invariant, now provider-stated).
 /// Anything behind that boundary was already answered; we draft nothing for
 /// it.
-fn unanswered_incoming_tail(msgs: &[DmMessage]) -> &[DmMessage] {
+pub(crate) fn unanswered_incoming_tail(msgs: &[DmMessage]) -> &[DmMessage] {
     let end = msgs
         .iter()
         .position(|m| !m.is_incoming())
@@ -333,7 +333,7 @@ fn unanswered_incoming_tail(msgs: &[DmMessage]) -> &[DmMessage] {
 /// is no longer bounded by the seen-ledger (an errored DM is deliberately
 /// left unseen), so the bound on repeated work is
 /// [`DM_MAX_TRIAGE_RETRIES`] in `handle_dm`, not this horizon.
-fn within_horizon(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+pub(crate) fn within_horizon(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     match chrono::DateTime::parse_from_rfc3339(created_at) {
         Ok(t) => {
             now.signed_duration_since(t.with_timezone(&chrono::Utc))
@@ -619,6 +619,12 @@ impl InboundSource for SocialApiDmSource {
                 // written after (which the supersede below can't see).
                 for m in msgs.iter().filter(|m| m.is_outgoing()) {
                     record_owner_dm(&self.store, &conv.id, &m.id, &m.created_at, "socialapi-poll");
+                }
+                // #3273 — keep both sides of the fetched thread as history,
+                // so the agent can read what was said. Best effort: a store
+                // error must not block inbound work.
+                if let Err(e) = crate::history::store_thread(&self.store, conv, &msgs, now) {
+                    warn!(conversation = %conv.id, "socialapi dm source: storing thread history failed: {e}");
                 }
                 if msgs.first().is_some_and(|m| m.is_outgoing()) {
                     match self.store.mark_pending_drafts_superseded_by_thread(
@@ -1209,6 +1215,46 @@ mod tests {
             now
         ));
         assert!(within_horizon("not-a-time", now));
+    }
+
+    /// #3273 — the poll stores the thread it fetched: the owner's replies
+    /// and the messages they answered, not only the one it drafts for.
+    #[tokio::test]
+    async fn the_poll_stores_the_owners_messages_and_answered_inbound_ones() {
+        let (store, _f) = tmp_store();
+        let server = MockServer::start().await;
+        mount_conversations(
+            &server,
+            serde_json::json!({"data": [{
+                "id": "conv_1", "account_id": "acc_1", "platform": "instagram",
+                "participant_id": "900", "participant_name": "jane"
+            }]}),
+        )
+        .await;
+        mount_messages(
+            &server,
+            "conv_1",
+            serde_json::json!({"data": [
+                {"id":"m3","direction":"incoming","sender_id":"900","text":"and now?","created_at": rfc3339_ago(1)},
+                {"id":"m2","direction":"outgoing","sender_id":"1","text":"not today","created_at": rfc3339_ago(2)},
+                {"id":"m1","direction":"incoming","sender_id":"900","text":"you around?","created_at": rfc3339_ago(3)}
+            ]}),
+        )
+        .await;
+        let src = SocialApiDmSource::new(client(&server), store.clone(), 10);
+        let items = src.fetch_new().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].external_id, "m3");
+        let from = |id: &str| -> Option<String> {
+            use augmentagent_store::rusqlite::OptionalExtension;
+            store
+                .with_conn(|c| c.query_row("SELECT fromEmail FROM emails WHERE messageId = ?1", [id], |r| r.get(0)).optional())
+                .unwrap()
+        };
+        assert_eq!(from("m2").as_deref(), Some("me"));
+        assert_eq!(from("m1").as_deref(), Some("jane <socialapi:instagram:900>"));
+        // The message being drafted is stored by its handler, not here.
+        assert_eq!(from("m3"), None);
     }
 
     #[tokio::test]

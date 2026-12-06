@@ -2047,6 +2047,21 @@ enum SocialapiOp {
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         json: bool,
     },
+    /// Store both sides of every DM conversation (#3273). Reads every
+    /// conversation and every page of its messages; drafts nothing. A run
+    /// that is interrupted, or stopped by `--max-pages`, continues from the
+    /// conversation page it had not finished.
+    BackfillDms {
+        /// Limit the run to one SocialAPI.ai account (see `socialapi list`).
+        #[arg(long)]
+        account_id: Option<String>,
+        /// Stop after this many conversation pages (100 conversations each).
+        #[arg(long)]
+        max_pages: Option<usize>,
+        /// Ignore the saved position and start from the newest conversation.
+        #[arg(long, default_value_t = false)]
+        restart: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -5971,6 +5986,35 @@ async fn main() -> Result<()> {
                     *json,
                 )
                 .await
+            }
+            SocialapiOp::BackfillDms { account_id, max_pages, restart } => {
+                use augmentagent_channel_socialapi::history::{backfill_dms, BackfillOptions};
+                let auth = augmentagent_channel_socialapi::SocialApiAuth::load_with_store(&store)
+                    .context("load socialapi auth")?;
+                let client = augmentagent_channel_socialapi::SocialApiClient::new(auth);
+                let report = backfill_dms(
+                    &client,
+                    &store,
+                    &BackfillOptions {
+                        account_id: account_id.clone(),
+                        max_pages: *max_pages,
+                        // The provider allows 600 requests a minute.
+                        pause: std::time::Duration::from_millis(150),
+                        restart: *restart,
+                    },
+                )
+                .await
+                .context("socialapi dm backfill (run again to continue)")?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "conversations": report.conversations,
+                        "owner_messages_stored": report.stored.owner,
+                        "inbound_messages_stored": report.stored.inbound,
+                        "complete": report.complete,
+                    })
+                );
+                Ok(())
             }
             SocialapiOp::Comment {
                 post_id,

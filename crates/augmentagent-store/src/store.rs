@@ -3202,6 +3202,15 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a message with this id is stored.
+    pub fn email_exists(&self, message_id: &str) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        Ok(guard
+            .query_row("SELECT 1 FROM emails WHERE messageId = ?1", params![message_id], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
     pub fn upsert_email_backfill(&self, email: &Email, first_seen_ms: i64) -> StoreResult<bool> {
         // #2218 — a message from a yolo thread is never stored.
         if crate::yolo_threads::blocks_discord_row(&email.platform, email.thread_id.as_deref(), &email.kind) {
