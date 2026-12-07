@@ -5017,10 +5017,23 @@ async fn main() -> Result<()> {
                     std::env::var("DISCORD_BOT_TOKEN").ok(),
                     cli.wiki_dir.clone(),
                 ) {
-                    (token, Some(wiki_root)) if token.is_some() || slack_ready => {
+                    (token, Some(wiki_root)) if token.is_some() || slack_ready || augmentagent_channel_whatsapp::control_enabled() => {
                         use augmentagent_channel_slack::commands::{
                             SlackLoopPoster, SurfaceGatedRunner, SurfaceLoopPoster,
                         };
+                        use augmentagent_channel_whatsapp::loop_delivery::{
+                            WhatsappAwareLoopPoster, WhatsappAwareRunner, WhatsappLoopPoster,
+                        };
+                        let whatsapp_ready = augmentagent_channel_whatsapp::control_enabled();
+                        let whatsapp_poster = if whatsapp_ready {
+                            let (events_tx, _events_rx) = tokio::sync::mpsc::channel(1);
+                            match augmentagent_channel_whatsapp::WaClient::connect(
+                                augmentagent_channel_whatsapp::default_socket_path(), events_tx,
+                            ).await {
+                                Ok(client) => Some(Arc::new(WhatsappLoopPoster::new(client, Arc::clone(&store))) as Arc<dyn LoopPoster>),
+                                Err(e) => { warn!("WhatsApp loop delivery unavailable: {e}"); None }
+                            }
+                        } else { None };
                         let loop_wiki_root = wiki_root.clone();
                         let repo_root = std::env::current_dir()
                             .unwrap_or_else(|_| PathBuf::from("."));
@@ -5038,10 +5051,15 @@ async fn main() -> Result<()> {
                                 allowed_owner_id: std::env::var("DISCORD_ALLOWED_USER_ID").ok(),
                             }),
                         };
-                        let runner = Arc::new(SurfaceGatedRunner {
-                            inner,
+                        let surface_runner: Arc<dyn LoopRunner> = Arc::new(SurfaceGatedRunner {
+                            inner: Arc::clone(&inner),
                             slack: slack_ready,
                             discord: token.is_some(),
+                        });
+                        let runner: Arc<dyn LoopRunner> = Arc::new(WhatsappAwareRunner {
+                            whatsapp: whatsapp_ready,
+                            inner,
+                            other: surface_runner,
                         });
                         let surfaces = Arc::new(SurfaceLoopPoster {
                             slack: slack_ready.then(|| {
@@ -5058,7 +5076,10 @@ async fn main() -> Result<()> {
                         // post back into that thread.
                         let poster = Arc::new(augmentagent_approval_discord::WebAwareLoopPoster::new(
                             Arc::clone(&store),
-                            Some(surfaces as Arc<dyn LoopPoster>),
+                            Some(Arc::new(WhatsappAwareLoopPoster {
+                                whatsapp: whatsapp_poster,
+                                other: surfaces as Arc<dyn LoopPoster>,
+                            }) as Arc<dyn LoopPoster>),
                         ));
                         // #2246 — loops may read their instructions from the
                         // wiki and email findings to allowlisted owner addresses.

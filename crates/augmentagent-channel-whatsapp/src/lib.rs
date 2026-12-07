@@ -21,6 +21,7 @@ pub mod api;
 pub mod auth;
 pub mod channel;
 pub mod control;
+pub mod loop_delivery;
 mod phone;
 pub mod phone_delivery;
 pub mod types;
@@ -34,6 +35,10 @@ pub use channel::{
 pub use control::{
     chunk_for_whatsapp, parse_control_command, ControlCommand, WhatsappControlConfig,
     WhatsappControlSurface,
+};
+pub use loop_delivery::{
+    parse_whatsapp_loop_ref, whatsapp_loop_ref, WhatsappAwareLoopPoster, WhatsappAwareRunner,
+    WhatsappLoopPoster, WHATSAPP_LOOP_OWNER_PREFIX, WHATSAPP_LOOP_REF_PREFIX,
 };
 pub use types::{
     extract_device_phone, extract_sender_jid, is_whatsapp_email, Jid, WaContact, WaEvent,
