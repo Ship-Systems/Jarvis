@@ -69,6 +69,10 @@ pub enum ControlCommand {
     Approve(Option<String>),
     Decline(Option<String>),
     Revise { reference: Option<String>, feedback: String },
+    QuickRefine(String),
+    Recompose(String),
+    Presets,
+    Pending(usize),
     Schedule { target: String, when: String, reschedule: bool },
     SendNow(String),
     Requeue(String),
@@ -102,11 +106,26 @@ pub fn parse_control_command(body: &str) -> ControlCommand {
             Some(reference) => ControlCommand::Decline(Some(reference)),
             None => ControlCommand::Query(trimmed.to_string()),
         },
-        "revise" | "redo" | "edit" | "change" if words.len() == 1 => ControlCommand::Revise { reference: None, feedback: String::new() },
-        "revise" | "redo" | "edit" | "change" if words.len() >= 2 => match reference(words[1]) {
+        "revise" | "redo" | "edit" if words.len() >= 1 => match words.get(1).and_then(|word| reference(word)) {
+            Some(reference) => ControlCommand::Revise { reference: Some(reference), feedback: words[2..].join(" ") },
+            None => ControlCommand::Revise {
+                reference: None,
+                feedback: words[1..].join(" "),
+            },
+        },
+        "change" if words.len() == 1 => ControlCommand::Revise { reference: None, feedback: String::new() },
+        "change" if words.len() >= 2 => match reference(words[1]) {
             Some(reference) => ControlCommand::Revise { reference: Some(reference), feedback: words[2..].join(" ") },
             None => ControlCommand::Query(trimmed.to_string()),
         },
+        "refine" => ControlCommand::QuickRefine(command_target(trimmed)),
+        "recompose" => ControlCommand::Recompose(command_target(trimmed)),
+        "presets" if words.len() == 1 => ControlCommand::Presets,
+        "pending" => words
+            .get(1)
+            .and_then(|n| n.parse().ok())
+            .map(ControlCommand::Pending)
+            .unwrap_or(ControlCommand::Pending(0)),
         "schedule" | "reschedule" => {
             let rest = trimmed.split_once(char::is_whitespace).map(|(_, r)| r.trim()).unwrap_or("");
             let (target, when) = rest.split_once(char::is_whitespace)
@@ -531,6 +550,7 @@ impl WhatsappControlSurface {
         let cmd = parse_control_command(&msg.text);
         match cmd {
             ControlCommand::Approve(_) | ControlCommand::Decline(_) | ControlCommand::Revise { .. }
+            | ControlCommand::QuickRefine(_) | ControlCommand::Recompose(_)
             | ControlCommand::Schedule { .. } | ControlCommand::SendNow(_) | ControlCommand::Requeue(_)
             | ControlCommand::Cancel(_) => {
                 let Some(handler) = self.action_handler.clone() else {
@@ -543,7 +563,8 @@ impl WhatsappControlSurface {
                     ControlCommand::Approve(reference) | ControlCommand::Decline(reference) => reference.as_deref(),
                     ControlCommand::Revise { reference, .. } => reference.as_deref(),
                     ControlCommand::Schedule { target, .. } if msg.metadata.quoted_message_id.is_empty() => Some(target.as_str()),
-                    ControlCommand::SendNow(target) | ControlCommand::Requeue(target) | ControlCommand::Cancel(target) => Some(target.as_str()),
+                    ControlCommand::SendNow(target) | ControlCommand::Requeue(target)
+                    | ControlCommand::Cancel(target) | ControlCommand::Recompose(target) => Some(target.as_str()),
                     _ => None,
                 };
                 let Some(card) = self.resolve_card(&chat_jid, &msg.metadata.quoted_message_id, explicit_ref).await else {
@@ -623,6 +644,18 @@ impl WhatsappControlSurface {
                     ControlCommand::Approve(_) => handler.approve(&action_id).await,
                     ControlCommand::Decline(_) => handler.skip(&action_id).await,
                     ControlCommand::Revise { feedback, .. } => handler.revise(&action_id, feedback).await,
+                    ControlCommand::QuickRefine(preset) => match augmentagent_approval_discord::quick_refine(
+                        &self.store, handler.as_ref(), &action_id, preset,
+                    ).await {
+                        augmentagent_approval_discord::Refine::Ran(outcome) => outcome,
+                        augmentagent_approval_discord::Refine::UnknownPreset => ApprovalActionOutcome::Failed {
+                            message: "Unknown preset. Send presets to list available refinements.".into(),
+                        },
+                        augmentagent_approval_discord::Refine::LimitReached => ApprovalActionOutcome::Failed {
+                            message: "The refinement limit has been reached; revise with feedback instead.".into(),
+                        },
+                    },
+                    ControlCommand::Recompose(_) => handler.recompose(&action_id).await,
                     ControlCommand::Schedule { reschedule, .. } if *reschedule => {
                         handler.reschedule(&action_id, scheduled_at.expect("schedule time validated")).await
                     }
@@ -632,7 +665,8 @@ impl WhatsappControlSurface {
                     ControlCommand::SendNow(_) => handler.send_now(&action_id).await,
                     ControlCommand::Requeue(_) => handler.back_to_queue(&action_id).await,
                     ControlCommand::Cancel(_) => handler.cancel_schedule(&action_id).await,
-                    ControlCommand::Query(_) | ControlCommand::Status(_) => unreachable!(),
+                    ControlCommand::Query(_) | ControlCommand::Status(_) | ControlCommand::Presets
+                    | ControlCommand::Pending(_) => unreachable!(),
                 }}).await;
                 self.ack_outcome(&chat_jid, &action_id, outcome).await;
                 if let Err(error) = self.store.mark_approval_card(
@@ -662,6 +696,40 @@ impl WhatsappControlSurface {
                         self.send_to_control("Couldn't read that draft's status.").await.ok();
                     }
                 }
+                Ok(true)
+            }
+            ControlCommand::Presets => {
+                let presets = augmentagent_approval_discord::PRESETS
+                    .iter()
+                    .map(|preset| format!("{}: {}", preset.id, preset.label))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.send_to_control(&presets).await.ok();
+                Ok(true)
+            }
+            ControlCommand::Pending(offset) => {
+                let rows = self.store.pending_actions_for_reconcile().unwrap_or_default();
+                let mut shown = 0;
+                for row in rows.iter().skip(offset).take(5) {
+                    if let Ok(Some(presentation)) = self.store.get_action_with_email(&row.id) {
+                        if let Some(draft) = presentation.action.draft_body.as_deref() {
+                            if self.post_card(&row.id, &presentation.email, draft).await.is_ok() {
+                                shown += 1;
+                            }
+                        }
+                    }
+                }
+                let next = offset.saturating_add(shown);
+                let more = (next < rows.len())
+                    .then(|| format!(" Send pending {next} for more."))
+                    .unwrap_or_default();
+                self.send_to_control(&format!(
+                    "{} pending drafts. Showing {}–{}.{}",
+                    rows.len(),
+                    offset.saturating_add(1).min(rows.len()),
+                    next.min(rows.len()),
+                    more,
+                )).await.ok();
                 Ok(true)
             }
             ControlCommand::Query(q) => {
@@ -895,11 +963,6 @@ impl WhatsappControlSurface {
                     .await
                     .ok();
             }
-            // #1203 — Recompose is a Discord-only recovery affordance today;
-            // the WhatsApp control surface can't raise it (no recompose verb
-            // here), but the shared handler could return it, so ack with the
-            // same wording as the Discord surface. Parity note mirrors the
-            // #1199 out-of-scope decision above.
             ApprovalActionOutcome::Recomposed => {
                 self.send_to_control("Recomposed — draft pending again.")
                     .await
@@ -1065,13 +1128,11 @@ fn format_refs(action_ids: &[String]) -> String {
 
 fn render_card(email: &Email, draft: &str, action_id: &str) -> String {
     let from = truncate(&email.from, 120);
-    let original = truncate(&email.body, 800);
-    let draft = truncate(draft, 2000);
     format!(
         "*Draft reply* — to {from}\n\n\
-         *Their message:*\n{original}\n\n\
+         *Their message:*\n{}\n\n\
          *Proposed reply:*\n{draft}\n\n\
-         Ref: *#{}*\nReply *approve #ref* to send, *revise #ref <what to change>*, or *decline #ref*.",
+         Ref: *#{}*\nReply *approve #ref* to send, *revise #ref <what to change>*, *refine <preset>*, *decline #ref*, or *schedule <ref> <when>*. Send *presets* to list refinements, *pending* to show queued drafts, or *recompose <ref>* to restore a superseded draft.",
         action_id.chars().take(6).collect::<String>()
     )
 }
@@ -1234,7 +1295,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_recompose_presets_and_pending_controls() {
+        assert_eq!(parse_control_command("recompose a1"), ControlCommand::Recompose("a1".into()));
+        assert_eq!(parse_control_command("presets"), ControlCommand::Presets);
+        assert_eq!(parse_control_command("pending 5"), ControlCommand::Pending(5));
+    }
+
+    #[test]
     fn render_card_contains_verbs_and_draft() {
+        let original = format!("free thursday? {}", "x".repeat(800));
+        let draft = format!("Thursday 3pm works. {}", "y".repeat(2_000));
         let email = Email {
             attachments: Vec::new(),
             to: String::new(),
@@ -1243,17 +1313,20 @@ mod tests {
             thread_id: Some("x".into()),
             from: "Tony <whatsapp:1@s.whatsapp.net>".into(),
             subject: String::new(),
-            body: "free thursday?".into(),
+            body: original.clone(),
             date: "d".into(),
             account_entity_id: Some("whatsapp:device:1".into()),
             platform: "whatsapp".into(),
             kind: "dm".into(),
         };
-        let card = render_card(&email, "Thursday 3pm works.", "a1b2c3d4");
-        assert!(card.contains("free thursday?"));
-        assert!(card.contains("Thursday 3pm works."));
+        let card = render_card(&email, &draft, "a1b2c3d4");
+        assert!(card.contains(&original));
+        assert!(card.contains(&draft));
+        assert!(card.contains("#a1b2c3"));
         assert!(card.contains("approve"));
-        assert!(card.contains("revise"));
-        assert!(card.contains("decline"));
+        assert!(card.contains("refine"));
+        assert!(card.contains("presets"));
+        assert!(card.contains("pending"));
+        assert!(card.contains("recompose"));
     }
 }
