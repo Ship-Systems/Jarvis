@@ -777,7 +777,7 @@ fn quote_progress_query(query: &str) -> String {
 }
 
 pub fn chunk_for_whatsapp(s: &str) -> Vec<String> {
-    if s.len() <= WA_CHUNK && s.matches("```").count() % 2 == 0 {
+    if s.len() <= WA_CHUNK && s.matches("```").count().is_multiple_of(2) {
         return vec![s.to_string()];
     }
 
@@ -959,7 +959,7 @@ mod tests {
         let chunks = chunk_for_whatsapp(&answer);
         assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|chunk| chunk.len() <= WA_CHUNK));
-        assert!(chunks.iter().all(|chunk| chunk.matches("```").count() % 2 == 0));
+        assert!(chunks.iter().all(|chunk| chunk.matches("```").count().is_multiple_of(2)));
     }
 
     #[test]
