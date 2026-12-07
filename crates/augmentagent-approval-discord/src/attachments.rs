@@ -187,6 +187,17 @@ pub async fn prepare_answer_files(
     answer: &str,
     wiki_root: Option<&Path>,
 ) -> (String, Vec<PreparedFile>) {
+    prepare_answer_files_with_notes(answer, wiki_root, |_| Vec::new()).await
+}
+
+async fn prepare_answer_files_with_notes<F>(
+    answer: &str,
+    wiki_root: Option<&Path>,
+    notes_for_text: F,
+) -> (String, Vec<PreparedFile>)
+where
+    F: FnOnce(&str) -> Vec<String>,
+{
     // Pin the trusted root before resolving model-provided markers. Replacing
     // that directory later cannot redirect reads into a different tree.
     let pinned_root = wiki_root.and_then(|root| {
@@ -202,12 +213,7 @@ pub async fn prepare_answer_files(
     });
     let extracted = extract_attach_markers(answer, wiki_root);
     let mut notes = extracted.notes;
-    // #994 — a `register:` receipt that contradicts the draft under it is
-    // flagged in the same visible channel as a refused marker, not posted
-    // as if the draft matched. Receiptless answers pass through untouched.
-    // Both Discord posters of a wiki-ask answer (`event_handler.rs`, `wiki
-    // ask --post`) come through here; `/loop` results audit in `loops.rs`.
-    notes.extend(crate::register::audit_register_receipts(&extracted.text));
+    notes.extend(notes_for_text(&extracted.text));
 
     let mut attachments = Vec::with_capacity(extracted.files.len());
     for path in &extracted.files {
@@ -265,7 +271,14 @@ pub async fn prepare_answer_delivery(
     answer: &str,
     wiki_root: Option<&Path>,
 ) -> (String, Vec<CreateAttachment>) {
-    let (text, files) = prepare_answer_files(answer, wiki_root).await;
+    // Register receipts are a Discord delivery policy, not part of neutral
+    // file preparation.
+    let (text, files) = prepare_answer_files_with_notes(
+        answer,
+        wiki_root,
+        crate::register::audit_register_receipts,
+    )
+    .await;
     let attachments = files
         .into_iter()
         .map(|file| CreateAttachment::bytes(file.bytes, file.name))
@@ -466,7 +479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_files_match_discord_delivery_text_and_bytes() {
+    async fn prepared_files_exclude_discord_delivery_warnings() {
         let dir = root();
         let source = b"synthetic report bytes";
         fs::write(dir.path().join("report.md"), source).unwrap();
@@ -477,9 +490,15 @@ mod tests {
             prepare_answer_files(answer, Some(dir.path())).await;
         let (delivery_text, delivery_files) = prepare_answer_delivery(answer, Some(dir.path())).await;
 
-        assert_eq!(prepared_text, delivery_text);
         assert!(prepared_text.contains("⚠️ couldn't attach `../outside.md`"));
-        assert!(prepared_text.contains("⚠️ register mismatch"));
+        assert!(!prepared_text.contains("⚠️ register mismatch"));
+        assert!(delivery_text.contains("⚠️ register mismatch"));
+        assert_eq!(
+            prepared_text,
+            delivery_text
+                .split_once("\n⚠️ register mismatch")
+                .expect("Discord warning")[0]
+        );
         assert_eq!(prepared_files.len(), 1);
         assert_eq!(prepared_files[0].name, "report.md");
         assert_eq!(prepared_files[0].bytes, source);
