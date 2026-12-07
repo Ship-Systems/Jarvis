@@ -1,3 +1,8 @@
+// `AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED` is a process-global env var, so the
+// cases hold `ENV_LOCK` across their `.await`s (a test serialization lock,
+// not hot-path state).
+#![allow(clippy::await_holding_lock)]
+
 use augmentagent_channel_whatsapp::notify_outbox::{
     deliver_next, Enqueued, Outcome, SendError, Transport, WhatsappNotifier,
 };
