@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use augmentagent_approval_discord::{ApprovalActionHandler, QueryHandler};
 use augmentagent_channel_core::phone_agent::PhoneAgent;
 use augmentagent_channel_whatsapp::{
+    answer_outbox,
     phone_delivery::{self, History, WhatsappPhoneIo, WhatsappTransport},
     Jid, WaClient, WaEvent, WhatsappControlConfig, WhatsappControlSurface,
 };
@@ -182,6 +183,7 @@ pub async fn install(
             .selected(Some(chat.conversation_id()))
         }),
     ).with_attention_provider(Arc::new(crate::phone_attention::PhoneAttention::new(store.clone()))));
+    let answer_transport = Arc::new(answer_outbox::WhatsappTransport::new(client.clone(), store.clone()));
     let transport = Arc::new(WhatsappTransport::new(
         client,
         store.clone(),
@@ -203,6 +205,13 @@ pub async fn install(
             store.clone(),
             account.clone(),
             transport,
+            wake.clone(),
+            local_shutdown.clone(),
+        ));
+        delivery.spawn(answer_outbox::run_delivery(
+            store.clone(),
+            account.clone(),
+            answer_transport,
             wake,
             local_shutdown,
         ));
