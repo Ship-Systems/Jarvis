@@ -21,6 +21,7 @@ pub mod api;
 pub mod auth;
 pub mod channel;
 pub mod control;
+pub mod harness;
 mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
@@ -35,6 +36,10 @@ pub use channel::{
 pub use control::{
     chunk_for_whatsapp, parse_control_command, ControlCommand, WhatsappControlConfig,
     WhatsappControlSurface,
+};
+pub use harness::{
+    Admission, ProviderSelection, TurnReply, WhatsappConversationHarness, WhatsappTurn,
+    FINISHED_BEFORE_RESTART_REPLY, INTERRUPTED_REPLY, SESSION_UNCERTAIN_REPLY,
 };
 pub use types::{
     extract_device_phone, extract_sender_jid, is_whatsapp_email, Jid, WaContact, WaEvent,
