@@ -100,6 +100,29 @@ async fn same_dedupe_key_is_queued_and_sent_once() {
 }
 
 #[tokio::test]
+async fn dedupe_key_parts_with_colons_remain_distinct() {
+    let _lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let (_dir, store, account, conversation) = destination();
+    let notifier = WhatsappNotifier::new(&store, conversation);
+
+    assert_eq!(
+        notifier.enqueue("alert:daily", "morning", "First notification", 0).unwrap(),
+        Enqueued::Queued
+    );
+    assert_eq!(
+        notifier.enqueue("alert", "daily:morning", "Second notification", 0).unwrap(),
+        Enqueued::Queued
+    );
+    assert_eq!(
+        store
+            .outbound_sends_with_key_prefix(&account, "wa-notify:", &[])
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn notice_due_while_asleep_is_delivered_late_with_marker() {
     let _lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
     let _env = Env::set("1");
@@ -115,6 +138,39 @@ async fn notice_due_while_asleep_is_delivered_late_with_marker() {
         transport.calls.lock().unwrap()[0].1,
         "(late, due 00:00 UTC)\nWake up"
     );
+}
+
+#[tokio::test]
+async fn uncertain_provider_result_is_deferred_for_reconciliation() {
+    let _lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let _env = Env::set("1");
+    let (_dir, store, account, conversation) = destination();
+    WhatsappNotifier::new(&store, conversation)
+        .enqueue("alert", "uncertain-1", "Wake up", 0)
+        .unwrap();
+    let transport = Fake {
+        failures: Mutex::new(vec![SendError::Uncertain]),
+        ..Default::default()
+    };
+
+    assert!(matches!(
+        deliver_next(&store, &account, &transport, 0, 60_000)
+            .await
+            .unwrap(),
+        Some(Outcome::Deferred { .. })
+    ));
+    let row = store
+        .outbound_sends_with_key_prefix(&account, "wa-notify:", &[])
+        .unwrap()
+        .remove(0);
+    assert_eq!(row.status, SendStatus::Reconcile);
+    assert!(matches!(
+        deliver_next(&store, &account, &transport, 0, 60_000)
+            .await
+            .unwrap(),
+        Some(Outcome::Deferred { .. })
+    ));
+    assert_eq!(transport.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

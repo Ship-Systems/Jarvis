@@ -8,6 +8,11 @@ const PREFIX: &str = "wa-notify:";
 const MAX_ATTEMPTS: u32 = 3;
 const GATE_RETRY_MS: i64 = 60_000;
 
+fn notification_key(class: &str, dedupe_key: &str) -> String {
+    let escape = |part: &str| part.replace('%', "%25").replace(':', "%3A");
+    format!("{PREFIX}{}:{}", escape(class), escape(dedupe_key))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enqueued {
     Queued,
@@ -38,7 +43,7 @@ impl<'a> WhatsappNotifier<'a> {
                 && body.len() <= 256_000,
             "invalid WhatsApp notification"
         );
-        let key = format!("{PREFIX}{class}:{dedupe_key}");
+        let key = notification_key(class, dedupe_key);
         let send = NewOutboundSend {
             conversation: self.destination.clone(),
             idempotency_key: key,
