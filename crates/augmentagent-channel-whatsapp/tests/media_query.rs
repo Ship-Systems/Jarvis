@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use augmentagent_approval_discord::{AuditCtx, QueryHandler};
-use augmentagent_channel_whatsapp::{Jid, WaClient, WaMessage, WhatsappControlConfig, WhatsappControlSurface};
+use augmentagent_channel_whatsapp::{WaClient, WaMessage, WhatsappControlConfig, WhatsappControlSurface};
 use augmentagent_store::Store;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
