@@ -41,7 +41,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{info, warn};
 
 use augmentagent_approval_discord::{
@@ -50,7 +50,12 @@ use augmentagent_approval_discord::{
     ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker, ApprovalError, AuditCtx,
     QueryHandler,
 };
-use augmentagent_store::{Email, Store};
+use augmentagent_store::{
+    Email, Store, SurfaceAccountRef, SurfaceConversationRef, SurfaceMessageRef, SurfacePlatform,
+};
+use augmentagent_store::approval_cards::ApprovalCardState;
+use augmentagent_approval_discord::sync::ApprovalCardSurface;
+use sha2::{Digest, Sha256};
 
 use crate::api::WaClient;
 use crate::channel::control_enabled;
@@ -129,7 +134,14 @@ fn whatsapp_command(text: &str) -> Option<&'static OwnerCommand> {
     match command.plain {
         PlainText::Prefix if !sigil => Some(command),
         PlainText::Sigil if sigil => Some(command),
-        PlainText::Exact if sigil || !has_arguments || command.name == "help" => Some(command),
+        PlainText::Exact
+            if sigil
+                || !has_arguments
+                || command.name == "help"
+                || (command.name == "cancel" && text.eq_ignore_ascii_case("cancel all")) =>
+        {
+            Some(command)
+        }
         _ => None,
     }
 }
@@ -172,6 +184,24 @@ struct PreparedMediaQuery {
     prompt: String,
     rejected: Vec<inbound::Rejected>,
     paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+struct TurnScheduler {
+    chats: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+impl TurnScheduler {
+    async fn lock(&self, chat_jid: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut chats = self.chats.lock().await;
+            chats
+                .entry(chat_jid.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
+    }
 }
 
 impl PreparedMediaQuery {
@@ -262,6 +292,7 @@ pub struct WhatsappControlSurface {
     /// Most-recently-posted card per control chat. WhatsApp has no per-message
     /// buttons, so a bare `approve` applies to the chat's active card.
     active_card: Arc<Mutex<HashMap<String, String>>>,
+    turns: TurnScheduler,
     phone: Option<Arc<crate::phone::PhoneControl>>,
 }
 
@@ -280,6 +311,7 @@ impl WhatsappControlSurface {
             action_handler,
             query_handler,
             active_card: Arc::new(Mutex::new(HashMap::new())),
+            turns: TurnScheduler::default(),
             phone: None,
         }
     }
@@ -333,6 +365,96 @@ impl WhatsappControlSurface {
             .await
             .map_err(|e| ApprovalError::Discord(format!("wa send_text: {e}")))?;
         Ok(())
+    }
+
+    fn platform() -> SurfacePlatform {
+        SurfacePlatform::new("whatsapp").expect("static platform")
+    }
+
+    fn message_ref(&self, message_id: &str) -> Option<SurfaceMessageRef> {
+        let account = SurfaceAccountRef::new(Self::platform(), "control").ok()?;
+        let conversation = SurfaceConversationRef::new(account, self.config.control_chat_jid.clone(), None).ok()?;
+        SurfaceMessageRef::new(conversation, message_id).ok()
+    }
+
+    fn draft_digest(draft: &str) -> String {
+        format!("{:x}", Sha256::digest(draft.as_bytes()))
+    }
+
+    async fn redraw_own(&self, action_id: &str, origin: &str) {
+        if origin == "whatsapp" {
+            return;
+        }
+        let cards = match self.store.approval_cards_for_action(&Self::platform(), action_id) {
+            Ok(cards) => cards,
+            Err(e) => {
+                warn!(action_id, "whatsapp approvals: could not read card pointers: {e}");
+                return;
+            }
+        };
+        let (status, digest, message) = match self.store.get_action_with_email(action_id) {
+            Ok(Some(action)) => {
+                let status = action.action.status;
+                let digest = Self::draft_digest(action.action.draft_body.as_deref().unwrap_or_default());
+                let message = augmentagent_approval_discord::outcome::resolved_message(
+                    &status, action.action.error_message.as_deref(),
+                );
+                (status, digest, message)
+            }
+            Ok(None) => (
+                "gone".to_string(),
+                String::new(),
+                augmentagent_approval_discord::outcome::describe(&ApprovalActionOutcome::NotFound),
+            ),
+            Err(e) => {
+                warn!(action_id, "whatsapp approvals: could not load action: {e}");
+                return;
+            }
+        };
+        for card in cards.into_iter().filter(|card| {
+            card.state == ApprovalCardState::Live && card.rendered_status != status
+        }) {
+            let reference = &card.action_id[..card.action_id.len().min(6)];
+            let notice = format!("> #{reference}\n{message}");
+            if self.send_to_control(&notice).await.is_ok() {
+                if let Err(e) = self.store.mark_approval_card(
+                    &card.message,
+                    ApprovalCardState::Settled,
+                    &digest,
+                    &status,
+                    now_millis(),
+                ) {
+                    warn!(action_id, "whatsapp approvals: could not mark card current: {e}");
+                }
+            }
+        }
+    }
+
+    /// Redraw cards changed while this surface was offline. Returns the
+    /// number of actions requiring reconciliation.
+    pub async fn reconcile(&self) -> usize {
+        let live = match self.store.live_approval_cards(&Self::platform()) {
+            Ok(cards) => cards,
+            Err(e) => {
+                warn!("whatsapp approvals: reconcile could not read cards: {e}");
+                return 0;
+            }
+        };
+        let mut action_ids = Vec::new();
+        for card in live {
+            let stale = match card.action_status {
+                Some(status) => status != card.card.rendered_status
+                    || Self::draft_digest(card.draft_body.as_deref().unwrap_or_default()) != card.card.draft_digest,
+                None => true,
+            };
+            if stale && !action_ids.contains(&card.card.action_id) {
+                action_ids.push(card.card.action_id);
+            }
+        }
+        for action_id in &action_ids {
+            self.redraw_own(action_id, "reconcile").await;
+        }
+        action_ids.len()
     }
 
     /// Handle one inbound message from the control chat. No-op (returns
@@ -435,6 +557,43 @@ impl WhatsappControlSurface {
                     .ok();
                     return Ok(true);
                 };
+                let quoted_card = (!msg.metadata.quoted_message_id.is_empty())
+                    .then(|| self.message_ref(&msg.metadata.quoted_message_id))
+                    .flatten()
+                    .and_then(|message| self.store.approval_card(&message).ok().flatten());
+                if let Some(card) = quoted_card.as_ref() {
+                    if card.action_id != action_id {
+                        self.send_to_control("No active draft to act on. Send a question instead and I'll answer it.").await.ok();
+                        return Ok(true);
+                    }
+                }
+                match self.store.get_action_with_email(&action_id) {
+                    Ok(Some(current)) if current.action.status != "pending" => {
+                        let outcome = ApprovalActionOutcome::AlreadyResolved {
+                            status: current.action.status,
+                            detail: current.action.error_message,
+                        };
+                        self.send_to_control(&augmentagent_approval_discord::outcome::describe(&outcome)).await.ok();
+                        return Ok(true);
+                    }
+                    Ok(Some(current)) => {
+                        if let Some(card) = quoted_card {
+                            let digest = Self::draft_digest(current.action.draft_body.as_deref().unwrap_or_default());
+                            if card.draft_digest != digest {
+                                self.send_to_control("that card is out of date; send \"show <ref>\"").await.ok();
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        self.send_to_control(&augmentagent_approval_discord::outcome::describe(&ApprovalActionOutcome::NotFound)).await.ok();
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        warn!(action_id, "whatsapp approvals: could not validate card: {e}");
+                        return Ok(true);
+                    }
+                }
                 let scheduled_at = match &cmd {
                     ControlCommand::Schedule { target, when, .. } => {
                         let schedule_when = if msg.metadata.quoted_message_id.is_empty() {
@@ -522,6 +681,9 @@ impl WhatsappControlSurface {
                 Ok(true)
             }
             ControlCommand::Query(q) => {
+                // Keep a chat's native session single-writer while allowing
+                // unrelated control chats to make progress independently.
+                let _turn = self.turns.lock(&chat_jid).await;
                 let Some(qh) = self.query_handler.clone() else {
                     self.send_to_control("Query mode is not enabled.").await.ok();
                     return Ok(true);
@@ -727,7 +889,39 @@ impl WhatsappControlSurface {
         draft: &str,
     ) -> Result<(), ApprovalError> {
         let card = render_card(email, draft);
-        self.send_to_control(&card).await?;
+        let previous = self
+            .store
+            .approval_cards_for_action(&Self::platform(), action_id)
+            .unwrap_or_default();
+        let jid = self.config.control_chat_jid.clone();
+        self.check_send_gate(&jid).map_err(ApprovalError::Discord)?;
+        let message_id = self.client.send_text(&jid, &card).await
+            .map_err(|e| ApprovalError::Discord(format!("wa send_text: {e}")))?;
+        if let Some(message) = self.message_ref(&message_id) {
+            if let Err(e) = self.store.record_approval_card(
+                &message,
+                action_id,
+                &Self::draft_digest(draft),
+                "pending",
+                now_millis(),
+            ) {
+                warn!(action_id, "whatsapp approvals: could not record card: {e}");
+            }
+        }
+        for old in previous
+            .into_iter()
+            .filter(|card| card.state == ApprovalCardState::Live)
+        {
+            if let Err(e) = self.store.mark_approval_card(
+                &old.message,
+                ApprovalCardState::Replaced,
+                &old.draft_digest,
+                &old.rendered_status,
+                now_millis(),
+            ) {
+                warn!(action_id, "whatsapp approvals: could not replace old card: {e}");
+            }
+        }
         self.active_card
             .lock()
             .await
@@ -759,6 +953,17 @@ impl ApprovalBroker for WhatsappControlSurface {
             "*Heads up* — from {from}\n_reason: {reason}_\n\n{body}"
         );
         self.send_to_control(&text).await
+    }
+}
+
+#[async_trait]
+impl ApprovalCardSurface for WhatsappControlSurface {
+    fn surface_name(&self) -> &'static str {
+        "whatsapp"
+    }
+
+    async fn redraw_cards(&self, action_id: &str, origin: &str) {
+        self.redraw_own(action_id, origin).await;
     }
 }
 
@@ -849,6 +1054,27 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn turn_scheduler_serializes_each_chat_without_blocking_other_chats() {
+        let scheduler = TurnScheduler::default();
+        let first = scheduler.lock("one@s.whatsapp.net").await;
+        let second_scheduler = scheduler.clone();
+        let mut second = tokio::spawn(async move {
+            let _guard = second_scheduler.lock("one@s.whatsapp.net").await;
+            "second"
+        });
+        let other_scheduler = scheduler.clone();
+        let other = tokio::time::timeout(std::time::Duration::from_millis(50), async move {
+            let _guard = other_scheduler.lock("two@s.whatsapp.net").await;
+            "other"
+        })
+        .await;
+        assert_eq!(other.unwrap(), "other");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut second).await.is_err());
+        drop(first);
+        assert_eq!(second.await.unwrap(), "second");
+    }
+
     #[test]
     fn parses_approve_synonyms() {
         for v in ["approve", "OK", " send ", "yes", "Y"] {
@@ -919,6 +1145,11 @@ mod tests {
     fn whatsapp_registry_recognizes_supported_command_forms() {
         assert_eq!(whatsapp_command("model set codex").unwrap().name, "model");
         assert_eq!(whatsapp_command("!loops").unwrap().name, "processes");
+        for command in ["status", "cancel", "cancel all", "reset", "new"] {
+            assert!(whatsapp_command(command).is_some(), "{command}");
+        }
+        assert!(matches!(whatsapp_command("cancel").unwrap().whatsapp, WhatsappMapping::Command));
+        assert!(matches!(whatsapp_command("reset").unwrap().whatsapp, WhatsappMapping::Command));
         assert!(whatsapp_command("status please").is_none());
     }
 
