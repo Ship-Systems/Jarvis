@@ -86,8 +86,8 @@ pub struct WaMessage {
     /// Display / push name of the sender, when whatsmeow surfaced one.
     #[serde(default)]
     pub push_name: String,
-    /// Decoded text body (conversation or extendedTextMessage). Empty for
-    /// media-only messages — those are dropped before triage.
+    /// Decoded text body (conversation or extendedTextMessage). Media-only
+    /// messages use their attachment description as the triage body.
     #[serde(default)]
     pub text: String,
     /// Message unix timestamp (seconds).
@@ -140,7 +140,52 @@ pub struct WaMediaDescriptor {
     pub voice_note: bool,
 }
 
+impl WaMediaDescriptor {
+    /// A description suitable for the durable inbound message body.
+    pub fn description(&self) -> String {
+        let kind = match self.kind.trim().to_ascii_lowercase().as_str() {
+            "image" | "audio" | "video" | "document" | "sticker" => self.kind.trim(),
+            _ => "attachment",
+        };
+        let name = if self.file_name.trim().is_empty() {
+            "unnamed attachment"
+        } else {
+            self.file_name.trim()
+        };
+        format!("[{kind}: {name}, {}]", format_size(self.size))
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    const MB: f64 = 1_048_576.0;
+    const KB: f64 = 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes / MB)
+    } else if bytes >= KB {
+        format!("{:.0} KB", bytes / KB)
+    } else {
+        format!("{bytes:.0} B")
+    }
+}
+
 impl WaMessage {
+    /// Caption plus a safe, human-readable description of attached media.
+    /// This remains non-empty for a media-only message, so it can be stored
+    /// and triaged like any other inbound turn.
+    pub fn body_with_media(&self) -> String {
+        let Some(media) = &self.metadata.media else {
+            return self.text.clone();
+        };
+        let caption = self.text.trim();
+        let attachment = media.description();
+        if caption.is_empty() {
+            attachment
+        } else {
+            format!("{caption}\n{attachment}")
+        }
+    }
+
     /// Stable across redelivery and linked devices, distinct for every turn.
     pub fn stable_id(&self) -> String {
         format!("wa:{}:{}", self.chat.bare(), self.id)
@@ -158,7 +203,7 @@ impl WaMessage {
             && self.chat.bare() == linked_owner.bare()
             && self.sender.bare() == linked_owner.bare()
             && !self.id.trim().is_empty()
-            && !self.text.trim().is_empty()
+            && (!self.text.trim().is_empty() || self.metadata.media.is_some())
             && !self.metadata.is_edit
             && !self.metadata.is_revoke
     }
