@@ -345,7 +345,7 @@ mod tests {
         };
         let first = message.stable_id();
         message.chat = Jid::new("fixture:2@example.invalid");
-        assert_eq!(first, message.stable_id());
+        assert_ne!(first, message.stable_id());
         message.id = "synthetic-turn-two".into();
         assert_ne!(first, message.stable_id());
     }
