@@ -11,7 +11,7 @@ import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
 import { fillApproval } from "./fillAsk";
 import { answersFromForm, askLabel, parseNeedsInput } from "./needsInput.logic";
-import { cardRecipients } from "./cardRecipients.logic";
+import { cardRecipients, displayAddress } from "./cardRecipients.logic";
 import { rankPalette, type PaletteAction, type PalettePerson } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
@@ -100,6 +100,7 @@ const PLATFORMS: Readonly<Record<string, string>> = {
   whatsapp: "WhatsApp", telegram: "Telegram", linkedin: "LinkedIn", instagram: "Instagram", twitter: "X",
   reddit: "Reddit", gcal: "Calendar", calendar: "Calendar", calendly: "Calendly", luma: "Luma",
   partiful: "Partiful", meetup: "Meetup", notion: "Notion", linear: "Linear", github: "GitHub",
+  socialapi: "Social", facebook: "Facebook", tiktok: "TikTok", threads: "Threads", youtube: "YouTube",
 };
 
 /** Product name for an action's platform id; unknown ids are capitalized, never shown raw. */
@@ -107,6 +108,15 @@ export function platformLabel(p?: string): string {
   const id = p || "gmail";
   return PLATFORMS[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
 }
+/** The card's tag. Instagram and the other social networks arrive through
+ * SocialAPI: name the network, from the sender's `socialapi:<network>:` id
+ * or a "[Instagram DM from …]" subject, never the plumbing. */
+export function cardPlatformLabel(a: { platform?: string; fromEmail?: string | null; subject?: string | null }): string {
+  if (a.platform !== "socialapi") return platformLabel(a.platform);
+  const network = /socialapi:([a-z]+):/i.exec(a.fromEmail ?? "")?.[1] ?? /^\[([A-Za-z]+) (?:DM|comment|reply|mention)\b/i.exec(a.subject ?? "")?.[1];
+  return network ? platformLabel(network.toLowerCase()) : platformLabel("socialapi");
+}
+
 // Schemes a manual-send link may use; anything else (javascript:, data:) is dropped.
 const SAFE_LINK = /^(https?:|mailto:|sms:|tel:)/i;
 
@@ -136,6 +146,7 @@ function approvalsLocals(freshId?: string) {
     renderPlainText,
     stripDraftAnnotations,
     platformLabel,
+    cardPlatformLabel,
     cardRecipients,
     cardSubject,
     // #2818 — open needs-input asks on the card.
@@ -304,10 +315,14 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     const zone = ownerZone();
     const fmt = new Intl.DateTimeFormat("en-US", { timeZone: zone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
     res.render("web/conversation", {
-      c,
+      c: {
+        ...c,
+        counterpart: displayAddress(c.counterpart ?? ""),
+        messages: c.messages.map((m) => ({ ...m, sender: displayAddress(m.sender ?? "") })),
+      },
       first: before === undefined,
       link: c.open_link && /^https?:\/\//i.test(c.open_link) ? c.open_link : null,
-      platform: platformLabel(c.platform ?? ""),
+      platform: cardPlatformLabel({ platform: c.platform ?? "", fromEmail: c.counterpart, subject: c.subject }),
       when: (ms: number) => fmt.format(ms),
       renderPlainText,
     });
