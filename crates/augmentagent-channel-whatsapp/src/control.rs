@@ -689,7 +689,7 @@ impl WhatsappControlSurface {
                     match &trusted {
                         Some((origin, _)) => augmentagent_phone::context::scope(origin.clone(), None,
                             augmentagent_approval_discord::interaction::owner_history(true, qh.answer_turn(&audit_ctx, "", &query))).await,
-                        None => augmentagent_approval_discord::interaction::owner_history(!chat_jid.ends_with("@g.us"), qh.answer(&audit_ctx, &query)).await,
+                        None => augmentagent_approval_discord::interaction::owner_history(!chat_jid.ends_with("@g.us"), qh.answer_turn(&audit_ctx, "", &query)).await,
                     }
                 };
 
