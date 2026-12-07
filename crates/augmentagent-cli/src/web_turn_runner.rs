@@ -238,6 +238,17 @@ impl WebTurnRunner {
         None
     }
 
+    /// Commands do not consume attachments as model input. Consume staged
+    /// uploads anyway, so a command turn cannot leave them behind.
+    async fn discard_command_attachments(&self, attachments: &[web_attachments::WebAttachment]) {
+        if let (Some(dir), false) = (&self.uploads, attachments.is_empty()) {
+            for attachment in attachments {
+                let _ = tokio::fs::remove_file(dir.join(&attachment.id)).await;
+                let _ = tokio::fs::remove_file(dir.join(format!("{}.json", attachment.id))).await;
+            }
+        }
+    }
+
     async fn run(
         &self,
         thread_id: &str,
@@ -248,13 +259,13 @@ impl WebTurnRunner {
     ) {
         // #2874 — an owner command is answered without a model call, after
         // the same claim, so a cancelled turn runs no command.
-        if attachments.is_empty() {
-            if let Some(reply) = self.command_reply(thread_id, text).await {
-                return self.answer_command(turn_id, &reply);
-            }
-            if self.handler.is_web_owner_command(text) {
-                return self.run_command(thread_id, turn_id, text).await;
-            }
+        if let Some(reply) = self.command_reply(thread_id, text).await {
+            self.discard_command_attachments(&attachments).await;
+            return self.answer_command(turn_id, &reply);
+        }
+        if self.handler.is_web_owner_command(text) {
+            self.discard_command_attachments(&attachments).await;
+            return self.run_command(thread_id, turn_id, text).await;
         }
         // The turn's attachment files, deleted once the model call returns.
         let prepared = match (&self.uploads, attachments.is_empty()) {
