@@ -17,7 +17,7 @@
 //!
 //! | setting | meaning |
 //! | --- | --- |
-//! | `AUGMENTAGENT_NOTIFY_SURFACES` | `discord`, `slack` or both for every class; unset or `auto` = every configured surface |
+//! | `AUGMENTAGENT_NOTIFY_SURFACES` | `discord`, `slack`, `whatsapp` or a comma-separated combination for every class; unset or `auto` = every configured surface |
 //! | `AUGMENTAGENT_NOTIFY_SURFACES_<CLASS>` | the same for one class (`DIGEST`, `RESEARCH`, `REMINDER`, `AUDIT`, `HEALTH`, `REVIEW`) |
 //! | `AUGMENTAGENT_SLACK_NOTIFY_CHANNEL` | `dm` (default) or `control` |
 //! | `AUGMENTAGENT_NOTIFY_LATE_AFTER_SECS` | a notification delivered later than this after it was due is marked late (default 300) |
@@ -41,11 +41,11 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use augmentagent_channel_slack::notify::{NotifyPacing, SlackNotification, SlackNotifier};
-use augmentagent_store::{Store, SurfaceConversationRef};
+use augmentagent_store::{phone::PhoneOrigin, Store, SurfaceConversationRef, SurfacePlatform};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use crate::approval_routing::{Routing, SlackChannel};
+use crate::approval_routing::SlackChannel;
 
 pub const SURFACES_ENV: &str = "AUGMENTAGENT_NOTIFY_SURFACES";
 pub const SLACK_CHANNEL_ENV: &str = "AUGMENTAGENT_SLACK_NOTIFY_CHANNEL";
@@ -103,6 +103,7 @@ impl NotifyClass {
 pub enum Surface {
     Discord,
     Slack,
+    Whatsapp,
 }
 
 impl Surface {
@@ -110,7 +111,47 @@ impl Surface {
         match self {
             Self::Discord => "discord",
             Self::Slack => "slack",
+            Self::Whatsapp => "whatsapp",
         }
+    }
+}
+
+/// The notify-only destination selection for one class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotifyRouting {
+    pub discord: bool,
+    pub slack: bool,
+    pub whatsapp: bool,
+}
+
+impl NotifyRouting {
+    pub const AUTO: Self = Self {
+        discord: true,
+        slack: true,
+        whatsapp: true,
+    };
+
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::AUTO);
+        };
+        if value.eq_ignore_ascii_case("auto") {
+            return Ok(Self::AUTO);
+        }
+        let mut routing = Self {
+            discord: false,
+            slack: false,
+            whatsapp: false,
+        };
+        for word in value.split(',').map(str::trim).filter(|word| !word.is_empty()) {
+            match word.to_ascii_lowercase().as_str() {
+                "discord" => routing.discord = true,
+                "slack" => routing.slack = true,
+                "whatsapp" => routing.whatsapp = true,
+                _ => return Err(word.to_string()),
+            }
+        }
+        Ok(routing)
     }
 }
 
@@ -527,34 +568,36 @@ pub fn registry_gaps(
 /// Per-class surface selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routes {
-    default: Routing,
-    per_class: BTreeMap<NotifyClass, Routing>,
+    default: NotifyRouting,
+    per_class: BTreeMap<NotifyClass, NotifyRouting>,
 }
 
 impl Routes {
     /// Read [`SURFACES_ENV`] and every per-class override through `lookup`.
-    /// A value that is not `discord`/`slack`/`auto` is reported and that
-    /// setting falls back to its default.
+    /// A value that is not a supported surface or `auto` is reported and
+    /// that setting falls back to its default.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> (Self, Vec<String>) {
         let mut errors = Vec::new();
-        let default = Routing::parse(lookup(SURFACES_ENV).as_deref()).unwrap_or_else(|word| {
-            errors.push(format!(
-                "{SURFACES_ENV}=`{word}` is not discord or slack; notifying every configured surface"
-            ));
-            Routing::AUTO
-        });
+        let default = NotifyRouting::parse(lookup(SURFACES_ENV).as_deref()).unwrap_or_else(
+            |word| {
+                errors.push(format!(
+                    "{SURFACES_ENV}=`{word}` is not discord, slack or whatsapp; notifying every configured surface"
+                ));
+                NotifyRouting::AUTO
+            },
+        );
         let mut per_class = BTreeMap::new();
         for class in NotifyClass::ALL {
             let var = class.env_var();
             let Some(value) = lookup(&var).filter(|v| !v.trim().is_empty()) else {
                 continue;
             };
-            match Routing::parse(Some(&value)) {
+            match NotifyRouting::parse(Some(&value)) {
                 Ok(r) => {
                     per_class.insert(class, r);
                 }
                 Err(word) => errors.push(format!(
-                    "{var}=`{word}` is not discord or slack; using {SURFACES_ENV} for {}",
+                    "{var}=`{word}` is not discord, slack or whatsapp; using {SURFACES_ENV} for {}",
                     class.as_str()
                 )),
             }
@@ -570,7 +613,7 @@ impl Routes {
         routes
     }
 
-    pub fn for_class(&self, class: NotifyClass) -> Routing {
+    pub fn for_class(&self, class: NotifyClass) -> NotifyRouting {
         self.per_class.get(&class).copied().unwrap_or(self.default)
     }
 }
@@ -715,6 +758,7 @@ type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub struct NotifyRouter {
     routes: Routes,
     slack: Option<Arc<dyn NotificationSink>>,
+    whatsapp: Option<Arc<dyn NotificationSink>>,
     discord: BTreeMap<DiscordTarget, Arc<dyn NotificationSink>>,
     clock: Clock,
 }
@@ -731,6 +775,7 @@ impl NotifyRouter {
         Self {
             routes,
             slack: None,
+            whatsapp: None,
             discord: BTreeMap::new(),
             clock: Arc::new(system_now_ms),
         }
@@ -738,6 +783,11 @@ impl NotifyRouter {
 
     pub fn with_slack(mut self, sink: Arc<dyn NotificationSink>) -> Self {
         self.slack = Some(sink);
+        self
+    }
+
+    pub fn with_whatsapp(mut self, sink: Arc<dyn NotificationSink>) -> Self {
+        self.whatsapp = Some(sink);
         self
     }
 
@@ -771,7 +821,12 @@ impl NotifyRouter {
             {
                 pacing.late_after_ms = secs * 1000;
             }
-            router = router.with_slack(Arc::new(SlackOwnerSink::lazy(store, channel, pacing)));
+            router = router.with_slack(Arc::new(SlackOwnerSink::lazy(
+                Arc::clone(&store),
+                channel,
+                pacing,
+            )));
+            router = router.with_whatsapp(Arc::new(WhatsappOwnerSink::new(store)));
         }
         if let Some(sink) = DiscordChannelSink::from_env() {
             router = router.with_discord(DiscordTarget::Channel, Arc::new(sink));
@@ -792,6 +847,7 @@ impl NotifyRouter {
         };
         let routing = self.routes.for_class(class);
         (routing.slack && self.slack.is_some())
+            || (routing.whatsapp && self.whatsapp.is_some())
             || (routing.discord
                 && discord != DiscordTarget::Origin
                 && self.discord.contains_key(&discord))
@@ -844,6 +900,7 @@ impl NotifyRouter {
         // Slack first: it only queues, so a slow Discord call never holds it.
         for (surface, routed, sink) in [
             (Surface::Slack, routing.slack, self.slack.clone()),
+            (Surface::Whatsapp, routing.whatsapp, self.whatsapp.clone()),
             (Surface::Discord, routing.discord, discord),
         ] {
             let outcome = match (routed, sink) {
@@ -1006,6 +1063,53 @@ impl NotificationSink for SlackOwnerSink {
         };
         let notifier = SlackNotifier::new(store, destination.clone()).with_pacing(self.pacing);
         Self::enqueue(&notifier, n, now_ms)
+    }
+}
+
+/// WhatsApp: enqueue to the bound owner's authenticated self-chat. The
+/// WhatsApp phone-delivery worker sends the durable outbound record.
+pub struct WhatsappOwnerSink {
+    store: Arc<Store>,
+}
+
+impl WhatsappOwnerSink {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self { store }
+    }
+
+    fn origin(&self) -> anyhow::Result<Option<PhoneOrigin>> {
+        let platform = SurfacePlatform::new("whatsapp")?;
+        Ok(self
+            .store
+            .surface_owner_bindings(&platform)?
+            .into_iter()
+            .find_map(|binding| {
+                binding.direct_conversation().cloned().map(|conversation| PhoneOrigin {
+                    owner: binding.owner,
+                    conversation,
+                })
+            }))
+    }
+}
+
+#[async_trait]
+impl NotificationSink for WhatsappOwnerSink {
+    fn surface(&self) -> Surface {
+        Surface::Whatsapp
+    }
+
+    async fn deliver(&self, n: &ResolvedNotice, now_ms: i64) -> anyhow::Result<Delivered> {
+        let Some(origin) = self.origin()? else {
+            return Ok(Delivered::NotConfigured);
+        };
+        augmentagent_channel_whatsapp::phone_delivery::enqueue(
+            &self.store,
+            &origin,
+            &n.dedupe_key,
+            &n.body,
+            now_ms,
+        )?;
+        Ok(Delivered::Queued)
     }
 }
 
