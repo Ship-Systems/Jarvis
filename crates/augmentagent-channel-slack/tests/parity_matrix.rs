@@ -62,7 +62,8 @@ fn owner_command_scenario_covers_whatsapp_commands() {
             WhatsappMapping::Command
         ));
     }
-    let scenario = matrix()
+    let m = matrix();
+    let scenario = m
         .shared_scenarios
         .iter()
         .find(|scenario| scenario.id == "owner-command-registry")
