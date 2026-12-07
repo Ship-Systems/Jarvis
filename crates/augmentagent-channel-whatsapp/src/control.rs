@@ -18,6 +18,7 @@
 //!   - `approve` / `ok` / `send`              → `ApprovalActionHandler::approve`
 //!   - `revise <feedback>` / `redo <feedback>`→ `ApprovalActionHandler::revise`
 //!   - `decline` / `skip` / `no`              → `ApprovalActionHandler::skip`
+//!   - registered owner commands              → `QueryHandler::owner_command`
 //!   - anything else                          → `QueryHandler::answer`
 //!     (wiki / email / web question, same quality as Discord query mode)
 //!
@@ -42,8 +43,10 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use augmentagent_approval_discord::{
-    extract_text, inbound, ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker,
-    ApprovalError, AuditCtx, QueryHandler,
+    extract_text, inbound,
+    owner_commands::{find, OwnerCommand, PlainText, WhatsappMapping, OWNER_COMMANDS},
+    ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker, ApprovalError, AuditCtx,
+    QueryHandler,
 };
 use augmentagent_store::{Email, Store};
 
@@ -79,6 +82,49 @@ pub fn parse_control_command(body: &str) -> ControlCommand {
             ControlCommand::Revise(rest)
         }
         _ => ControlCommand::Query(trimmed.to_string()),
+    }
+}
+
+fn whatsapp_command(text: &str) -> Option<&'static OwnerCommand> {
+    let text = text.trim();
+    let (sigil, text) = match text.strip_prefix('!') {
+        Some(text) => (true, text),
+        None => (false, text),
+    };
+    let word = text.split_whitespace().next()?;
+    let command = find(word)?;
+    let has_arguments = text.split_once(char::is_whitespace).is_some();
+    match command.plain {
+        PlainText::Prefix if !sigil => Some(command),
+        PlainText::Sigil if sigil => Some(command),
+        PlainText::Exact if sigil || !has_arguments || command.name == "help" => Some(command),
+        _ => None,
+    }
+}
+
+fn whatsapp_help(command: Option<&OwnerCommand>) -> String {
+    match command {
+        Some(command) => format!(
+            "{}\nWhatsApp: {}",
+            command.usage,
+            match command.whatsapp {
+                WhatsappMapping::Command => "available",
+                WhatsappMapping::Blocked { reason, .. } => reason,
+                WhatsappMapping::Missing => "not mapped",
+            }
+        ),
+        None => format!(
+            "Owner commands:\n{}",
+            OWNER_COMMANDS.iter().map(|command| format!(
+                "{} — WhatsApp: {}",
+                command.usage,
+                match command.whatsapp {
+                    WhatsappMapping::Command => "available",
+                    WhatsappMapping::Blocked { reason, .. } => reason,
+                    WhatsappMapping::Missing => "not mapped",
+                }
+            )).collect::<Vec<_>>().join("\n")
+        ),
     }
 }
 
@@ -285,14 +331,42 @@ impl WhatsappControlSurface {
                 .await.ok();
             return Ok(true);
         }
+        let owner_command = whatsapp_command(&msg.text);
         let trusted = match &self.phone {
             Some(phone) => {
                 if self.check_send_gate(&chat_jid).is_err() { return Ok(true); }
-                let Some(origin) = phone.authorized_origin(msg) else { return Ok(true); };
-                Some(origin)
+                phone.authorized_origin(msg)
             }
             None => None,
         };
+        if let Some(command) = owner_command {
+            let Some((origin, _)) = trusted.as_ref() else {
+                self.send_to_control("Only the linked owner can use owner commands.").await.ok();
+                return Ok(true);
+            };
+            if command.name == "help" {
+                let target = msg.text.trim_start_matches('!').split_whitespace().nth(1).and_then(find);
+                self.send_to_control(&whatsapp_help(target)).await.ok();
+                return Ok(true);
+            }
+            if let WhatsappMapping::Blocked { reason, .. } = command.whatsapp {
+                self.send_to_control(reason).await.ok();
+                return Ok(true);
+            }
+            let Some(qh) = self.query_handler.clone() else {
+                self.send_to_control("Query mode is not enabled.").await.ok();
+                return Ok(true);
+            };
+            let audit_ctx = AuditCtx {
+                session_id: msg.stable_id(), guild_id: None, http: None, channel_id: None,
+                owner_authorized: true,
+            };
+            let answer = augmentagent_phone::context::scope(origin.clone(), None,
+                qh.owner_command(&audit_ctx, &msg.text)).await;
+            self.send_to_control(&answer.unwrap_or_else(|| "That owner command is unavailable on WhatsApp.".into())).await.ok();
+            return Ok(true);
+        }
+        if self.phone.is_some() && trusted.is_none() { return Ok(true); }
         if msg.is_outbound() && trusted.is_none() { return Ok(false); }
         let cmd = parse_control_command(&msg.text);
         match cmd {
@@ -699,6 +773,21 @@ mod tests {
             parse_control_command("who is Tony Siu?"),
             ControlCommand::Query("who is Tony Siu?".into())
         );
+    }
+
+    #[test]
+    fn whatsapp_registry_recognizes_supported_command_forms() {
+        assert_eq!(whatsapp_command("model set codex").unwrap().name, "model");
+        assert_eq!(whatsapp_command("!loops").unwrap().name, "processes");
+        assert!(whatsapp_command("status please").is_none());
+    }
+
+    #[test]
+    fn whatsapp_help_is_generated_from_the_registry() {
+        let help = whatsapp_help(None);
+        for command in OWNER_COMMANDS {
+            assert!(help.contains(command.usage));
+        }
     }
 
     #[test]
