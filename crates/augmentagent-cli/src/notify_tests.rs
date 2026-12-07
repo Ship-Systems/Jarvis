@@ -612,7 +612,15 @@ fn routing_is_configurable_per_class() {
     };
     assert_eq!(r.for_class(NotifyClass::Digest), discord_only);
     assert_eq!(r.for_class(NotifyClass::Audit), slack_only);
-    assert_eq!(r.for_class(NotifyClass::Health), NotifyRouting::AUTO);
+    assert_eq!(
+        r.for_class(NotifyClass::Health),
+        NotifyRouting {
+            discord: true,
+            slack: true,
+            whatsapp: false,
+        },
+        "an explicit discord,slack override excludes WhatsApp"
+    );
     assert_eq!(
         NotifyClass::Reminder.env_var(),
         "AUGMENTAGENT_NOTIFY_SURFACES_REMINDER"
