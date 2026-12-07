@@ -270,7 +270,7 @@ func (s *sidecar) handleWAEvent(rawEvt interface{}) {
 			agentOutbound = s.agentOutbound(s.client.Store.ID.ToNonAD().String(), evt.Info.Chat.ToNonAD().String(), string(evt.Info.ID))
 		}
 		chat := evt.Info.Chat.ToNonAD()
-		if entry, ok := retainedMedia(evt.Message); s.media != nil && ok {
+		if entry, ok := retainedMedia(evt.Message); s.media != nil && chat.Server == "s.whatsapp.net" && ok {
 			s.media.insert(mediaKey(chat.String(), string(evt.Info.ID)), entry, time.Now())
 		}
 		historyID := string(evt.Info.ID)
