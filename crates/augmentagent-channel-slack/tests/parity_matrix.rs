@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use augmentagent_approval_discord::owner_commands::{WhatsappMapping, OWNER_COMMANDS};
 use augmentagent_channel_slack::parity::{
     cargo_commands, check, parse, render_text, report, Blocker, CheckContext, HostEvidence,
     ParityMatrix, RowStatus, TestRef, ViolationKind, EPIC_COVERAGE, MATRIX_PATH,
@@ -51,6 +52,27 @@ fn has(found: &[(ViolationKind, String)], kind: ViolationKind, subject: &str) ->
 fn the_checked_in_matrix_passes_every_check() {
     let found = kinds(&matrix());
     assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn owner_command_scenario_covers_whatsapp_commands() {
+    for name in ["reset", "new"] {
+        assert!(matches!(
+            OWNER_COMMANDS.iter().find(|command| command.name == name).unwrap().whatsapp,
+            WhatsappMapping::Command
+        ));
+    }
+    let scenario = matrix()
+        .shared_scenarios
+        .iter()
+        .find(|scenario| scenario.id == "owner-command-registry")
+        .unwrap();
+    let whatsapp = scenario.surfaces.get("whatsapp").unwrap();
+    assert!(whatsapp.gap.is_none());
+    assert!(whatsapp
+        .tests
+        .iter()
+        .any(|test| test.name == "whatsapp_registry_recognizes_supported_command_forms"));
 }
 
 #[test]
