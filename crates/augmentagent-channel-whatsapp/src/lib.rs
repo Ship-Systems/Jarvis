@@ -24,6 +24,7 @@ pub mod channel;
 pub mod control;
 mod phone;
 pub mod phone_delivery;
+pub mod notify_outbox;
 pub mod types;
 
 pub use api::{default_socket_path, WaClient, WaError};
