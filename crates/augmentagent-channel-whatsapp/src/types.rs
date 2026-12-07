@@ -173,16 +173,21 @@ impl WaMessage {
     /// This remains non-empty for a media-only message, so it can be stored
     /// and triaged like any other inbound turn.
     pub fn body_with_media(&self) -> String {
-        let Some(media) = &self.metadata.media else {
-            return self.text.clone();
+        let mut body = match &self.metadata.media {
+            Some(media) if self.text.trim().is_empty() => media.description(),
+            Some(media) => format!("{}\n{}", self.text.trim(), media.description()),
+            None => self.text.clone(),
         };
-        let caption = self.text.trim();
-        let attachment = media.description();
-        if caption.is_empty() {
-            attachment
-        } else {
-            format!("{caption}\n{attachment}")
+        if self.chat.is_group() && !self.metadata.quoted_message_id.trim().is_empty() {
+            body.push_str(&format!("\n\n[reply to {}]", self.metadata.quoted_message_id));
         }
+        if self.chat.is_group() && !self.metadata.mentioned_jids.is_empty() {
+            body.push_str(&format!(
+                "\n\n[mentions {}]",
+                self.metadata.mentioned_jids.join(", ")
+            ));
+        }
+        body
     }
 
     /// Stable across redelivery and linked devices, distinct for every turn.
@@ -223,13 +228,7 @@ impl WaMessage {
             self.push_name.clone()
         };
         let from = format!("{} <whatsapp:{}>", display, self.sender.bare());
-        let mut body = self.text.clone();
-        if self.chat.is_group() && !self.metadata.quoted_message_id.trim().is_empty() {
-            body.push_str(&format!("\n\n[reply to {}]", self.metadata.quoted_message_id));
-        }
-        if self.chat.is_group() && !self.metadata.mentioned_jids.is_empty() {
-            body.push_str(&format!("\n\n[mentions {}]", self.metadata.mentioned_jids.join(", ")));
-        }
+        let body = self.body_with_media();
         Email {
             attachments: Vec::new(),
             to: String::new(),
