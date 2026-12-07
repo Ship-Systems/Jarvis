@@ -480,28 +480,46 @@ fn quote_progress_query(query: &str) -> String {
 }
 
 pub fn chunk_for_whatsapp(s: &str) -> Vec<String> {
-    if s.len() <= WA_CHUNK {
+    if s.len() <= WA_CHUNK && s.matches("```").count() % 2 == 0 {
         return vec![s.to_string()];
     }
+
     let mut out = Vec::new();
     let mut buf = String::new();
-    for line in s.split_inclusive('\n') {
-        if buf.len() + line.len() > WA_CHUNK && !buf.is_empty() {
-            out.push(std::mem::take(&mut buf));
+    let mut offset = 0;
+    let mut fence_open = false;
+
+    while offset < s.len() {
+        if buf.is_empty() && fence_open {
+            buf.push_str("```");
         }
-        if line.len() > WA_CHUNK {
-            // A single very long line — hard-split on char boundaries.
-            for ch in line.chars() {
-                if buf.len() + ch.len_utf8() > WA_CHUNK {
-                    out.push(std::mem::take(&mut buf));
-                }
-                buf.push(ch);
-            }
+
+        let (piece, is_fence) = if s[offset..].starts_with("```") {
+            ("```", true)
         } else {
-            buf.push_str(line);
+            let ch = s[offset..].chars().next().expect("offset is in bounds");
+            (&s[offset..offset + ch.len_utf8()], false)
+        };
+        let open_after_piece = if is_fence { !fence_open } else { fence_open };
+        let closing_len = usize::from(open_after_piece) * 3;
+
+        if buf.len() + piece.len() + closing_len > WA_CHUNK && !buf.is_empty() {
+            if fence_open {
+                buf.push_str("```");
+            }
+            out.push(std::mem::take(&mut buf));
+            continue;
         }
+
+        buf.push_str(piece);
+        offset += piece.len();
+        fence_open = open_after_piece;
     }
+
     if !buf.is_empty() {
+        if fence_open {
+            buf.push_str("```");
+        }
         out.push(buf);
     }
     out
@@ -597,6 +615,15 @@ mod tests {
         assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|c| c.len() <= WA_CHUNK + 8));
         assert_eq!(chunks.concat(), big);
+    }
+
+    #[test]
+    fn chunk_for_whatsapp_rebalances_code_fences_across_chunks() {
+        let answer = format!("```text\n{}\n```", "x".repeat(WA_CHUNK * 2));
+        let chunks = chunk_for_whatsapp(&answer);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= WA_CHUNK));
+        assert!(chunks.iter().all(|chunk| chunk.matches("```").count() % 2 == 0));
     }
 
     #[test]
