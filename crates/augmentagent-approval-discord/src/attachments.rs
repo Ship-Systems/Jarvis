@@ -172,18 +172,21 @@ fn read_scoped_attachment(_root: &std::fs::File, _relative: &Path) -> std::io::R
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "scoped attachment reads require Unix"))
 }
 
-/// One-stop preparation for posting: extract markers, read the surviving
-/// files into serenity attachments, and fold every refusal/read failure into
-/// the posted text as a `⚠️` line. Returns `(posted_text, attachments)`.
+/// A transport-neutral file prepared for answer delivery.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PreparedFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Prepare answer text and validated files for transport delivery.
 ///
-/// The posted text is never empty when there is something to deliver: an
-/// answer that was ONLY markers gets a `📎` placeholder line so the Discord
-/// send (which rejects empty content-with-files less gracefully than you'd
-/// hope) always has a body.
-pub async fn prepare_answer_delivery(
+/// Files are read through a descriptor pinned to the wiki root. Refused
+/// markers and read failures are appended to the text as visible `⚠️` notes.
+pub async fn prepare_answer_files(
     answer: &str,
     wiki_root: Option<&Path>,
-) -> (String, Vec<CreateAttachment>) {
+) -> (String, Vec<PreparedFile>) {
     // Pin the trusted root before resolving model-provided markers. Replacing
     // that directory later cannot redirect reads into a different tree.
     let pinned_root = wiki_root.and_then(|root| {
@@ -218,9 +221,12 @@ pub async fn prepare_answer_delivery(
                 _ => Err(std::io::Error::other("attachment root changed")),
             },
             None => Err(std::io::Error::other("attachment root unavailable")),
-        }.map(|bytes| CreateAttachment::bytes(bytes, path.file_name().unwrap_or_default().to_string_lossy()));
+        }.map(|bytes| PreparedFile {
+            name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            bytes,
+        });
         match result {
-            Ok(a) => attachments.push(a),
+            Ok(file) => attachments.push(file),
             Err(e) => {
                 warn!("outbound attachment read failed for {}: {e}", path.display());
                 notes.push(format!(
@@ -248,6 +254,22 @@ pub async fn prepare_answer_delivery(
         text = "\u{1f4ce} file attached".to_string();
     }
 
+    (text, attachments)
+}
+
+/// Prepare answer text and Discord attachments.
+///
+/// This retains Discord's delivery API while delegating validation and scoped
+/// reads to [`prepare_answer_files`].
+pub async fn prepare_answer_delivery(
+    answer: &str,
+    wiki_root: Option<&Path>,
+) -> (String, Vec<CreateAttachment>) {
+    let (text, files) = prepare_answer_files(answer, wiki_root).await;
+    let attachments = files
+        .into_iter()
+        .map(|file| CreateAttachment::bytes(file.bytes, file.name))
+        .collect();
     (text, attachments)
 }
 
@@ -441,6 +463,40 @@ mod tests {
         let out = extract_attach_markers("ATTACH: report.md", None);
         assert!(out.files.is_empty());
         assert!(out.notes[0].contains("no wiki root"), "{:?}", out.notes);
+    }
+
+    #[tokio::test]
+    async fn prepared_files_match_discord_delivery_text_and_bytes() {
+        let dir = root();
+        let source = b"synthetic report bytes";
+        fs::write(dir.path().join("report.md"), source).unwrap();
+        let answer =
+            "register: standard (she capitalizes), mirroring\n```\nhello casey\n```\nATTACH: report.md\nATTACH: ../outside.md";
+
+        let (prepared_text, prepared_files) =
+            prepare_answer_files(answer, Some(dir.path())).await;
+        let (delivery_text, delivery_files) = prepare_answer_delivery(answer, Some(dir.path())).await;
+
+        assert_eq!(prepared_text, delivery_text);
+        assert!(prepared_text.contains("⚠️ couldn't attach `../outside.md`"));
+        assert!(prepared_text.contains("⚠️ register mismatch"));
+        assert_eq!(prepared_files.len(), 1);
+        assert_eq!(prepared_files[0].name, "report.md");
+        assert_eq!(prepared_files[0].bytes, source);
+        assert_eq!(delivery_files.len(), 1);
+        assert_eq!(prepared_files[0].bytes, delivery_files[0].data);
+        assert_eq!(delivery_files[0].data, source);
+    }
+
+    #[tokio::test]
+    async fn marker_only_answer_gets_placeholder_text_in_neutral_preparation() {
+        let dir = root();
+        fs::write(dir.path().join("report.md"), b"synthetic report").unwrap();
+
+        let (text, files) = prepare_answer_files("ATTACH: report.md", Some(dir.path())).await;
+
+        assert_eq!(text, "📎 file attached");
+        assert_eq!(files.len(), 1);
     }
 
     #[tokio::test]
