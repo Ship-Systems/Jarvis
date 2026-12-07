@@ -512,8 +512,12 @@ impl WhatsappControlSurface {
                         let when = format_schedule_time(at_ms, &zone);
                         self.send_to_control(&format!("Scheduled — sends {when}.")).await.ok();
                     }
-                    Ok(None) => self.send_to_control("Draft is pending approval.").await.ok(),
-                    Err(_) => self.send_to_control("Couldn't read that draft's status.").await.ok(),
+                    Ok(None) => {
+                        self.send_to_control("Draft is pending approval.").await.ok();
+                    }
+                    Err(_) => {
+                        self.send_to_control("Couldn't read that draft's status.").await.ok();
+                    }
                 }
                 Ok(true)
             }
@@ -858,6 +862,30 @@ mod tests {
         assert_eq!(
             parse_control_command("revise"),
             ControlCommand::Revise(String::new())
+        );
+    }
+
+    #[test]
+    fn parses_scheduled_draft_controls() {
+        assert_eq!(
+            parse_control_command("schedule a1 tomorrow at 9am"),
+            ControlCommand::Schedule {
+                target: "a1".into(),
+                when: "tomorrow at 9am".into(),
+                reschedule: false,
+            }
+        );
+        assert_eq!(
+            parse_control_command("sendnow a1"),
+            ControlCommand::SendNow("a1".into())
+        );
+        assert_eq!(
+            parse_control_command("requeue a1"),
+            ControlCommand::Requeue("a1".into())
+        );
+        assert_eq!(
+            parse_control_command("cancel a1"),
+            ControlCommand::Cancel("a1".into())
         );
     }
 
