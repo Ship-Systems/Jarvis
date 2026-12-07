@@ -404,13 +404,14 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
         if self.store.is_message_processed(&email.message_id)? {
             return Ok(());
         }
-        if matches!(
-            subscription_mode,
-            Some(SubscriptionMode::Digest | SubscriptionMode::StoreOnly)
-        ) {
-            self.store
-                .mark_email_processed(&email.message_id, TriageResult::Skip)?;
-            return Ok(());
+        match subscription_mode {
+            Some(SubscriptionMode::Digest) => return Ok(()),
+            Some(SubscriptionMode::StoreOnly) => {
+                self.store
+                    .mark_email_processed(&email.message_id, TriageResult::DigestOnly)?;
+                return Ok(());
+            }
+            Some(SubscriptionMode::Priority) | None => {}
         }
 
         outcome.messages_dispatched += 1;
@@ -1366,11 +1367,18 @@ mod tests {
         ch.inbox.lock().await.push(message);
 
         let out = ch.poll_once().await.unwrap();
-        let (kind, from, body, processed): (String, String, String, Option<i64>) = store
+        let (kind, from, body): (String, String, String) = store
             .with_conn(|c| c.query_row(
-                "SELECT kind, fromEmail, body, agentProcessedAt FROM emails WHERE messageId = ?1",
+                "SELECT kind, fromEmail, body FROM emails WHERE messageId = ?1",
                 [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ))
+            .unwrap();
+        let (triage, processed): (Option<String>, Option<i64>) = store
+            .with_conn(|c| c.query_row(
+                "SELECT triageResult, agentProcessedAt FROM emails WHERE messageId = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             ))
             .unwrap();
         assert_eq!(out.groups_dropped, 0);
@@ -1378,7 +1386,8 @@ mod tests {
         assert_eq!(from, "Synthetic Sender <whatsapp:15557654321@s.whatsapp.net>");
         assert!(body.contains("[reply to quoted-message]"));
         assert!(body.contains("[mentions 15550000000@s.whatsapp.net]"));
-        assert!(processed.is_some());
+        assert_eq!(triage, None);
+        assert_eq!(processed, None);
         assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -1407,12 +1416,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_only_dm_makes_no_reasoner_call() {
+    async fn store_only_subscribed_group_makes_no_reasoner_call() {
         let (store, _f) = tmp_store();
-        let chat = "15551234567@s.whatsapp.net";
-        store.allow_whatsapp_inbound(chat).unwrap();
+        let group = "120363001234567892@g.us";
         store
-            .upsert_subscription(PLATFORM, chat, "synthetic dm", SubscriptionMode::StoreOnly, None)
+            .upsert_subscription(
+                PLATFORM,
+                group,
+                "synthetic store-only group",
+                SubscriptionMode::StoreOnly,
+                None,
+            )
             .unwrap();
         let reasoner = Arc::new(ScriptedReasoner::new([]));
         let ch = channel(
@@ -1420,12 +1434,21 @@ mod tests {
             Arc::clone(&reasoner),
             Arc::new(CountingBroker::default()),
         );
-        let message = msg("store-only", "save this");
+        let mut message = msg("store-only", "save this");
+        message.chat = Jid::new(group);
         let id = message.stable_id();
         ch.inbox.lock().await.push(message);
 
         ch.poll_once().await.unwrap();
         assert!(store.is_message_processed(&id).unwrap());
+        let triage: Option<String> = store
+            .with_conn(|c| c.query_row(
+                "SELECT triageResult FROM emails WHERE messageId = ?1",
+                [&id],
+                |r| r.get(0),
+            ))
+            .unwrap();
+        assert_eq!(triage.as_deref(), Some("digest_only"));
         assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
