@@ -41,7 +41,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{info, warn};
 
 use augmentagent_approval_discord::{
@@ -134,7 +134,14 @@ fn whatsapp_command(text: &str) -> Option<&'static OwnerCommand> {
     match command.plain {
         PlainText::Prefix if !sigil => Some(command),
         PlainText::Sigil if sigil => Some(command),
-        PlainText::Exact if sigil || !has_arguments || command.name == "help" => Some(command),
+        PlainText::Exact
+            if sigil
+                || !has_arguments
+                || command.name == "help"
+                || (command.name == "cancel" && text.eq_ignore_ascii_case("cancel all")) =>
+        {
+            Some(command)
+        }
         _ => None,
     }
 }
@@ -177,6 +184,24 @@ struct PreparedMediaQuery {
     prompt: String,
     rejected: Vec<inbound::Rejected>,
     paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+struct TurnScheduler {
+    chats: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+impl TurnScheduler {
+    async fn lock(&self, chat_jid: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut chats = self.chats.lock().await;
+            chats
+                .entry(chat_jid.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
+    }
 }
 
 impl PreparedMediaQuery {
@@ -267,6 +292,7 @@ pub struct WhatsappControlSurface {
     /// Most-recently-posted card per control chat. WhatsApp has no per-message
     /// buttons, so a bare `approve` applies to the chat's active card.
     active_card: Arc<Mutex<HashMap<String, String>>>,
+    turns: TurnScheduler,
     phone: Option<Arc<crate::phone::PhoneControl>>,
 }
 
@@ -285,6 +311,7 @@ impl WhatsappControlSurface {
             action_handler,
             query_handler,
             active_card: Arc::new(Mutex::new(HashMap::new())),
+            turns: TurnScheduler::default(),
             phone: None,
         }
     }
@@ -654,6 +681,9 @@ impl WhatsappControlSurface {
                 Ok(true)
             }
             ControlCommand::Query(q) => {
+                // Keep a chat's native session single-writer while allowing
+                // unrelated control chats to make progress independently.
+                let _turn = self.turns.lock(&chat_jid).await;
                 let Some(qh) = self.query_handler.clone() else {
                     self.send_to_control("Query mode is not enabled.").await.ok();
                     return Ok(true);
@@ -1024,6 +1054,27 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn turn_scheduler_serializes_each_chat_without_blocking_other_chats() {
+        let scheduler = TurnScheduler::default();
+        let first = scheduler.lock("one@s.whatsapp.net").await;
+        let second_scheduler = scheduler.clone();
+        let mut second = tokio::spawn(async move {
+            let _guard = second_scheduler.lock("one@s.whatsapp.net").await;
+            "second"
+        });
+        let other_scheduler = scheduler.clone();
+        let other = tokio::time::timeout(std::time::Duration::from_millis(50), async move {
+            let _guard = other_scheduler.lock("two@s.whatsapp.net").await;
+            "other"
+        })
+        .await;
+        assert_eq!(other.unwrap(), "other");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut second).await.is_err());
+        drop(first);
+        assert_eq!(second.await.unwrap(), "second");
+    }
+
     #[test]
     fn parses_approve_synonyms() {
         for v in ["approve", "OK", " send ", "yes", "Y"] {
@@ -1094,6 +1145,11 @@ mod tests {
     fn whatsapp_registry_recognizes_supported_command_forms() {
         assert_eq!(whatsapp_command("model set codex").unwrap().name, "model");
         assert_eq!(whatsapp_command("!loops").unwrap().name, "processes");
+        for command in ["status", "cancel", "cancel all", "reset", "new"] {
+            assert!(whatsapp_command(command).is_some(), "{command}");
+        }
+        assert!(matches!(whatsapp_command("cancel").unwrap().whatsapp, WhatsappMapping::Command));
+        assert!(matches!(whatsapp_command("reset").unwrap().whatsapp, WhatsappMapping::Command));
         assert!(whatsapp_command("status please").is_none());
     }
 
