@@ -298,6 +298,34 @@ pub trait ApprovalBroker: Send + Sync {
         Ok(None)
     }
 
+    /// Post a scheduled notice and return durable transport-native pointers.
+    /// The numeric method above remains for Discord-compatible brokers.
+    async fn post_scheduled_notice_pointer(
+        &self,
+        action_id: &str,
+        email: &Email,
+        sends_at_local: &str,
+        sends_at_ms: i64,
+        to_display: &str,
+    ) -> Result<Option<(String, String)>, ApprovalError> {
+        Ok(self
+            .post_scheduled_notice(action_id, email, sends_at_local, sends_at_ms, to_display)
+            .await?
+            .map(|(channel_id, message_id)| (channel_id.to_string(), message_id.to_string())))
+    }
+
+    /// Retire a scheduled notice identified by durable transport-native pointers.
+    async fn delete_notice_pointer(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<(), ApprovalError> {
+        let (Ok(channel_id), Ok(message_id)) = (channel_id.parse(), message_id.parse()) else {
+            return Err(ApprovalError::Unsupported("non-numeric notice pointer".into()));
+        };
+        self.delete_message(channel_id, message_id).await
+    }
+
     /// #501 — post an approval card and return its Discord
     /// `(channel_id, message_id)` pair, honoring the persisted redraft count
     /// (so a refined-to-cap card is reposted WITHOUT the quick-refine row —
