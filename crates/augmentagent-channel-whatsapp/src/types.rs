@@ -211,6 +211,8 @@ pub struct WaContact {
     /// Unix seconds of the last message in the chat, when known.
     #[serde(default)]
     pub last_message_at: i64,
+    #[serde(default)]
+    pub is_group: bool,
 }
 
 /// An event pushed by the sidecar over the UDS event stream. `received-message`
