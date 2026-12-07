@@ -370,8 +370,8 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
             }
         }
 
-        // Pure-media (no decoded text) — nothing for the reasoner.
-        if msg.text.trim().is_empty() {
+        let body = msg.body_with_media();
+        if body.trim().is_empty() {
             return Ok(());
         }
 
@@ -379,7 +379,8 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
         // already run, and nothing durable has happened to this message yet.
         self.evaluate_dm_alert(&msg);
 
-        let email = msg.into_email(&self.config.phone);
+        let mut email = msg.into_email(&self.config.phone);
+        email.body = body;
         self.store.upsert_email(&email)?;
         if self.store.is_email_complete(&email.message_id)? {
             return Ok(());
@@ -887,7 +888,11 @@ impl InboundSource for WhatsappInbound {
         };
         Ok(drained
             .into_iter()
-            .filter(|m| m.chat.is_personal() && !m.is_outbound() && !m.text.trim().is_empty())
+            .filter(|m| {
+                m.chat.is_personal()
+                    && !m.is_outbound()
+                    && (!m.text.trim().is_empty() || m.metadata.media.is_some())
+            })
             .map(|m| message_to_work_item(&m))
             .collect())
     }
@@ -1374,6 +1379,44 @@ mod tests {
         let out = ch.poll_once().await.unwrap();
         assert_eq!(out.messages_dispatched, 0);
         assert!(r.responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn media_only_dm_is_triaged_with_an_attachment_line() {
+        let (store, _f) = tmp_store();
+        store
+            .allow_whatsapp_inbound("15551234567@s.whatsapp.net")
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        let mut media = msg("image-only", "");
+        media.metadata.media = Some(crate::types::WaMediaDescriptor {
+            kind: "image".into(),
+            mime_type: "image/jpeg".into(),
+            file_name: "photo.jpg".into(),
+            size: 1_258_291,
+            duration_secs: 0,
+            voice_note: false,
+        });
+        ch.inbox.lock().await.push(media);
+
+        let out = ch.poll_once().await.unwrap();
+        let body: String = store
+            .with_conn(|c| c.query_row(
+                "SELECT body FROM emails WHERE messageId = ?1",
+                ["wa:15551234567@s.whatsapp.net:image-only"],
+                |r| r.get(0),
+            ))
+            .unwrap();
+        assert_eq!(out.messages_dispatched, 1);
+        assert_eq!(body, "[image: photo.jpg, 1.2 MB]");
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
