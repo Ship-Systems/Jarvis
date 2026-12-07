@@ -141,6 +141,7 @@ mod triage_prefilter_cmd;
 mod apple_notes;
 mod imessage_send;
 mod imessage_owner;
+mod whatsapp_owner;
 mod imessage_compose;
 mod whatsapp_compose;
 mod owner_alerts;
@@ -12527,6 +12528,9 @@ impl QueryHandler for WikiQuerier {
         self.running_text_turns.get(session).map(|r|r.cancel.clone())
     }
     async fn owner_command(&self,ctx:&augmentagent_approval_discord::AuditCtx,text:&str)->Option<String> {
+        if let Some(reply) = whatsapp_owner::owner_command(self, ctx, text).await {
+            return Some(reply);
+        }
         imessage_owner::owner_command(self,ctx,text).await
     }
     fn autoship_bound(&self, context: &augmentagent_approval_discord::autoship::Context) -> anyhow::Result<bool> {
