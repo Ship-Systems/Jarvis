@@ -203,7 +203,7 @@ impl WaMessage {
             && self.chat.bare() == linked_owner.bare()
             && self.sender.bare() == linked_owner.bare()
             && !self.id.trim().is_empty()
-            && !self.text.trim().is_empty()
+            && (!self.text.trim().is_empty() || self.metadata.media.is_some())
             && !self.metadata.is_edit
             && !self.metadata.is_revoke
     }
