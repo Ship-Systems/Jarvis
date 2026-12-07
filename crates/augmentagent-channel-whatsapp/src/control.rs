@@ -47,10 +47,13 @@ use tracing::{info, warn};
 use augmentagent_approval_discord::{
     extract_text, inbound,
     owner_commands::{find, OwnerCommand, PlainText, WhatsappMapping, OWNER_COMMANDS},
-    ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker, ApprovalError, AuditCtx,
-    QueryHandler,
+    ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker, ApprovalCardSurface,
+    ApprovalError, AuditCtx, QueryHandler,
 };
-use augmentagent_store::{Email, Store};
+use augmentagent_store::{
+    ApprovalCardState, Email, Store, SurfaceAccountRef, SurfaceConversationRef, SurfaceMessageRef,
+    SurfacePlatform,
+};
 
 use crate::api::WaClient;
 use crate::channel::control_enabled;
@@ -325,14 +328,124 @@ impl WhatsappControlSurface {
 
     /// Send text to the control chat, enforcing all gates.
     async fn send_to_control(&self, text: &str) -> Result<(), ApprovalError> {
+        self.send_to_control_with_id(text).await.map(|_| ())
+    }
+
+    /// Send text and retain the provider's durable message pointer.
+    async fn send_to_control_with_id(&self, text: &str) -> Result<String, ApprovalError> {
         let jid = self.config.control_chat_jid.clone();
         self.check_send_gate(&jid)
             .map_err(ApprovalError::Discord)?;
         self.client
             .send_text(&jid, text)
             .await
-            .map_err(|e| ApprovalError::Discord(format!("wa send_text: {e}")))?;
+            .map_err(|e| ApprovalError::Discord(format!("wa send_text: {e}")))
+    }
+
+    fn notice_message(&self, message_id: &str) -> Option<SurfaceMessageRef> {
+        let device = self.config.control_chat_jid.split('@').next()?;
+        let account = SurfaceAccountRef::new(
+            SurfacePlatform::new("whatsapp").expect("static platform"),
+            format!("device:{device}"),
+        ).ok()?;
+        let conversation = SurfaceConversationRef::new(
+            account,
+            self.config.control_chat_jid.clone(),
+            None,
+        ).ok()?;
+        SurfaceMessageRef::new(conversation, message_id.to_string()).ok()
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64
+    }
+
+    fn platform() -> SurfacePlatform {
+        SurfacePlatform::new("whatsapp").expect("static platform")
+    }
+
+    /// Post a notice once and preserve its pointer for status follow-ups.
+    async fn post_scheduled_notice_card(
+        &self,
+        action_id: &str,
+        to_display: &str,
+        sends_at_local: &str,
+    ) -> Result<(), ApprovalError> {
+        let cards = self.store.approval_cards_for_action(&Self::platform(), action_id)
+            .map_err(|e| ApprovalError::Discord(format!("wa scheduled notice lookup: {e}")))?;
+        let rendered = format!("scheduled:{sends_at_local}");
+        if cards.iter().any(|card| card.state != ApprovalCardState::Replaced
+            && card.rendered_status == rendered)
+        {
+            return Ok(());
+        }
+
+        if let Some(card) = cards.iter().find(|card| card.state != ApprovalCardState::Replaced) {
+            self.send_to_control_with_id(&render_schedule_status("scheduled", Some(sends_at_local)))
+                .await?;
+            self.store.mark_approval_card(
+                &card.message,
+                ApprovalCardState::Live,
+                sends_at_local,
+                &rendered,
+                Self::now_ms(),
+            ).map_err(|e| ApprovalError::Discord(format!("wa scheduled notice mark: {e}")))?;
+            return Ok(());
+        }
+
+        let message_id = self.send_to_control_with_id(
+            &render_scheduled_notice(action_id, to_display, sends_at_local),
+        ).await?;
+        let Some(message) = self.notice_message(&message_id) else {
+            return Err(ApprovalError::Discord(
+                "wa scheduled notice returned an invalid message id".into(),
+            ));
+        };
+        self.store.record_approval_card(
+            &message, action_id, sends_at_local, &rendered, Self::now_ms(),
+        ).map_err(|e| ApprovalError::Discord(format!("wa scheduled notice record: {e}")))?;
         Ok(())
+    }
+
+    /// Repair notices after restarts and report each changed action once.
+    pub async fn reconcile(&self) -> usize {
+        let cards = match self.store.live_approval_cards(&Self::platform()) {
+            Ok(cards) => cards,
+            Err(e) => {
+                warn!("whatsapp scheduled notices: could not read cards: {e}");
+                return 0;
+            }
+        };
+        let mut changed = 0;
+        for live in cards {
+            let Some(status) = live.action_status else { continue };
+            let scheduled = live.card.rendered_status.starts_with("scheduled:");
+            if status == live.card.rendered_status || (scheduled && status == "scheduled") {
+                continue;
+            }
+            let when = (status == "scheduled").then_some(live.card.draft_digest.as_str());
+            match self.send_to_control_with_id(&render_schedule_status(&status, when)).await {
+                Ok(_) => {
+                    let state = if matches!(status.as_str(), "pending" | "sending" | "scheduled") {
+                        ApprovalCardState::Live
+                    } else {
+                        ApprovalCardState::Settled
+                    };
+                    if let Err(e) = self.store.mark_approval_card(
+                        &live.card.message, state, &live.card.draft_digest, &status, Self::now_ms(),
+                    ) {
+                        warn!(action_id = %live.card.action_id, "whatsapp scheduled notice: could not mark status: {e}");
+                    } else {
+                        changed += 1;
+                    }
+                }
+                Err(e) => warn!(action_id = %live.card.action_id, "whatsapp scheduled notice update failed: {e}"),
+            }
+        }
+        changed
     }
 
     /// Handle one inbound message from the control chat. No-op (returns
@@ -748,6 +861,42 @@ impl ApprovalBroker for WhatsappControlSurface {
         self.post_card(action_id, email, draft).await
     }
 
+    async fn post_scheduled_notice(
+        &self,
+        action_id: &str,
+        _email: &Email,
+        sends_at_local: &str,
+        _sends_at_ms: i64,
+        to_display: &str,
+    ) -> Result<Option<(u64, u64)>, ApprovalError> {
+        self.post_scheduled_notice_card(action_id, to_display, sends_at_local).await?;
+        Ok(None)
+    }
+
+    async fn post_scheduled_notice_pointer(
+        &self,
+        action_id: &str,
+        email: &Email,
+        sends_at_local: &str,
+        sends_at_ms: i64,
+        to_display: &str,
+    ) -> Result<Option<(String, String)>, ApprovalError> {
+        self.post_scheduled_notice(action_id, email, sends_at_local, sends_at_ms, to_display)
+            .await?;
+        Ok(None)
+    }
+
+    async fn delete_notice_pointer(
+        &self,
+        channel_id: &str,
+        _message_id: &str,
+    ) -> Result<(), ApprovalError> {
+        if !self.is_control_chat(channel_id) {
+            return Err(ApprovalError::Unsupported("notice belongs to another WhatsApp chat".into()));
+        }
+        Ok(())
+    }
+
     async fn post_flag_notice(
         &self,
         email: &Email,
@@ -759,6 +908,17 @@ impl ApprovalBroker for WhatsappControlSurface {
             "*Heads up* — from {from}\n_reason: {reason}_\n\n{body}"
         );
         self.send_to_control(&text).await
+    }
+}
+
+#[async_trait]
+impl ApprovalCardSurface for WhatsappControlSurface {
+    fn surface_name(&self) -> &'static str {
+        "whatsapp"
+    }
+
+    async fn redraw_cards(&self, _action_id: &str, _origin: &str) {
+        self.reconcile().await;
     }
 }
 
@@ -820,6 +980,23 @@ pub fn chunk_for_whatsapp(s: &str) -> Vec<String> {
         out.push(buf);
     }
     out
+}
+
+fn render_scheduled_notice(action_id: &str, to_display: &str, sends_at_local: &str) -> String {
+    format!(
+        "*Scheduled send* — to {}\nSends {}.\nState: scheduled\n\
+         sendnow {action_id}\nrequeue {action_id}\ncancel {action_id}\n\
+         reschedule {action_id} <when>",
+        truncate(to_display, 120),
+        truncate(sends_at_local, 120),
+    )
+}
+
+fn render_schedule_status(status: &str, sends_at_local: Option<&str>) -> String {
+    match sends_at_local {
+        Some(when) => format!("> *Scheduled send status* — {status}\nSends {}.", truncate(when, 120)),
+        None => format!("> *Scheduled send status* — {status}."),
+    }
 }
 
 fn render_card(email: &Email, draft: &str) -> String {
@@ -951,6 +1128,14 @@ mod tests {
         assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|c| c.len() <= WA_CHUNK + 8));
         assert_eq!(chunks.concat(), big);
+    }
+
+    #[test]
+    fn scheduled_notice_names_the_target_and_time() {
+        assert_eq!(
+            render_scheduled_notice("abcdef", "person@example.com", "Tuesday at 10:00"),
+            "*Scheduled send* — to person@example.com\nSends Tuesday at 10:00.\nState: scheduled\nsendnow abcdef\nrequeue abcdef\ncancel abcdef\nreschedule abcdef <when>"
+        );
     }
 
     #[test]
