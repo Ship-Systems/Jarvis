@@ -143,7 +143,7 @@ impl WhatsappConversationHarness {
                     },
                     || Ok(selected),
                     None,
-                    |current| async { self.query.answer_turn(&ctx, "", &current).await },
+                    |current| async move { self.query.answer_turn(&ctx, "", &current).await },
                 ),
             )
             .await;
