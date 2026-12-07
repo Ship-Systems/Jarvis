@@ -344,8 +344,9 @@ mod tests {
             metadata: WaMessageMetadata::default(),
         };
         let first = message.stable_id();
+        // Device suffixes identify linked devices, not separate chats.
         message.chat = Jid::new("fixture:2@example.invalid");
-        assert_ne!(first, message.stable_id());
+        assert_eq!(first, message.stable_id());
         message.id = "synthetic-turn-two".into();
         assert_ne!(first, message.stable_id());
     }
