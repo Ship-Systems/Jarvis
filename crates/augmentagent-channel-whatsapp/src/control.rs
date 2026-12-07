@@ -11,8 +11,8 @@
 //! WhatsApp has no buttons or modals — everything is plain text. So:
 //!
 //! - `post_approval` sends a formatted text card to the **control chat** and
-//!   remembers `action_id` as that chat's *active* card. The card explains
-//!   the text verbs.
+//!   records its returned WhatsApp message ID as a durable approval-card
+//!   pointer. The card explains the text verbs and its short reference.
 //! - Inbound messages from the control chat are parsed by
 //!   [`WhatsappControlSurface::handle_control_message`]:
 //!   - `approve` / `ok` / `send`              → `ApprovalActionHandler::approve`
@@ -35,13 +35,11 @@
 //! 3. the message originating from the *designated control chat* (the user's
 //!    own self-chat / a single configured JID) — never an arbitrary contact.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use augmentagent_approval_discord::{
@@ -50,7 +48,10 @@ use augmentagent_approval_discord::{
     ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker, ApprovalError, AuditCtx,
     QueryHandler,
 };
-use augmentagent_store::{Email, Store};
+use augmentagent_store::{
+    Email, Store, SurfaceAccountRef, SurfaceConversationRef, SurfaceMessageRef, SurfacePlatform,
+};
+use augmentagent_store::approval_cards::{ActionRefMatch, ApprovalCardPointer, ApprovalCardState, MIN_ACTION_REF_LEN};
 
 use crate::api::WaClient;
 use crate::channel::control_enabled;
@@ -59,9 +60,9 @@ use crate::types::WaMessage;
 /// Parsed control verb.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
-    Approve,
-    Decline,
-    Revise(String),
+    Approve(Option<String>),
+    Decline(Option<String>),
+    Revise { reference: Option<String>, feedback: String },
     Schedule { target: String, when: String, reschedule: bool },
     SendNow(String),
     Requeue(String),
@@ -77,16 +78,29 @@ pub fn parse_control_command(body: &str) -> ControlCommand {
     let trimmed = body.trim();
     let lower = trimmed.to_ascii_lowercase();
     let first = lower.split_whitespace().next().unwrap_or("");
+    let words = trimmed.split_whitespace().collect::<Vec<_>>();
+    let reference = |word: &str| {
+        let value = word.strip_prefix('#').unwrap_or(word);
+        (value.len() >= MIN_ACTION_REF_LEN
+            && value.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+            .then(|| value.to_string())
+    };
     match first {
-        "approve" | "ok" | "okay" | "send" | "yes" | "y" | "👍" => ControlCommand::Approve,
-        "decline" | "skip" | "no" | "n" | "reject" | "👎" => ControlCommand::Decline,
-        "revise" | "redo" | "edit" | "change" => {
-            let rest = trimmed
-                .split_once(char::is_whitespace)
-                .map(|(_, r)| r.trim().to_string())
-                .unwrap_or_default();
-            ControlCommand::Revise(rest)
-        }
+        "approve" | "ok" | "okay" | "send" | "yes" | "y" | "👍" if words.len() == 1 => ControlCommand::Approve(None),
+        "approve" | "ok" | "okay" | "send" | "yes" | "y" | "👍" if words.len() == 2 => match reference(words[1]) {
+            Some(reference) => ControlCommand::Approve(Some(reference)),
+            None => ControlCommand::Query(trimmed.to_string()),
+        },
+        "decline" | "skip" | "no" | "n" | "reject" | "👎" if words.len() == 1 => ControlCommand::Decline(None),
+        "decline" | "skip" | "no" | "n" | "reject" | "👎" if words.len() == 2 => match reference(words[1]) {
+            Some(reference) => ControlCommand::Decline(Some(reference)),
+            None => ControlCommand::Query(trimmed.to_string()),
+        },
+        "revise" | "redo" | "edit" | "change" if words.len() == 1 => ControlCommand::Revise { reference: None, feedback: String::new() },
+        "revise" | "redo" | "edit" | "change" if words.len() >= 2 => match reference(words[1]) {
+            Some(reference) => ControlCommand::Revise { reference: Some(reference), feedback: words[2..].join(" ") },
+            None => ControlCommand::Query(trimmed.to_string()),
+        },
         "schedule" | "reschedule" => {
             let rest = trimmed.split_once(char::is_whitespace).map(|(_, r)| r.trim()).unwrap_or("");
             let (target, when) = rest.split_once(char::is_whitespace)
@@ -259,9 +273,6 @@ pub struct WhatsappControlSurface {
     config: WhatsappControlConfig,
     action_handler: Option<Arc<dyn ApprovalActionHandler>>,
     query_handler: Option<Arc<dyn QueryHandler>>,
-    /// Most-recently-posted card per control chat. WhatsApp has no per-message
-    /// buttons, so a bare `approve` applies to the chat's active card.
-    active_card: Arc<Mutex<HashMap<String, String>>>,
     phone: Option<Arc<crate::phone::PhoneControl>>,
 }
 
@@ -279,7 +290,6 @@ impl WhatsappControlSurface {
             config,
             action_handler,
             query_handler,
-            active_card: Arc::new(Mutex::new(HashMap::new())),
             phone: None,
         }
     }
@@ -402,7 +412,7 @@ impl WhatsappControlSurface {
         if msg.is_outbound() && trusted.is_none() { return Ok(false); }
         let cmd = parse_control_command(&msg.text);
         match cmd {
-            ControlCommand::Approve | ControlCommand::Decline | ControlCommand::Revise(_)
+            ControlCommand::Approve(_) | ControlCommand::Decline(_) | ControlCommand::Revise { .. }
             | ControlCommand::Schedule { .. } | ControlCommand::SendNow(_) | ControlCommand::Requeue(_)
             | ControlCommand::Cancel(_) => {
                 let Some(handler) = self.action_handler.clone() else {
@@ -411,30 +421,17 @@ impl WhatsappControlSurface {
                         .ok();
                     return Ok(true);
                 };
-                let active_id = {
-                    let guard = self.active_card.lock().await;
-                    guard.get(&chat_jid).cloned()
+                let explicit_ref = match &cmd {
+                    ControlCommand::Approve(reference) | ControlCommand::Decline(reference) => reference.as_deref(),
+                    ControlCommand::Revise { reference, .. } => reference.as_deref(),
+                    ControlCommand::Schedule { target, .. } if msg.metadata.quoted_message_id.is_empty() => Some(target.as_str()),
+                    ControlCommand::SendNow(target) | ControlCommand::Requeue(target) | ControlCommand::Cancel(target) => Some(target.as_str()),
+                    _ => None,
                 };
-                let supplied_ref = match &cmd {
-                    ControlCommand::Schedule { target, .. } if msg.metadata.quoted_message_id.is_empty() => target,
-                    ControlCommand::Schedule { .. } => "",
-                    ControlCommand::SendNow(target) | ControlCommand::Requeue(target)
-                    | ControlCommand::Cancel(target) => target,
-                    _ => "",
-                };
-                let action_id = if supplied_ref.is_empty() {
-                    active_id
-                } else {
-                    active_id.filter(|id| id == supplied_ref || id.starts_with(supplied_ref))
-                };
-                let Some(action_id) = action_id else {
-                    self.send_to_control(
-                        "No active draft to act on. Send a question instead and I'll answer it.",
-                    )
-                    .await
-                    .ok();
+                let Some(card) = self.resolve_card(&chat_jid, &msg.metadata.quoted_message_id, explicit_ref).await else {
                     return Ok(true);
                 };
+                let action_id = card.action_id.clone();
                 let scheduled_at = match &cmd {
                     ControlCommand::Schedule { target, when, .. } => {
                         let schedule_when = if msg.metadata.quoted_message_id.is_empty() {
@@ -480,9 +477,9 @@ impl WhatsappControlSurface {
                     interaction_id:msg.stable_id(),revision:None,
                 };
                 let outcome = augmentagent_approval_discord::interaction::deciding(decision, async { match &cmd {
-                    ControlCommand::Approve => handler.approve(&action_id).await,
-                    ControlCommand::Decline => handler.skip(&action_id).await,
-                    ControlCommand::Revise(fb) => handler.revise(&action_id, fb).await,
+                    ControlCommand::Approve(_) => handler.approve(&action_id).await,
+                    ControlCommand::Decline(_) => handler.skip(&action_id).await,
+                    ControlCommand::Revise { feedback, .. } => handler.revise(&action_id, feedback).await,
                     ControlCommand::Schedule { reschedule, .. } if *reschedule => {
                         handler.reschedule(&action_id, scheduled_at.expect("schedule time validated")).await
                     }
@@ -495,17 +492,20 @@ impl WhatsappControlSurface {
                     ControlCommand::Query(_) | ControlCommand::Status(_) => unreachable!(),
                 }}).await;
                 self.ack_outcome(&chat_jid, &action_id, outcome).await;
+                if let Err(error) = self.store.mark_approval_card(
+                    &card.message, ApprovalCardState::Settled, &card.draft_digest,
+                    "settled", now_millis(),
+                ) {
+                    warn!(%error, "control: could not settle approval card");
+                }
                 Ok(true)
             }
             ControlCommand::Status(target) => {
-                let active_id = self.active_card.lock().await.get(&chat_jid).cloned();
-                let action_id = if target.is_empty() { active_id } else {
-                    active_id.filter(|id| id == &target || id.starts_with(&target))
-                };
-                let Some(action_id) = action_id else {
-                    self.send_to_control("No active draft matches that reference.").await.ok();
+                let Some(card) = self.resolve_card(&chat_jid, &msg.metadata.quoted_message_id,
+                    (!target.is_empty()).then_some(target.as_str())).await else {
                     return Ok(true);
                 };
+                let action_id = card.action_id;
                 match self.store.action_scheduled_at(&action_id) {
                     Ok(Some(at_ms)) => {
                         let zone = augmentagent_approval_discord::timeparse::owner_zone();
@@ -635,17 +635,67 @@ impl WhatsappControlSurface {
         }
     }
 
-    /// Send a human ack for an action outcome and clear/refresh the active
-    /// card pointer. `Revised` re-posts a fresh card (same `action_id`).
-    async fn ack_outcome(
+    async fn resolve_card(
         &self,
         chat_jid: &str,
+        quoted_message_id: &str,
+        explicit_ref: Option<&str>,
+    ) -> Option<ApprovalCardPointer> {
+        let platform = SurfacePlatform::new("whatsapp").expect("constant platform");
+        let cards = match self.store.live_approval_cards(&platform) {
+            Ok(cards) => cards.into_iter().filter(|card| {
+                card.card.message.conversation().conversation_id() == chat_jid
+            }).map(|card| card.card).collect::<Vec<_>>(),
+            Err(error) => {
+                warn!(%error, "control: could not read approval cards");
+                self.send_to_control("Couldn't read pending drafts. Please try again.").await.ok();
+                return None;
+            }
+        };
+        if !quoted_message_id.is_empty() {
+            let card = cards.into_iter().find(|card| card.message.message_id() == quoted_message_id);
+            if card.is_none() { self.send_to_control("That quoted message is not a live draft.").await.ok(); }
+            return card;
+        }
+        if let Some(reference) = explicit_ref {
+            let action_id = match self.store.resolve_action_ref(reference) {
+                Ok(ActionRefMatch::One(action_id)) => action_id,
+                Ok(ActionRefMatch::Ambiguous(ids)) => {
+                    self.send_to_control(&format!("That reference is ambiguous: {}", format_refs(&ids))).await.ok();
+                    return None;
+                }
+                Ok(ActionRefMatch::None) => {
+                    self.send_to_control("That draft reference is invalid or no longer available.").await.ok();
+                    return None;
+                }
+                Err(error) => {
+                    warn!(%error, "control: could not resolve action reference");
+                    self.send_to_control("Couldn't resolve that draft reference.").await.ok();
+                    return None;
+                }
+            };
+            let card = cards.into_iter().find(|card| card.action_id == action_id);
+            if card.is_none() { self.send_to_control("That draft is not live in this chat.").await.ok(); }
+            return card;
+        }
+        match cards.len() {
+            1 => cards.into_iter().next(),
+            0 => { self.send_to_control("No live draft to act on.").await.ok(); None }
+            _ => { self.send_to_control(&format!("More than one draft is pending. Reply to a card or use a reference: {}", format_refs(&cards.iter().map(|card| card.action_id.clone()).collect::<Vec<_>>()))).await.ok(); None }
+        }
+    }
+
+    /// Send a human acknowledgement for an action outcome. `Revised` re-posts
+    /// a fresh card for the same action.
+
+    async fn ack_outcome(
+        &self,
+        _chat_jid: &str,
         action_id: &str,
         outcome: ApprovalActionOutcome,
     ) {
         match outcome {
             ApprovalActionOutcome::Approved => {
-                self.active_card.lock().await.remove(chat_jid);
                 self.send_to_control("Sent.").await.ok();
             }
             receipt @ (ApprovalActionOutcome::CalendarCreated { .. }
@@ -653,13 +703,11 @@ impl WhatsappControlSurface {
             | ApprovalActionOutcome::CalendarRescheduled { .. }
             | ApprovalActionOutcome::DocumentSigned { .. }
             | ApprovalActionOutcome::ManualSendReady { .. }) => {
-                self.active_card.lock().await.remove(chat_jid);
                 self.send_to_control(&augmentagent_approval_discord::outcome::describe(&receipt))
                     .await
                     .ok();
             }
             ApprovalActionOutcome::Skipped => {
-                self.active_card.lock().await.remove(chat_jid);
                 self.send_to_control("Declined — draft discarded.").await.ok();
             }
             ApprovalActionOutcome::Revised { email, draft } => {
@@ -670,13 +718,11 @@ impl WhatsappControlSurface {
                 // #1199 note: the WhatsApp control surface keeps its terse
                 // rendering; only the Discord path surfaces `detail`. Enriching
                 // this is out of scope for #1199.
-                self.active_card.lock().await.remove(chat_jid);
                 self.send_to_control(&format!("Already {status} — nothing to do."))
                     .await
                     .ok();
             }
             ApprovalActionOutcome::NotFound => {
-                self.active_card.lock().await.remove(chat_jid);
                 self.send_to_control("That draft no longer exists.").await.ok();
             }
             ApprovalActionOutcome::Failed { message } => {
@@ -694,13 +740,11 @@ impl WhatsappControlSurface {
                     .ok();
             }
             ApprovalActionOutcome::Unscheduled => {
-                self.active_card.lock().await.remove(chat_jid);
                 self.send_to_control("Back in the queue — draft pending again.")
                     .await
                     .ok();
             }
             ApprovalActionOutcome::CancelledSchedule => {
-                self.active_card.lock().await.remove(chat_jid);
                 self.send_to_control("Scheduled send cancelled — draft discarded.")
                     .await
                     .ok();
@@ -726,12 +770,25 @@ impl WhatsappControlSurface {
         email: &Email,
         draft: &str,
     ) -> Result<(), ApprovalError> {
-        let card = render_card(email, draft);
-        self.send_to_control(&card).await?;
-        self.active_card
-            .lock()
-            .await
-            .insert(self.config.control_chat_jid.clone(), action_id.to_string());
+        let card = render_card(email, draft, action_id);
+        let jid = self.config.control_chat_jid.clone();
+        self.check_send_gate(&jid).map_err(ApprovalError::Discord)?;
+        let message_id = self.client.send_text(&jid, &card).await
+            .map_err(|error| ApprovalError::Discord(format!("wa send_text: {error}")))?;
+        if message_id.trim().is_empty() {
+            return Err(ApprovalError::Discord("wa send_text returned an empty message ID".into()));
+        }
+        let account_id = email.account_entity_id.as_deref().ok_or_else(||
+            ApprovalError::Discord("approval card has no WhatsApp account reference".into()))?;
+        let platform = SurfacePlatform::new("whatsapp").expect("constant platform");
+        let account = SurfaceAccountRef::new(platform, account_id)
+            .map_err(|error| ApprovalError::Discord(error.to_string()))?;
+        let conversation = SurfaceConversationRef::new(account, jid, None)
+            .map_err(|error| ApprovalError::Discord(error.to_string()))?;
+        let message = SurfaceMessageRef::new(conversation, message_id)
+            .map_err(|error| ApprovalError::Discord(error.to_string()))?;
+        self.store.record_approval_card(&message, action_id, draft, "pending", now_millis())
+            .map_err(|error| ApprovalError::Discord(format!("record approval card: {error}")))?;
         info!(action_id, "whatsapp control card posted");
         Ok(())
     }
@@ -822,7 +879,12 @@ pub fn chunk_for_whatsapp(s: &str) -> Vec<String> {
     out
 }
 
-fn render_card(email: &Email, draft: &str) -> String {
+fn format_refs(action_ids: &[String]) -> String {
+    action_ids.iter().map(|id| format!("#{}", id.chars().take(6).collect::<String>()))
+        .collect::<Vec<_>>().join(", ")
+}
+
+fn render_card(email: &Email, draft: &str, action_id: &str) -> String {
     let from = truncate(&email.from, 120);
     let original = truncate(&email.body, 800);
     let draft = truncate(draft, 2000);
@@ -830,7 +892,8 @@ fn render_card(email: &Email, draft: &str) -> String {
         "*Draft reply* — to {from}\n\n\
          *Their message:*\n{original}\n\n\
          *Proposed reply:*\n{draft}\n\n\
-         Reply *approve* to send, *revise <what to change>*, *decline*, or *schedule <ref> <when>*."
+         Ref: *#{}*\nReply *approve #ref* to send, *revise #ref <what to change>*, or *decline #ref*.",
+        action_id.chars().take(6).collect::<String>()
     )
 }
 
@@ -852,26 +915,22 @@ mod tests {
     #[test]
     fn parses_approve_synonyms() {
         for v in ["approve", "OK", " send ", "yes", "Y"] {
-            assert_eq!(parse_control_command(v), ControlCommand::Approve);
+            assert_eq!(parse_control_command(v), ControlCommand::Approve(None));
         }
     }
 
     #[test]
     fn parses_decline_synonyms() {
         for v in ["decline", "skip", "no", "REJECT"] {
-            assert_eq!(parse_control_command(v), ControlCommand::Decline);
+            assert_eq!(parse_control_command(v), ControlCommand::Decline(None));
         }
     }
 
     #[test]
-    fn parses_revise_with_feedback() {
+    fn parses_revise_with_reference_and_feedback() {
         assert_eq!(
-            parse_control_command("revise make it shorter and warmer"),
-            ControlCommand::Revise("make it shorter and warmer".into())
-        );
-        assert_eq!(
-            parse_control_command("redo  less formal"),
-            ControlCommand::Revise("less formal".into())
+            parse_control_command("revise #a1b2c3 make it shorter and warmer"),
+            ControlCommand::Revise { reference: Some("a1b2c3".into()), feedback: "make it shorter and warmer".into() }
         );
     }
 
@@ -879,7 +938,7 @@ mod tests {
     fn revise_without_feedback_is_empty_string() {
         assert_eq!(
             parse_control_command("revise"),
-            ControlCommand::Revise(String::new())
+            ControlCommand::Revise { reference: None, feedback: String::new() }
         );
     }
 
@@ -913,6 +972,13 @@ mod tests {
             parse_control_command("who is Tony Siu?"),
             ControlCommand::Query("who is Tony Siu?".into())
         );
+    }
+
+    #[test]
+    fn natural_language_starting_with_verbs_is_a_query() {
+        for query in ["send me a summary", "change of plans", "ok so what's next"] {
+            assert_eq!(parse_control_command(query), ControlCommand::Query(query.into()));
+        }
     }
 
     #[test]
@@ -978,7 +1044,7 @@ mod tests {
             platform: "whatsapp".into(),
             kind: "dm".into(),
         };
-        let card = render_card(&email, "Thursday 3pm works.");
+        let card = render_card(&email, "Thursday 3pm works.", "a1b2c3d4");
         assert!(card.contains("free thursday?"));
         assert!(card.contains("Thursday 3pm works."));
         assert!(card.contains("approve"));
