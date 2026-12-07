@@ -33,6 +33,7 @@
 //!    own self-chat / a single configured JID) — never an arbitrary contact.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,8 +42,8 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use augmentagent_approval_discord::{
-    ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker, ApprovalError, AuditCtx,
-    QueryHandler,
+    extract_text, inbound, ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker,
+    ApprovalError, AuditCtx, QueryHandler,
 };
 use augmentagent_store::{Email, Store};
 
@@ -87,6 +88,89 @@ pub struct WhatsappControlConfig {
     /// chat is NOT treated as a control command. Typically the user's own
     /// self-chat or a dedicated thread with the agent.
     pub control_chat_jid: String,
+}
+
+struct PreparedMediaQuery {
+    prompt: String,
+    rejected: Vec<inbound::Rejected>,
+    paths: Vec<PathBuf>,
+}
+
+impl PreparedMediaQuery {
+    async fn cleanup(&self) {
+        for path in &self.paths {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+}
+
+impl Drop for PreparedMediaQuery {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn prepare_media_query(client: &WaClient, msg: &WaMessage, caption: &str) -> PreparedMediaQuery {
+    let Some(media) = &msg.metadata.media else {
+        return PreparedMediaQuery { prompt: caption.to_string(), rejected: Vec::new(), paths: Vec::new() };
+    };
+    let filename = if media.file_name.trim().is_empty() { "attachment" } else { &media.file_name };
+    let content_type = (!media.mime_type.trim().is_empty()).then_some(media.mime_type.as_str());
+    let mut rejected = Vec::new();
+    let mut paths = Vec::new();
+    let mut images = Vec::new();
+    let mut text_files = Vec::new();
+    let kind = match inbound::classify(filename, content_type, media.size) {
+        Ok(kind) => kind,
+        Err(reason) => {
+            rejected.push(inbound::Rejected { filename: filename.into(), reason });
+            return PreparedMediaQuery { prompt: caption.to_string(), rejected, paths };
+        }
+    };
+    let key = format!("{}|{}", msg.chat.bare(), msg.id);
+    let downloaded = match client.download_media(&key, kind.download_cap()).await {
+        Ok(file) => file.path,
+        Err(_) => {
+            rejected.push(inbound::Rejected { filename: filename.into(), reason: inbound::RejectReason::Unavailable("unavailable".into()) });
+            return PreparedMediaQuery { prompt: caption.to_string(), rejected, paths };
+        }
+    };
+    paths.push(downloaded.clone());
+    match kind {
+        inbound::InboundKind::Image => images.push(downloaded),
+        inbound::InboundKind::Text => match tokio::fs::read(&downloaded).await {
+            Ok(bytes) => {
+                let (text, truncated) = inbound::truncate_text_bytes(&bytes);
+                let text_path = downloaded.with_file_name(format!("{}.txt", downloaded.file_name().and_then(|n| n.to_str()).unwrap_or("attachment")));
+                match inbound::write_private_attachment(&text_path, text).await {
+                    Ok(()) => {
+                        paths.push(text_path.clone());
+                        text_files.push(inbound::TextAttachment { path: text_path, truncated, original_size: bytes.len() as u64, note: None });
+                    }
+                    Err(_) => rejected.push(inbound::Rejected { filename: filename.into(), reason: inbound::RejectReason::Unavailable("unavailable".into()) }),
+                }
+            }
+            Err(_) => rejected.push(inbound::Rejected { filename: filename.into(), reason: inbound::RejectReason::Unavailable("unavailable".into()) }),
+        },
+        inbound::InboundKind::Doc(doc_kind) => match extract_text(doc_kind, &downloaded, None).await {
+            Ok(extracted) => {
+                let bytes = extracted.text.as_bytes();
+                let (text, truncated) = inbound::truncate_text_bytes(bytes);
+                let text_path = downloaded.with_file_name(format!("{}.txt", downloaded.file_name().and_then(|n| n.to_str()).unwrap_or("attachment")));
+                match inbound::write_private_attachment(&text_path, text).await {
+                    Ok(()) => {
+                        paths.push(text_path.clone());
+                        text_files.push(inbound::TextAttachment { path: text_path, truncated, original_size: bytes.len() as u64, note: None });
+                    }
+                    Err(_) => rejected.push(inbound::Rejected { filename: filename.into(), reason: inbound::RejectReason::Unavailable("unavailable".into()) }),
+                }
+            }
+            Err(_) => rejected.push(inbound::Rejected { filename: filename.into(), reason: inbound::RejectReason::Unavailable("unavailable".into()) }),
+        },
+    }
+    PreparedMediaQuery { prompt: inbound::build_prompt(caption, &images, &text_files), rejected, paths }
 }
 
 /// WhatsApp control/approval broker. Cheap to `clone()` — all state is `Arc`.
@@ -249,6 +333,16 @@ impl WhatsappControlSurface {
                     self.send_to_control("Query mode is not enabled.").await.ok();
                     return Ok(true);
                 };
+                let prepared = prepare_media_query(&self.client, msg, &q).await;
+                let footer = inbound::format_rejection_footer(&prepared.rejected);
+                if prepared.prompt.trim().is_empty() {
+                    if let Some(footer) = footer.as_deref() {
+                        self.send_to_control(footer).await.ok();
+                    }
+                    prepared.cleanup().await;
+                    return Ok(true);
+                }
+                let query = prepared.prompt.clone();
                 // WhatsApp has no Discord http/channel for side-channel audit
                 // notifications. A per-message identity correlates audit rows
                 // and durable handoff without conflating separate chat turns.
@@ -269,8 +363,8 @@ impl WhatsappControlSurface {
                 let answer = async {
                     match &trusted {
                         Some((origin, _)) => augmentagent_phone::context::scope(origin.clone(), None,
-                            augmentagent_approval_discord::interaction::owner_history(true, qh.answer_turn(&audit_ctx, "", &q))).await,
-                        None => augmentagent_approval_discord::interaction::owner_history(!chat_jid.ends_with("@g.us"), qh.answer(&audit_ctx, &q)).await,
+                            augmentagent_approval_discord::interaction::owner_history(true, qh.answer_turn(&audit_ctx, "", &query))).await,
+                        None => augmentagent_approval_discord::interaction::owner_history(!chat_jid.ends_with("@g.us"), qh.answer(&audit_ctx, &query)).await,
                     }
                 };
 
@@ -311,11 +405,21 @@ impl WhatsappControlSurface {
                 };
                 // A queued or long-running native turn may outlive its binding.
                 if let Some((_, revision)) = &trusted {
-                    if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) { return Ok(true); }
+                    if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) {
+                        prepared.cleanup().await;
+                        return Ok(true);
+                    }
                 }
-                let Some(answer) = answer else { return Ok(true); };
+                let Some(answer) = answer else {
+                    prepared.cleanup().await;
+                    return Ok(true);
+                };
                 match answer {
-                    Ok(answer) => {
+                    Ok(mut answer) => {
+                        if let Some(footer) = &footer {
+                            if !answer.is_empty() { answer.push_str("\n\n"); }
+                            answer.push_str(footer);
+                        }
                         for chunk in chunk_for_whatsapp(&answer) {
                             if let Some((_, revision)) = &trusted {
                                 if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) { break; }
@@ -327,9 +431,12 @@ impl WhatsappControlSurface {
                         }
                     }
                     Err(e) => {
-                        self.send_to_control(&format!("Request failed: {e}. Send it again to retry.")).await.ok();
+                        let mut reply = format!("Request failed: {e}. Send it again to retry.");
+                        if let Some(footer) = &footer { reply.push_str("\n\n"); reply.push_str(footer); }
+                        self.send_to_control(&reply).await.ok();
                     }
                 }
+                prepared.cleanup().await;
                 Ok(true)
             }
         }
