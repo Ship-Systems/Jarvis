@@ -88,11 +88,19 @@ pub fn parse_control_command(body: &str) -> ControlCommand {
             ControlCommand::Revise(rest)
         }
         "schedule" | "reschedule" => {
-            let rest = trimmed.split_once(char::is_whitespace).map(|(_, r)| r.trim()).unwrap_or("");
-            let (target, when) = rest.split_once(char::is_whitespace)
+            let rest = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            let (target, when) = rest
+                .split_once(char::is_whitespace)
                 .map(|(target, when)| (target.trim().to_string(), when.trim().to_string()))
                 .unwrap_or_else(|| (rest.to_string(), String::new()));
-            ControlCommand::Schedule { target, when, reschedule: first == "reschedule" }
+            ControlCommand::Schedule {
+                target,
+                when,
+                reschedule: first == "reschedule",
+            }
         }
         "sendnow" => ControlCommand::SendNow(command_target(trimmed)),
         "requeue" => ControlCommand::Requeue(command_target(trimmed)),
@@ -109,12 +117,22 @@ fn command_target(body: &str) -> String {
 }
 
 fn now_millis() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
-fn format_schedule_time(at_ms: i64, zone: &augmentagent_approval_discord::timeparse::Zone) -> String {
+fn format_schedule_time(
+    at_ms: i64,
+    zone: &augmentagent_approval_discord::timeparse::Zone,
+) -> String {
     let local = augmentagent_approval_discord::timeparse::at_in(at_ms, zone);
-    format!("{} {}", augmentagent_approval_discord::timeparse::describe_send_time(at_ms, zone), local.format("%:z"))
+    format!(
+        "{} {}",
+        augmentagent_approval_discord::timeparse::describe_send_time(at_ms, zone),
+        local.format("%:z")
+    )
 }
 
 fn whatsapp_command(text: &str) -> Option<&'static OwnerCommand> {
@@ -402,8 +420,12 @@ impl WhatsappControlSurface {
         if msg.is_outbound() && trusted.is_none() { return Ok(false); }
         let cmd = parse_control_command(&msg.text);
         match cmd {
-            ControlCommand::Approve | ControlCommand::Decline | ControlCommand::Revise(_)
-            | ControlCommand::Schedule { .. } | ControlCommand::SendNow(_) | ControlCommand::Requeue(_)
+            ControlCommand::Approve
+            | ControlCommand::Decline
+            | ControlCommand::Revise(_)
+            | ControlCommand::Schedule { .. }
+            | ControlCommand::SendNow(_)
+            | ControlCommand::Requeue(_)
             | ControlCommand::Cancel(_) => {
                 let Some(handler) = self.action_handler.clone() else {
                     self.send_to_control("No approval handler wired (dry-run?).")
@@ -416,7 +438,11 @@ impl WhatsappControlSurface {
                     guard.get(&chat_jid).cloned()
                 };
                 let supplied_ref = match &cmd {
-                    ControlCommand::Schedule { target, .. } if msg.metadata.quoted_message_id.is_empty() => target,
+                    ControlCommand::Schedule { target, .. }
+                        if msg.metadata.quoted_message_id.is_empty() =>
+                    {
+                        target
+                    }
                     ControlCommand::Schedule { .. } => "",
                     ControlCommand::SendNow(target) | ControlCommand::Requeue(target)
                     | ControlCommand::Cancel(target) => target,
@@ -446,14 +472,23 @@ impl WhatsappControlSurface {
                         };
                         let now_ms = now_millis();
                         let zone = augmentagent_approval_discord::timeparse::owner_zone();
-                        let resolved = augmentagent_approval_discord::timeparse::resolve_send_at_in(
-                            &schedule_when, augmentagent_approval_discord::timeparse::at_in(now_ms, &zone),
-                        );
+                        let resolved =
+                            augmentagent_approval_discord::timeparse::resolve_send_at_in(
+                                &schedule_when,
+                                augmentagent_approval_discord::timeparse::at_in(now_ms, &zone),
+                            );
                         match resolved {
                             Ok(resolved) if resolved.dst.is_some() => {
-                                let detail = augmentagent_approval_discord::timeparse::describe_dst(&resolved, &zone)
-                                    .unwrap_or_else(|| "That local time is ambiguous; use an explicit offset.".into());
-                                self.send_to_control(&format!("{detail} Use an explicit offset.")).await.ok();
+                                let detail =
+                                    augmentagent_approval_discord::timeparse::describe_dst(
+                                        &resolved, &zone,
+                                    )
+                                    .unwrap_or_else(|| {
+                                        "That local time is ambiguous; use an explicit offset.".into()
+                                    });
+                                self.send_to_control(&format!("{detail} Use an explicit offset."))
+                                    .await
+                                    .ok();
                                 return Ok(true);
                             }
                             Ok(resolved) if resolved.at_ms <= now_ms => {
@@ -461,14 +496,21 @@ impl WhatsappControlSurface {
                                 return Ok(true);
                             }
                             Ok(resolved) => {
-                                if augmentagent_approval_discord::timeparse::validate_send_at(resolved.at_ms, now_ms).is_err() {
+                                if augmentagent_approval_discord::timeparse::validate_send_at(
+                                    resolved.at_ms,
+                                    now_ms,
+                                )
+                                .is_err()
+                                {
                                     self.send_to_control("that time has passed").await.ok();
                                     return Ok(true);
                                 }
                                 Some(resolved.at_ms)
                             }
                             Err(_) => {
-                                self.send_to_control(&format!("couldn't read \"{schedule_when}\"")).await.ok();
+                                self.send_to_control(&format!("couldn't read \"{schedule_when}\""))
+                                    .await
+                                    .ok();
                                 return Ok(true);
                             }
                         }
@@ -476,47 +518,72 @@ impl WhatsappControlSurface {
                     _ => None,
                 };
                 let decision = augmentagent_approval_discord::interaction::DecisionContext {
-                    surface:"whatsapp".into(),actor:msg.sender.bare(),conversation:chat_jid.clone(),
-                    interaction_id:msg.stable_id(),revision:None,
+                    surface: "whatsapp".into(),
+                    actor: msg.sender.bare(),
+                    conversation: chat_jid.clone(),
+                    interaction_id: msg.stable_id(),
+                    revision: None,
                 };
-                let outcome = augmentagent_approval_discord::interaction::deciding(decision, async { match &cmd {
-                    ControlCommand::Approve => handler.approve(&action_id).await,
-                    ControlCommand::Decline => handler.skip(&action_id).await,
-                    ControlCommand::Revise(fb) => handler.revise(&action_id, fb).await,
-                    ControlCommand::Schedule { reschedule, .. } if *reschedule => {
-                        handler.reschedule(&action_id, scheduled_at.expect("schedule time validated")).await
-                    }
-                    ControlCommand::Schedule { .. } => {
-                        handler.schedule(&action_id, scheduled_at.expect("schedule time validated")).await
-                    }
-                    ControlCommand::SendNow(_) => handler.send_now(&action_id).await,
-                    ControlCommand::Requeue(_) => handler.back_to_queue(&action_id).await,
-                    ControlCommand::Cancel(_) => handler.cancel_schedule(&action_id).await,
-                    ControlCommand::Query(_) | ControlCommand::Status(_) => unreachable!(),
-                }}).await;
+                let outcome =
+                    augmentagent_approval_discord::interaction::deciding(decision, async {
+                        match &cmd {
+                            ControlCommand::Approve => handler.approve(&action_id).await,
+                            ControlCommand::Decline => handler.skip(&action_id).await,
+                            ControlCommand::Revise(fb) => handler.revise(&action_id, fb).await,
+                            ControlCommand::Schedule { reschedule, .. } if *reschedule => {
+                                handler
+                                    .reschedule(
+                                        &action_id,
+                                        scheduled_at.expect("schedule time validated"),
+                                    )
+                                    .await
+                            }
+                            ControlCommand::Schedule { .. } => {
+                                handler
+                                    .schedule(
+                                        &action_id,
+                                        scheduled_at.expect("schedule time validated"),
+                                    )
+                                    .await
+                            }
+                            ControlCommand::SendNow(_) => handler.send_now(&action_id).await,
+                            ControlCommand::Requeue(_) => handler.back_to_queue(&action_id).await,
+                            ControlCommand::Cancel(_) => handler.cancel_schedule(&action_id).await,
+                            ControlCommand::Query(_) | ControlCommand::Status(_) => unreachable!(),
+                        }
+                    })
+                    .await;
                 self.ack_outcome(&chat_jid, &action_id, outcome).await;
                 Ok(true)
             }
             ControlCommand::Status(target) => {
                 let active_id = self.active_card.lock().await.get(&chat_jid).cloned();
-                let action_id = if target.is_empty() { active_id } else {
+                let action_id = if target.is_empty() {
+                    active_id
+                } else {
                     active_id.filter(|id| id == &target || id.starts_with(&target))
                 };
                 let Some(action_id) = action_id else {
-                    self.send_to_control("No active draft matches that reference.").await.ok();
+                    self.send_to_control("No active draft matches that reference.")
+                        .await
+                        .ok();
                     return Ok(true);
                 };
                 match self.store.action_scheduled_at(&action_id) {
                     Ok(Some(at_ms)) => {
                         let zone = augmentagent_approval_discord::timeparse::owner_zone();
                         let when = format_schedule_time(at_ms, &zone);
-                        self.send_to_control(&format!("Scheduled — sends {when}.")).await.ok();
+                        self.send_to_control(&format!("Scheduled — sends {when}."))
+                            .await
+                            .ok();
                     }
                     Ok(None) => {
                         self.send_to_control("Draft is pending approval.").await.ok();
                     }
                     Err(_) => {
-                        self.send_to_control("Couldn't read that draft's status.").await.ok();
+                        self.send_to_control("Couldn't read that draft's status.")
+                            .await
+                            .ok();
                     }
                 }
                 Ok(true)
@@ -689,9 +756,12 @@ impl WhatsappControlSurface {
             // so the nudge queue re-surfaces the pending draft on its own.
             ApprovalActionOutcome::Scheduled { at_ms, .. } => {
                 let zone = augmentagent_approval_discord::timeparse::owner_zone();
-                self.send_to_control(&format!("Scheduled — sends {}.", format_schedule_time(at_ms, &zone)))
-                    .await
-                    .ok();
+                self.send_to_control(&format!(
+                    "Scheduled — sends {}.",
+                    format_schedule_time(at_ms, &zone)
+                ))
+                .await
+                .ok();
             }
             ApprovalActionOutcome::Unscheduled => {
                 self.active_card.lock().await.remove(chat_jid);
