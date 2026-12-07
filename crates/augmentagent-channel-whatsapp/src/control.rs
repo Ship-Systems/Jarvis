@@ -50,7 +50,12 @@ use augmentagent_approval_discord::{
     ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker, ApprovalError, AuditCtx,
     QueryHandler,
 };
-use augmentagent_store::{Email, Store};
+use augmentagent_store::{
+    Email, Store, SurfaceAccountRef, SurfaceConversationRef, SurfaceMessageRef, SurfacePlatform,
+};
+use augmentagent_store::approval_cards::ApprovalCardState;
+use augmentagent_approval_discord::sync::ApprovalCardSurface;
+use sha2::{Digest, Sha256};
 
 use crate::api::WaClient;
 use crate::channel::control_enabled;
@@ -348,6 +353,96 @@ impl WhatsappControlSurface {
         Ok(())
     }
 
+    fn platform() -> SurfacePlatform {
+        SurfacePlatform::new("whatsapp").expect("static platform")
+    }
+
+    fn message_ref(&self, message_id: &str) -> Option<SurfaceMessageRef> {
+        let account = SurfaceAccountRef::new(Self::platform(), "control").ok()?;
+        let conversation = SurfaceConversationRef::new(account, self.config.control_chat_jid.clone(), None).ok()?;
+        SurfaceMessageRef::new(conversation, message_id).ok()
+    }
+
+    fn draft_digest(draft: &str) -> String {
+        format!("{:x}", Sha256::digest(draft.as_bytes()))
+    }
+
+    async fn redraw_own(&self, action_id: &str, origin: &str) {
+        if origin == "whatsapp" {
+            return;
+        }
+        let cards = match self.store.approval_cards_for_action(&Self::platform(), action_id) {
+            Ok(cards) => cards,
+            Err(e) => {
+                warn!(action_id, "whatsapp approvals: could not read card pointers: {e}");
+                return;
+            }
+        };
+        let (status, digest, message) = match self.store.get_action_with_email(action_id) {
+            Ok(Some(action)) => {
+                let status = action.action.status;
+                let digest = Self::draft_digest(action.action.draft_body.as_deref().unwrap_or_default());
+                let message = augmentagent_approval_discord::outcome::resolved_message(
+                    &status, action.action.error_message.as_deref(),
+                );
+                (status, digest, message)
+            }
+            Ok(None) => (
+                "gone".to_string(),
+                String::new(),
+                augmentagent_approval_discord::outcome::describe(&ApprovalActionOutcome::NotFound),
+            ),
+            Err(e) => {
+                warn!(action_id, "whatsapp approvals: could not load action: {e}");
+                return;
+            }
+        };
+        for card in cards.into_iter().filter(|card| {
+            card.state == ApprovalCardState::Live && card.rendered_status != status
+        }) {
+            let reference = &card.action_id[..card.action_id.len().min(6)];
+            let notice = format!("> #{reference}\n{message}");
+            if self.send_to_control(&notice).await.is_ok() {
+                if let Err(e) = self.store.mark_approval_card(
+                    &card.message,
+                    ApprovalCardState::Settled,
+                    &digest,
+                    &status,
+                    now_millis(),
+                ) {
+                    warn!(action_id, "whatsapp approvals: could not mark card current: {e}");
+                }
+            }
+        }
+    }
+
+    /// Redraw cards changed while this surface was offline. Returns the
+    /// number of actions requiring reconciliation.
+    pub async fn reconcile(&self) -> usize {
+        let live = match self.store.live_approval_cards(&Self::platform()) {
+            Ok(cards) => cards,
+            Err(e) => {
+                warn!("whatsapp approvals: reconcile could not read cards: {e}");
+                return 0;
+            }
+        };
+        let mut action_ids = Vec::new();
+        for card in live {
+            let stale = match card.action_status {
+                Some(status) => status != card.card.rendered_status
+                    || Self::draft_digest(card.draft_body.as_deref().unwrap_or_default()) != card.card.draft_digest,
+                None => true,
+            };
+            if stale && !action_ids.contains(&card.card.action_id) {
+                action_ids.push(card.card.action_id);
+            }
+        }
+        for action_id in &action_ids {
+            self.redraw_own(action_id, "reconcile").await;
+        }
+        action_ids.len()
+    }
+
     /// Handle one inbound message from the control chat. No-op (returns
     /// `Ok(false)`) if the message isn't from the designated control chat.
     /// Returns `Ok(true)` when the message was consumed as a control command.
@@ -449,6 +544,43 @@ impl WhatsappControlSurface {
                     .ok();
                     return Ok(true);
                 };
+                let quoted_card = (!msg.metadata.quoted_message_id.is_empty())
+                    .then(|| self.message_ref(&msg.metadata.quoted_message_id))
+                    .flatten()
+                    .and_then(|message| self.store.approval_card(&message).ok().flatten());
+                if let Some(card) = quoted_card.as_ref() {
+                    if card.action_id != action_id {
+                        self.send_to_control("No active draft to act on. Send a question instead and I'll answer it.").await.ok();
+                        return Ok(true);
+                    }
+                }
+                match self.store.get_action_with_email(&action_id) {
+                    Ok(Some(current)) if current.action.status != "pending" => {
+                        let outcome = ApprovalActionOutcome::AlreadyResolved {
+                            status: current.action.status,
+                            detail: current.action.error_message,
+                        };
+                        self.send_to_control(&augmentagent_approval_discord::outcome::describe(&outcome)).await.ok();
+                        return Ok(true);
+                    }
+                    Ok(Some(current)) => {
+                        if let Some(card) = quoted_card {
+                            let digest = Self::draft_digest(current.action.draft_body.as_deref().unwrap_or_default());
+                            if card.draft_digest != digest {
+                                self.send_to_control("that card is out of date; send \"show <ref>\"").await.ok();
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        self.send_to_control(&augmentagent_approval_discord::outcome::describe(&ApprovalActionOutcome::NotFound)).await.ok();
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        warn!(action_id, "whatsapp approvals: could not validate card: {e}");
+                        return Ok(true);
+                    }
+                }
                 let scheduled_at = match &cmd {
                     ControlCommand::Schedule { target, when, .. } => {
                         let schedule_when = if msg.metadata.quoted_message_id.is_empty() {
@@ -783,7 +915,39 @@ impl WhatsappControlSurface {
         draft: &str,
     ) -> Result<(), ApprovalError> {
         let card = render_card(email, draft);
-        self.send_to_control(&card).await?;
+        let previous = self
+            .store
+            .approval_cards_for_action(&Self::platform(), action_id)
+            .unwrap_or_default();
+        let jid = self.config.control_chat_jid.clone();
+        self.check_send_gate(&jid).map_err(ApprovalError::Discord)?;
+        let message_id = self.client.send_text(&jid, &card).await
+            .map_err(|e| ApprovalError::Discord(format!("wa send_text: {e}")))?;
+        if let Some(message) = self.message_ref(&message_id) {
+            if let Err(e) = self.store.record_approval_card(
+                &message,
+                action_id,
+                &Self::draft_digest(draft),
+                "pending",
+                now_millis(),
+            ) {
+                warn!(action_id, "whatsapp approvals: could not record card: {e}");
+            }
+        }
+        for old in previous
+            .into_iter()
+            .filter(|card| card.state == ApprovalCardState::Live)
+        {
+            if let Err(e) = self.store.mark_approval_card(
+                &old.message,
+                ApprovalCardState::Replaced,
+                &old.draft_digest,
+                &old.rendered_status,
+                now_millis(),
+            ) {
+                warn!(action_id, "whatsapp approvals: could not replace old card: {e}");
+            }
+        }
         self.active_card
             .lock()
             .await
@@ -815,6 +979,17 @@ impl ApprovalBroker for WhatsappControlSurface {
             "*Heads up* — from {from}\n_reason: {reason}_\n\n{body}"
         );
         self.send_to_control(&text).await
+    }
+}
+
+#[async_trait]
+impl ApprovalCardSurface for WhatsappControlSurface {
+    fn surface_name(&self) -> &'static str {
+        "whatsapp"
+    }
+
+    async fn redraw_cards(&self, action_id: &str, origin: &str) {
+        self.redraw_own(action_id, origin).await;
     }
 }
 
