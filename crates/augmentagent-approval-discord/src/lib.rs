@@ -109,6 +109,8 @@ pub use sync::{
     deciding, deciding_surface, ApprovalCardSurface, CardSurfaces, MultiSurfaceBroker,
     SyncingActionHandler,
 };
+// Shared owner-attachment policy is also consumed by WhatsApp.
+pub use augmentagent_docs::{extract_text, inbound};
 
 use async_trait::async_trait;
 use augmentagent_store::Email;
