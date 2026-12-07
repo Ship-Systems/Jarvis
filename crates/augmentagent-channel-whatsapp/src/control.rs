@@ -34,6 +34,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -265,15 +266,54 @@ impl WhatsappControlSurface {
                     // WhatsApp sender must not inherit that authority.
                     owner_authorized: false,
                 };
-                let answer = match &trusted {
-                    Some((origin, _)) => augmentagent_phone::context::scope(origin.clone(), None,
-                        augmentagent_approval_discord::interaction::owner_history(true, qh.answer_turn(&audit_ctx, "", &q))).await,
-                    None => augmentagent_approval_discord::interaction::owner_history(!chat_jid.ends_with("@g.us"), qh.answer(&audit_ctx, &q)).await,
+                let answer = async {
+                    match &trusted {
+                        Some((origin, _)) => augmentagent_phone::context::scope(origin.clone(), None,
+                            augmentagent_approval_discord::interaction::owner_history(true, qh.answer_turn(&audit_ctx, "", &q))).await,
+                        None => augmentagent_approval_discord::interaction::owner_history(!chat_jid.ends_with("@g.us"), qh.answer(&audit_ctx, &q)).await,
+                    }
+                };
+
+                let answer = if let Some((_, revision)) = &trusted {
+                    let cancellation = qh.turn_cancellation(&audit_ctx.session_id)
+                        .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+                    let mut answer = Box::pin(answer);
+                    let mut next_progress = Box::pin(tokio::time::sleep(Duration::from_secs(5)));
+                    let mut sent_working = false;
+                    let mut still_working = 0_u8;
+                    loop {
+                        tokio::select! {
+                            result = &mut answer => break Some(result),
+                            _ = cancellation.cancelled() => {
+                                if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) {
+                                    break None;
+                                }
+                                self.send_to_control("Cancelled.").await.ok();
+                                break None;
+                            }
+                            _ = &mut next_progress, if !sent_working || still_working < 3 => {
+                                if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) {
+                                    break None;
+                                }
+                                if !sent_working {
+                                    self.send_to_control(&format!("Working on it…\n> {}", quote_progress_query(&q))).await.ok();
+                                    sent_working = true;
+                                } else {
+                                    still_working += 1;
+                                    self.send_to_control(&format!("Still working ({still_working} min).")).await.ok();
+                                }
+                                next_progress.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(60));
+                            }
+                        }
+                    }
+                } else {
+                    Some(answer.await)
                 };
                 // A queued or long-running native turn may outlive its binding.
                 if let Some((_, revision)) = &trusted {
                     if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) { return Ok(true); }
                 }
+                let Some(answer) = answer else { return Ok(true); };
                 match answer {
                     Ok(answer) => {
                         if let Some((_, revision)) = &trusted {
@@ -286,7 +326,7 @@ impl WhatsappControlSurface {
                         }
                     }
                     Err(e) => {
-                        self.send_to_control(&format!("Query failed: {e}")).await.ok();
+                        self.send_to_control(&format!("Request failed: {e}. Send it again to retry.")).await.ok();
                     }
                 }
                 Ok(true)
@@ -455,6 +495,16 @@ impl ApprovalBroker for WhatsappControlSurface {
 /// frame budget favor smaller chunks. Mirrors `chunk_for_discord`'s intent.
 const WA_CHUNK: usize = 3500;
 
+fn quote_progress_query(query: &str) -> String {
+    const LIMIT: usize = 1_000;
+    let mut quoted = query.chars().take(LIMIT).collect::<String>();
+    if query.chars().count() > LIMIT {
+        quoted.pop();
+        quoted.push('…');
+    }
+    quoted.replace('\n', "\n> ")
+}
+
 pub fn chunk_for_whatsapp(s: &str) -> Vec<String> {
     if s.len() <= WA_CHUNK {
         return vec![s.to_string()];
@@ -550,6 +600,15 @@ mod tests {
             parse_control_command("who is Tony Siu?"),
             ControlCommand::Query("who is Tony Siu?".into())
         );
+    }
+
+    #[test]
+    fn progress_quote_preserves_unicode_boundaries_and_quote_lines() {
+        let query = format!("first\n{}", "🦀".repeat(1_001));
+        let quoted = quote_progress_query(&query);
+        assert!(quoted.starts_with("first\n> "));
+        assert!(quoted.ends_with('…'));
+        assert!(quoted.is_char_boundary(quoted.len()));
     }
 
     #[test]
