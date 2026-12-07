@@ -64,6 +64,12 @@ pub struct WaHistoryPage {
     pub complete: bool,
 }
 
+/// A media file materialized by the local WhatsApp sidecar.
+#[derive(Debug, Clone)]
+pub struct WaDownloadedMedia {
+    pub path: PathBuf,
+}
+
 const PROTOCOL_VERSION: u32 = 1;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -377,6 +383,17 @@ impl WaClient {
         limit: u32,
     ) -> Result<Vec<WaMessage>, WaError> {
         Ok(self.fetch_history_page(chat_jid, limit, None).await?.messages)
+    }
+
+    /// Materialize cached media for a message. The sidecar enforces the cap
+    /// while fetching, before it writes the private local file.
+    pub async fn download_media(&self, key: &str, max_bytes: u64) -> Result<WaDownloadedMedia, WaError> {
+        let v = self.call("download_media", serde_json::json!({
+            "key": key, "max_bytes": max_bytes,
+        })).await?;
+        let path = v.get("path").and_then(Value::as_str).filter(|path| !path.is_empty())
+            .ok_or_else(|| WaError::Protocol("download_media response had no path".into()))?;
+        Ok(WaDownloadedMedia { path: PathBuf::from(path) })
     }
 
     /// `send_text` — outbound text to a chat. Returns the server message id.
