@@ -224,6 +224,12 @@ pub async fn deliver_next(
             && send.next_attempt_at_ms <= now_ms
     }) {
         if !gate_open(store, &send.conversation) {
+            store.reschedule_outbound_send(
+                send.id,
+                None,
+                now_ms.saturating_add(GATE_RETRY_MS),
+                now_ms,
+            )?;
             return Ok(Some(Outcome::Deferred {
                 key: send.idempotency_key.clone(),
             }));

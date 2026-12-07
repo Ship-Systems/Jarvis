@@ -138,17 +138,23 @@ async fn disabled_gate_reschedules_and_exhausted_retries_are_reported() {
         .remove(0);
     assert_eq!(row.status, SendStatus::Queued);
     assert_eq!(row.attempts, 0);
+    assert_eq!(row.next_attempt_at_ms, 60_000);
 
     std::env::set_var("AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED", "1");
     store
         .deny_whatsapp_outbound(conversation.conversation_id())
         .unwrap();
     assert!(matches!(
-        deliver_next(&store, &account, &transport, 0, 60_000)
+        deliver_next(&store, &account, &transport, 60_000, 60_000)
             .await
             .unwrap(),
         Some(Outcome::Deferred { .. })
     ));
+    let row = store
+        .outbound_sends_with_key_prefix(&account, "wa-notify:", &[])
+        .unwrap()
+        .remove(0);
+    assert_eq!(row.next_attempt_at_ms, 120_000);
     store
         .allow_whatsapp_outbound(conversation.conversation_id())
         .unwrap();
@@ -158,19 +164,19 @@ async fn disabled_gate_reschedules_and_exhausted_retries_are_reported() {
         SendError::Retryable,
     ];
     assert!(matches!(
-        deliver_next(&store, &account, &transport, 0, 60_000)
+        deliver_next(&store, &account, &transport, 120_000, 60_000)
             .await
             .unwrap(),
         Some(Outcome::Deferred { .. })
     ));
     assert!(matches!(
-        deliver_next(&store, &account, &transport, 1_000, 60_000)
+        deliver_next(&store, &account, &transport, 121_000, 60_000)
             .await
             .unwrap(),
         Some(Outcome::Deferred { .. })
     ));
     assert!(matches!(
-        deliver_next(&store, &account, &transport, 3_000, 60_000)
+        deliver_next(&store, &account, &transport, 123_000, 60_000)
             .await
             .unwrap(),
         Some(Outcome::Abandoned { ref key, .. }) if key == "wa-notify:alert:retry-1"
