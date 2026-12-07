@@ -44,7 +44,8 @@ use augmentagent_approval_discord::{
     ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker, ApprovalError, AuditCtx,
     QueryHandler,
 };
-use augmentagent_store::{Email, Store};
+use augmentagent_phone::Clock;
+use augmentagent_store::{Email, Store, SurfaceAccountRef, SurfaceConversationRef, SurfacePlatform};
 
 use crate::api::WaClient;
 use crate::channel::control_enabled;
@@ -316,14 +317,13 @@ impl WhatsappControlSurface {
                 let Some(answer) = answer else { return Ok(true); };
                 match answer {
                     Ok(answer) => {
-                        for chunk in chunk_for_whatsapp(&answer) {
-                            if let Some((_, revision)) = &trusted {
-                                if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) { break; }
-                            }
-                            if let Err(e) = self.send_to_control(&chunk).await {
-                                warn!("control: query answer send failed: {e}");
-                                break;
-                            }
+                        if let Some((_, revision)) = &trusted {
+                            if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) { return Ok(true); }
+                        }
+                        if let Err(e) = self.enqueue_answer(msg, chunk_for_whatsapp(&answer)) {
+                            warn!("control: query answer queue failed: {e}");
+                        } else if let Err(e) = self.drain_answers(msg).await {
+                            warn!("control: query answer delivery remains pending: {e}");
                         }
                     }
                     Err(e) => {
@@ -333,6 +333,33 @@ impl WhatsappControlSurface {
                 Ok(true)
             }
         }
+    }
+
+    fn answer_conversation(&self, msg: &WaMessage) -> anyhow::Result<SurfaceConversationRef> {
+        let number = msg.chat.user();
+        anyhow::ensure!(!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()), "invalid WhatsApp control chat");
+        let account = SurfaceAccountRef::new(SurfacePlatform::new("whatsapp")?, format!("device:{number}"))?;
+        SurfaceConversationRef::new(account, msg.chat.bare(), None)
+    }
+
+    fn enqueue_answer(&self, msg: &WaMessage, parts: Vec<String>) -> anyhow::Result<()> {
+        self.check_send_gate(&msg.chat.bare()).map_err(anyhow::Error::msg)?;
+        crate::answer_outbox::enqueue_answer(
+            &self.store,
+            &self.answer_conversation(msg)?,
+            &msg.stable_id(),
+            parts,
+            augmentagent_phone::SystemClock.now_ms(),
+        )
+    }
+
+    async fn drain_answers(&self, msg: &WaMessage) -> anyhow::Result<()> {
+        let conversation = self.answer_conversation(msg)?;
+        let transport = crate::answer_outbox::WhatsappTransport::new(self.client.clone(), self.store.clone());
+        while crate::answer_outbox::deliver_next(
+            &self.store, conversation.account(), &transport, augmentagent_phone::SystemClock.now_ms(),
+        ).await? {}
+        Ok(())
     }
 
     /// Send a human ack for an action outcome and clear/refresh the active
