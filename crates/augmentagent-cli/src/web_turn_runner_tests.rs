@@ -633,6 +633,28 @@ async fn web_loop_commands_are_answered_before_the_model() {
     assert_eq!(provider.calls().len(), 1, "plain chat still goes to the model");
 }
 
+#[tokio::test]
+async fn web_phone_commands_are_unavailable_without_app_parity() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_phone_commands_are_unavailable_without_app_parity",
+        "WEB_TURN_PHONE_ROOT",
+    ) else {
+        return;
+    };
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let (store, runner) = runner(&root, &provider);
+    let thread = store.web_create_thread(None).unwrap().id;
+
+    runner.submit(&thread, "phone-off", "phone call").unwrap();
+
+    assert_eq!(terminal(&store, "phone-off").await.status, WebTurnStatus::Done);
+    assert_eq!(
+        reply(&store, "phone-off").as_deref(),
+        Some("Phone controls are unavailable in the app.")
+    );
+    assert!(provider.calls().is_empty(), "phone commands never reach the model");
+}
+
 struct PromptCapture(Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
