@@ -33,6 +33,11 @@ use tokio_util::sync::CancellationToken;
 /// Concurrent web turns across all threads.
 pub const WEB_TURN_PERMITS: usize = 3;
 const MAX_ERROR_CHARS: usize = 500;
+const WEB_PHONE_UNAVAILABLE: &str = "Phone controls are unavailable in the app.";
+
+fn web_phone_enabled() -> bool {
+    matches!(std::env::var("AUGMENTAGENT_WEB_PHONE_ENABLED").as_deref(), Ok("1"))
+}
 
 /// The audit context of a web turn (spec D1, T1): owner-authenticated, no
 /// Discord guild, channel or http, so Discord-posting and channel-scoped
@@ -257,6 +262,15 @@ impl WebTurnRunner {
         attachments: Vec<web_attachments::WebAttachment>,
         token: CancellationToken,
     ) {
+        // App phone controls are opt-in until the external phone backend is
+        // qualified for this surface. Recognized commands must never reach a
+        // model while controls are disabled.
+        if attachments.is_empty()
+            && !web_phone_enabled()
+            && augmentagent_phone::commands::recognizes(text)
+        {
+            return self.answer_command(turn_id, WEB_PHONE_UNAVAILABLE);
+        }
         // #2874 — an owner command is answered without a model call, after
         // the same claim, so a cancelled turn runs no command.
         if let Some(reply) = self.command_reply(thread_id, text).await {
