@@ -4,7 +4,8 @@ use augmentagent_channel_whatsapp::notify_outbox::{
 use augmentagent_store::{
     delivery::SendStatus, Store, SurfaceAccountRef, SurfaceConversationRef, SurfacePlatform,
 };
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use tokio::sync::Mutex;
 
 static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -45,8 +46,8 @@ fn destination() -> (tempfile::TempDir, Store, SurfaceAccountRef, SurfaceConvers
 
 #[derive(Default)]
 struct Fake {
-    calls: Mutex<Vec<(String, String)>>,
-    failures: Mutex<Vec<SendError>>,
+    calls: StdMutex<Vec<(String, String)>>,
+    failures: StdMutex<Vec<SendError>>,
 }
 
 #[async_trait::async_trait]
@@ -68,7 +69,7 @@ impl Transport for Fake {
 
 #[tokio::test]
 async fn same_dedupe_key_is_queued_and_sent_once() {
-    let _lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let _lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await;
     let _env = Env::set("1");
     let (_dir, store, account, conversation) = destination();
     let notifier = WhatsappNotifier::new(&store, conversation);
@@ -101,7 +102,7 @@ async fn same_dedupe_key_is_queued_and_sent_once() {
 
 #[tokio::test]
 async fn notice_due_while_asleep_is_delivered_late_with_marker() {
-    let _lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let _lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await;
     let _env = Env::set("1");
     let (_dir, store, account, conversation) = destination();
     WhatsappNotifier::new(&store, conversation)
@@ -119,7 +120,7 @@ async fn notice_due_while_asleep_is_delivered_late_with_marker() {
 
 #[tokio::test]
 async fn disabled_gate_reschedules_and_exhausted_retries_are_reported() {
-    let _lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let _lock = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await;
     let _env = Env::set("0");
     let (_dir, store, account, conversation) = destination();
     WhatsappNotifier::new(&store, conversation.clone())
