@@ -198,7 +198,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              a request stopped part-way). The model choice is kept.",
         discord: &[],
         slack: SlackMapping::Command,
-        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Exact,
     },
     OwnerCommand {
@@ -209,7 +209,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              drops the messages queued behind it.",
         discord: &[],
         slack: SlackMapping::Command,
-        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Exact,
     },
     // #1296 — Slack subscription management (no Discord counterpart: Discord
