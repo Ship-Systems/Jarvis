@@ -9460,6 +9460,7 @@ mod send_draft_thread_tests {
                 status,
             )
             .unwrap();
+        store.set_action_draft_id(&action_id, "d1").unwrap();
         action_id
     }
 
