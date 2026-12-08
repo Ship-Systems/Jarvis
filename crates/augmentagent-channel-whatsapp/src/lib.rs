@@ -20,6 +20,7 @@
 pub mod api;
 pub mod auth;
 pub mod channel;
+pub mod contact;
 pub mod control;
 mod phone;
 pub mod phone_delivery;
@@ -34,6 +35,7 @@ pub use channel::{
     control_enabled, message_to_work_item, PollOutcome, WhatsappChannel,
     WhatsappChannelConfig, WhatsappInbound, CONTROL_ENABLED_ENV, DEFAULT_POLL_SECS,
 };
+pub use contact::{send_contact_message, ContactClaim, WaContactSender};
 pub use control::{
     chunk_for_whatsapp, parse_control_command, ControlCommand, WhatsappControlConfig,
     WhatsappControlSurface,
