@@ -480,6 +480,54 @@ fn edit_response_fixture_table() {
     }
 }
 
+#[tokio::test]
+async fn propose_event_answer_stages_one_pending_calendar_card() {
+    let mut f = fixture();
+    let entity = f.store.upsert_google_gmail_account("owner@example.invalid").unwrap();
+    f.email.platform = "gmail".into();
+    f.email.account_entity_id = Some(entity);
+    let start = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+    let reply = format!(
+        r#"PROPOSE_EVENT: {{\"summary\":\"Planning\",\"start_datetime\":\"{start}\",\"duration_minutes\":30,\"attendees\":[\"peer@example.invalid\"],\"create_meeting_room\":true}}"#
+    );
+    let agent = Recorder::default().edit(&reply);
+    let error = redraft_with(
+        &config(), &f.store, &agent, &f.email, &f.action, PREVIOUS,
+        "schedule a meeting", Some(&f.wiki), "Write a reply",
+    ).await.unwrap_err();
+    assert!(error.to_string().contains("Calendar event proposal staged for approval as action"));
+    assert_eq!(agent.kinds(), vec![Kind::Edit]);
+    let pending = f.store.oldest_pending_actions(10).unwrap();
+    assert_eq!(pending.len(), 2);
+    let staged = pending
+        .into_iter()
+        .find(|(id, _, _, _)| id != &f.action)
+        .unwrap()
+        .0;
+    let row = f.store.get_action_with_email(&staged).unwrap().unwrap();
+    assert_eq!(row.email.platform, "gcal");
+    assert_eq!(row.email.kind, "create_event");
+    assert!(row
+        .action
+        .draft_body
+        .as_deref()
+        .unwrap()
+        .starts_with("Create calendar event (invites go out on Approve):"));
+}
+
+#[test]
+fn propose_event_parser_only_recognizes_the_first_line() {
+    let payload = r#"{\"summary\":\"Planning\",\"start_datetime\":\"2027-01-02T10:00:00+00:00\",\"duration_minutes\":30,\"attendees\":[\"peer@example.invalid\"]}"#;
+    assert!(matches!(
+        parse_edit_response(&format!("propose_event: {payload}")),
+        Ok(EditResponse::ProposeEvent(_))
+    ));
+    assert!(matches!(
+        parse_edit_response(&format!("Draft text\nPROPOSE_EVENT: {payload}")),
+        Ok(EditResponse::Revised(_))
+    ));
+}
+
 #[test]
 fn revision_config_reads_env_switches_with_safe_defaults() {
     let lookup = |pairs: &'static [(&'static str, &'static str)]| {
