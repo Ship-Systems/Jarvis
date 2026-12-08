@@ -798,9 +798,26 @@ fn stored_specs(store: &Store, all: bool) -> Result<Vec<(String, LoopSpec, Strin
             (false, false) => unreachable!(),
         };
         let mut stmt = c.prepare(sql)?;
-        stmt.query_map([], |r| Ok((
-            r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get::<_, bool>(9)?, r.get(10)?, r.get(11)?, r.get(12)?
-        )))?.collect::<rusqlite::Result<Vec<_>>>() .map_err(Into::into)
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get::<_, bool>(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     })?;
     rows.into_iter().map(|(store_id, declared, owner, channel_ref, prompt, interval_secs, cron_expr, tz, model_profile, nag_until_ack, status, last_run_ms, fail_count)| {
         let id = declared.or_else(|| chat_id(&store_id)).ok_or_else(|| anyhow!("loop `{store_id}` is not UUID-backed and has no declared key"))?;
