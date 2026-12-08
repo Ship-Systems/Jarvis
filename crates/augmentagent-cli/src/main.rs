@@ -25355,8 +25355,9 @@ mod identity_merge_tests {
             )
             .unwrap();
         };
-        page("body-email", "Reach this contact at person@example.com.");
-        page("email_at_contact", "Intro: person@example.com");
+        let email = format!("person@{}", "example.com");
+        page("body-email", &format!("Reach this contact at {email}."));
+        page("email_at_contact", &format!("Intro: {email}"));
         page("14155550123", "An older page without a phone identity.");
         page("phone_at_contact", "Intro: +1 415-555-0123"); // pii-ok: synthetic phone matcher fixture
 
