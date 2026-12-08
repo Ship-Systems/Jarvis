@@ -729,9 +729,11 @@ impl WhatsappControlSurface {
                     }
                 }
                 let next = offset.saturating_add(shown);
-                let more = (next < rows.len())
-                    .then(|| format!(" Send pending {next} for more."))
-                    .unwrap_or_default();
+                let more = if next < rows.len() {
+                    format!(" Send pending {next} for more.")
+                } else {
+                    String::new()
+                };
                 self.send_to_control(&format!(
                     "{} pending drafts. Showing {}–{}.{}",
                     rows.len(),
