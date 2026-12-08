@@ -842,11 +842,16 @@ fn stage_event_proposal(
         platform: "gcal".into(),
         kind: "create_event".into(),
     };
+    let attendees = if proposal.attendees.is_empty() {
+        "(none)".to_string()
+    } else {
+        proposal.attendees.join(", ")
+    };
     let human = format!(
         "Create calendar event (invites go out on Approve):\n• title:     {}\n• when:      {}\n• attendees: {}\n• meet room: {}\n• account:   {}\n",
         proposal.summary,
         proposal.start_datetime,
-        if proposal.attendees.is_empty() { "(none)" } else { &proposal.attendees.join(", ") },
+        attendees,
         if proposal.create_meeting_room { "yes" } else { "no" },
         inbound.from,
     );
