@@ -18,7 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use augmentagent_store::Email;
+use augmentagent_store::{Email, SurfaceRefError, SurfaceTurnRef};
 
 use crate::{ACCOUNT_ENTITY_ID_PREFIX, PLATFORM};
 
@@ -193,6 +193,21 @@ impl WaMessage {
     /// Stable across redelivery and linked devices, distinct for every turn.
     pub fn stable_id(&self) -> String {
         format!("wa:{}:{}", self.chat.bare(), self.id)
+    }
+
+    /// A validated, account-scoped turn identity for the shared surface.
+    pub fn turn_ref(
+        &self,
+        account: &crate::surface::WhatsappAccount,
+    ) -> Result<SurfaceTurnRef, SurfaceRefError> {
+        let conversation = crate::surface::whatsapp_conversation(account, &self.chat, None)?;
+        if self.id.trim().is_empty() {
+            return Err(SurfaceRefError::Invalid("WhatsApp message ID"));
+        }
+        SurfaceTurnRef::new(
+            conversation,
+            format!("wa:{}:{}:{}", account.account().account_id(), self.chat.bare(), self.id),
+        )
     }
 
     /// Transport-level self-chat check only. Callers must additionally check

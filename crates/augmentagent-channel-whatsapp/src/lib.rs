@@ -25,6 +25,7 @@ mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
 pub mod owner;
+pub mod surface;
 pub mod types;
 
 pub use api::{default_socket_path, WaClient, WaError};
