@@ -9432,7 +9432,7 @@ mod send_draft_thread_tests {
         (Store::open(&db).unwrap(), temp)
     }
 
-    fn seed_draft_action(store: &Store) -> String {
+    fn seed_draft_action_with_status(store: &Store, status: ActionStatus) -> String {
         store
             .upsert_email(&Email {
                 attachments: Vec::new(),
@@ -9457,10 +9457,14 @@ mod send_draft_thread_tests {
                 "subject",
                 Some("body"),
                 Some("d1"),
-                ActionStatus::Pending,
+                status,
             )
             .unwrap();
         action_id
+    }
+
+    fn seed_draft_action(store: &Store) -> String {
+        seed_draft_action_with_status(store, ActionStatus::Pending)
     }
 
     #[test]
@@ -9480,6 +9484,16 @@ mod send_draft_thread_tests {
             found_action_id.as_deref(),
         );
         assert!(store.thread_has_owner_send_after("T1", 0).unwrap());
+    }
+
+    #[test]
+    fn send_by_draft_id_records_a_sending_cards_thread() {
+        let (store, _temp) = fresh_store();
+        let action_id = seed_draft_action_with_status(&store, ActionStatus::Sending);
+
+        let (thread_id, found_action_id) = self_send_context_for_draft(&store, "d1");
+        assert_eq!(thread_id.as_deref(), Some("T1"));
+        assert_eq!(found_action_id.as_deref(), Some(action_id.as_str()));
     }
 
     #[test]
@@ -9504,7 +9518,7 @@ mod send_draft_thread_tests {
 }
 
 fn self_send_context_for_draft(store: &Store, draft_id: &str) -> (Option<String>, Option<String>) {
-    let Ok(action_ids) = store.find_pending_action_ids_by_draft_id(draft_id) else {
+    let Ok(action_ids) = store.find_active_action_ids_by_draft_id(draft_id) else {
         return (None, None);
     };
     for action_id in action_ids {
