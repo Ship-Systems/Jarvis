@@ -12,6 +12,7 @@ mod disk_pressure;
 mod autoship_worktree_cleanup;
 mod document_signing;
 mod loop_mailer;
+mod loop_spec;
 #[cfg(test)]
 mod provider_migration_tests;
 mod model_tool;
