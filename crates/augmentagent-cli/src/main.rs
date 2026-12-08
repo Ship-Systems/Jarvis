@@ -18890,7 +18890,7 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
 /// Body emails, `Intro:` lines, and phone-like page slugs remain useful merge
 /// signals until a later edit moves them into front matter.
 fn page_merge_signals(page: &augmentagent_wiki::PersonPage) -> std::collections::BTreeSet<augmentagent_wiki::IdentityKey> {
-    let mut signals = page.keys.iter().cloned().collect();
+    let mut signals: std::collections::BTreeSet<_> = page.keys.iter().cloned().collect();
     if let Some(phone) = augmentagent_wiki::normalize_identity("phone", &page.slug) {
         signals.insert(phone);
     }
