@@ -18867,26 +18867,47 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
     let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
     let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
     let is_stub = |p: &&augmentagent_wiki::PersonPage| p.slug.ends_with("_at_contact");
-    let shares = |page: &augmentagent_wiki::Identities, stub: &augmentagent_wiki::Identities| {
-        stub.phone.iter().any(|v| page.matches("phone", v))
-            || stub.imessage.iter().any(|v| page.matches("imessage", v))
-            || stub.email.iter().any(|v| page.matches("email", v))
-    };
+    let signals: Vec<_> = index.pages().iter().map(page_merge_signals).collect();
     let mut pairs: Vec<(String, String)> = index
         .pages()
         .iter()
-        .filter(is_stub)
-        .filter_map(|stub| {
+        .enumerate()
+        .filter(|(_, page)| is_stub(page))
+        .filter_map(|(stub_i, stub)| {
             let mut hits = index
                 .pages()
                 .iter()
-                .filter(|c| !is_stub(c) && shares(&c.identities, &stub.identities));
-            let only = hits.next()?;
+                .enumerate()
+                .filter(|(i, page)| !is_stub(page) && !signals[*i].is_disjoint(&signals[stub_i]));
+            let (_, only) = hits.next()?;
             hits.next().is_none().then(|| (stub.slug.clone(), only.slug.clone()))
         })
         .collect();
     pairs.sort();
     Ok(pairs)
+}
+
+/// Body emails, `Intro:` lines, and phone-like page slugs remain useful merge
+/// signals until a later edit moves them into front matter.
+fn page_merge_signals(page: &augmentagent_wiki::PersonPage) -> std::collections::BTreeSet<augmentagent_wiki::IdentityKey> {
+    let mut signals = page.keys.iter().cloned().collect();
+    if let Some(phone) = augmentagent_wiki::normalize_identity("phone", &page.slug) {
+        signals.insert(phone);
+    }
+    let Ok(body) = std::fs::read_to_string(&page.path) else {
+        return signals;
+    };
+    for token in body.split(|c: char| c.is_whitespace() || "<>()[]{}.,;:!?'\"".contains(c)) {
+        if let Some(email) = augmentagent_wiki::normalize_identity("email", token) {
+            signals.insert(email);
+        }
+    }
+    for phone in body.split(|c: char| !c.is_ascii_digit() && !"+ -.()".contains(c)) {
+        if let Some(phone) = augmentagent_wiki::normalize_identity("phone", phone) {
+            signals.insert(phone);
+        }
+    }
+    signals
 }
 
 /// #3183 — `person duplicates`: the report as text (one group per line) or
@@ -25320,6 +25341,32 @@ mod identity_merge_tests {
 
     fn status_of(store: &Store, id: &str) -> String {
         store.get_action_with_email(id).unwrap().unwrap().action.status
+    }
+
+    #[test]
+    fn merge_suggester_uses_body_email_intro_line_and_page_phone_signals() {
+        let wiki = TempDir::new().unwrap();
+        let people = wiki.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        let page = |slug: &str, body: &str| {
+            std::fs::write(
+                people.join(format!("{slug}.md")),
+                format!("---\nkind: person\n---\n\n# {slug}\n\n{body}\n"),
+            )
+            .unwrap();
+        };
+        page("body-email", "Reach this contact at person@example.com.");
+        page("email_at_contact", "Intro: person@example.com");
+        page("14155550123", "An older page without a phone identity.");
+        page("phone_at_contact", "Intro: +1 415-555-0123");
+
+        assert_eq!(
+            high_confidence_merge_candidates(wiki.path()).unwrap(),
+            vec![
+                ("email_at_contact".into(), "body-email".into()),
+                ("phone_at_contact".into(), "14155550123".into()),
+            ]
+        );
     }
 
     /// The card names the stub, per the contract — and must survive the daemon:
