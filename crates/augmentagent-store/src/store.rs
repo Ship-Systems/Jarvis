@@ -5686,6 +5686,22 @@ impl Store {
         Ok(ids)
     }
 
+    /// Finds active action rows associated with a draft, including a row that
+    /// has already entered `sending`. The direct Gmail draft-send command uses
+    /// this after sending to record the card's thread in the self-send receipt.
+    pub fn find_active_action_ids_by_draft_id(&self, draft_id: &str) -> StoreResult<Vec<String>> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT id FROM actions \
+              WHERE status IN ('pending', 'scheduled', 'sending') AND draftId = ?1 \
+              ORDER BY createdAt DESC",
+        )?;
+        let ids = stmt
+            .query_map(params![draft_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     /// #419 card-sync — refresh the stored draft body WITHOUT touching
     /// status/error (update_action_status would also stamp those). Keeps the
     /// card's Revise context in step with the Gmail draft after update-draft.
