@@ -14,17 +14,20 @@
 //!
 //! Module is named `loop_cmd` because `loop` is a Rust keyword.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use augmentagent_approval_discord::{
     max_active_per_user, min_interval_secs, normalize_and_validate_cron, parse_interval,
     own_send_addresses, self_send_allowed, validate_prompt_file, validate_tz, SELF_SEND_ENV,
 };
 use augmentagent_store::{rusqlite, LoopOptions, Store};
+use augmentagent_store::rusqlite::OptionalExtension;
 
 /// #2246 — what a loop reads and where its findings go. All off by default.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -111,6 +114,18 @@ pub enum LoopOp {
     /// #2256 — print how to set up a scheduled scan, followed by the
     /// addresses findings may be emailed to. Read-only.
     Guide,
+    /// Show the changes needed to reconcile a declarative JSON loop file.
+    Diff {
+        /// JSON file containing `{\"loops\":[...]}` declarations.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Reconcile a declarative JSON loop file into sqlite.
+    Apply {
+        /// JSON file containing `{\"loops\":[...]}` declarations.
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Stop a single loop by id, or every active loop with `--all`. Marks
     /// the row `status='stopped'` — the scheduler skips non-active rows on
     /// its next tick (within ~30s).
@@ -197,6 +212,30 @@ struct LoopRow {
     options: Option<LoopOptions>,
 }
 
+/// Version-controlled desired state for scheduled loops.
+#[derive(Debug, Deserialize)]
+struct DeclarativeLoopFile {
+    loops: Vec<DeclarativeLoop>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeclarativeLoop {
+    id: String,
+    owner: String,
+    channel_ref: String,
+    interval_secs: i64,
+    prompt: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopChange {
+    Create,
+    Update,
+    Unchanged,
+}
+
 pub async fn run(store: Arc<Store>, op: LoopOp) -> Result<()> {
     let code = run_with(&store, op)?;
     if code != 0 {
@@ -212,6 +251,22 @@ pub fn run_with(store: &Store, op: LoopOp) -> Result<i32> {
         LoopOp::Guide => {
             let own = own_send_addresses(store, &env_lookup(SELF_SEND_ENV).unwrap_or_default());
             print!("{}", scan_guide(&own));
+            Ok(0)
+        }
+        LoopOp::Diff { file } => {
+            for (id, change) in declarative_diff(store, &read_declarative_file(&file)?)? {
+                println!("{} {}", change_name(change), id);
+            }
+            Ok(0)
+        }
+        LoopOp::Apply { file } => {
+            let desired = read_declarative_file(&file)?;
+            for (id, change) in declarative_diff(store, &desired)? {
+                if change != LoopChange::Unchanged {
+                    apply_declarative_loop(store, desired.loops.iter().find(|loop_| loop_.id == id).expect("diff ids come from declaration"))?;
+                }
+                println!("{} {}", change_name(change), id);
+            }
             Ok(0)
         }
         LoopOp::List { all, json } => {
@@ -496,6 +551,73 @@ where
         tz: tz_canonical,
         nag_until_ack: args.nag_until_ack,
     })
+}
+
+fn read_declarative_file(path: &PathBuf) -> Result<DeclarativeLoopFile> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| anyhow!("loop file `{}`: {error}", path.display()))?;
+    let file: DeclarativeLoopFile = serde_json::from_str(&text)
+        .map_err(|error| anyhow!("loop file `{}`: {error}", path.display()))?;
+    let mut ids = HashSet::new();
+    for loop_ in &file.loops {
+        if loop_.id.trim().is_empty() || loop_.owner.trim().is_empty() || loop_.channel_ref.trim().is_empty() || loop_.prompt.trim().is_empty() || loop_.interval_secs <= 0 {
+            return Err(anyhow!("loop file `{}`: each loop needs non-empty id, owner, channel_ref, prompt, and positive interval_secs", path.display()));
+        }
+        if !ids.insert(loop_.id.as_str()) {
+            return Err(anyhow!("loop file `{}`: duplicate loop id `{}`", path.display(), loop_.id));
+        }
+        if let Some(model) = loop_.model.as_deref() {
+            if !matches!(model, "claude" | "qwen" | "glm" | "codex") {
+                return Err(anyhow!("loop file `{}`: `{model}` is not a supported model", path.display()));
+            }
+        }
+    }
+    Ok(file)
+}
+
+fn declarative_diff(store: &Store, file: &DeclarativeLoopFile) -> Result<Vec<(String, LoopChange)>> {
+    let mut changes = Vec::with_capacity(file.loops.len());
+    for loop_ in &file.loops {
+        let actual = store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT owner, channel, channel_ref, interval_secs, prompt, model_profile, status FROM user_loops WHERE id=?1",
+                rusqlite::params![loop_.id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?, row.get::<_, String>(6)?)),
+            ).optional()
+        })?;
+        let change = match actual {
+            None => LoopChange::Create,
+            Some((owner, channel, channel_ref, interval_secs, prompt, model, status))
+                if owner == loop_.owner && channel == "discord" && channel_ref == loop_.channel_ref
+                    && interval_secs == loop_.interval_secs && prompt == loop_.prompt
+                    && model == loop_.model && status == "active" => LoopChange::Unchanged,
+            Some(_) => LoopChange::Update,
+        };
+        changes.push((loop_.id.clone(), change));
+    }
+    Ok(changes)
+}
+
+fn apply_declarative_loop(store: &Store, loop_: &DeclarativeLoop) -> Result<()> {
+    let now = now_millis();
+    store.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO user_loops (id, owner, channel, channel_ref, interval_secs, prompt, status, fail_count, model_profile, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 'discord', ?3, ?4, ?5, 'active', 0, ?6, ?7, ?7) \
+             ON CONFLICT(id) DO UPDATE SET owner=excluded.owner, channel=excluded.channel, channel_ref=excluded.channel_ref, interval_secs=excluded.interval_secs, prompt=excluded.prompt, model_profile=excluded.model_profile, status='active', updated_at_ms=excluded.updated_at_ms",
+            rusqlite::params![loop_.id, loop_.owner, loop_.channel_ref, loop_.interval_secs, loop_.prompt, loop_.model, now],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn change_name(change: LoopChange) -> &'static str {
+    match change {
+        LoopChange::Create => "create",
+        LoopChange::Update => "update",
+        LoopChange::Unchanged => "unchanged",
+    }
 }
 
 fn count_active_for(store: &Store, owner: &str) -> Result<i64> {
@@ -1254,6 +1376,50 @@ mod tests {
     }
 
     // ----- #2246 delivery options -----
+
+    #[test]
+    fn declarative_diff_reports_create_update_and_unchanged() {
+        let (_tmp, store) = seed_store();
+        let desired = DeclarativeLoopFile {
+            loops: vec![
+                DeclarativeLoop {
+                    id: "a-active-1".into(),
+                    owner: "u1".into(),
+                    channel_ref: "ch1".into(),
+                    interval_secs: 300,
+                    prompt: "say hello".into(),
+                    model: None,
+                },
+                DeclarativeLoop {
+                    id: "b-active-2".into(),
+                    owner: "u1".into(),
+                    channel_ref: "ch2".into(),
+                    interval_secs: 60,
+                    prompt: "changed".into(),
+                    model: Some("codex".into()),
+                },
+                DeclarativeLoop {
+                    id: "new-loop".into(),
+                    owner: "u2".into(),
+                    channel_ref: "ch3".into(),
+                    interval_secs: 600,
+                    prompt: "new".into(),
+                    model: None,
+                },
+            ],
+        };
+        assert_eq!(declarative_diff(&store, &desired).unwrap(), vec![
+            ("a-active-1".into(), LoopChange::Unchanged),
+            ("b-active-2".into(), LoopChange::Update),
+            ("new-loop".into(), LoopChange::Create),
+        ]);
+        for loop_ in &desired.loops {
+            apply_declarative_loop(&store, loop_).unwrap();
+        }
+        assert!(declarative_diff(&store, &desired).unwrap()
+            .iter()
+            .all(|(_, change)| *change == LoopChange::Unchanged));
+    }
 
     fn own() -> Vec<String> {
         vec!["owner@example.com".to_string(), "second@example.com".to_string()]
