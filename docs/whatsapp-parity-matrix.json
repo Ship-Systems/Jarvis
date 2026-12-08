@@ -1,0 +1,50 @@
+{
+  "rows": [
+    {"issue": 1226, "capabilities": ["identity"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "The parity inventory is not complete.", "blocker_issue": 1226},
+    {"issue": 1227, "capabilities": ["transport"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Transport qualification is outstanding.", "blocker_issue": 1227},
+    {"issue": 1228, "capabilities": ["lifecycle"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Lifecycle parity is not complete.", "blocker_issue": 1228},
+    {"issue": 1229, "capabilities": ["recovery"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Recovery parity is not complete.", "blocker_issue": 1229},
+    {"issue": 1230, "capabilities": ["owner-control"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Owner control parity is not complete.", "blocker_issue": 1230},
+    {"issue": 1231, "capabilities": ["interaction"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Interactive parity is not complete.", "blocker_issue": 1231},
+    {"issue": 1232, "capabilities": ["tools"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Tool parity is not complete.", "blocker_issue": 1232},
+    {"issue": 1233, "capabilities": ["conversation"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Conversation parity is not complete.", "blocker_issue": 1233},
+    {"issue": 1234, "capabilities": ["approvals"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Approval parity is not complete.", "blocker_issue": 1234},
+    {"issue": 1235, "capabilities": ["contact-send"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Contact send parity is not complete.", "blocker_issue": 1235},
+    {"issue": 1236, "capabilities": ["scheduling"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Scheduling parity is not complete.", "blocker_issue": 1236},
+    {"issue": 1237, "capabilities": ["process-controls"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Process control parity is not complete.", "blocker_issue": 1237},
+    {"issue": 1238, "capabilities": ["attachments"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Attachment parity is not complete.", "blocker_issue": 1238},
+    {"issue": 1239, "capabilities": ["delivery"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Delivery parity is not complete.", "blocker_issue": 1239},
+    {"issue": 1240, "capabilities": ["notifications"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Notification parity is not complete.", "blocker_issue": 1240},
+    {"issue": 1241, "capabilities": ["subscriptions"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Subscription parity is not complete.", "blocker_issue": 1241},
+    {"issue": 1242, "capabilities": ["voice"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Voice parity is not complete.", "blocker_issue": 1242}
+  ],
+  "owner_commands": {
+    "autoship": {"status": "blocked", "blocker_issue": 1236},
+    "help": {"status": "blocked", "blocker_issue": 1236},
+    "status": {"status": "blocked", "blocker_issue": 1236},
+    "model": {"status": "blocked", "blocker_issue": 1236},
+    "search": {"status": "blocked", "blocker_issue": 1236},
+    "yolo": {"status": "blocked", "blocker_issue": 1236},
+    "loop": {"status": "blocked", "blocker_issue": 1236},
+    "journal": {"status": "blocked", "blocker_issue": 1236},
+    "processes": {"status": "blocked", "blocker_issue": 1236},
+    "voice": {"status": "blocked", "blocker_issue": 1236},
+    "reset": {"status": "blocked", "blocker_issue": 1236},
+    "cancel": {"status": "blocked", "blocker_issue": 1236},
+    "subscriptions": {"status": "blocked", "blocker_issue": 1236},
+    "subscribe": {"status": "blocked", "blocker_issue": 1236},
+    "unsubscribe": {"status": "blocked", "blocker_issue": 1236},
+    "approvals": {"status": "blocked", "blocker_issue": 1236}
+  },
+  "approval_verbs": {
+    "approve": {"status": "blocked", "blocker_issue": 1234},
+    "skip": {"status": "blocked", "blocker_issue": 1234},
+    "revise": {"status": "blocked", "blocker_issue": 1234},
+    "refine": {"status": "blocked", "blocker_issue": 1234},
+    "recompose": {"status": "blocked", "blocker_issue": 1234},
+    "schedule": {"status": "blocked", "blocker_issue": 1236},
+    "send_now": {"status": "blocked", "blocker_issue": 1236},
+    "cancel_schedule": {"status": "blocked", "blocker_issue": 1236},
+    "back_to_queue": {"status": "blocked", "blocker_issue": 1236}
+  }
+}

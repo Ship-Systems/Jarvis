@@ -24,6 +24,7 @@ pub mod control;
 mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
+pub mod parity;
 pub mod owner;
 pub mod surface;
 pub mod types;
