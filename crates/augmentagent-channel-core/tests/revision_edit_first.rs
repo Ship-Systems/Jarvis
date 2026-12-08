@@ -517,7 +517,7 @@ async fn propose_event_answer_stages_one_pending_calendar_card() {
 
 #[test]
 fn propose_event_parser_only_recognizes_the_first_line() {
-    let payload = r#"{\"summary\":\"Planning\",\"start_datetime\":\"2027-01-02T10:00:00+00:00\",\"duration_minutes\":30,\"attendees\":[\"peer@example.invalid\"]}"#;
+    let payload = r#"{"summary":"Planning","start_datetime":"2027-01-02T10:00:00+00:00","duration_minutes":30,"attendees":["peer@example.invalid"]}"#;
     assert!(matches!(
         parse_edit_response(&format!("propose_event: {payload}")),
         Ok(EditResponse::ProposeEvent(_))
