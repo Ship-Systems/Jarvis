@@ -117,7 +117,10 @@ pub async fn send_contact_message(
     let Some(chat) = email.thread_id.as_deref().filter(|chat| !chat.trim().is_empty()) else {
         return failed("no WhatsApp chat recorded for this draft");
     };
-    if chat.starts_with("whatsapp-history:") {
+    if email.account_entity_id.as_deref() == Some("whatsapp-history")
+        || chat.starts_with("whatsapp-history:")
+        || email.message_id.starts_with("whatsapp-history:")
+    {
         return failed("WhatsApp archive history cards cannot be sent through the sidecar");
     }
     let Some(account) = email

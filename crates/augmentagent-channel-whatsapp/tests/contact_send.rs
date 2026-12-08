@@ -79,13 +79,24 @@ fn action(store: &Store, name: &str) -> String {
         attachments: Vec::new(),
         to: String::new(),
         cc: String::new(),
-        message_id: format!("wa:{CHAT}:{name}"),
+        message_id: if name == "history" {
+            format!("whatsapp-history:{CHAT}:batch:0")
+        } else {
+            format!("wa:{CHAT}:{name}")
+        },
         thread_id: Some(CHAT.into()),
         from: "Fixture <whatsapp:12025550112@s.whatsapp.net>".into(),
         subject: String::new(),
         body: "inbound".into(),
         date: "2026-01-01T00:00:00Z".into(),
-        account_entity_id: Some(ACCOUNT.into()),
+        account_entity_id: Some(
+            if name == "history" {
+                "whatsapp-history"
+            } else {
+                ACCOUNT
+            }
+            .into(),
+        ),
         platform: "whatsapp".into(),
         kind: "dm".into(),
     };
@@ -137,6 +148,7 @@ async fn gates_refuse_before_claim_for_wrong_account_denied_chat_and_kill_switch
         ("wrong", "1", true, "whatsapp:device:12025550999"),
         ("denied", "1", false, ACCOUNT),
         ("disabled", "0", true, ACCOUNT),
+        ("history", "1", true, ACCOUNT),
     ] {
         let _env = Env::set(enabled);
         let (_dir, store, id) = setup(name);
@@ -149,7 +161,14 @@ async fn gates_refuse_before_claim_for_wrong_account_denied_chat_and_kill_switch
         };
         let row = store.get_action_with_email(&id).unwrap().unwrap();
 
-        send_contact_message(&store, &sender, &row, ContactClaim::Approve).await;
+        let outcome = send_contact_message(&store, &sender, &row, ContactClaim::Approve).await;
+        if name == "history" {
+            assert!(matches!(
+                outcome,
+                augmentagent_approval_discord::ApprovalActionOutcome::Failed { message }
+                    if message.contains("archive history")
+            ));
+        }
         assert!(sender.sends.lock().unwrap().is_empty());
         assert_eq!(store.get_action_with_email(&id).unwrap().unwrap().action.status, "pending");
     }
