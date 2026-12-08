@@ -235,6 +235,7 @@ pub async fn run(
     findings.push(check_embeddings_provider());
     // 12. calendar — configured (Composio + gmail entities) but unscheduled? (#376)
     findings.push(check_calendar_scheduled(&store));
+    findings.extend(outbound_observer_findings(&store, wallclock_ms()));
     // 13. reasoner chain — configured providers + the model each tier runs (#658)
     findings.push(check_reasoner_chain());
     findings.extend(check_reasoner_workloads());
@@ -1139,6 +1140,59 @@ fn check_embeddings_provider() -> Finding {
             },
         ),
     }
+}
+
+const OUTBOUND_OBSERVER_STALE_MS: i64 = 60 * 60 * 1000;
+
+fn outbound_observer_findings(store: &Store, now_ms: i64) -> Vec<Finding> {
+    let accounts = match store.get_active_gmail_accounts() {
+        Ok(accounts) => accounts,
+        Err(e) => return vec![Finding::warn(
+            "outbound_observer",
+            format!("could not read active Gmail accounts: {e}"),
+            Some("augmentagent doctor"),
+        )],
+    };
+
+    accounts.into_iter().filter_map(|account| {
+        let account_name = if account.email.is_empty() {
+            account.entity_id.as_str()
+        } else {
+            account.email.as_str()
+        };
+        let health = match store.outbound_observer_health(&account.entity_id) {
+            Ok(health) => health,
+            Err(e) => return Some(Finding::warn(
+                "outbound_observer",
+                format!("{account_name}: could not read observer health: {e}"),
+                Some("augmentagent doctor"),
+            )),
+        };
+        let last_ok = health.as_ref().and_then(|h| h.last_ok_ms);
+        let failures = health.as_ref().map_or(0, |h| h.consecutive_failures);
+        let stale = last_ok.map_or(true, |at| now_ms.saturating_sub(at) > OUTBOUND_OBSERVER_STALE_MS);
+        if failures < 3 && !stale {
+            return None;
+        }
+        let last_success = last_ok.map_or_else(|| "never recorded".to_string(), |at| at.to_string());
+        Some(Finding::warn(
+            "outbound_observer",
+            format!(
+                "{}: outbound observer unhealthy ({} consecutive failures; last success: {})",
+                account_name, failures, last_success
+            ),
+            Some("augmentagent serve"),
+        ))
+    }).collect()
+}
+
+fn wallclock_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX)
 }
 
 /// #376 — the calendar channel is deliberately not spawned by `serve`; an
@@ -3905,5 +3959,28 @@ mod tests {
         )));
         assert_eq!(err[0].severity, Severity::Error);
         assert!(err[0].suggested_cmd.is_some());
+    }
+
+    #[test]
+    fn outbound_observer_warns_after_three_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data.db")).unwrap();
+        store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO gmail_accounts (id, entityId, email, active) VALUES (?1, ?2, ?3, 1)",
+                ["1", "entity-1", "observer@example.com"],
+            )?;
+            Ok(())
+        }).unwrap();
+        for at in [1_i64, 2, 3] {
+            store.record_outbound_poll_failure("entity-1", "unavailable", at).unwrap();
+        }
+
+        let findings = outbound_observer_findings(&store, OUTBOUND_OBSERVER_STALE_MS + 10);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].name, "outbound_observer");
+        assert_eq!(findings[0].severity, Severity::Warn);
+        assert!(findings[0].message.contains("observer@example.com"));
+        assert!(findings[0].message.contains("3 consecutive failures"));
     }
 }

@@ -47,7 +47,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use augmentagent_store::{Email, Store};
 
@@ -315,13 +315,36 @@ impl<G: GmailApi> OutboundObserver<G> {
             {
                 Ok(v) => v,
                 Err(e) => {
-                    warn!(
-                        account = %account.entity_id,
-                        "outbound observer: fetch_sent_history failed: {e}"
-                    );
+                    match self.store.record_outbound_poll_failure(
+                        &account.entity_id,
+                        &e.to_string(),
+                        wallclock_ms(),
+                    ) {
+                        Ok(failures) if failures >= 3 => error!(
+                            account = %account.entity_id,
+                            failures,
+                            "outbound observer for {} has failed {} polls in a row; out-of-band replies on this account are not being detected",
+                            account.entity_id,
+                            failures,
+                        ),
+                        Ok(_) => warn!(
+                            account = %account.entity_id,
+                            "outbound observer: fetch_sent_history failed: {e}"
+                        ),
+                        Err(store_error) => warn!(
+                            account = %account.entity_id,
+                            "outbound observer: failed to record fetch failure: {store_error:#}"
+                        ),
+                    }
                     continue;
                 }
             };
+            if let Err(e) = self.store.record_outbound_poll_ok(&account.entity_id, wallclock_ms()) {
+                warn!(
+                    account = %account.entity_id,
+                    "outbound observer: failed to record fetch success: {e:#}"
+                );
+            }
             if fetched.is_empty() {
                 continue;
             }
@@ -661,12 +684,14 @@ mod tests {
 
     struct FakeGmail {
         sent_by_entity: Mutex<HashMap<String, Vec<Email>>>,
+        failing_entities: Mutex<HashSet<String>>,
     }
 
     impl FakeGmail {
         fn new() -> Self {
             Self {
                 sent_by_entity: Mutex::new(HashMap::new()),
+                failing_entities: Mutex::new(HashSet::new()),
             }
         }
     }
@@ -696,6 +721,11 @@ mod tests {
             _since_iso: Option<&str>,
             _max_total: u32,
         ) -> Result<Vec<Email>, GmailError> {
+            if self.failing_entities.lock().unwrap().contains(entity_id) {
+                return Err(GmailError::Composio {
+                    message: "synthetic fetch failure".into(),
+                });
+            }
             Ok(self
                 .sent_by_entity
                 .lock()
@@ -773,6 +803,26 @@ mod tests {
 
     /// First tick on a fresh cursor seeds last_seen without emitting
     /// events — we must NOT backfill the entire SENT folder.
+    #[tokio::test]
+    async fn poll_once_records_fetch_failure_streak_per_account() {
+        let (store, _f) = mk_store(&["failing", "healthy"]);
+        let gmail = Arc::new(FakeGmail::new());
+        gmail.failing_entities.lock().unwrap().insert("failing".into());
+
+        OutboundObserver::new(Arc::clone(&store), gmail, 50)
+            .poll_once()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.outbound_observer_health("failing").unwrap().unwrap().consecutive_failures,
+            1
+        );
+        assert!(
+            store.outbound_observer_health("healthy").unwrap().unwrap().last_ok_ms.is_some()
+        );
+    }
+
     #[tokio::test]
     async fn poll_once_first_tick_seeds_cursor_without_backfill() {
         let (store, _f) = mk_store(&["ent-1"]);

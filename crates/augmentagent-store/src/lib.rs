@@ -26,6 +26,7 @@ pub mod notes;
 pub mod owner;
 // #2284 — cross-channel "has the owner replied?" signal.
 pub mod owner_reply;
+pub mod outbound_observer_health;
 pub mod phone;
 mod local_chat;
 pub mod owner_alerts;
@@ -48,6 +49,8 @@ pub mod surface_health;
 pub mod surface_reply_modes;
 // Jarvis Dashboard chat threads, turns and messages (web-dashboard-v2 §5.1).
 pub mod web_chat;
+
+pub use outbound_observer_health::OutboundObserverHealth;
 
 pub use imessage::{
     ImessageOutboxItem, ImessageOutboxStatus, ImessageSendOutcome, ImessageTargetKind,

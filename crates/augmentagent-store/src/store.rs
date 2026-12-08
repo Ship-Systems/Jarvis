@@ -2941,6 +2941,7 @@ impl Store {
         crate::slack_contact::migrate(conn)?;
         // #1296 — one record per Slack message across live/poll/catch-up.
         crate::slack_ingest::migrate(conn)?;
+        crate::outbound_observer_health::migrate(conn)?;
         conn.execute_batch(include_str!("linkedin_archive.sql"))?;
 
         // #2387 — durable Gmail compose queue: a compose parked when the
