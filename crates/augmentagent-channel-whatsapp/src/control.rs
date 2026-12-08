@@ -720,9 +720,11 @@ impl WhatsappControlSurface {
                     }
                 }
                 let next = offset.saturating_add(shown);
-                let more = (next < rows.len())
-                    .then(|| format!(" Send pending {next} for more."))
-                    .unwrap_or_default();
+                let more = if next < rows.len() {
+                    format!(" Send pending {next} for more.")
+                } else {
+                    String::new()
+                };
                 self.send_to_control(&format!(
                     "{} pending drafts. Showing {}–{}.{}",
                     rows.len(),
@@ -771,7 +773,7 @@ impl WhatsappControlSurface {
                     match &trusted {
                         Some((origin, _)) => augmentagent_phone::context::scope(origin.clone(), None,
                             augmentagent_approval_discord::interaction::owner_history(true, qh.answer_turn(&audit_ctx, "", &query))).await,
-                        None => augmentagent_approval_discord::interaction::owner_history(!chat_jid.ends_with("@g.us"), qh.answer(&audit_ctx, &query)).await,
+                        None => augmentagent_approval_discord::interaction::owner_history(!chat_jid.ends_with("@g.us"), qh.answer_turn(&audit_ctx, "", &query)).await,
                     }
                 };
 
