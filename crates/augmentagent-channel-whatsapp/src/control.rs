@@ -294,6 +294,7 @@ pub struct WhatsappControlSurface {
     active_card: Arc<Mutex<HashMap<String, String>>>,
     turns: TurnScheduler,
     phone: Option<Arc<crate::phone::PhoneControl>>,
+    linked_owner: Option<crate::Jid>,
 }
 
 impl WhatsappControlSurface {
@@ -313,15 +314,51 @@ impl WhatsappControlSurface {
             active_card: Arc::new(Mutex::new(HashMap::new())),
             turns: TurnScheduler::default(),
             phone: None,
+            linked_owner: None,
         }
     }
 
     /// Install phone commands using the authenticated linked-device identity.
-    /// Explicit phone links are required. First-time number setup initializes
-    /// the private binding; previously revoked bindings are never restored.
+    /// The stored owner binding remains the authority for every command.
     pub fn with_phone_tools(mut self, linked_owner: crate::Jid, tools: Arc<augmentagent_phone::tools::ToolServer>) -> anyhow::Result<Self> {
-        self.phone = Some(Arc::new(crate::phone::PhoneControl::new(self.store.clone(), tools, linked_owner, &self.config.control_chat_jid)?));
+        self.phone = Some(Arc::new(crate::phone::PhoneControl::new(self.store.clone(), tools, linked_owner.clone(), &self.config.control_chat_jid)?));
+        self.linked_owner = Some(linked_owner);
         Ok(self)
+    }
+
+    fn admitted_revision(&self, msg: &WaMessage) -> Option<i64> {
+        let linked_owner = self.linked_owner.as_ref()?;
+        if !msg.is_verified_self_command(linked_owner) {
+            return None;
+        }
+        let account = SurfaceAccountRef::new(
+            Self::platform(),
+            format!("device:{}", linked_owner.user()),
+        ).ok()?;
+        let binding = self.store.surface_owner_binding(&account).ok()??;
+        (binding.owner.sender_id() == linked_owner.bare()
+            && binding.is_control_conversation(&msg.chat.bare()))
+            .then_some(binding.revision)
+    }
+
+    fn binding_is_current(&self, revision: i64) -> bool {
+        let Some(linked_owner) = &self.linked_owner else { return false; };
+        let Ok(account) = SurfaceAccountRef::new(
+            Self::platform(),
+            format!("device:{}", linked_owner.user()),
+        ) else { return false; };
+        self.store.surface_owner_binding(&account).ok().flatten().is_some_and(|binding| {
+            binding.owner.sender_id() == linked_owner.bare()
+                && binding.revision == revision
+                && binding.is_control_conversation(&self.config.control_chat_jid)
+        })
+    }
+
+    async fn send_admitted_to_control(&self, revision: i64, text: &str) -> Result<(), ApprovalError> {
+        if !self.binding_is_current(revision) {
+            return Ok(());
+        }
+        self.send_to_control(text).await
     }
 
     /// True iff `chat_jid` is the designated control chat.
@@ -468,6 +505,12 @@ impl WhatsappControlSurface {
         if !self.is_control_chat(&chat_jid) {
             return Ok(false);
         }
+        // Admission is the authority boundary. A designated chat is only a
+        // routing hint; the linked-device identity and stored owner binding
+        // must both match before any command or query can run.
+        let Some(binding_revision) = self.admitted_revision(msg) else {
+            return Ok(true);
+        };
         // Reserve phone controls before generic queries, even while no phone
         // adapter is installed. Numbers and verification codes must never
         // become model input through a fallback path.
@@ -475,13 +518,12 @@ impl WhatsappControlSurface {
             if let Some(phone) = &self.phone {
                 if self.check_send_gate(&chat_jid).is_err() { return Ok(true); }
                 if let Some(reply) = phone.execute(msg).await.map_err(|_| ApprovalError::Discord("private phone command failed; check phone status before retrying".into()))? {
-                    self.send_to_control(&reply).await?;
+                    self.send_admitted_to_control(binding_revision, &reply).await?;
                 }
                 return Ok(true);
             }
-            if msg.is_outbound() { return Ok(false); }
 
-            self.send_to_control("Phone commands are unavailable in this WhatsApp connection.")
+            self.send_admitted_to_control(binding_revision, "Phone commands are unavailable in this WhatsApp connection.")
                 .await.ok();
             return Ok(true);
         }
@@ -495,20 +537,20 @@ impl WhatsappControlSurface {
         };
         if let Some(command) = owner_command {
             let Some((origin, _)) = trusted.as_ref() else {
-                self.send_to_control("Only the linked owner can use owner commands.").await.ok();
+                self.send_admitted_to_control(binding_revision, "Only the linked owner can use owner commands.").await.ok();
                 return Ok(true);
             };
             if command.name == "help" {
                 let target = msg.text.trim_start_matches('!').split_whitespace().nth(1).and_then(find);
-                self.send_to_control(&whatsapp_help(target)).await.ok();
+                self.send_admitted_to_control(binding_revision, &whatsapp_help(target)).await.ok();
                 return Ok(true);
             }
             if let WhatsappMapping::Blocked { reason, .. } = command.whatsapp {
-                self.send_to_control(reason).await.ok();
+                self.send_admitted_to_control(binding_revision, reason).await.ok();
                 return Ok(true);
             }
             let Some(qh) = self.query_handler.clone() else {
-                self.send_to_control("Query mode is not enabled.").await.ok();
+                self.send_admitted_to_control(binding_revision, "Query mode is not enabled.").await.ok();
                 return Ok(true);
             };
             let audit_ctx = AuditCtx {
@@ -517,7 +559,7 @@ impl WhatsappControlSurface {
             };
             let answer = augmentagent_phone::context::scope(origin.clone(), None,
                 qh.owner_command(&audit_ctx, &msg.text)).await;
-            self.send_to_control(&answer.unwrap_or_else(|| "That owner command is unavailable on WhatsApp.".into())).await.ok();
+            self.send_admitted_to_control(binding_revision, &answer.unwrap_or_else(|| "That owner command is unavailable on WhatsApp.".into())).await.ok();
             return Ok(true);
         }
         if self.phone.is_some() && trusted.is_none() { return Ok(true); }
@@ -528,7 +570,7 @@ impl WhatsappControlSurface {
             | ControlCommand::Schedule { .. } | ControlCommand::SendNow(_) | ControlCommand::Requeue(_)
             | ControlCommand::Cancel(_) => {
                 let Some(handler) = self.action_handler.clone() else {
-                    self.send_to_control("No approval handler wired (dry-run?).")
+                    self.send_admitted_to_control(binding_revision, "No approval handler wired (dry-run?).")
                         .await
                         .ok();
                     return Ok(true);
@@ -550,7 +592,8 @@ impl WhatsappControlSurface {
                     active_id.filter(|id| id == supplied_ref || id.starts_with(supplied_ref))
                 };
                 let Some(action_id) = action_id else {
-                    self.send_to_control(
+                    self.send_admitted_to_control(
+                        binding_revision,
                         "No active draft to act on. Send a question instead and I'll answer it.",
                     )
                     .await
@@ -563,7 +606,7 @@ impl WhatsappControlSurface {
                     .and_then(|message| self.store.approval_card(&message).ok().flatten());
                 if let Some(card) = quoted_card.as_ref() {
                     if card.action_id != action_id {
-                        self.send_to_control("No active draft to act on. Send a question instead and I'll answer it.").await.ok();
+                        self.send_admitted_to_control(binding_revision, "No active draft to act on. Send a question instead and I'll answer it.").await.ok();
                         return Ok(true);
                     }
                 }
@@ -573,20 +616,20 @@ impl WhatsappControlSurface {
                             status: current.action.status,
                             detail: current.action.error_message,
                         };
-                        self.send_to_control(&augmentagent_approval_discord::outcome::describe(&outcome)).await.ok();
+                        self.send_admitted_to_control(binding_revision, &augmentagent_approval_discord::outcome::describe(&outcome)).await.ok();
                         return Ok(true);
                     }
                     Ok(Some(current)) => {
                         if let Some(card) = quoted_card {
                             let digest = Self::draft_digest(current.action.draft_body.as_deref().unwrap_or_default());
                             if card.draft_digest != digest {
-                                self.send_to_control("that card is out of date; send \"show <ref>\"").await.ok();
+                                self.send_admitted_to_control(binding_revision, "that card is out of date; send \"show <ref>\"").await.ok();
                                 return Ok(true);
                             }
                         }
                     }
                     Ok(None) => {
-                        self.send_to_control(&augmentagent_approval_discord::outcome::describe(&ApprovalActionOutcome::NotFound)).await.ok();
+                        self.send_admitted_to_control(binding_revision, &augmentagent_approval_discord::outcome::describe(&ApprovalActionOutcome::NotFound)).await.ok();
                         return Ok(true);
                     }
                     Err(e) => {
@@ -612,28 +655,31 @@ impl WhatsappControlSurface {
                             Ok(resolved) if resolved.dst.is_some() => {
                                 let detail = augmentagent_approval_discord::timeparse::describe_dst(&resolved, &zone)
                                     .unwrap_or_else(|| "That local time is ambiguous; use an explicit offset.".into());
-                                self.send_to_control(&format!("{detail} Use an explicit offset.")).await.ok();
+                                self.send_admitted_to_control(binding_revision, &format!("{detail} Use an explicit offset.")).await.ok();
                                 return Ok(true);
                             }
                             Ok(resolved) if resolved.at_ms <= now_ms => {
-                                self.send_to_control("that time has passed").await.ok();
+                                self.send_admitted_to_control(binding_revision, "that time has passed").await.ok();
                                 return Ok(true);
                             }
                             Ok(resolved) => {
                                 if augmentagent_approval_discord::timeparse::validate_send_at(resolved.at_ms, now_ms).is_err() {
-                                    self.send_to_control("that time has passed").await.ok();
+                                    self.send_admitted_to_control(binding_revision, "that time has passed").await.ok();
                                     return Ok(true);
                                 }
                                 Some(resolved.at_ms)
                             }
                             Err(_) => {
-                                self.send_to_control(&format!("couldn't read \"{schedule_when}\"")).await.ok();
+                                self.send_admitted_to_control(binding_revision, &format!("couldn't read \"{schedule_when}\"")).await.ok();
                                 return Ok(true);
                             }
                         }
                     }
                     _ => None,
                 };
+                if !self.binding_is_current(binding_revision) {
+                    return Ok(true);
+                }
                 let decision = augmentagent_approval_discord::interaction::DecisionContext {
                     surface:"whatsapp".into(),actor:msg.sender.bare(),conversation:chat_jid.clone(),
                     interaction_id:msg.stable_id(),revision:None,
@@ -653,7 +699,9 @@ impl WhatsappControlSurface {
                     ControlCommand::Cancel(_) => handler.cancel_schedule(&action_id).await,
                     ControlCommand::Query(_) | ControlCommand::Status(_) => unreachable!(),
                 }}).await;
-                self.ack_outcome(&chat_jid, &action_id, outcome).await;
+                if self.binding_is_current(binding_revision) {
+                    self.ack_outcome(&chat_jid, &action_id, binding_revision, outcome).await;
+                }
                 Ok(true)
             }
             ControlCommand::Status(target) => {
@@ -662,20 +710,20 @@ impl WhatsappControlSurface {
                     active_id.filter(|id| id == &target || id.starts_with(&target))
                 };
                 let Some(action_id) = action_id else {
-                    self.send_to_control("No active draft matches that reference.").await.ok();
+                    self.send_admitted_to_control(binding_revision, "No active draft matches that reference.").await.ok();
                     return Ok(true);
                 };
                 match self.store.action_scheduled_at(&action_id) {
                     Ok(Some(at_ms)) => {
                         let zone = augmentagent_approval_discord::timeparse::owner_zone();
                         let when = format_schedule_time(at_ms, &zone);
-                        self.send_to_control(&format!("Scheduled — sends {when}.")).await.ok();
+                        self.send_admitted_to_control(binding_revision, &format!("Scheduled — sends {when}.")).await.ok();
                     }
                     Ok(None) => {
-                        self.send_to_control("Draft is pending approval.").await.ok();
+                        self.send_admitted_to_control(binding_revision, "Draft is pending approval.").await.ok();
                     }
                     Err(_) => {
-                        self.send_to_control("Couldn't read that draft's status.").await.ok();
+                        self.send_admitted_to_control(binding_revision, "Couldn't read that draft's status.").await.ok();
                     }
                 }
                 Ok(true)
@@ -685,35 +733,27 @@ impl WhatsappControlSurface {
                 // unrelated control chats to make progress independently.
                 let _turn = self.turns.lock(&chat_jid).await;
                 let Some(qh) = self.query_handler.clone() else {
-                    self.send_to_control("Query mode is not enabled.").await.ok();
+                    self.send_admitted_to_control(binding_revision, "Query mode is not enabled.").await.ok();
                     return Ok(true);
                 };
                 let prepared = prepare_media_query(&self.client, msg, &q).await;
                 let footer = inbound::format_rejection_footer(&prepared.rejected);
                 if prepared.prompt.trim().is_empty() {
                     if let Some(footer) = footer.as_deref() {
-                        self.send_to_control(footer).await.ok();
+                        self.send_admitted_to_control(binding_revision, footer).await.ok();
                     }
                     prepared.cleanup().await;
                     return Ok(true);
                 }
                 let query = prepared.prompt.clone();
-                // WhatsApp has no Discord http/channel for side-channel audit
-                // notifications. A per-message identity correlates audit rows
-                // and durable handoff without conflating separate chat turns.
+                // A message identity correlates audit rows and durable handoff
+                // without conflating separate control turns.
                 let audit_ctx = AuditCtx {
                     session_id: msg.stable_id(),
                     guild_id: None,
                     http: None,
                     channel_id: None,
-                    // #1110 added this field and updated the Discord and CLI
-                    // call sites but not this one, which broke the workspace
-                    // build. `false` is both the correct value and the safe
-                    // one: it means "Discord has an explicit owner allowlist
-                    // and this author matched it", which cannot be true off
-                    // Discord, and it gates the model-switch tool — so a
-                    // WhatsApp sender must not inherit that authority.
-                    owner_authorized: false,
+                    owner_authorized: true,
                 };
                 let answer = async {
                     match &trusted {
@@ -723,7 +763,7 @@ impl WhatsappControlSurface {
                     }
                 };
 
-                let answer = if let Some((_, revision)) = &trusted {
+                let answer = {
                     let cancellation = qh.turn_cancellation(&audit_ctx.session_id)
                         .unwrap_or_else(tokio_util::sync::CancellationToken::new);
                     let mut answer = Box::pin(answer);
@@ -734,36 +774,32 @@ impl WhatsappControlSurface {
                         tokio::select! {
                             result = &mut answer => break Some(result),
                             _ = cancellation.cancelled() => {
-                                if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) {
+                                if !self.binding_is_current(binding_revision) {
                                     break None;
                                 }
-                                self.send_to_control("Cancelled.").await.ok();
+                                self.send_admitted_to_control(binding_revision, "Cancelled.").await.ok();
                                 break None;
                             }
                             _ = &mut next_progress, if !sent_working || still_working < 3 => {
-                                if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) {
+                                if !self.binding_is_current(binding_revision) {
                                     break None;
                                 }
                                 if !sent_working {
-                                    self.send_to_control(&format!("Working on it…\n> {}", quote_progress_query(&q))).await.ok();
+                                    self.send_admitted_to_control(binding_revision, &format!("Working on it…\n> {}", quote_progress_query(&q))).await.ok();
                                     sent_working = true;
                                 } else {
                                     still_working += 1;
-                                    self.send_to_control(&format!("Still working ({still_working} min).")).await.ok();
+                                    self.send_admitted_to_control(binding_revision, &format!("Still working ({still_working} min).")).await.ok();
                                 }
                                 next_progress.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(60));
                             }
                         }
                     }
-                } else {
-                    Some(answer.await)
                 };
                 // A queued or long-running native turn may outlive its binding.
-                if let Some((_, revision)) = &trusted {
-                    if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) {
-                        prepared.cleanup().await;
-                        return Ok(true);
-                    }
+                if !self.binding_is_current(binding_revision) {
+                    prepared.cleanup().await;
+                    return Ok(true);
                 }
                 let Some(answer) = answer else {
                     prepared.cleanup().await;
@@ -776,10 +812,8 @@ impl WhatsappControlSurface {
                             answer.push_str(footer);
                         }
                         for chunk in chunk_for_whatsapp(&answer) {
-                            if let Some((_, revision)) = &trusted {
-                                if self.phone.as_ref().and_then(|phone| phone.authorized_origin(msg)).is_none_or(|(_, current)| current != *revision) { break; }
-                            }
-                            if let Err(e) = self.send_to_control(&chunk).await {
+                            if !self.binding_is_current(binding_revision) { break; }
+                            if let Err(e) = self.send_admitted_to_control(binding_revision, &chunk).await {
                                 warn!("control: query answer send failed: {e}");
                                 break;
                             }
@@ -788,7 +822,7 @@ impl WhatsappControlSurface {
                     Err(e) => {
                         let mut reply = format!("Request failed: {e}. Send it again to retry.");
                         if let Some(footer) = &footer { reply.push_str("\n\n"); reply.push_str(footer); }
-                        self.send_to_control(&reply).await.ok();
+                        self.send_admitted_to_control(binding_revision, &reply).await.ok();
                     }
                 }
                 prepared.cleanup().await;
@@ -803,12 +837,13 @@ impl WhatsappControlSurface {
         &self,
         chat_jid: &str,
         action_id: &str,
+        binding_revision: i64,
         outcome: ApprovalActionOutcome,
     ) {
         match outcome {
             ApprovalActionOutcome::Approved => {
                 self.active_card.lock().await.remove(chat_jid);
-                self.send_to_control("Sent.").await.ok();
+                self.send_admitted_to_control(binding_revision, "Sent.").await.ok();
             }
             receipt @ (ApprovalActionOutcome::CalendarCreated { .. }
             | ApprovalActionOutcome::CalendarResponded { .. }
@@ -816,33 +851,33 @@ impl WhatsappControlSurface {
             | ApprovalActionOutcome::DocumentSigned { .. }
             | ApprovalActionOutcome::ManualSendReady { .. }) => {
                 self.active_card.lock().await.remove(chat_jid);
-                self.send_to_control(&augmentagent_approval_discord::outcome::describe(&receipt))
+                self.send_admitted_to_control(binding_revision, &augmentagent_approval_discord::outcome::describe(&receipt))
                     .await
                     .ok();
             }
             ApprovalActionOutcome::Skipped => {
                 self.active_card.lock().await.remove(chat_jid);
-                self.send_to_control("Declined — draft discarded.").await.ok();
+                self.send_admitted_to_control(binding_revision, "Declined — draft discarded.").await.ok();
             }
             ApprovalActionOutcome::Revised { email, draft } => {
                 // Re-post the refreshed card; pointer stays on action_id.
-                let _ = self.post_card(action_id, &email, &draft).await;
+                let _ = self.post_card(Some(binding_revision), action_id, &email, &draft).await;
             }
             ApprovalActionOutcome::AlreadyResolved { status, .. } => {
                 // #1199 note: the WhatsApp control surface keeps its terse
                 // rendering; only the Discord path surfaces `detail`. Enriching
                 // this is out of scope for #1199.
                 self.active_card.lock().await.remove(chat_jid);
-                self.send_to_control(&format!("Already {status} — nothing to do."))
+                self.send_admitted_to_control(binding_revision, &format!("Already {status} — nothing to do."))
                     .await
                     .ok();
             }
             ApprovalActionOutcome::NotFound => {
                 self.active_card.lock().await.remove(chat_jid);
-                self.send_to_control("That draft no longer exists.").await.ok();
+                self.send_admitted_to_control(binding_revision, "That draft no longer exists.").await.ok();
             }
             ApprovalActionOutcome::Failed { message } => {
-                self.send_to_control(&format!("Action failed: {message}"))
+                self.send_admitted_to_control(binding_revision, &format!("Action failed: {message}"))
                     .await
                     .ok();
             }
@@ -851,19 +886,19 @@ impl WhatsappControlSurface {
             // so the nudge queue re-surfaces the pending draft on its own.
             ApprovalActionOutcome::Scheduled { at_ms, .. } => {
                 let zone = augmentagent_approval_discord::timeparse::owner_zone();
-                self.send_to_control(&format!("Scheduled — sends {}.", format_schedule_time(at_ms, &zone)))
+                self.send_admitted_to_control(binding_revision, &format!("Scheduled — sends {}.", format_schedule_time(at_ms, &zone)))
                     .await
                     .ok();
             }
             ApprovalActionOutcome::Unscheduled => {
                 self.active_card.lock().await.remove(chat_jid);
-                self.send_to_control("Back in the queue — draft pending again.")
+                self.send_admitted_to_control(binding_revision, "Back in the queue — draft pending again.")
                     .await
                     .ok();
             }
             ApprovalActionOutcome::CancelledSchedule => {
                 self.active_card.lock().await.remove(chat_jid);
-                self.send_to_control("Scheduled send cancelled — draft discarded.")
+                self.send_admitted_to_control(binding_revision, "Scheduled send cancelled — draft discarded.")
                     .await
                     .ok();
             }
@@ -873,7 +908,7 @@ impl WhatsappControlSurface {
             // same wording as the Discord surface. Parity note mirrors the
             // #1199 out-of-scope decision above.
             ApprovalActionOutcome::Recomposed => {
-                self.send_to_control("Recomposed — draft pending again.")
+                self.send_admitted_to_control(binding_revision, "Recomposed — draft pending again.")
                     .await
                     .ok();
             }
@@ -884,6 +919,7 @@ impl WhatsappControlSurface {
     /// the chat's active card.
     async fn post_card(
         &self,
+        binding_revision: Option<i64>,
         action_id: &str,
         email: &Email,
         draft: &str,
@@ -895,6 +931,9 @@ impl WhatsappControlSurface {
             .unwrap_or_default();
         let jid = self.config.control_chat_jid.clone();
         self.check_send_gate(&jid).map_err(ApprovalError::Discord)?;
+        if binding_revision.is_some_and(|revision| !self.binding_is_current(revision)) {
+            return Ok(());
+        }
         let message_id = self.client.send_text(&jid, &card).await
             .map_err(|e| ApprovalError::Discord(format!("wa send_text: {e}")))?;
         if let Some(message) = self.message_ref(&message_id) {
@@ -939,7 +978,7 @@ impl ApprovalBroker for WhatsappControlSurface {
         email: &Email,
         draft: &str,
     ) -> Result<(), ApprovalError> {
-        self.post_card(action_id, email, draft).await
+        self.post_card(None, action_id, email, draft).await
     }
 
     async fn post_flag_notice(
