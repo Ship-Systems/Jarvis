@@ -168,7 +168,7 @@ pub fn check(matrix: &ParityMatrix) -> Result<(), Vec<ParityError>> {
             }
         }
         if matches!(row.status, Status::Blocked | Status::UnverifiedLive)
-            && (row.reason.as_deref().map_or(true, |reason| reason.trim().is_empty())
+            && (row.reason.as_deref().is_none_or(|reason| reason.trim().is_empty())
                 || row.blocker_issue.unwrap_or_default() == 0)
         {
             errors.push(ParityError::IncompleteBlocker(row.issue));
