@@ -171,43 +171,29 @@ pub fn classify_outbound(
 /// both turn a stored `receivedAt` into the "only replies after this" cutoff,
 /// and both map a `0` (unknown) result to `i64::MAX` so an unparseable date
 /// never over-retires. Do not add a second date parser.
-/// Returns the timestamp of the newest uniquely-dated thread message when it
-/// was sent by an owner after the inbound message. Provider ordering is not
-/// trusted, and unparseable dates do not qualify.
+/// Returns the newest owner reply after the inbound message. Provider ordering
+/// is not trusted, and unparseable dates do not qualify.
 pub fn owner_replied_on_thread(
     messages: &[Email],
     owner_addresses: &[String],
     inbound_ms: i64,
 ) -> Option<i64> {
-    let mut newest: Option<(&Email, i64)> = None;
-    let mut tied_for_newest = false;
+    let mut newest_owner_reply = None;
 
     for message in messages {
         let timestamp = parse_rfc2822_or_ms(&message.date);
-        if timestamp <= 0 {
+        if timestamp <= inbound_ms {
             continue;
         }
-        match newest {
-            None => newest = Some((message, timestamp)),
-            Some((_, newest_timestamp)) if timestamp > newest_timestamp => {
-                newest = Some((message, timestamp));
-                tied_for_newest = false;
-            }
-            Some((_, newest_timestamp)) if timestamp == newest_timestamp => {
-                tied_for_newest = true;
-            }
-            _ => {}
+        let sender = bare_address(&message.from);
+        if owner_addresses.iter().any(|owner| {
+            !owner.trim().is_empty() && bare_address(owner).eq_ignore_ascii_case(sender)
+        }) {
+            newest_owner_reply = Some(newest_owner_reply.map_or(timestamp, |newest| newest.max(timestamp)));
         }
     }
 
-    let (newest, timestamp) = newest?;
-    if tied_for_newest || timestamp <= inbound_ms {
-        return None;
-    }
-    let sender = bare_address(&newest.from);
-    owner_addresses.iter().any(|owner| {
-        !owner.trim().is_empty() && bare_address(owner).eq_ignore_ascii_case(sender)
-    }).then_some(timestamp)
+    newest_owner_reply
 }
 
 fn bare_address(value: &str) -> &str {
@@ -615,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_replied_on_thread_ignores_older_owner_messages_and_other_senders() {
+    fn owner_replied_on_thread_detects_an_owner_reply_before_a_later_message() {
         let mut older_owner = mk_email("older", Some("thread"), "account");
         older_owner.from = "owner@example.com".into();
         older_owner.date = "1714000000100".into();
@@ -632,7 +618,7 @@ mod tests {
                 &["owner@example.com".into()],
                 1_714_000_000_200,
             ),
-            None,
+            Some(1_714_000_000_100),
         );
     }
 
