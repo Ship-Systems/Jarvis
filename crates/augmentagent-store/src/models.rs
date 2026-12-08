@@ -582,6 +582,9 @@ impl ScheduledPostStatus {
 pub struct UserLoop {
     pub id: String,
     pub owner: String,
+    /// Stable key for file-declared loops; chat-created loops leave this NULL.
+    #[serde(default)]
+    pub declared_key: Option<String>,
     pub channel: String,
     pub channel_ref: String,
     /// Fixed-interval cadence (seconds). When `cron_expr` is `Some`, the
