@@ -22,6 +22,7 @@ pub mod imessage_owner;
 pub mod whatsapp_outbox;
 pub mod models;
 pub mod linkedin_archive;
+pub mod loop_declared;
 pub mod notes;
 pub mod owner;
 // #2284 — cross-channel "has the owner replied?" signal.
@@ -48,6 +49,8 @@ pub mod surface_health;
 pub mod surface_reply_modes;
 // Jarvis Dashboard chat threads, turns and messages (web-dashboard-v2 §5.1).
 pub mod web_chat;
+
+pub use loop_declared::{DeclaredLoop, UpsertOutcome};
 
 pub use imessage::{
     ImessageOutboxItem, ImessageOutboxStatus, ImessageSendOutcome, ImessageTargetKind,
