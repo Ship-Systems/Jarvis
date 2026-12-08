@@ -14,11 +14,11 @@
 //!
 //! Module is named `loop_cmd` because `loop` is a Rust keyword.
 
-use std::sync::Arc;
+use std::{fs, path::PathBuf, sync::Arc};
 
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use augmentagent_approval_discord::{
     max_active_per_user, min_interval_secs, normalize_and_validate_cron, parse_interval,
@@ -108,6 +108,19 @@ pub enum LoopOp {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Write declared loops as a version-1 loop specification.
+    Export {
+        /// Include loops that were not created by a declaration.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Write the document to this file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Print one loop in specification form plus its runtime state.
+    Show { id: String },
+    /// Apply a version-1 loop specification.
+    Apply { file: PathBuf },
     /// #2256 — print how to set up a scheduled scan, followed by the
     /// addresses findings may be emailed to. Read-only.
     Guide,
@@ -209,6 +222,25 @@ pub async fn run(store: Arc<Store>, op: LoopOp) -> Result<()> {
 /// a tokio runtime.
 pub fn run_with(store: &Store, op: LoopOp) -> Result<i32> {
     match op {
+        LoopOp::Export { all, out } => {
+            let document = export_document(store, all)?;
+            if let Some(out) = out {
+                fs::write(out, document)?;
+            } else {
+                print!("{document}");
+            }
+            Ok(0)
+        }
+        LoopOp::Show { id } => {
+            println!("{}", show_document(store, &id)?);
+            Ok(0)
+        }
+        LoopOp::Apply { file } => {
+            for result in apply_document(store, &fs::read_to_string(file)?)? {
+                println!("{result}");
+            }
+            Ok(0)
+        }
         LoopOp::Guide => {
             let own = own_send_addresses(store, &env_lookup(SELF_SEND_ENV).unwrap_or_default());
             print!("{}", scan_guide(&own));
@@ -586,6 +618,161 @@ fn stop_all_active(store: &Store) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LoopSpecDocument {
+    version: u8,
+    loops: Vec<LoopSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LoopSpec {
+    id: String,
+    owner: String,
+    channel_ref: String,
+    prompt: String,
+    interval_secs: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cron_expr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tz: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    nag_until_ack: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<LoopOptions>,
+}
+
+#[derive(Serialize)]
+struct ShownLoop {
+    #[serde(flatten)]
+    spec: LoopSpec,
+    status: String,
+    last_run_ms: Option<i64>,
+    fail_count: i64,
+}
+
+fn ensure_declarations(store: &Store) -> Result<()> {
+    store.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS loop_declarations \
+             (loop_id TEXT PRIMARY KEY, declared_key TEXT NOT NULL UNIQUE)",
+        )
+    })?;
+    Ok(())
+}
+
+fn stored_specs(store: &Store, all: bool) -> Result<Vec<(String, LoopSpec, String, Option<i64>, i64)>> {
+    let declarations_exist = store.with_conn(|c| c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_declarations')",
+        [], |r| r.get::<_, bool>(0),
+    ))?;
+    if !all && !declarations_exist {
+        return Ok(Vec::new());
+    }
+    let rows = store.with_conn(|c| {
+        let sql = match (all, declarations_exist) {
+            (true, true) => "SELECT l.id, d.declared_key, l.owner, l.channel_ref, l.prompt, l.interval_secs, l.cron_expr, l.tz, l.model_profile, l.nag_until_ack, l.status, l.last_run_ms, l.fail_count FROM user_loops l LEFT JOIN loop_declarations d ON d.loop_id=l.id",
+            (false, true) => "SELECT l.id, d.declared_key, l.owner, l.channel_ref, l.prompt, l.interval_secs, l.cron_expr, l.tz, l.model_profile, l.nag_until_ack, l.status, l.last_run_ms, l.fail_count FROM user_loops l JOIN loop_declarations d ON d.loop_id=l.id",
+            (true, false) => "SELECT l.id, NULL, l.owner, l.channel_ref, l.prompt, l.interval_secs, l.cron_expr, l.tz, l.model_profile, l.nag_until_ack, l.status, l.last_run_ms, l.fail_count FROM user_loops l",
+            (false, false) => unreachable!(),
+        };
+        let mut stmt = c.prepare(sql)?;
+        stmt.query_map([], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get::<_, bool>(9)?, r.get(10)?, r.get(11)?, r.get(12)?
+        )))?.collect::<rusqlite::Result<Vec<_>>>() .map_err(Into::into)
+    })?;
+    rows.into_iter().map(|(store_id, declared, owner, channel_ref, prompt, interval_secs, cron_expr, tz, model_profile, nag_until_ack, status, last_run_ms, fail_count)| {
+        let id = declared.or_else(|| chat_id(&store_id)).ok_or_else(|| anyhow!("loop `{store_id}` is not UUID-backed and has no declared key"))?;
+        let options = store.loop_options(&store_id)?;
+        Ok((store_id, LoopSpec { id, owner, channel_ref, prompt, interval_secs, cron_expr, tz, model_profile, nag_until_ack, options: (!options.is_default()).then_some(options) }, status, last_run_ms, fail_count))
+    }).collect()
+}
+
+fn chat_id(id: &str) -> Option<String> {
+    let uuid = uuid::Uuid::parse_str(id).ok()?;
+    uuid.hyphenated()
+        .to_string()
+        .eq_ignore_ascii_case(id)
+        .then(|| format!("chat-{}", &id[..8]))
+}
+
+fn export_document(store: &Store, all: bool) -> Result<String> {
+    let mut loops: Vec<_> = stored_specs(store, all)?
+        .into_iter()
+        .map(|(_, spec, _, _, _)| spec)
+        .collect();
+    loops.sort_by(|a, b| a.id.cmp(&b.id));
+    if loops.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        return Err(anyhow!("loop export: duplicate loop specification id"));
+    }
+    Ok(format!(
+        "{}\n",
+        serde_json::to_string_pretty(&LoopSpecDocument { version: 1, loops })?
+    ))
+}
+
+fn show_document(store: &Store, id: &str) -> Result<String> {
+    let matches: Vec<_> = stored_specs(store, true)?
+        .into_iter()
+        .filter(|(store_id, spec, _, _, _)| store_id == id || spec.id == id)
+        .collect();
+    if matches.len() != 1 {
+        return Err(anyhow!("loop show: no unique loop matches `{id}`"));
+    }
+    let (_, spec, status, last_run_ms, fail_count) = matches.into_iter().next().unwrap();
+    Ok(serde_json::to_string_pretty(&ShownLoop {
+        spec,
+        status,
+        last_run_ms,
+        fail_count,
+    })?)
+}
+
+fn apply_document(store: &Store, text: &str) -> Result<Vec<String>> {
+    let document: LoopSpecDocument = serde_json::from_str(text)?;
+    if document.version != 1 {
+        return Err(anyhow!("unsupported loop spec version"));
+    }
+    ensure_declarations(store)?;
+    let mut results = Vec::new();
+    for spec in document.loops {
+        let existing = stored_specs(store, false)?
+            .into_iter()
+            .find(|(_, current, _, _, _)| current.id == spec.id);
+        if let Some((_, current, _, _, _)) = existing {
+            if current == spec {
+                results.push("Unchanged".into());
+                continue;
+            }
+            return Err(anyhow!("loop apply: updating declared loops is not supported"));
+        }
+        let store_id = store.create_user_loop_with_model(
+            &spec.owner,
+            "discord",
+            &spec.channel_ref,
+            spec.interval_secs,
+            &spec.prompt,
+            None,
+            spec.cron_expr.as_deref(),
+            spec.tz.as_deref(),
+            spec.model_profile.as_deref(),
+            spec.nag_until_ack,
+        )?;
+        if let Some(options) = &spec.options {
+            store.set_loop_options(&store_id, options)?;
+        }
+        store.with_conn(|c| {
+            c.execute(
+                "INSERT INTO loop_declarations (loop_id, declared_key) VALUES (?1, ?2)",
+                rusqlite::params![store_id, spec.id],
+            )
+        })?;
+        results.push("Created".into());
+    }
+    Ok(results)
+}
+
 fn now_millis() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -728,7 +915,84 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        ensure_declarations(&s).unwrap();
+        s.with_conn(|c| {
+            for id in ["a-active-1", "b-active-2", "c-stopped"] {
+                c.execute("INSERT INTO loop_declarations (loop_id, declared_key) VALUES (?1, ?1)", params![id])?;
+            }
+            Ok(())
+        }).unwrap();
         (tmp, s)
+    }
+
+    #[test]
+    fn export_then_apply_roundtrips() {
+        let (_tmp, store) = seed_store();
+        let exported = export_document(&store, false).unwrap();
+        assert!(
+            apply_document(&store, &exported)
+                .unwrap()
+                .iter()
+                .all(|result| result == "Unchanged")
+        );
+    }
+
+    #[test]
+    fn export_all_adopts_chat_loop_without_changing_it() {
+        let (_tmp, store) = seed_store();
+        let chat_id = "12345678-1234-1234-1234-123456789abc";
+        store.with_conn(|c| {
+            c.execute("DELETE FROM loop_declarations WHERE loop_id=?1", params!["a-active-1"])?;
+            c.execute("UPDATE user_loops SET id=?1 WHERE id='a-active-1'", params![chat_id])?;
+            Ok(())
+        }).unwrap();
+
+        let exported = export_document(&store, true).unwrap();
+        let document: LoopSpecDocument = serde_json::from_str(&exported).unwrap();
+        assert!(document.loops.iter().any(|spec| spec.id == "chat-12345678"));
+        let results = apply_document(&store, &exported).unwrap();
+        assert_eq!(results.iter().filter(|result| *result == "Created").count(), 1);
+        let chat_rows = store.with_conn(|c| c.query_row(
+            "SELECT COUNT(*) FROM user_loops WHERE id=?1",
+            params![chat_id],
+            |row| row.get::<_, i64>(0),
+        )).unwrap();
+        assert_eq!(chat_rows, 1);
+    }
+
+    #[test]
+    fn export_is_stable_and_sorted() {
+        let (_tmp, store) = seed_store();
+        store.with_conn(|c| {
+            c.execute("UPDATE loop_declarations SET declared_key='z-loop' WHERE loop_id='a-active-1'", [])?;
+            c.execute("UPDATE loop_declarations SET declared_key='a-loop' WHERE loop_id='b-active-2'", [])?;
+            c.execute("UPDATE loop_declarations SET declared_key='m-loop' WHERE loop_id='c-stopped'", [])?;
+            Ok(())
+        }).unwrap();
+        let first = export_document(&store, false).unwrap();
+        let second = export_document(&store, false).unwrap();
+        assert_eq!(first, second);
+        let ids: Vec<String> = serde_json::from_str::<LoopSpecDocument>(&first)
+            .unwrap().loops.into_iter().map(|loop_spec| loop_spec.id).collect();
+        assert_eq!(ids, vec!["a-loop", "m-loop", "z-loop"]);
+    }
+
+    #[test]
+    fn show_finds_loop_by_declared_key() {
+        let (_tmp, store) = seed_store();
+        store.with_conn(|c| {
+            c.execute("UPDATE user_loops SET id=?1 WHERE id='a-active-1'", params!["12345678-1234-1234-1234-123456789abc"])?;
+            c.execute("UPDATE loop_declarations SET loop_id=?1, declared_key='declared-a' WHERE loop_id='a-active-1'", params!["12345678-1234-1234-1234-123456789abc"])?;
+            Ok(())
+        }).unwrap();
+        let by_key = show_document(&store, "declared-a").unwrap();
+        let by_id = show_document(&store, "12345678-1234-1234-1234-123456789abc").unwrap();
+        assert_eq!(by_key, by_id);
+        let value: serde_json::Value = serde_json::from_str(&by_key).unwrap();
+        assert_eq!(value["id"], "declared-a");
+        assert!(value.get("status").is_some());
+        assert!(value.get("last_run_ms").is_some());
+        assert!(value.get("fail_count").is_some());
     }
 
     #[test]
@@ -1418,6 +1682,34 @@ mod tests {
     fn guide_parses_as_a_loop_subcommand() {
         let cli = crate::Cli::try_parse_from(["augmentagent", "loop", "guide"]).unwrap();
         assert!(matches!(cli.cmd, crate::Cmd::Loop { op: LoopOp::Guide }));
+    }
+
+    #[test]
+    fn export_and_show_parse_as_loop_subcommands() {
+        let export = crate::Cli::try_parse_from([
+            "augmentagent",
+            "loop",
+            "export",
+            "--all",
+            "--out",
+            "loops.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            export.cmd,
+            crate::Cmd::Loop {
+                op: LoopOp::Export { all: true, out: Some(_) }
+            }
+        ));
+
+        let show = crate::Cli::try_parse_from(["augmentagent", "loop", "show", "declared-loop"])
+            .unwrap();
+        assert!(matches!(
+            show.cmd,
+            crate::Cmd::Loop {
+                op: LoopOp::Show { id }
+            } if id == "declared-loop"
+        ));
     }
 
     #[test]
