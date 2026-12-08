@@ -225,9 +225,9 @@ impl TestFinder {
         while let Some(at) = source.find(&needle) {
             let tail = &source[at + needle.len()..];
             if tail.trim_start().starts_with('(') {
-                let mut lines = source[..at].lines().rev();
+                let lines = source[..at].lines().rev();
                 let mut attributes = Vec::new();
-                while let Some(line) = lines.next() {
+                for line in lines {
                     let line = line.trim();
                     if line.is_empty() {
                         continue;
