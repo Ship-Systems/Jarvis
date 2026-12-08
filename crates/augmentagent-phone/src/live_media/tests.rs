@@ -14,6 +14,7 @@ use futures::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use serde_json::json;
 use sha1::Sha1;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_tungstenite::{
     accept_async, connect_async,
@@ -848,6 +849,55 @@ async fn an_unclassified_provider_error_stays_terminal_and_keeps_the_primary_fai
         Some("discarded"),
         "pending voice material is discarded truthfully, never replayed"
     );
+}
+
+#[tokio::test]
+async fn real_interruption_clears_queued_audio_and_records_clear_request() {
+    let (clears, requested) = queued_audio_barge_in("Please stop speaking").await;
+    assert_eq!(clears, 1);
+    assert!(requested > 0);
+}
+
+#[tokio::test]
+async fn backchannel_while_speaking_keeps_queued_audio() {
+    let (clears, requested) = queued_audio_barge_in("mm hmm").await;
+    assert_eq!(clears, 0);
+    assert_eq!(requested, 0);
+}
+
+async fn queued_audio_barge_in(transcript: &str) -> (usize, u64) {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/", provider.local_addr().unwrap());
+    let transcript = transcript.to_owned();
+    let backend = tokio::spawn(async move {
+        let (tcp, _) = provider.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        let _ = next_non_progress(&mut ws).await.unwrap().unwrap();
+        ws.send(Message::Text(json!({"type":"session.started","session":{"id":"live-test","model":"gpt-live-1","audio":{"format":{"type":"audio/pcmu","rate":8000},"output":{"voice":"gleam"}},"delegation":{"type":"client"}}}).to_string().into())).await.unwrap();
+        ws.send(Message::Text(json!({"type":"session.output_audio.delta","delta":STANDARD.encode([128; 160])}).to_string().into())).await.unwrap();
+        ws.send(Message::Text(json!({"type":"session.input_transcript.delta","event_id":"caller","delta":transcript,"start_ms":0,"end_ms":100}).to_string().into())).await.unwrap();
+        let close = next_non_progress(&mut ws).await.unwrap().unwrap();
+        let close: serde_json::Value = serde_json::from_str(close.to_text().unwrap()).unwrap();
+        assert_eq!(close["type"], "session.close");
+        ws.send(Message::Text(json!({"type":"session.closed","reason":"close_requested","session":{"id":"live-test"},"usage":{"seconds":1}}).to_string().into())).await.unwrap();
+    });
+    let f = fixture(endpoint).await;
+    let (mut ws, _) = connect_async(request(&f, true)).await.unwrap();
+    ws.send(connected()).await.unwrap();
+    ws.send(start("CA-test")).await.unwrap();
+
+    let mut clears = 0;
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_millis(250), next_non_progress(&mut ws)).await {
+        let frame: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        if frame["event"] == "clear" {
+            clears += 1;
+        }
+    }
+
+    ws.send(Message::Text(json!({"event":"stop","sequenceNumber":"2","streamSid":"MZ-test","stop":{"accountSid":"AC-test","callSid":"CA-test"}}).to_string().into())).await.unwrap();
+    backend.await.unwrap();
+    let playback = f.service.store.phone_live_playback(1).unwrap();
+    (clears, playback[0].0.clear_requested_bytes)
 }
 
 // Spoken acknowledgments and bounded delay updates cannot count as the

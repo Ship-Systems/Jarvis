@@ -125,6 +125,9 @@ async fn conversation(
     let mut final_event = None;
     let mut trigger = "error";
     let mut goodbye = crate::live_goodbye::LiveGoodbye::default();
+    let barge_in = crate::relay::BargeIn::default();
+    let mut caller_utterance = String::new();
+    let mut output_cleared = false;
     // At most one validated provider frame (16 KB) waits locally. Stop reading
     // provider events while it waits; caller input, marks and stop remain live.
     let mut pending_audio: Option<Vec<u8>> = None;
@@ -212,8 +215,31 @@ async fn conversation(
                     let input=input?;
                     match &input {
                         LiveInput::Audio(audio)=>{
+                            caller_utterance.clear();
+                            output_cleared = false;
                             playback.received_output(audio.len());
                             pending_audio = Some(audio.clone());
+                        }
+                        LiveInput::Transcript { user: true, text, .. } => {
+                            if !caller_utterance.is_empty() {
+                                caller_utterance.push(' ');
+                            }
+                            caller_utterance.push_str(text);
+                            let output_pending = media.pending_bytes() > 0 || pending_audio.is_some();
+                            if output_pending
+                                && !output_cleared
+                                && caller_utterance.split_whitespace().count() >= barge_in.min_words()
+                                && !barge_in.is_backchannel(&caller_utterance)
+                            {
+                                playback.clear_requested(media.pending_bytes());
+                                let clear = media.clear().map_err(|_| LiveError::Protocol)?;
+                                send(socket, Message::Text(clear.to_string().into())).await?;
+                                pending_audio = None;
+                                output_cleared = true;
+                            }
+                            let action = coordinator.event(&input)?;
+                            goodbye.observe(&input);
+                            send_action(&mut connection, action).await?;
                         }
                         LiveInput::Rejected(rejection)=>{
                             // Diagnostics must never terminate a usable call.
