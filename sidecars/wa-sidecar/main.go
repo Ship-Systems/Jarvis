@@ -290,6 +290,7 @@ func (s *sidecar) handleWAEvent(rawEvt interface{}) {
 			"id":                evt.Info.ID,
 			"chat":              evt.Info.Chat.String(),
 			"sender":            evt.Info.Sender.String(),
+			"sender_alt":        evt.Info.SenderAlt.String(),
 			"push_name":         evt.Info.PushName,
 			"text":              text,
 			"timestamp":         evt.Info.Timestamp.Unix(),
