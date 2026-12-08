@@ -32,7 +32,7 @@ pub fn stage(root: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf> {
         .open(&path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    directory.keep();
+    let _ = directory.keep();
     Ok(path)
 }
 #[cfg(test)]
