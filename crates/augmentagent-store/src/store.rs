@@ -1775,7 +1775,8 @@ impl Store {
                  fail_count     INTEGER NOT NULL DEFAULT 0,\
                  created_at_ms  INTEGER NOT NULL,\
                  updated_at_ms  INTEGER NOT NULL,\
-                 expires_at_ms  INTEGER\
+                 expires_at_ms  INTEGER,\
+                 declared_key   TEXT\
              )",
             [],
         )?;
@@ -1795,6 +1796,14 @@ impl Store {
                 [],
             )?;
         }
+        if !column_exists(conn, "user_loops", "declared_key")? {
+            conn.execute("ALTER TABLE user_loops ADD COLUMN declared_key TEXT", [])?;
+        }
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_loops_owner_declared_key \
+                ON user_loops(owner, declared_key) WHERE declared_key IS NOT NULL",
+            [],
+        )?;
         // #231 — cron-style scheduling. When `cron_expr` is set,
         // `interval_secs` is ignored and `tz` is required for next-firing
         // computation. Both nullable so existing interval-only rows
@@ -5677,6 +5686,22 @@ impl Store {
         Ok(ids)
     }
 
+    /// Finds active action rows associated with a draft, including a row that
+    /// has already entered `sending`. The direct Gmail draft-send command uses
+    /// this after sending to record the card's thread in the self-send receipt.
+    pub fn find_active_action_ids_by_draft_id(&self, draft_id: &str) -> StoreResult<Vec<String>> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT id FROM actions \
+              WHERE status IN ('pending', 'scheduled', 'sending') AND draftId = ?1 \
+              ORDER BY createdAt DESC",
+        )?;
+        let ids = stmt
+            .query_map(params![draft_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     /// #419 card-sync — refresh the stored draft body WITHOUT touching
     /// status/error (update_action_status would also stamp those). Keeps the
     /// card's Revise context in step with the Gmail draft after update-draft.
@@ -7450,7 +7475,7 @@ impl Store {
             "SELECT id, owner, channel, channel_ref, interval_secs, prompt, \
                     status, last_run_ms, last_status, fail_count, \
                     created_at_ms, updated_at_ms, expires_at_ms, \
-                    cron_expr, tz, model_profile, nag_until_ack, nag_cycle_ms \
+                    cron_expr, tz, model_profile, nag_until_ack, nag_cycle_ms, declared_key \
                FROM user_loops \
               WHERE owner = ?1 AND status != 'stopped' \
               ORDER BY created_at_ms DESC",
@@ -7471,7 +7496,7 @@ impl Store {
             "SELECT id, owner, channel, channel_ref, interval_secs, prompt, \
                     status, last_run_ms, last_status, fail_count, \
                     created_at_ms, updated_at_ms, expires_at_ms, \
-                    cron_expr, tz, model_profile, nag_until_ack, nag_cycle_ms \
+                    cron_expr, tz, model_profile, nag_until_ack, nag_cycle_ms, declared_key \
                FROM user_loops \
               WHERE status = 'active' \
               ORDER BY created_at_ms ASC",
@@ -9601,11 +9626,12 @@ fn row_to_whatsapp_device(r: &rusqlite::Row) -> rusqlite::Result<WhatsappDevice>
 
 /// The single `UserLoop` constructor. Both getters (`list_user_loops`,
 /// `list_active_user_loops`) map through here, so their `SELECT`s must list all
-/// 18 columns in this order; no other query builds a `UserLoop`.
-fn row_to_user_loop(r: &rusqlite::Row) -> rusqlite::Result<UserLoop> {
+/// 19 columns in this order; no other query builds a `UserLoop`.
+pub(crate) fn row_to_user_loop(r: &rusqlite::Row) -> rusqlite::Result<UserLoop> {
     Ok(UserLoop {
         id: r.get(0)?,
         owner: r.get(1)?,
+        declared_key: r.get(18)?,
         channel: r.get(2)?,
         channel_ref: r.get(3)?,
         interval_secs: r.get(4)?,
