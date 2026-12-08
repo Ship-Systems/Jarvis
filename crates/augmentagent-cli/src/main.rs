@@ -38,6 +38,7 @@ mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
 mod web_loop_commands;
 mod person_consolidate_cmd;
+mod person_suggest;
 mod web_owner_commands;
 mod conversation_sources;
 mod web_attachments;
@@ -1841,6 +1842,13 @@ enum PersonOp {
         /// Write the target page, delete the stub, repoint the phone index.
         #[arg(long)]
         apply: bool,
+    },
+    /// Print and persist high-confidence person merge suggestions for review.
+    SuggestMerges {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 30)]
+        window_days: u32,
     },
     /// #927 — on demand, the scan the daemon also runs after every iMessage
     /// poll: a card per high-confidence duplicate. Writes nothing until Approve.
@@ -5744,6 +5752,20 @@ async fn main() -> Result<()> {
             PersonOp::Duplicates { json } => {
                 let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
                 print!("{}", person_duplicates_report(wiki, *json)?);
+                Ok(())
+            }
+            PersonOp::SuggestMerges { limit, window_days } => {
+                let wiki = std::env::var_os("WIKI_ROOT")
+                    .map(PathBuf::from)
+                    .context("WIKI_ROOT must be set to the wiki directory")?;
+                let report = person_suggest::suggest_merges_report(
+                    &store,
+                    &wiki,
+                    *limit,
+                    *window_days,
+                    chrono::Utc::now(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
                 Ok(())
             }
             PersonOp::ProposeMerges => {
