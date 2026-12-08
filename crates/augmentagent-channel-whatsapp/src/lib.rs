@@ -24,6 +24,7 @@ pub mod control;
 mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
+pub mod owner;
 pub mod types;
 
 pub use api::{default_socket_path, WaClient, WaError};
@@ -36,6 +37,7 @@ pub use control::{
     chunk_for_whatsapp, parse_control_command, ControlCommand, WhatsappControlConfig,
     WhatsappControlSurface,
 };
+pub use owner::{admit, admit_and_record, Admission, RejectReason};
 pub use types::{
     extract_device_phone, extract_sender_jid, is_whatsapp_email, Jid, WaContact, WaEvent,
     WaMessage, ACCOUNT_PREFIX,
