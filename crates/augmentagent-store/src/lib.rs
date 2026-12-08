@@ -21,6 +21,7 @@ pub mod imessage;
 pub mod imessage_owner;
 pub mod whatsapp_outbox;
 pub mod models;
+pub mod merge_suggestions;
 pub mod linkedin_archive;
 pub mod loop_declared;
 pub mod notes;
@@ -51,6 +52,7 @@ pub mod surface_reply_modes;
 pub mod web_chat;
 
 pub use loop_declared::{DeclaredLoop, UpsertOutcome};
+pub use merge_suggestions::{MergeSuggestion, ProposeOutcome};
 
 pub use imessage::{
     ImessageOutboxItem, ImessageOutboxStatus, ImessageSendOutcome, ImessageTargetKind,
