@@ -14,7 +14,7 @@
 //!
 //! Module is named `loop_cmd` because `loop` is a Rust keyword.
 
-<<use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};
 
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
@@ -132,7 +132,7 @@ pub enum LoopOp {
         file: PathBuf,
     },
     /// Reconcile a declarative JSON loop file into sqlite.
-    Apply {
+    Reconcile {
         /// JSON file containing `{\"loops\":[...]}` declarations.
         #[arg(long)]
         file: PathBuf,
@@ -289,7 +289,7 @@ pub fn run_with(store: &Store, op: LoopOp) -> Result<i32> {
             }
             Ok(0)
         }
-        LoopOp::Apply { file } => {
+        LoopOp::Reconcile { file } => {
             let desired = read_declarative_file(&file)?;
             for (id, change) in declarative_diff(store, &desired)? {
                 if change != LoopChange::Unchanged {
