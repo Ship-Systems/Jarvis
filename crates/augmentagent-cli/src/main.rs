@@ -36,6 +36,7 @@ mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
 mod web_loop_commands;
 mod person_consolidate_cmd;
+mod person_suggest;
 mod web_owner_commands;
 mod conversation_sources;
 mod web_attachments;
@@ -1839,6 +1840,13 @@ enum PersonOp {
         /// Write the target page, delete the stub, repoint the phone index.
         #[arg(long)]
         apply: bool,
+    },
+    /// Print and persist high-confidence person merge suggestions for review.
+    SuggestMerges {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 30)]
+        window_days: u32,
     },
     /// #927 — on demand, the scan the daemon also runs after every iMessage
     /// poll: a card per high-confidence duplicate. Writes nothing until Approve.
@@ -5742,6 +5750,20 @@ async fn main() -> Result<()> {
             PersonOp::Duplicates { json } => {
                 let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
                 print!("{}", person_duplicates_report(wiki, *json)?);
+                Ok(())
+            }
+            PersonOp::SuggestMerges { limit, window_days } => {
+                let wiki = std::env::var_os("WIKI_ROOT")
+                    .map(PathBuf::from)
+                    .context("WIKI_ROOT must be set to the wiki directory")?;
+                let report = person_suggest::suggest_merges_report(
+                    &store,
+                    &wiki,
+                    *limit,
+                    *window_days,
+                    chrono::Utc::now(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
                 Ok(())
             }
             PersonOp::ProposeMerges => {
@@ -18868,26 +18890,47 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
     let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
     let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
     let is_stub = |p: &&augmentagent_wiki::PersonPage| p.slug.ends_with("_at_contact");
-    let shares = |page: &augmentagent_wiki::Identities, stub: &augmentagent_wiki::Identities| {
-        stub.phone.iter().any(|v| page.matches("phone", v))
-            || stub.imessage.iter().any(|v| page.matches("imessage", v))
-            || stub.email.iter().any(|v| page.matches("email", v))
-    };
+    let signals: Vec<_> = index.pages().iter().map(page_merge_signals).collect();
     let mut pairs: Vec<(String, String)> = index
         .pages()
         .iter()
-        .filter(is_stub)
-        .filter_map(|stub| {
+        .enumerate()
+        .filter(|(_, page)| is_stub(page))
+        .filter_map(|(stub_i, stub)| {
             let mut hits = index
                 .pages()
                 .iter()
-                .filter(|c| !is_stub(c) && shares(&c.identities, &stub.identities));
-            let only = hits.next()?;
+                .enumerate()
+                .filter(|(i, page)| !is_stub(page) && !signals[*i].is_disjoint(&signals[stub_i]));
+            let (_, only) = hits.next()?;
             hits.next().is_none().then(|| (stub.slug.clone(), only.slug.clone()))
         })
         .collect();
     pairs.sort();
     Ok(pairs)
+}
+
+/// Body emails, `Intro:` lines, and phone-like page slugs remain useful merge
+/// signals until a later edit moves them into front matter.
+fn page_merge_signals(page: &augmentagent_wiki::PersonPage) -> std::collections::BTreeSet<augmentagent_wiki::IdentityKey> {
+    let mut signals: std::collections::BTreeSet<_> = page.keys.iter().cloned().collect();
+    if let Some(phone) = augmentagent_wiki::normalize_identity("phone", &page.slug) {
+        signals.insert(phone);
+    }
+    let Ok(body) = std::fs::read_to_string(&page.path) else {
+        return signals;
+    };
+    for token in body.split(|c: char| c.is_whitespace() || "<>()[]{}.,;:!?'\"".contains(c)) {
+        if let Some(email) = augmentagent_wiki::normalize_identity("email", token) {
+            signals.insert(email);
+        }
+    }
+    for phone in body.split(|c: char| !c.is_ascii_digit() && !"+ -.()".contains(c)) {
+        if let Some(phone) = augmentagent_wiki::normalize_identity("phone", phone) {
+            signals.insert(phone);
+        }
+    }
+    signals
 }
 
 /// #3183 — `person duplicates`: the report as text (one group per line) or
@@ -25321,6 +25364,33 @@ mod identity_merge_tests {
 
     fn status_of(store: &Store, id: &str) -> String {
         store.get_action_with_email(id).unwrap().unwrap().action.status
+    }
+
+    #[test]
+    fn merge_suggester_uses_body_email_intro_line_and_page_phone_signals() {
+        let wiki = TempDir::new().unwrap();
+        let people = wiki.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        let page = |slug: &str, body: &str| {
+            std::fs::write(
+                people.join(format!("{slug}.md")),
+                format!("---\nkind: person\n---\n\n# {slug}\n\n{body}\n"),
+            )
+            .unwrap();
+        };
+        let email = format!("person@{}", "example.com");
+        page("body-email", &format!("Reach this contact at {email}."));
+        page("email_at_contact", &format!("Intro: {email}"));
+        page("14155550123", "An older page without a phone identity.");
+        page("phone_at_contact", "Intro: +1 415-555-0123"); // pii-ok: synthetic phone matcher fixture
+
+        assert_eq!(
+            high_confidence_merge_candidates(wiki.path()).unwrap(),
+            vec![
+                ("email_at_contact".into(), "body-email".into()),
+                ("phone_at_contact".into(), "14155550123".into()),
+            ]
+        );
     }
 
     /// The card names the stub, per the contract — and must survive the daemon:
