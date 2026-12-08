@@ -122,7 +122,7 @@ fn validate_conversation(conversation: &SurfaceConversationRef) -> Result<(), Su
     Ok(())
 }
 
-fn message_id(id: &str, name: &'static str) -> Result<&str, SurfaceRefError> {
+fn message_id<'a>(id: &'a str, name: &'static str) -> Result<&'a str, SurfaceRefError> {
     if id.trim().is_empty() {
         Err(SurfaceRefError::Invalid(name))
     } else {
