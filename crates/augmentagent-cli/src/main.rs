@@ -12,6 +12,7 @@ mod disk_pressure;
 mod autoship_worktree_cleanup;
 mod document_signing;
 mod loop_mailer;
+mod loop_spec;
 #[cfg(test)]
 mod provider_migration_tests;
 #[cfg(test)]
@@ -9401,6 +9402,137 @@ fn record_self_send(
     );
 }
 
+#[cfg(test)]
+mod send_draft_thread_tests {
+    use super::*;
+    use augmentagent_store::{ActionStatus, Email};
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    const SCHEMA: &str = r#"
+        CREATE TABLE actions (
+            id TEXT PRIMARY KEY, messageId TEXT NOT NULL, threadId TEXT,
+            fromEmail TEXT NOT NULL, subject TEXT NOT NULL, originalBody TEXT,
+            draftBody TEXT, status TEXT NOT NULL DEFAULT 'pending',
+            errorMessage TEXT, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
+        );
+        CREATE TABLE emails (
+            messageId TEXT PRIMARY KEY, threadId TEXT, fromEmail TEXT NOT NULL,
+            subject TEXT NOT NULL, body TEXT, receivedAt TEXT, accountEntityId TEXT,
+            firstSeenAt INTEGER NOT NULL, triageResult TEXT, agentProcessedAt INTEGER,
+            platform TEXT NOT NULL DEFAULT 'gmail', kind TEXT NOT NULL DEFAULT 'dm'
+        );
+        CREATE TABLE gmail_accounts (
+            id TEXT PRIMARY KEY, connectionId TEXT NOT NULL, email TEXT, label TEXT,
+            entityId TEXT NOT NULL, active INTEGER DEFAULT 1, createdAt INTEGER NOT NULL
+        );
+    "#;
+
+    fn fresh_store() -> (Store, TempDir) {
+        let temp = TempDir::new().unwrap();
+        let db = temp.path().join("data.db");
+        Connection::open(&db).unwrap().execute_batch(SCHEMA).unwrap();
+        (Store::open(&db).unwrap(), temp)
+    }
+
+    fn seed_draft_action_with_status(store: &Store, status: ActionStatus) -> String {
+        store
+            .upsert_email(&Email {
+                attachments: Vec::new(),
+                to: String::new(),
+                cc: String::new(),
+                message_id: "m1".into(),
+                thread_id: Some("T1".into()),
+                from: "owner@example.com".into(),
+                subject: "subject".into(),
+                body: "body".into(),
+                date: "2026-01-01T00:00:00Z".into(),
+                account_entity_id: Some("entity".into()),
+                platform: "gmail".into(),
+                kind: "dm".into(),
+            })
+            .unwrap();
+        let action_id = store
+            .log_action(
+                "m1",
+                Some("T1"),
+                "owner@example.com",
+                "subject",
+                Some("body"),
+                Some("d1"),
+                status,
+            )
+            .unwrap();
+        store.set_action_draft_id(&action_id, "d1").unwrap();
+        action_id
+    }
+
+    fn seed_draft_action(store: &Store) -> String {
+        seed_draft_action_with_status(store, ActionStatus::Pending)
+    }
+
+    #[test]
+    fn send_by_draft_id_records_the_cards_thread() {
+        let (store, _temp) = fresh_store();
+        let action_id = seed_draft_action(&store);
+
+        let (thread_id, found_action_id) = self_send_context_for_draft(&store, "d1");
+        assert_eq!(thread_id.as_deref(), Some("T1"));
+        assert_eq!(found_action_id.as_deref(), Some(action_id.as_str()));
+
+        record_self_send(
+            &store,
+            Some("sent1"),
+            thread_id.as_deref(),
+            Some("entity"),
+            found_action_id.as_deref(),
+        );
+        assert!(store.thread_has_owner_send_after("T1", 0).unwrap());
+    }
+
+    #[test]
+    fn send_by_draft_id_records_a_sending_cards_thread() {
+        let (store, _temp) = fresh_store();
+        let action_id = seed_draft_action_with_status(&store, ActionStatus::Sending);
+
+        let (thread_id, found_action_id) = self_send_context_for_draft(&store, "d1");
+        assert_eq!(thread_id.as_deref(), Some("T1"));
+        assert_eq!(found_action_id.as_deref(), Some(action_id.as_str()));
+    }
+
+    #[test]
+    fn unknown_draft_id_records_without_thread() {
+        let (store, _temp) = fresh_store();
+
+        let (thread_id, action_id) = self_send_context_for_draft(&store, "unknown");
+        assert_eq!((thread_id, action_id), (None, None));
+
+        record_self_send(&store, Some("sent1"), None, Some("entity"), None);
+        let context = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT thread_id, action_id FROM self_sent_messages WHERE message_id = ?1",
+                    ["sent1"],
+                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(context, (None, None));
+    }
+}
+
+fn self_send_context_for_draft(store: &Store, draft_id: &str) -> (Option<String>, Option<String>) {
+    let Ok(action_ids) = store.find_active_action_ids_by_draft_id(draft_id) else {
+        return (None, None);
+    };
+    for action_id in action_ids {
+        if let Ok(Some(action)) = store.get_action_with_email(&action_id) {
+            return (action.email.thread_id, Some(action_id));
+        }
+    }
+    (None, None)
+}
+
 async fn run_gmail_send_draft(
     store: Arc<Store>,
     account: Option<String>,
@@ -9413,8 +9545,20 @@ async fn run_gmail_send_draft(
         .send_draft(&entity_id, &draft_id)
         .await
         .context("send_draft via Composio failed")?;
-    record_self_send(&store, sent_id.as_deref(), None, Some(&entity_id), None);
+    let (thread_id, action_id) = self_send_context_for_draft(&store, &draft_id);
+    record_self_send(
+        &store,
+        sent_id.as_deref(),
+        thread_id.as_deref(),
+        Some(&entity_id),
+        action_id.as_deref(),
+    );
     println!("sent: draft={draft_id} account={email}");
+    if action_id.is_none() {
+        println!(
+            "note: no card owns draft {draft_id}; sibling cards on its thread will not be retired"
+        );
+    }
     Ok(())
 }
 
