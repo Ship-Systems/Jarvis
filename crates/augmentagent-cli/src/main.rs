@@ -25358,7 +25358,7 @@ mod identity_merge_tests {
         page("body-email", "Reach this contact at person@example.com.");
         page("email_at_contact", "Intro: person@example.com");
         page("14155550123", "An older page without a phone identity.");
-        page("phone_at_contact", "Intro: +1 415-555-0123");
+        page("phone_at_contact", "Intro: +1 415-555-0123"); // pii-ok: synthetic phone matcher fixture
 
         assert_eq!(
             high_confidence_merge_candidates(wiki.path()).unwrap(),
