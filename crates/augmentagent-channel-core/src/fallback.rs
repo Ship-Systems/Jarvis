@@ -930,7 +930,8 @@ impl FallbackReasoner {
             }
             self.note_call(name);
             // #3406 — inside a chat turn, each attempt is one timing row.
-            let res = crate::chat_turn::call_scope(name, opts.model.as_deref(), None, async {
+            let effort = crate::reasoner::current_effort();
+            let res = crate::chat_turn::call_scope(name, opts.model.as_deref(), effort.as_deref(), async {
                 if transcript {
                     entry.reasoner.call_transcript(opts, &resumed_message).await
                 } else {
@@ -1914,6 +1915,21 @@ mod tests {
             .collect();
         assert_eq!(seen, vec![(0, "claude".to_string(), "error".to_string()),
             (1, "codex".to_string(), "ok".to_string())]);
+    }
+
+    /// #3408 — the effort an attempt ran at is on its timing row.
+    #[tokio::test]
+    async fn a_chat_turn_row_records_the_effort_in_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(dir.path().join("data.db")).unwrap());
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, Scripted::ok("answer")),
+        ], latch_in(&dir));
+        let turn = crate::chat_turn::ChatTurn::new("question", Some(Arc::clone(&store)));
+        turn.scope(crate::reasoner::effort_scope(Some("low".into()),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question")))).await.unwrap();
+        let rows = store.chat_turn_metrics(0, None).unwrap();
+        assert_eq!(rows[0].metric.effort.as_deref(), Some("low"));
     }
 
     fn latch_in(dir: &tempfile::TempDir) -> CooldownLatch {
