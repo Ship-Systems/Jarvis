@@ -113,6 +113,8 @@ pub enum CalendarError {
     /// A direct Google Calendar API failure (Google-connected mailbox).
     #[error("google: {message}")]
     Google { message: String },
+    #[error("outlook: {message}")]
+    Outlook { message: String },
     /// Composio returned 403. The user likely needs to re-consent to grant
     /// `calendar.readonly` on top of the existing Google connection. Phase 1
     /// surfaces this once per account and skips the account; Phase 2 (#400)
