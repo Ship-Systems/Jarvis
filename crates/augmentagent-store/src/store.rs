@@ -2979,6 +2979,8 @@ impl Store {
              );",
         )?;
 
+        crate::merge_suggestions::migrate(conn)?;
+
         Ok(())
     }
 
