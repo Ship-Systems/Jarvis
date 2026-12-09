@@ -333,8 +333,9 @@ pub fn context_key(request_id: &str) -> Option<String> {
         }
     }
     if let Some(rest) = request_id.strip_prefix("loop:") {
-        let id = rest.split(':').next()?;
-        if !id.is_empty() {
+        let mut parts = rest.split(':');
+        let id = parts.next()?;
+        if !id.is_empty() && parts.next().is_some_and(|part| !part.is_empty()) {
             return Some(format!("loop:{id}"));
         }
     }
@@ -1313,7 +1314,7 @@ mod tests {
             Some("slack:T00000001:C00000001")
         );
         assert_eq!(context_key("loop:abc-123:after:456").as_deref(), Some("loop:abc-123"));
-        for invalid in ["", "abc", "loop:"] {
+        for invalid in ["", "abc", "loop:", "loop:abc-123"] {
             assert_eq!(context_key(invalid), None, "{invalid}");
         }
     }
