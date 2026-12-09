@@ -77,12 +77,16 @@ fn latch_transitions(
 ) -> Vec<LatchTransition> {
     let mut transitions = Vec::new();
     for provider in active.keys() {
-        if !previous.contains_key(provider) {
+        if augmentagent_channel_core::providers::ProviderKind::parse(provider).is_some()
+            && !previous.contains_key(provider)
+        {
             transitions.push(LatchTransition::Engaged(provider.clone()));
         }
     }
     for provider in previous.keys() {
-        if !active.contains_key(provider) {
+        if augmentagent_channel_core::providers::ProviderKind::parse(provider).is_some()
+            && !active.contains_key(provider)
+        {
             transitions.push(LatchTransition::Cleared(provider.clone()));
         }
     }
@@ -186,6 +190,22 @@ mod tests {
         watcher.tick().await;
 
         assert_eq!(sink.posts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ignores_gateway_breaker_entries() {
+        let mut active = BTreeMap::new();
+        active.insert(
+            "gateway".into(),
+            CooldownEntry {
+                until: Utc::now() + Duration::minutes(1),
+                reason: "synthetic breaker".into(),
+                strikes: None,
+                breaker: None,
+            },
+        );
+
+        assert!(latch_transitions(&BTreeMap::new(), &active).is_empty());
     }
 
     #[tokio::test]
