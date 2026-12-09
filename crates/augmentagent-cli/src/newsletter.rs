@@ -17,6 +17,22 @@ const ACCOUNT: &str = augmentagent_auth::DEFAULT_ACCOUNT;
 /// The audience-approval / release / delivery-status endpoints require a
 /// distinct editorial credential; the research token cannot reach them.
 const EDITORIAL_ACCOUNT: &str = "editorial";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(75);
+
+#[derive(Debug)]
+pub(crate) struct NewsletterError {
+    pub(crate) code: &'static str,
+    pub(crate) http_status: Option<u16>,
+}
+
+impl std::fmt::Display for NewsletterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "NewsletterBuddy {} error", self.code)
+    }
+}
+
+impl std::error::Error for NewsletterError {}
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -532,6 +548,8 @@ struct Api {
     base: Url,
     token: String,
     client: Client,
+    #[cfg(test)]
+    timeouts: (Duration, Duration),
 }
 
 /// Load a NewsletterBuddy bearer token: an explicit private file
@@ -577,15 +595,40 @@ impl Api {
             &std::env::var("NEWSLETTERBUDDY_URL")
                 .context("NEWSLETTERBUDDY_URL is not configured")?,
         )?;
+        Self::with_production_timeouts(base, token)
+    }
+
+    fn with_production_timeouts(base: Url, token: String) -> Result<Self> {
+        Self::with_timeouts(base, token, CONNECT_TIMEOUT, TOTAL_TIMEOUT)
+    }
+
+    fn with_timeouts(
+        base: Url,
+        token: String,
+        connect_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Self> {
         Ok(Self {
             base,
             token,
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(75))
+                .connect_timeout(connect_timeout)
+                .timeout(total_timeout)
                 .build()?,
+            #[cfg(test)]
+            timeouts: (connect_timeout, total_timeout),
         })
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        base: Url,
+        token: String,
+        connect_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Self> {
+        Self::with_timeouts(base, token, connect_timeout, total_timeout)
     }
 
     async fn call(
@@ -599,6 +642,7 @@ impl Api {
             .base
             .join(path)
             .context("invalid NewsletterBuddy API path")?;
+        let is_delete = method == Method::DELETE;
         let mut request = self.client.request(method, url).bearer_auth(&self.token);
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key);
@@ -606,26 +650,61 @@ impl Api {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request
-            .send()
-            .await
-            .context("NewsletterBuddy unavailable; check NEWSLETTERBUDDY_URL and the server")?;
+        let response = request.send().await.map_err(|error| {
+            let code = if error.is_timeout() {
+                "timeout"
+            } else {
+                "unavailable"
+            };
+            NewsletterError {
+                code,
+                http_status: None,
+            }
+        })?;
         let status = response.status();
+        let http_error = |code| NewsletterError {
+            code,
+            http_status: Some(status.as_u16()),
+        };
+        if status.is_redirection() {
+            return Err(http_error("redirect_refused").into());
+        }
+        if let Some(code) = match status.as_u16() {
+            401 => Some("unauthorized"),
+            403 => Some("forbidden"),
+            404 => Some("not_found"),
+            409 => Some("conflict"),
+            429 => Some("rate_limited"),
+            500..=599 => Some("server_error"),
+            _ => None,
+        } {
+            return Err(http_error(code).into());
+        }
         if status == reqwest::StatusCode::NO_CONTENT {
-            return Ok(json!({"cancelled": true}));
+            return if is_delete {
+                Ok(json!({"cancelled": true}))
+            } else {
+                Err(http_error("unexpected_empty_response").into())
+            };
         }
-        let value: Value = response
-            .json()
-            .await
-            .context("NewsletterBuddy returned non-JSON data")?;
         if !status.is_success() {
-            let code = value
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            bail!("NewsletterBuddy HTTP {}: {}", status.as_u16(), code);
+            bail!("NewsletterBuddy HTTP {}", status.as_u16());
         }
-        Ok(value)
+        let bytes = response.bytes().await.map_err(|error| NewsletterError {
+            code: if error.is_timeout() {
+                "timeout"
+            } else {
+                "unavailable"
+            },
+            http_status: Some(status.as_u16()),
+        })?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            NewsletterError {
+                code: "invalid_json",
+                http_status: Some(status.as_u16()),
+            }
+            .into()
+        })
     }
 }
 
@@ -1100,6 +1179,156 @@ pub async fn run(command: &Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert!(count > 0);
+            bytes.extend_from_slice(&buffer[..count]);
+            if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                return;
+            }
+        }
+    }
+
+    fn test_api(address: std::net::SocketAddr, timeout: Duration) -> Api {
+        Api::for_test(
+            validated_url(&format!("http://{address}")).unwrap(),
+            "test-token".into(),
+            timeout,
+            timeout,
+        )
+        .unwrap()
+    }
+
+    fn newsletter_error(error: anyhow::Error) -> NewsletterError {
+        error.downcast::<NewsletterError>().unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_failures_map_to_stable_codes_with_one_attempt() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use tokio::io::AsyncWriteExt;
+
+        let cases = [
+            (401, "unauthorized"),
+            (403, "forbidden"),
+            (404, "not_found"),
+            (409, "conflict"),
+            (429, "rate_limited"),
+            (500, "server_error"),
+            (204, "unexpected_empty_response"),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let responder = tokio::spawn(async move {
+            for (status, _) in cases {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut socket).await;
+                let body = if status == 500 { "<html>bad gateway</html>" } else { "{}" };
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let api = test_api(address, Duration::from_secs(1));
+        for (status, code) in cases {
+            let error = newsletter_error(api.call(Method::POST, "test", None, None).await.unwrap_err());
+            assert_eq!(error.code, code);
+            assert_eq!(error.http_status, Some(status));
+        }
+        assert_eq!(
+            api.call(Method::DELETE, "test", None, None).await.unwrap(),
+            json!({"cancelled": true})
+        );
+        responder.await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), cases.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn transport_failures_map_to_unavailable_and_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_address = closed.local_addr().unwrap();
+        drop(closed);
+        let error = newsletter_error(test_api(closed_address, Duration::from_millis(200))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(error.http_status, None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stalled = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let error = newsletter_error(test_api(address, Duration::from_millis(200))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "timeout");
+        stalled.await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json").await.unwrap();
+        });
+        let error = newsletter_error(test_api(address, Duration::from_secs(1))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "invalid_json");
+        assert_eq!(error.http_status, Some(200));
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_to_other_origin_is_refused_without_forwarding_bearer() {
+        use tokio::io::AsyncWriteExt;
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_address = origin.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_address}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let error = newsletter_error(test_api(origin_address, Duration::from_secs(1))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "redirect_refused");
+        assert_eq!(error.http_status, Some(307));
+        responder.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(200), target.accept()).await.is_err());
+    }
+
+    #[test]
+    fn production_timeout_configuration_uses_named_bounds() {
+        let api = Api::with_production_timeouts(
+            validated_url("http://127.0.0.1:1").unwrap(),
+            "test-token".into(),
+        )
+        .unwrap();
+
+        assert_eq!(api.timeouts, (CONNECT_TIMEOUT, TOTAL_TIMEOUT));
+        assert_eq!(
+            (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
+            (Duration::from_secs(10), Duration::from_secs(75))
+        );
+    }
 
     #[test]
     fn schedule_time_rejects_unknown_timezone_and_bad_local_time() {
