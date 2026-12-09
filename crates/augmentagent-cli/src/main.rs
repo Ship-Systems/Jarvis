@@ -14,6 +14,8 @@ mod document_signing;
 mod loop_mailer;
 mod loop_spec;
 #[cfg(test)]
+mod test_env;
+#[cfg(test)]
 mod provider_migration_tests;
 mod model_tool;
 mod yolo_command;
@@ -17009,7 +17011,7 @@ impl ReplyApprover {
             || is_linkedin_email(&action.email);
         if unsupported {
             return ApprovalActionOutcome::Failed {
-                message: "scheduling is only supported for email drafts, Slack messages and iMessages".into(),
+                message: "scheduling is only supported for email drafts, Slack messages, iMessages, SocialAPI replies and LinkedIn messages".into(),
             };
         }
         if imessage {
@@ -23714,12 +23716,6 @@ mod auto_expire_sweep_tests {
     use rusqlite::{params as rparams, Connection};
     use tempfile::TempDir;
 
-    /// Hold an env-var-mutation gate so parallel tests don't read each
-    /// other's `set_var` writes. The env-parser tests all touch the
-    /// same two env keys; serializing them keeps the suite portable
-    /// to `cargo test -- --test-threads=N`.
-    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Reset both #220 env keys plus the #99 legacy alias to a clean
     /// state at the start of each env-parser test (and at the end, via
     /// `_lock` going out of scope, when the next test acquires the
@@ -23825,7 +23821,7 @@ mod auto_expire_sweep_tests {
     /// user's verbatim "over a week" ask).
     #[test]
     fn auto_expire_days_defaults_to_seven() {
-        let _lock = ENV_GUARD.lock().unwrap();
+        let _lock = crate::test_env::test_env_lock();
         clear_auto_expire_env();
         assert_eq!(auto_expire_days_from_env(), Some(7));
     }
@@ -23835,7 +23831,7 @@ mod auto_expire_sweep_tests {
     /// touching the store.
     #[test]
     fn auto_expire_days_zero_is_disabled() {
-        let _lock = ENV_GUARD.lock().unwrap();
+        let _lock = crate::test_env::test_env_lock();
         clear_auto_expire_env();
         std::env::set_var("AUGMENTAGENT_APPROVAL_AUTO_EXPIRE_DAYS", "0");
         let got = auto_expire_days_from_env();
@@ -23847,7 +23843,7 @@ mod auto_expire_sweep_tests {
     /// are set. Lets us migrate operators forward without coordination.
     #[test]
     fn auto_expire_days_canonical_wins_over_legacy() {
-        let _lock = ENV_GUARD.lock().unwrap();
+        let _lock = crate::test_env::test_env_lock();
         clear_auto_expire_env();
         std::env::set_var("AUGMENTAGENT_APPROVAL_AUTO_EXPIRE_DAYS", "3");
         std::env::set_var("AUGMENTAGENT_STALE_DRAFT_DAYS", "14");
@@ -23861,7 +23857,7 @@ mod auto_expire_sweep_tests {
     /// upgrade).
     #[test]
     fn auto_expire_days_legacy_alias_fallback() {
-        let _lock = ENV_GUARD.lock().unwrap();
+        let _lock = crate::test_env::test_env_lock();
         clear_auto_expire_env();
         std::env::set_var("AUGMENTAGENT_STALE_DRAFT_DAYS", "14");
         let got = auto_expire_days_from_env();
@@ -23873,7 +23869,7 @@ mod auto_expire_sweep_tests {
     /// to the default so a `0` doesn't busy-loop the sweeper.
     #[test]
     fn auto_expire_interval_default_and_clamps_zero() {
-        let _lock = ENV_GUARD.lock().unwrap();
+        let _lock = crate::test_env::test_env_lock();
         clear_auto_expire_env();
         assert_eq!(auto_expire_interval_secs_from_env(), 3600);
         std::env::set_var("AUGMENTAGENT_APPROVAL_AUTO_EXPIRE_INTERVAL_SECS", "0");
@@ -24988,7 +24984,9 @@ mod linkedin_composed_card_dispatch_tests {
             // refused before arming, not failed hours later at fire time.
             match approver.run_schedule(&id, at_ms).await {
                 ApprovalActionOutcome::Failed { message } => assert!(
-                    message.starts_with("scheduling is only supported"),
+                    message.starts_with("scheduling is only supported")
+                        && message.contains("SocialAPI")
+                        && message.contains("LinkedIn"),
                     "{label}: {message:?}"
                 ),
                 other => panic!("{label}: schedule must be refused, got {other:?}"),
