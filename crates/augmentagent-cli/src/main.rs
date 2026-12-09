@@ -11926,8 +11926,8 @@ async fn run_transcripts_sync(
         );
     }
     println!(
-        "[transcripts] ingest finished ({} completed, {} dropped)",
-        stats.completed, stats.dropped
+        "[transcripts] ingest finished ({} completed, {} dropped, {} failed, {} provider-side)",
+        stats.completed, stats.dropped, stats.failed, stats.provider_failed
     );
     Ok(())
 }
