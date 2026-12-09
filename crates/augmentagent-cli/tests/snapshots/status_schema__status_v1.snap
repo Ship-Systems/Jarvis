@@ -198,6 +198,14 @@ expression: json
   "queue": {
     "pending": 0
   },
+  "reasoner": {
+    "calls_24h": "[volatile]",
+    "chain": [
+      "claude",
+      "codex"
+    ],
+    "latches": "[volatile]"
+  },
   "schema_version": "1",
   "summary": "[volatile]",
   "updater": {
