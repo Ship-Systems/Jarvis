@@ -36,7 +36,7 @@ use tracing::{debug, info, warn};
 
 use crate::decision::DecisionKind;
 use crate::prompt::sanitize_untrusted;
-use crate::reasoner::{ingest_opts, Reasoner};
+use crate::reasoner::{ingest_opts, Reasoner, ReasonerError};
 
 /// What the ingest call should know about the outcome of the surrounding flow.
 /// Drives the log.md entry and any commitment tracking.
@@ -288,6 +288,10 @@ pub struct IngestStats {
     pub deduped: usize,
     /// Finished (ok or failed) — lifetime.
     pub completed: usize,
+    /// Failed ingest calls — lifetime.
+    pub failed: usize,
+    /// Failed ingest calls caused by a provider-side error — lifetime.
+    pub provider_failed: usize,
     /// `index.md` regenerations actually run — lifetime.
     pub index_rebuilds: usize,
 }
@@ -302,6 +306,8 @@ pub struct IngestPool {
     dropped: AtomicUsize,
     deduped: AtomicUsize,
     completed: AtomicUsize,
+    failed: AtomicUsize,
+    provider_failed: AtomicUsize,
     index_rebuilds: AtomicUsize,
     /// `message_id`s admitted and not yet finished.
     active_ids: Mutex<HashSet<String>>,
@@ -330,6 +336,8 @@ impl IngestPool {
             dropped: AtomicUsize::new(0),
             deduped: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
+            failed: AtomicUsize::new(0),
+            provider_failed: AtomicUsize::new(0),
             index_rebuilds: AtomicUsize::new(0),
             active_ids: Mutex::new(HashSet::new()),
             rebuild_scheduled: Mutex::new(HashSet::new()),
@@ -363,6 +371,8 @@ impl IngestPool {
             dropped: self.dropped.load(Ordering::SeqCst),
             deduped: self.deduped.load(Ordering::SeqCst),
             completed: self.completed.load(Ordering::SeqCst),
+            failed: self.failed.load(Ordering::SeqCst),
+            provider_failed: self.provider_failed.load(Ordering::SeqCst),
             index_rebuilds: self.index_rebuilds.load(Ordering::SeqCst),
         }
     }
@@ -594,11 +604,29 @@ pub fn spawn_ingest_on<R>(
                 );
             }
             Err(e) => {
-                warn!(
-                    message_id = %email.message_id,
-                    trigger = trigger.label(),
-                    "wiki ingest failed: {e:#}"
-                );
+                pool.failed.fetch_add(1, Ordering::SeqCst);
+                if let Some(reasoner_error) = ReasonerError::find_in(&e)
+                    .filter(|reasoner_error| reasoner_error.is_provider_side())
+                {
+                    pool.provider_failed.fetch_add(1, Ordering::SeqCst);
+                    let kind = match reasoner_error {
+                        ReasonerError::RateLimited { .. } => "rate_limited",
+                        ReasonerError::Timeout { .. } => "timeout",
+                        ReasonerError::Unavailable { .. } => "unavailable",
+                        _ => unreachable!("provider-side reasoner error must have a typed kind"),
+                    };
+                    warn!(
+                        message_id = %email.message_id,
+                        trigger = trigger.label(),
+                        "wiki ingest lost: provider unavailable ({kind}); message not re-ingested"
+                    );
+                } else {
+                    warn!(
+                        message_id = %email.message_id,
+                        trigger = trigger.label(),
+                        "wiki ingest failed: {e:#}"
+                    );
+                }
             }
         }
         pool.finished(&email.message_id);
@@ -609,7 +637,7 @@ pub fn spawn_ingest_on<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reasoner::ReasonerOpts;
+    use crate::reasoner::{ReasonerError, ReasonerOpts};
 
     #[test]
     fn known_person_note_names_the_page_for_any_sender_format() {
@@ -712,6 +740,25 @@ mod tests {
         })
     }
 
+    struct FailingReasoner {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Reasoner for FailingReasoner {
+        async fn call(&self, _opts: &ReasonerOpts, _msg: &str) -> anyhow::Result<String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(ReasonerError::RateLimited {
+                    provider: "test".into(),
+                    message: "synthetic rate limit".into(),
+                    reset_at: None,
+                }
+                .into());
+            }
+            Err(anyhow::anyhow!("synthetic local failure"))
+        }
+    }
+
     fn email(id: &str) -> Email {
         Email {
             message_id: id.into(),
@@ -792,6 +839,36 @@ mod tests {
         assert_eq!(s.completed, 10, "{s:?}");
         assert_eq!(s.dropped, 190, "{s:?}");
         assert_eq!(s.completed + s.dropped, 200);
+        assert_eq!(s.failed, 0, "{s:?}");
+        assert_eq!(s.provider_failed, 0, "{s:?}");
+    }
+
+    #[tokio::test]
+    async fn provider_side_failure_is_counted_separately_from_other_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(8, 1, 10);
+        let reasoner = Arc::new(FailingReasoner {
+            calls: AtomicUsize::new(0),
+        });
+        for id in ["provider-failure", "local-failure"] {
+            spawn_ingest_on(
+                Arc::clone(&pool),
+                Arc::clone(&reasoner),
+                dir.path().to_path_buf(),
+                "schema".into(),
+                email(id),
+                DecisionKind::Skip,
+                None,
+                None,
+                IngestTrigger::Triaged,
+            );
+        }
+
+        drain(&pool).await;
+        let stats = pool.stats();
+        assert_eq!(stats.completed, 2, "{stats:?}");
+        assert_eq!(stats.failed, 2, "{stats:?}");
+        assert_eq!(stats.provider_failed, 1, "{stats:?}");
     }
 
     #[tokio::test]
