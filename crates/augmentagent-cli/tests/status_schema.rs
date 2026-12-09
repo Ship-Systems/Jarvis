@@ -112,6 +112,7 @@ const LEGACY_SCHEMA_PREAMBLE: &str = r#"
 /// redacted in the snapshot instead.)
 const ENV_VARS_TO_CLEAR: &[&str] = &[
     "AUGMENTAGENT_API_KEY",
+    "AUGMENTAGENT_REASONER_CHAIN",
     "DASHBOARD_PORT",
     // Core keys.
     "COMPOSIO_API_KEY",
@@ -165,6 +166,9 @@ fn status_json_matches_locked_schema_v1() {
     for k in ENV_VARS_TO_CLEAR {
         cmd.env_remove(k);
     }
+    // Pin the reasoner chain so this new section is independent of the
+    // invoking shell.
+    cmd.env("AUGMENTAGENT_REASONER_CHAIN", "claude,codex");
     // #1299 — never the real Keychain: `interactive.slack.app_installed`
     // probes the credential store. An empty plaintext test store makes the
     // shape deterministic (and shows the `credentials` / `config_issues`
@@ -196,7 +200,8 @@ fn status_json_matches_locked_schema_v1() {
     // #374: `channels.*.{configured,armed,needs}` are volatile too — they
     // now probe the user-global keyring and per-host credential files,
     // which env vars can't isolate. `accounts` stays pinned: it is driven
-    // solely by the (empty, seeded) sqlite store.
+    // solely by the (empty, seeded) sqlite store. Reasoner latches and usage
+    // also come from global state, unlike the explicitly pinned chain.
     assert_json_snapshot!("status_v1", json, {
         ".daemon.active" => "[volatile]",
         ".daemon.since_unix" => "[volatile]",
@@ -205,6 +210,8 @@ fn status_json_matches_locked_schema_v1() {
         ".updater.timer_active" => "[volatile]",
         ".updater.last_run_unix" => "[volatile]",
         ".summary" => "[volatile]",
+        ".reasoner.latches" => "[volatile]",
+        ".reasoner.calls_24h" => "[volatile]",
         ".channels.*.configured" => "[volatile]",
         ".channels.*.armed" => "[volatile]",
         ".channels.*.needs" => "[volatile]",
