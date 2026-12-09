@@ -11,6 +11,7 @@ mod draft_body;
 pub mod gmail;
 pub mod google;
 pub mod inbound;
+pub mod outlook;
 pub mod outbound;
 pub mod outlook_outbound;
 pub mod owner_alerts;
