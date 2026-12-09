@@ -1056,6 +1056,20 @@
     "evidence": null
   },
   {
+    "id": "cli:chat",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "augmentagent chat metrics [--since] [--platform] [--split primer] prints p50/p90 per chat-turn phase from the local chat_turn_metrics table, and `chat metrics prune --days N` deletes old rows; read-only otherwise, no provider requests and no message text.",
+    "macos_target": "The same table, report and prune on macOS against the daemon database.",
+    "prerequisites": [
+      "Rust CLI",
+      "Local daemon database with recorded chat turns; synthetic rows for offline tests"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3406",
+    "test_plan": "Run cargo test --locked -p augmentagent-cli --bin augmentagent chat_metrics:: on Linux and macOS; paste redacted live `chat metrics --since <date>` output in #3406 before marking verified.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:phone",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "augmentagent phone metrics --last N prints nearest-rank p50/p95 per latency field from the local phone_turn_metrics table; read-only, no provider requests and no speech text.",
