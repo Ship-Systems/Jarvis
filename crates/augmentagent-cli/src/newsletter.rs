@@ -594,6 +594,64 @@ impl Api {
     }
 }
 
+fn citation_check(draft: &Value, evidence: &Value) -> Value {
+    let items = draft
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| draft.pointer("/proposal/items").and_then(Value::as_array));
+    let Some(items) = items else {
+        return json!({"ok": null, "reason": "draft_shape_unrecognised"});
+    };
+    if items.is_empty() {
+        return json!({"ok": null, "reason": "draft_shape_unrecognised"});
+    }
+
+    let evidence_items = evidence
+        .as_array()
+        .or_else(|| evidence.get("evidence").and_then(Value::as_array))
+        .or_else(|| evidence.get("items").and_then(Value::as_array));
+    let Some(evidence_items) = evidence_items else {
+        return json!({"ok": null, "reason": "evidence_shape_unrecognised"});
+    };
+    let evidence_ids: Vec<_> = evidence_items
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str))
+        .collect();
+    if evidence_ids.is_empty() {
+        return json!({"ok": null, "reason": "evidence_shape_unrecognised"});
+    }
+
+    let mut unknown_evidence_ids = Vec::new();
+    let mut uncited_items = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let cited_ids: Vec<_> = item
+            .get("evidenceIds")
+            .and_then(Value::as_array)
+            .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if cited_ids.is_empty() {
+            uncited_items.push(index);
+            continue;
+        }
+        unknown_evidence_ids.extend(
+            cited_ids
+                .into_iter()
+                .filter(|id| !evidence_ids.contains(id))
+                .map(str::to_owned),
+        );
+    }
+
+    let mut result = json!({
+        "ok": unknown_evidence_ids.is_empty() && uncited_items.is_empty(),
+        "unknownEvidenceIds": unknown_evidence_ids,
+        "uncitedItems": uncited_items,
+    });
+    if let Some(revision) = draft.get("revision") {
+        result["revision"] = revision.clone();
+    }
+    result
+}
+
 pub async fn run(command: &Command) -> Result<()> {
     if matches!(command, Command::Configure) {
         let mut token = String::new();
@@ -934,13 +992,24 @@ pub async fn run(command: &Command) -> Result<()> {
             revision,
         } => {
             let id = uuid(newsletter_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/drafts/{revision}"),
-                None,
-                None,
-            )
-            .await?
+            let draft = api
+                .call(
+                    Method::GET,
+                    &format!("v1/newsletters/{id}/drafts/{revision}"),
+                    None,
+                    None,
+                )
+                .await?;
+            let evidence = api
+                .call(
+                    Method::GET,
+                    &format!("v1/newsletters/{id}/evidence"),
+                    None,
+                    None,
+                )
+                .await?;
+            let check = citation_check(&draft, &evidence);
+            json!({"draft": draft, "citationCheck": check})
         }
         Command::Approve {
             newsletter_id,
@@ -994,6 +1063,49 @@ pub async fn run(command: &Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn citation_check_flags_evidence_ids_not_in_this_newsletter() {
+        let known = "00000000-0000-0000-0000-000000000001";
+        let foreign = "00000000-0000-0000-0000-000000000002";
+        let draft = json!({"items": [{"evidenceIds": [known, foreign]}]});
+        let evidence = json!({"evidence": [{"id": known}]});
+
+        let result = citation_check(&draft, &evidence);
+
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["unknownEvidenceIds"], json!([foreign]));
+        assert_eq!(result["uncitedItems"], json!([]));
+    }
+
+    #[test]
+    fn citation_check_flags_uncited_items_and_passes_a_clean_draft() {
+        let evidence_id = "00000000-0000-0000-0000-000000000001";
+        let evidence = json!([{"id": evidence_id}]);
+        let uncited = json!({"revision": 7, "items": [{"evidenceIds": []}]});
+
+        let result = citation_check(&uncited, &evidence);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["revision"], 7);
+        assert_eq!(result["uncitedItems"], json!([0]));
+
+        let clean = json!({"revision": 8, "proposal": {"items": [{"evidenceIds": [evidence_id]}]}});
+        let result = citation_check(&clean, &evidence);
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["revision"], 8);
+        assert_eq!(result["unknownEvidenceIds"], json!([]));
+        assert_eq!(result["uncitedItems"], json!([]));
+    }
+
+    #[test]
+    fn citation_check_never_passes_unrecognised_shapes() {
+        let draft = json!({"items": [{"evidenceIds": ["00000000-0000-0000-0000-000000000001"]}]});
+
+        let result = citation_check(&draft, &json!({"evidence": []}));
+
+        assert_eq!(result["ok"], Value::Null);
+        assert_eq!(result["reason"], "evidence_shape_unrecognised");
+    }
 
     #[test]
     fn private_token_file_survives_reopening_and_rejects_unsafe_inputs() {
