@@ -715,22 +715,22 @@ fn conversation_buttons(action_id: &str, email: &Email, public_base: Option<&str
     buttons
 }
 
-/// #501 — can this card's action ride the scheduled-send pipeline? Only the
-/// Gmail fallthrough path in `run_approve` can: platform `gmail` and not a
-/// LinkedIn-entity row (LinkedIn reuses platform `gmail` on legacy rows and
-/// is identified by its `linkedin:` account-entity prefix — kept as a local
-/// literal because the dep edge to `augmentagent-channel-linkedin` runs the
-/// other way, mirroring `ACCOUNT_PREFIX` there).
+/// Whether this card's action can ride the scheduled-send pipeline.
 fn is_schedulable(email: &Email) -> bool {
+    let linkedin = email.platform == "linkedin"
+        || email
+            .account_entity_id
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("linkedin:");
+
     // #1640 — iMessage cards too: the engine queues them for the Mac sender
     // when due.
     email.platform == "imessage"
-        || email.platform == "gmail"
-            && !email
-                .account_entity_id
-                .as_deref()
-                .unwrap_or("")
-                .starts_with("linkedin:")
+        || email.platform == "gmail" && !linkedin
+        || email.platform == "socialapi"
+            && matches!(email.kind.as_str(), "dm" | "own_post_comment")
+        || linkedin && matches!(email.kind.as_str(), "dm" | "post_engagement")
 }
 
 /// One bullet per unresolved ask for the card field.
@@ -1875,19 +1875,49 @@ mod tests {
             // The rest of the card is untouched.
             assert!(v.contains("aa:act-s6:approve"));
         }
-        // LinkedIn rides platform "gmail" on legacy rows — the entity prefix
-        // is the tell.
-        let mut e = email();
-        e.account_entity_id = Some("linkedin:urn123".into());
-        let v = json(&approval_message("act-s6", &e, "d", 0));
-        assert!(!v.contains("schedule_pick"), "linkedin-entity card gated");
-        // #1375 — an operator-composed LinkedIn card has no entity id at all;
-        // the platform column is the only tell, and it must gate too.
-        let mut e = email();
-        e.platform = "linkedin".into();
-        e.account_entity_id = None;
-        let v = json(&approval_message("act-s6", &e, "d", 0));
-        assert!(!v.contains("schedule_pick"), "linkedin-platform card gated");
+        for (platform, kind) in [
+            ("socialapi", "connection_request"),
+            ("socialapi", "post_engagement"),
+            ("linkedin", "connection_request"),
+            ("linkedin", "own_post_comment"),
+        ] {
+            let mut e = email();
+            e.platform = platform.into();
+            e.kind = kind.into();
+            let v = json(&approval_message("act-s6", &e, "d", 0));
+            assert!(
+                !v.contains("schedule_pick"),
+                "{platform} {kind} card must not carry the schedule row"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_row_present_on_socialapi_dm_and_comment_cards() {
+        for kind in ["dm", "own_post_comment"] {
+            let mut e = email();
+            e.platform = "socialapi".into();
+            e.kind = kind.into();
+            let v = json(&approval_message("act-social", &e, "d", 0));
+            assert!(v.contains("schedule_pick"), "socialapi {kind} card offers Schedule");
+        }
+    }
+
+    #[test]
+    fn schedule_row_present_on_linkedin_dm_and_comment_cards() {
+        for (platform, account_entity_id, kind) in [
+            ("linkedin", None, "dm"),
+            ("linkedin", None, "post_engagement"),
+            ("gmail", Some("linkedin:urn123"), "dm"),
+            ("gmail", Some("linkedin:urn123"), "post_engagement"),
+        ] {
+            let mut e = email();
+            e.platform = platform.into();
+            e.account_entity_id = account_entity_id.map(str::to_owned);
+            e.kind = kind.into();
+            let v = json(&approval_message("act-linkedin", &e, "d", 0));
+            assert!(v.contains("schedule_pick"), "linkedin {kind} card offers Schedule");
+        }
     }
 
     /// #1640 — iMessage cards (replies and composes) offer Schedule: the
