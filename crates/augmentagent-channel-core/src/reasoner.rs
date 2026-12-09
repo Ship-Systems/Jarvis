@@ -708,15 +708,6 @@ pub fn default_audit_logger() -> Option<Arc<crate::tool_audit::AuditLogger>> {
     enabled.then(crate::tool_audit::AuditLogger::global)
 }
 
-/// Serialises every test that reads or writes `AUGMENTAGENT_TOOL_AUDIT`,
-/// across modules (the reasoner's own toggle test and the Codex adapter's
-/// default-log test, #1047).
-#[cfg(test)]
-pub(crate) fn audit_env_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Per-call options for a `Reasoner`. Each call type (triage, draft, ingest)
 /// gets a different preset — see `triage_opts`, `draft_opts`, `ingest_opts`.
 #[derive(Debug, Clone)]
@@ -3224,6 +3215,7 @@ pub fn wiki_migrate_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerO
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -3250,7 +3242,7 @@ mod tests {
 
     #[test]
     fn tool_auditing_is_on_by_default_and_explicitly_disableable() {
-        let _g = audit_env_guard();
+        let _env = test_env_lock();
         let prev = std::env::var("AUGMENTAGENT_TOOL_AUDIT").ok();
 
         std::env::remove_var("AUGMENTAGENT_TOOL_AUDIT");
@@ -4451,8 +4443,7 @@ mod tests {
 
     impl EnvGuard {
         fn lock() -> std::sync::MutexGuard<'static, ()> {
-            static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            M.lock().unwrap_or_else(|e| e.into_inner())
+            test_env_lock()
         }
         fn unset(key: &'static str) -> Self {
             let lock = Self::lock();
@@ -5214,14 +5205,13 @@ mod model_pin_tests {
 #[cfg(test)]
 mod socialapi_draft_opts_wiring_tests {
     use super::*;
-
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::test_env::test_env_lock;
 
     /// #533: the aid must stay strictly default-off. With the flag unset,
     /// `socialapi_draft_opts` has to be indistinguishable from `draft_opts`.
     #[test]
     fn default_off_is_byte_for_byte_plain_draft_opts() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = test_env_lock();
         std::env::remove_var(SOCIALAPI_MCP_READONLY_FLAG);
         let plain = draft_opts("sys".into(), None);
         let wired = socialapi_draft_opts("sys".into(), None);
@@ -5236,7 +5226,7 @@ mod socialapi_draft_opts_wiring_tests {
     /// production caller.
     #[test]
     fn flag_on_attaches_the_server_and_advertises_its_tools() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = test_env_lock();
         std::env::set_var(SOCIALAPI_MCP_READONLY_FLAG, "1");
         let wired = socialapi_draft_opts("sys".into(), None);
         std::env::remove_var(SOCIALAPI_MCP_READONLY_FLAG);
@@ -6667,6 +6657,7 @@ echo '{"type":"result","result":"You'\''ve hit your session limit · resets 9:30
     /// configured, and nothing changes when it is not.
     #[test]
     fn ask_opts_add_the_transcript_clone_only_when_it_exists() {
+        let _env = test_env_lock();
         let wiki = std::env::temp_dir().join("aa-ask-wiki-test");
         std::fs::create_dir_all(&wiki).unwrap();
         let repo = std::env::temp_dir();

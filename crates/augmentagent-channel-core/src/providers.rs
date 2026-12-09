@@ -282,6 +282,7 @@ pub fn bin_resolves(bin: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
 
     use super::*;
 
@@ -388,6 +389,7 @@ mod tests {
 
     #[test]
     fn chain_env_parses_and_defaults() {
+        let _env = test_env_lock();
         // NB: env-var tests share process env; use a distinct var lifecycle.
         std::env::set_var("AUGMENTAGENT_REASONER_CHAIN", "claude, codex,nope,gemini,claude");
         let chain = chain_from_env();

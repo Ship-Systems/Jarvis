@@ -1363,21 +1363,10 @@ impl DriveSearchApi for ComposioResolveClient {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use chrono::TimeZone;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    /// Env vars are process-global; cargo runs tests in parallel threads. Any
-    /// test that mutates `AUGMENTAGENT_*` must hold this lock for its whole
-    /// body so reads/writes don't race across tests. Poison-tolerant: a
-    /// panicking test must not wedge the rest of the suite.
-    fn env_lock() -> MutexGuard<'static, ()> {
-        static L: OnceLock<Mutex<()>> = OnceLock::new();
-        match L.get_or_init(|| Mutex::new(())).lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        }
-    }
+    use std::sync::Mutex;
 
     struct CannedReasoner(Mutex<Option<String>>);
     #[async_trait]
@@ -1415,7 +1404,7 @@ mod tests {
 
     #[test]
     fn mode_from_env_off_shadow_live() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         std::env::remove_var("AUGMENTAGENT_ASK_RESOLVE");
         assert_eq!(AskResolveMode::from_env(), AskResolveMode::Off);
         let _g = set("AUGMENTAGENT_ASK_RESOLVE", "shadow");
@@ -1457,7 +1446,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolvers_noop_without_flags() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         // No per-resolver env flags ⇒ every live resolver is a guaranteed
         // no-op even with a fully-populated context.
         std::env::remove_var("AUGMENTAGENT_ASK_RESOLVE_SCHEDULING");
@@ -1520,7 +1509,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduling_resolver_live_path() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_SCHEDULING", "1");
         let ctx = ResolveCtx {
             entity_id: Some("ent".into()),
@@ -1536,7 +1525,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduling_resolver_wrong_kind_is_none() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_SCHEDULING", "1");
         let ctx = ResolveCtx {
             entity_id: Some("ent".into()),
@@ -1549,7 +1538,7 @@ mod tests {
 
     #[tokio::test]
     async fn calendly_resolver_env_then_wiki() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_CALENDLY", "1");
         let _u = set("AUGMENTAGENT_CALENDLY_URL", "https://calendly.com/nolan/30min");
         let r = CalendlyResolver::new(ResolveCtx::default());
@@ -1559,7 +1548,7 @@ mod tests {
 
     #[tokio::test]
     async fn calendly_resolver_from_wiki_index() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_CALENDLY", "1");
         std::env::remove_var("AUGMENTAGENT_CALENDLY_URL");
         let d = tempfile::tempdir().unwrap();
@@ -1587,7 +1576,7 @@ mod tests {
 
     #[tokio::test]
     async fn share_doc_drive_hit() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_SHARE_DOC", "1");
         let ctx = ResolveCtx {
             entity_id: Some("ent".into()),
@@ -1606,7 +1595,7 @@ mod tests {
 
     #[tokio::test]
     async fn share_doc_wiki_link_fallback() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_SHARE_DOC", "1");
         let d = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1627,7 +1616,7 @@ mod tests {
 
     #[tokio::test]
     async fn intro_resolver_is_suggestion_only_and_never_executes() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_INTRO", "1");
         let d = tempfile::tempdir().unwrap();
         let people = d.path().join("people");
@@ -1655,7 +1644,7 @@ mod tests {
 
     #[tokio::test]
     async fn intro_resolver_unknown_person_is_none() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_INTRO", "1");
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("people")).unwrap();
@@ -1694,7 +1683,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_asks_block_off_and_shadow_inject_nothing() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let r = reasoner(Some(
             r#"{"asks":[{"text":"x","resolver_kind":"calendly","confidence":0.9}]}"#,
         ));
@@ -1716,7 +1705,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_asks_block_below_floor_injects_nothing() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_CALENDLY", "1");
         let _u = set("AUGMENTAGENT_CALENDLY_URL", "https://calendly.com/x/y");
         let r = reasoner(Some(
@@ -1732,7 +1721,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_asks_block_live_end_to_end() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_CALENDLY", "1");
         let _u = set("AUGMENTAGENT_CALENDLY_URL", "https://calendly.com/nolan/30");
         let r = reasoner(Some(
@@ -1836,7 +1825,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduling_resolver_uses_ask_duration_in_fill() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_SCHEDULING", "1");
         let ctx = ResolveCtx {
             entity_id: Some("ent".into()),
@@ -1868,7 +1857,7 @@ mod tests {
 
     #[tokio::test]
     async fn meeting_link_resolver_env_then_wiki() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_MEETING_LINK", "1");
         let _u = set(
             "AUGMENTAGENT_MEETING_LINK",
@@ -1906,7 +1895,7 @@ mod tests {
 
     #[tokio::test]
     async fn meeting_link_resolver_noop_without_flag() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         std::env::remove_var("AUGMENTAGENT_ASK_RESOLVE_MEETING_LINK");
         let _u = set("AUGMENTAGENT_MEETING_LINK", "https://meet.google.com/a-b-c");
         let r = MeetingLinkResolver::new(ResolveCtx::default());
@@ -1926,7 +1915,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_asks_off_and_shadow_are_empty_outcome() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let r = reasoner(Some(
             r#"{"asks":[{"text":"x","resolver_kind":"calendly","confidence":0.9}]}"#,
         ));
@@ -1943,7 +1932,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_asks_surfaces_unresolved_for_card() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         // share_doc flag ON but NO drive client + NO wiki ⇒ resolver returns
         // Ok(None) ⇒ the ask must surface as "needs your input".
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_SHARE_DOC", "1");
@@ -1966,7 +1955,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_asks_resolved_ask_is_not_in_unresolved() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_CALENDLY", "1");
         let _u = set("AUGMENTAGENT_CALENDLY_URL", "https://calendly.com/n/30");
         let r = reasoner(Some(
@@ -1994,7 +1983,7 @@ mod tests {
         // marker — the rendered draft prompt is byte-for-byte the pre-#35
         // output. Asserted here so a future resolver change can't silently
         // perturb the default path.
-        let _env = env_lock();
+        let _env = test_env_lock();
         std::env::remove_var("AUGMENTAGENT_ASK_RESOLVE");
         let r = reasoner(Some(
             r#"{"asks":[{"text":"got a calendly?","resolver_kind":"calendly","confidence":0.99}]}"#,
@@ -2034,7 +2023,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_asks_block_wrapper_matches_outcome_block() {
-        let _env = env_lock();
+        let _env = test_env_lock();
         let _g = set("AUGMENTAGENT_ASK_RESOLVE_CALENDLY", "1");
         let _u = set("AUGMENTAGENT_CALENDLY_URL", "https://calendly.com/n/x");
         let body = "Got a Calendly link?";
