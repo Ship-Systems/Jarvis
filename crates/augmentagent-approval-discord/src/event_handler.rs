@@ -3682,16 +3682,40 @@ pub fn chunk_for_discord(full: &str) -> Vec<String> {
 
 fn hard_split(s: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
-    let mut buf = String::with_capacity(max);
-    for c in s.chars() {
-        if buf.len() + c.len_utf8() > max {
-            out.push(std::mem::replace(&mut buf, String::with_capacity(max)));
+    let mut remaining = s;
+
+    while !remaining.is_empty() {
+        if remaining.len() <= max {
+            out.push(remaining.to_string());
+            break;
         }
-        buf.push(c);
+
+        let mut prefix_end = 0;
+        for (index, character) in remaining.char_indices() {
+            let end = index + character.len_utf8();
+            if end > max {
+                break;
+            }
+            prefix_end = end;
+        }
+
+        let prefix = &remaining[..prefix_end];
+        let newline = prefix.rfind('\n').filter(|&index| index > 0);
+        let whitespace = prefix
+            .char_indices()
+            .rev()
+            .find_map(|(index, character)| {
+                (index > 0 && character != '\n' && character.is_whitespace()).then_some(index)
+            });
+        if let Some(boundary) = newline.or(whitespace) {
+            out.push(remaining[..boundary].to_string());
+            remaining = remaining[boundary..].trim_start_matches(char::is_whitespace);
+        } else {
+            out.push(prefix.to_string());
+            remaining = &remaining[prefix_end..];
+        }
     }
-    if !buf.is_empty() {
-        out.push(buf);
-    }
+
     out
 }
 
@@ -4512,6 +4536,48 @@ mod tests {
         for c in &chunks {
             assert!(c.len() <= DISCORD_MSG_LIMIT);
         }
+    }
+
+    #[test]
+    fn chunk_long_list_splits_on_line_boundaries_without_breaking_urls() {
+        let evidence: Vec<_> = (0..100)
+            .map(|index| {
+                let uuid = format!("00000000-0000-4000-8000-{index:012}");
+                format!("- Item {index} https://example.com/evidence/{uuid}")
+            })
+            .collect();
+        let full = evidence.join("\n");
+        assert!(full.len() >= 6000);
+
+        let chunks = chunk_for_discord(&full);
+
+        for chunk in &chunks {
+            assert!(chunk.len() <= DISCORD_MSG_LIMIT);
+            assert!(chunk.lines().all(|line| evidence.iter().any(|item| item == line)));
+        }
+        for line in &evidence {
+            let url = line.split_whitespace().last().unwrap();
+            let uuid = url.rsplit('/').next().unwrap();
+            assert_eq!(chunks.iter().filter(|chunk| chunk.contains(url)).count(), 1);
+            assert_eq!(chunks.iter().filter(|chunk| chunk.contains(uuid)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn chunk_long_prose_splits_on_whitespace_and_keeps_all_words() {
+        let words: Vec<_> = (0..625).map(|index| format!("word{index:04}")).collect();
+        let full = words.join(" ");
+        assert!(full.len() >= 5000);
+
+        let chunks = chunk_for_discord(&full);
+
+        for chunk in &chunks {
+            assert!(chunk.len() <= DISCORD_MSG_LIMIT);
+        }
+        assert_eq!(
+            chunks.iter().flat_map(|chunk| chunk.split_whitespace()).collect::<Vec<_>>(),
+            words.iter().map(String::as_str).collect::<Vec<_>>()
+        );
     }
 
     #[test]
