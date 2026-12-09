@@ -3700,16 +3700,20 @@ fn hard_split(s: &str, max: usize) -> Vec<String> {
         }
 
         let prefix = &remaining[..prefix_end];
-        let newline = prefix.rfind('\n').filter(|&index| index > 0);
+        let newline = prefix
+            .rfind('\n')
+            .filter(|&index| index > 0)
+            .map(|index| index + 1);
         let whitespace = prefix
             .char_indices()
             .rev()
             .find_map(|(index, character)| {
-                (index > 0 && character != '\n' && character.is_whitespace()).then_some(index)
+                (index > 0 && character != '\n' && character.is_whitespace())
+                    .then_some(index + character.len_utf8())
             });
         if let Some(boundary) = newline.or(whitespace) {
             out.push(remaining[..boundary].to_string());
-            remaining = remaining[boundary..].trim_start_matches(char::is_whitespace);
+            remaining = &remaining[boundary..];
         } else {
             out.push(prefix.to_string());
             remaining = &remaining[prefix_end..];
@@ -4551,6 +4555,7 @@ mod tests {
 
         let chunks = chunk_for_discord(&full);
 
+        assert_eq!(chunks.concat(), full);
         for chunk in &chunks {
             assert!(chunk.len() <= DISCORD_MSG_LIMIT);
             assert!(chunk.lines().all(|line| evidence.iter().any(|item| item == line)));
