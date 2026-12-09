@@ -15081,6 +15081,16 @@ impl ReplyApprover {
                 }
             };
         }
+        if matches!(action.email.kind.as_str(), "dm" | "post_engagement") {
+            match self.store.claim_action_for_send(action_id, ActionStatus::Pending, "linkedin-approval") {
+                Ok(true) => {}
+                Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+                Err(error) => return ApprovalActionOutcome::Failed {
+                    message: format!("could not claim LinkedIn approval: {error}"),
+                },
+            }
+            return self.send_claimed_linkedin(action_id, action, "linkedin-approval").await;
+        }
         if action.email.kind == "post_engagement" {
             let post_urn = action.email.message_id.as_str();
             match linkedin.post_comment(post_urn, body).await {
@@ -15170,6 +15180,101 @@ impl ReplyApprover {
                     let _ = self.store.finish_send_error(action_id, &msg, None, "linkedin-approval");
                     ApprovalActionOutcome::Failed { message: msg }
                 }
+            }
+        }
+    }
+
+    /// Send a LinkedIn DM or post comment after the caller has claimed it.
+    async fn send_claimed_linkedin(
+        &self,
+        action_id: &str,
+        action: augmentagent_store::ActionWithEmail,
+        source: &str,
+    ) -> ApprovalActionOutcome {
+        let Some(linkedin) = self.linkedin.as_ref() else {
+            let message = "LinkedIn is not configured (no cookies); run `linkedin login`";
+            let _ = self.store.finish_send_error(
+                action_id,
+                message,
+                Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT),
+                source,
+            );
+            return ApprovalActionOutcome::Failed {
+                message: message.into(),
+            };
+        };
+        let Some(draft) = action.action.draft_body.as_deref().filter(|body| !body.trim().is_empty()) else {
+            let message = "no draft body on action; cannot send";
+            let _ = self.store.finish_send_error(
+                action_id,
+                message,
+                Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT),
+                source,
+            );
+            return ApprovalActionOutcome::Failed {
+                message: message.into(),
+            };
+        };
+        let body = augmentagent_approval_discord::strip_assumes_for_send(draft);
+        let result = if action.email.kind == "post_engagement" {
+            linkedin.post_comment(&action.email.message_id, &body).await.map(|_| ())
+        } else if action.email.kind == "dm" {
+            let Some(conversation) = action.email.thread_id.as_deref() else {
+                let message = "no conversationUrn on email; cannot send";
+                let _ = self.store.finish_send_error(
+                    action_id,
+                    message,
+                    Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT),
+                    source,
+                );
+                return ApprovalActionOutcome::Failed {
+                    message: message.into(),
+                };
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(30), linkedin.send_message(conversation, &body)).await {
+                Ok(result) => result.map(|_| ()),
+                Err(_) => {
+                    let message = "LinkedIn send timed out after 30s; delivery is unknown. Check the conversation before resending.";
+                    let _ = self.store.finish_send_error(action_id, message, Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT), source);
+                    return ApprovalActionOutcome::Failed { message: message.into() };
+                }
+            }
+        } else {
+            let message = "scheduled LinkedIn sends support only dm and post_engagement cards";
+            let _ = self.store.finish_send_error(
+                action_id,
+                message,
+                Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT),
+                source,
+            );
+            return ApprovalActionOutcome::Failed {
+                message: message.into(),
+            };
+        };
+        match result {
+            Ok(()) => {
+                if !matches!(self.store.finish_send_sent(action_id, source), Ok(true)) {
+                    return ApprovalActionOutcome::Failed {
+                        message: "LinkedIn accepted the reply, but its receipt could not be recorded; do not resend".into(),
+                    };
+                }
+                let _ = self.store.mark_email_processed(&action.email.message_id, TriageResult::Reply);
+                if action.email.kind == "post_engagement" {
+                    let _ = self.store.log_linkedin_action(
+                        &uuid::Uuid::new_v4().to_string(),
+                        "post_engagement",
+                        Some(&action.email.message_id),
+                        "ok",
+                        chrono::Utc::now().timestamp_millis(),
+                        None,
+                    );
+                }
+                ApprovalActionOutcome::Approved
+            }
+            Err(error) => {
+                let message = format!("linkedin send: {error}");
+                let _ = self.store.finish_send_error(action_id, &message, None, source);
+                ApprovalActionOutcome::Failed { message }
             }
         }
     }
@@ -16022,7 +16127,9 @@ impl ApprovalActionHandler for ReplyApprover {
 #[async_trait]
 impl augmentagent_channel_email::ScheduledPlatformSender for ReplyApprover {
     fn handles(&self, platform: &str) -> bool {
-        platform == augmentagent_channel_slack::PLATFORM || platform == imessage_send::PLATFORM
+        platform == augmentagent_channel_slack::PLATFORM
+            || platform == imessage_send::PLATFORM
+            || platform == "linkedin"
     }
 
     /// The due-gated claim and the same send as an approval
@@ -16039,6 +16146,26 @@ impl augmentagent_channel_email::ScheduledPlatformSender for ReplyApprover {
         let Some(action) = self.handle_load(action_id) else {
             return PlatformFire::LostClaim;
         };
+        if action.email.account_entity_id.as_deref().is_some_and(|id| id.starts_with("linkedin:")) {
+            if !matches!(action.email.kind.as_str(), "dm" | "post_engagement") {
+                return PlatformFire::NotStarted(
+                    "scheduled LinkedIn sends support only dm and post_engagement cards".into(),
+                );
+            }
+            match self.store.claim_due_action_for_send(action_id, now_ms, "linkedin-scheduled") {
+                Ok(true) => {}
+                Ok(false) => return PlatformFire::LostClaim,
+                Err(error) => return PlatformFire::NotStarted(format!("could not claim LinkedIn send: {error}")),
+            }
+            let Some(claimed) = self.handle_load(action_id) else {
+                return PlatformFire::LostClaim;
+            };
+            return match self.send_claimed_linkedin(action_id, claimed, "linkedin-scheduled").await {
+                ApprovalActionOutcome::Approved => PlatformFire::Sent,
+                ApprovalActionOutcome::Failed { message } => PlatformFire::Failed(message),
+                _ => PlatformFire::LostClaim,
+            };
+        }
         if action.email.platform == imessage_send::PLATFORM {
             // Claimed due-gated, re-checked, then one outbox row. A refusal
             // found after the claim is already a retry-exempt error.
@@ -17004,17 +17131,34 @@ impl ReplyApprover {
         // #1640 — and iMessage, queued for the Mac sender when due.
         let slack = action.email.platform == augmentagent_channel_slack::PLATFORM;
         let imessage = action.email.platform == imessage_send::PLATFORM;
+        let linkedin = action.email.account_entity_id.as_deref().is_some_and(|id| id.starts_with("linkedin:"));
         let unsupported = matches!(
             action.email.platform.as_str(),
             "discord" | "telegram" | "github" | "gcal"
         ) || action.email.platform == augmentagent_channel_socialapi::PLATFORM
-            || is_linkedin_email(&action.email);
+            || (is_linkedin_email(&action.email) && !linkedin);
         if unsupported {
             return ApprovalActionOutcome::Failed {
                 message: "scheduling is only supported for email drafts, Slack messages, iMessages, SocialAPI replies and LinkedIn messages".into(),
             };
         }
-        if imessage {
+        if linkedin {
+            if self.linkedin.is_none() {
+                return ApprovalActionOutcome::Failed {
+                    message: "LinkedIn is not configured (no cookies); run `linkedin login`".into(),
+                };
+            }
+            if !matches!(action.email.kind.as_str(), "dm" | "post_engagement") {
+                return ApprovalActionOutcome::Failed {
+                    message: "scheduling is only supported for LinkedIn dm and post_engagement cards".into(),
+                };
+            }
+            if action.action.draft_body.as_deref().is_none_or(|d| d.trim().is_empty()) {
+                return ApprovalActionOutcome::Failed {
+                    message: "no draft to send; cannot schedule LinkedIn reply".into(),
+                };
+            }
+        } else if imessage {
             // Refuse before arming what could never be sent: off, no
             // target, not allowed to receive sends, or an empty draft.
             if let Err(message) = self.imessage_preflight(&action) {
@@ -25844,6 +25988,9 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod linkedin_approval_tests;
+
+#[cfg(test)]
+mod linkedin_schedule_tests;
 
 #[cfg(test)]
 mod socialapi_window_tests;

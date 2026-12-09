@@ -178,6 +178,19 @@ pub struct ScheduledSendEngine<G: GmailApi> {
     gmail_enabled: bool,
 }
 
+fn sender_key(action: &augmentagent_store::ActionWithEmail) -> &str {
+    if action
+        .email
+        .account_entity_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("linkedin:"))
+    {
+        "linkedin"
+    } else {
+        &action.email.platform
+    }
+}
+
 impl<G: GmailApi> ScheduledSendEngine<G> {
     pub fn new(
         store: Arc<Store>,
@@ -297,11 +310,24 @@ impl<G: GmailApi> ScheduledSendEngine<G> {
 
         // #1640 — without Composio, Gmail rows are excluded before the batch
         // limit, so a backlog of them cannot starve platform sends.
-        let due = self.store.due_scheduled_actions_except_platform(
-            now_ms,
-            PER_TICK_LIMIT,
-            (!self.gmail_enabled).then_some("gmail"),
-        )?;
+        // A LinkedIn entity can retain `platform = gmail` from the generic
+        // card pipeline. Do not exclude it before platform routing sees its
+        // account entity.
+        let linkedin_sender = self.platforms.iter().any(|p| p.handles("linkedin"));
+        let due = if !self.gmail_enabled && linkedin_sender {
+            self.store
+                .due_scheduled_actions(now_ms, i64::MAX)?
+                .into_iter()
+                .filter(|(action_id, ..)| self.platform_for(action_id).is_some())
+                .take(PER_TICK_LIMIT as usize)
+                .collect()
+        } else {
+            self.store.due_scheduled_actions_except_platform(
+                now_ms,
+                PER_TICK_LIMIT,
+                (!self.gmail_enabled).then_some("gmail"),
+            )?
+        };
         if due.len() as i64 == PER_TICK_LIMIT {
             info!(
                 limit = PER_TICK_LIMIT,
@@ -386,16 +412,11 @@ impl<G: GmailApi> ScheduledSendEngine<G> {
         if self.platforms.is_empty() {
             return None;
         }
-        let platform = self
-            .store
-            .get_action_with_email(action_id)
-            .ok()
-            .flatten()?
-            .email
-            .platform;
+        let action = self.store.get_action_with_email(action_id).ok().flatten()?;
+        let platform = sender_key(&action);
         self.platforms
             .iter()
-            .find(|p| p.handles(&platform))
+            .find(|p| p.handles(platform))
             .cloned()
     }
 
@@ -523,7 +544,7 @@ impl<G: GmailApi> ScheduledSendEngine<G> {
                 .get_action_with_email(&action_id)
                 .ok()
                 .flatten()
-                .is_none_or(|a| !self.platforms.iter().any(|p| p.handles(&a.email.platform)));
+                .is_none_or(|a| !self.platforms.iter().any(|p| p.handles(sender_key(&a))));
             let msg = if gmail {
                 "scheduled-send: daemon interrupted mid-send — the \
                  message may or may not have been delivered; check the \
@@ -1252,12 +1273,13 @@ mod tests {
         store: Arc<Store>,
         answer: Mutex<Option<PlatformFire>>,
         calls: Mutex<Vec<(String, i64)>>,
+        handles_linkedin: Mutex<bool>,
     }
 
     #[async_trait]
     impl ScheduledPlatformSender for FakePlatform {
         fn handles(&self, platform: &str) -> bool {
-            platform == "slack"
+            platform == "slack" || (platform == "linkedin" && *self.handles_linkedin.lock().unwrap())
         }
         async fn fire_due(&self, action_id: &str, now_ms: i64) -> PlatformFire {
             self.calls
@@ -1356,6 +1378,7 @@ mod tests {
                 store: Arc::clone(&store),
                 answer: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
+                handles_linkedin: Mutex::new(false),
             }),
             store,
             _f: f,
@@ -1542,6 +1565,38 @@ mod tests {
     /// A Slack row is handed to its platform sender at the tick's time —
     /// never to Gmail — and the cards on every surface but Discord (which
     /// retires its notice by pointer, as before) are redrawn.
+    #[tokio::test]
+    async fn linkedin_account_rows_route_to_the_linkedin_sender_not_gmail() {
+        let r = rig();
+        let at = 10 * MIN;
+        *r.platform.handles_linkedin.lock().unwrap() = true;
+        let email = Email {
+            attachments: Vec::new(),
+            message_id: "linkedin-scheduled".into(),
+            thread_id: Some("thread:synthetic".into()),
+            from: "Contact <linkedin:synthetic>".into(),
+            to: String::new(),
+            cc: String::new(),
+            subject: String::new(),
+            body: "hi".into(),
+            account_entity_id: Some("linkedin:synthetic".into()),
+            platform: "gmail".into(),
+            kind: "dm".into(),
+        };
+        r.store.upsert_email(&email).unwrap();
+        let id = r.store.log_action(
+            &email.message_id, email.thread_id.as_deref(), &email.from, "", None,
+            Some("reply"), ActionStatus::Pending,
+        ).unwrap();
+        assert!(r.store.schedule_action(&id, at, "test").unwrap());
+        let engine = r.engine().without_gmail();
+        let summary = engine.tick_once(at).await.unwrap();
+        assert_eq!(summary.fired, 1, "{summary:?}");
+        assert_eq!(r.gmail.call_count(), 0, "a LinkedIn row never reaches Gmail");
+        assert_eq!(r.platform.calls.lock().unwrap().len(), 1);
+        assert_eq!(status_of(&r.store, &id), "sent");
+    }
+
     #[tokio::test]
     async fn a_slack_row_fires_through_its_platform_sender_and_redraws_the_cards() {
         let r = rig();
