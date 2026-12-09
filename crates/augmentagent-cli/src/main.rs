@@ -11962,8 +11962,8 @@ async fn run_transcripts_sync(
         );
     }
     println!(
-        "[transcripts] ingest finished ({} completed, {} dropped)",
-        stats.completed, stats.dropped
+        "[transcripts] ingest finished ({} completed, {} dropped, {} failed, {} provider-side)",
+        stats.completed, stats.dropped, stats.failed, stats.provider_failed
     );
     Ok(())
 }
@@ -14929,6 +14929,21 @@ impl augmentagent_approval_discord::JournalOps for CliJournalOps {
 ///
 /// Routes each click to Gmail or LinkedIn based on the email's
 /// `account_entity_id` prefix (`linkedin:` = LinkedIn, else Gmail).
+#[derive(Clone, Copy)]
+enum ContactClaim {
+    Approve,
+}
+
+#[async_trait]
+trait WaContactSender: Send + Sync {
+    async fn send_contact_message(
+        &self,
+        store: &Store,
+        action: &augmentagent_store::ActionWithEmail,
+        claim: ContactClaim,
+    ) -> ApprovalActionOutcome;
+}
+
 struct ReplyApprover {
     store: Arc<Store>,
     gmail: Arc<ComposioClient>,
@@ -14946,6 +14961,9 @@ struct ReplyApprover {
     /// Slack disabled for this run (no workspaces loaded). Slack-tagged
     /// actions whose `team_id` isn't in the map surface as `Failed`.
     slack: std::collections::HashMap<String, Arc<augmentagent_channel_slack::SlackClient>>,
+    /// Optional WhatsApp contact sender. It is installed by the process that
+    /// owns a live WhatsApp transport; absent wiring leaves drafts pending.
+    whatsapp_sender: Option<Arc<dyn WaContactSender>>,
     /// Per-bot Telegram clients keyed by numeric `bot_id`. Empty map =
     /// Telegram disabled for this run. Telegram-tagged actions whose
     /// `bot_id` isn't in the map surface as `Failed`.
@@ -14977,6 +14995,25 @@ struct ReplyApprover {
 }
 
 impl ReplyApprover {
+    fn with_whatsapp_sender(mut self, sender: Arc<dyn WaContactSender>) -> Self {
+        self.whatsapp_sender = Some(sender);
+        self
+    }
+
+    async fn approve_whatsapp(
+        &self,
+        action: augmentagent_store::ActionWithEmail,
+    ) -> ApprovalActionOutcome {
+        let Some(sender) = self.whatsapp_sender.as_ref() else {
+            return ApprovalActionOutcome::Failed {
+                message: "WhatsApp is not connected in this process; the draft is still pending".into(),
+            };
+        };
+        sender
+            .send_contact_message(&self.store, &action, ContactClaim::Approve)
+            .await
+    }
+
     fn handle_load(
         &self,
         action_id: &str,
@@ -16198,6 +16235,12 @@ impl ReplyApprover {
         if action.email.platform == "slack" && action.action.status == "error" {
             return self.approve_slack(action_id, action).await;
         }
+        if action.email.platform == augmentagent_channel_whatsapp::PLATFORM
+            && action.action.status == "error"
+            && !augmentagent_channel_whatsapp_history::reply::is_history_card(&action.email)
+        {
+            return self.approve_whatsapp(action).await;
+        }
         if action.email.platform == "document-signing" {
             return self.approve_document_signature(action_id, action).await;
         }
@@ -16252,6 +16295,9 @@ impl ReplyApprover {
         // single WhatsApp sender seam: today a manual paste, never Gmail.
         if augmentagent_channel_whatsapp_history::reply::is_history_card(&action.email) {
             return whatsapp_history::sender().deliver(&self.store, action_id, &action).await;
+        }
+        if action.email.platform == augmentagent_channel_whatsapp::PLATFORM {
+            return self.approve_whatsapp(action).await;
         }
         if is_linkedin_email(&action.email) {
             return self.approve_linkedin(action_id, action).await;
@@ -17806,6 +17852,7 @@ async fn build_approval_surfaces(
         linkedin,
         discord,
         slack: slack_clients,
+        whatsapp_sender: None,
         telegram,
         github,
         socialapi,
@@ -25973,6 +26020,7 @@ pub(crate) mod test_support {
             linkedin: None,
             discord: None,
             slack: Default::default(),
+            whatsapp_sender: None,
             telegram: Default::default(),
             github: None,
             socialapi: None,
@@ -25985,6 +26033,9 @@ pub(crate) mod test_support {
         }
     }
 }
+
+#[cfg(test)]
+mod whatsapp_approval_tests;
 
 #[cfg(test)]
 mod linkedin_approval_tests;
