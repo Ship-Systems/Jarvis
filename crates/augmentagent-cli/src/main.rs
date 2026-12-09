@@ -17015,7 +17015,7 @@ impl ReplyApprover {
             || is_linkedin_email(&action.email);
         if unsupported {
             return ApprovalActionOutcome::Failed {
-                message: "scheduling is only supported for email drafts, Slack messages and iMessages".into(),
+                message: "scheduling is only supported for email drafts, Slack messages, iMessages, SocialAPI replies and LinkedIn messages".into(),
             };
         }
         if imessage {
@@ -24988,7 +24988,9 @@ mod linkedin_composed_card_dispatch_tests {
             // refused before arming, not failed hours later at fire time.
             match approver.run_schedule(&id, at_ms).await {
                 ApprovalActionOutcome::Failed { message } => assert!(
-                    message.starts_with("scheduling is only supported"),
+                    message.starts_with("scheduling is only supported")
+                        && message.contains("SocialAPI")
+                        && message.contains("LinkedIn"),
                     "{label}: {message:?}"
                 ),
                 other => panic!("{label}: schedule must be refused, got {other:?}"),
