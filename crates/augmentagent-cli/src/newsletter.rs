@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use chrono_tz::Tz;
 use clap::Subcommand;
 use reqwest::{Client, Method, Url};
 use serde_json::{json, Value};
@@ -327,6 +328,97 @@ pub fn validated_url_for_agent(raw: &str) -> Result<()> {
 fn uuid(raw: &str) -> Result<&str> {
     uuid::Uuid::parse_str(raw).context("expected UUID")?;
     Ok(raw)
+}
+
+fn validated_proposal(raw: &str) -> Result<Value> {
+    if raw.len() > 65_536 {
+        bail!("NewsletterBuddy proposal is too large");
+    }
+    let proposal: Value =
+        serde_json::from_str(raw).context("NewsletterBuddy proposal must be valid JSON")?;
+    let object = proposal
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("proposal must be an object"))?;
+
+    if object
+        .get("subject")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        bail!("proposal has no subject");
+    }
+    if object.get("intro").and_then(Value::as_str).is_none() {
+        bail!("proposal has no intro");
+    }
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("proposal has no items"))?;
+
+    for (index, item) in items.iter().enumerate() {
+        let item = item
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("proposal item {index} has invalid item"))?;
+        for field in ["headline", "summary"] {
+            if item
+                .get(field)
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                bail!("proposal item {index} has no {field}");
+            }
+        }
+        let evidence_ids = item
+            .get("evidenceIds")
+            .and_then(Value::as_array)
+            .filter(|evidence_ids| !evidence_ids.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("proposal item {index} has no evidenceIds"))?;
+        for evidence_id in evidence_ids {
+            let evidence_id = evidence_id
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("proposal item {index} has invalid evidenceIds"))?;
+            if uuid::Uuid::parse_str(evidence_id).is_err() {
+                bail!("proposal item {index} has invalid evidenceIds");
+            }
+        }
+    }
+
+    Ok(proposal)
+}
+
+fn schedule_time(local_time: &str, timezone: &str) -> Result<(String, String)> {
+    let raw_timezone = timezone;
+    let timezone = timezone.trim();
+    if timezone != "UTC" && !timezone.contains('/') {
+        bail!("unknown IANA timezone: {}", raw_timezone);
+    }
+    let timezone = timezone
+        .parse::<Tz>()
+        .map_err(|_| anyhow::anyhow!("unknown IANA timezone: {}", raw_timezone))?;
+
+    let local_time = local_time.trim();
+    let Some((hour, minute)) = local_time.split_once(':') else {
+        bail!("local time must be HH:MM (24-hour)");
+    };
+    if !(1..=2).contains(&hour.len())
+        || minute.len() != 2
+        || !hour.bytes().all(|byte| byte.is_ascii_digit())
+        || !minute.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        bail!("local time must be HH:MM (24-hour)");
+    }
+    let hour: u8 = hour
+        .parse()
+        .map_err(|_| anyhow::anyhow!("local time must be HH:MM (24-hour)"))?;
+    let minute: u8 = minute
+        .parse()
+        .map_err(|_| anyhow::anyhow!("local time must be HH:MM (24-hour)"))?;
+    if hour > 23 || minute > 59 {
+        bail!("local time must be HH:MM (24-hour)");
+    }
+
+    Ok((format!("{hour:02}:{minute:02}"), timezone.name().to_owned()))
 }
 
 fn feedback_body(
@@ -842,6 +934,7 @@ pub async fn run(command: &Command) -> Result<()> {
             local_time,
             timezone,
         } => {
+            let (local_time, timezone) = schedule_time(local_time, timezone)?;
             let id = uuid(newsletter_id)?;
             let key = event_request_key(&schedule_create_operation(id, *brief_revision, kind))?;
             api.call(Method::POST, &format!("v1/newsletters/{id}/schedules"),
@@ -880,6 +973,7 @@ pub async fn run(command: &Command) -> Result<()> {
             timezone,
             status,
         } => {
+            let (local_time, timezone) = schedule_time(local_time, timezone)?;
             let id = uuid(newsletter_id)?;
             let schedule = uuid(schedule_id)?;
             let key = event_request_key(&format!("schedule-edit:{schedule}"))?;
@@ -925,9 +1019,7 @@ pub async fn run(command: &Command) -> Result<()> {
         }
         Command::DraftSubmit { newsletter_id, brief_revision, proposal_json } => {
             let id = uuid(newsletter_id)?;
-            if proposal_json.len() > 65_536 { bail!("NewsletterBuddy proposal is too large"); }
-            let proposal: Value = serde_json::from_str(proposal_json)
-                .context("NewsletterBuddy proposal must be valid JSON")?;
+            let proposal = validated_proposal(proposal_json)?;
             let key = event_request_key(&format!("draft-submit:{id}:{brief_revision}"))?;
             api.call(Method::POST, &format!("v1/newsletters/{id}/drafts"),
                 Some(json!({"briefRevision": brief_revision, "proposal": proposal})), Some(&key)).await?
@@ -1008,6 +1100,34 @@ pub async fn run(command: &Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_time_rejects_unknown_timezone_and_bad_local_time() {
+        for timezone in ["Mars/Olympus", "", "EST"] {
+            assert_eq!(
+                schedule_time("07:05", timezone).unwrap_err().to_string(),
+                format!("unknown IANA timezone: {timezone}")
+            );
+        }
+        for local_time in ["25:00", "07:60", "7pm", "0700"] {
+            assert_eq!(
+                schedule_time(local_time, "UTC").unwrap_err().to_string(),
+                "local time must be HH:MM (24-hour)"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_time_canonicalizes_timezone_and_zero_pads_time() {
+        assert_eq!(
+            schedule_time(" 7:05 ", " America/New_York ").unwrap(),
+            ("07:05".to_owned(), "America/New_York".to_owned())
+        );
+        assert_eq!(
+            schedule_time("23:59", "UTC").unwrap(),
+            ("23:59".to_owned(), "UTC".to_owned())
+        );
+    }
 
     #[test]
     fn citation_check_flags_evidence_ids_not_in_this_newsletter() {
@@ -1350,5 +1470,86 @@ mod tests {
             .unwrap();
         assert_eq!(value["status"], "queued");
         responder.await.unwrap();
+    }
+
+    #[test]
+    fn draft_proposal_rejects_uncited_or_malformed_items() {
+        let cases = [
+            (
+                r#"{"subject":"Weekly","intro":"Updates"}"#,
+                "items",
+            ),
+            (
+                r#"{"subject":"Weekly","intro":"Updates","items":[]}"#,
+                "items",
+            ),
+            (
+                r#"{"subject":"Weekly","intro":"Updates","items":[{"headline":"One","summary":"Summary"}]}"#,
+                "proposal item 0 has no evidenceIds",
+            ),
+            (
+                r#"{"subject":"Weekly","intro":"Updates","items":[{"headline":"One","summary":"Summary","evidenceIds":[]}]}"#,
+                "proposal item 0 has no evidenceIds",
+            ),
+            (
+                r#"{"subject":"Weekly","intro":"Updates","items":[{"headline":"One","summary":"Summary","evidenceIds":["123e4567-e89b-12d3-a456-426614174000"]},{"headline":"Two","summary":"Summary"}]}"#,
+                "proposal item 1 has no evidenceIds",
+            ),
+            (
+                r#"{"subject":"Weekly","intro":"Updates","items":[{"headline":"One","summary":"Summary","evidenceIds":["not-a-uuid"]}]}"#,
+                "proposal item 0 has invalid evidenceIds",
+            ),
+            (
+                r#"{"intro":"Updates","items":[{"headline":"One","summary":"Summary","evidenceIds":["123e4567-e89b-12d3-a456-426614174000"]}]}"#,
+                "subject",
+            ),
+            (
+                r#"{"subject":"Weekly","items":[{"headline":"One","summary":"Summary","evidenceIds":["123e4567-e89b-12d3-a456-426614174000"]}]}"#,
+                "intro",
+            ),
+            (
+                r#"{"subject":"Weekly","intro":"Updates","items":[{"summary":"Summary","evidenceIds":["123e4567-e89b-12d3-a456-426614174000"]}]}"#,
+                "proposal item 0 has no headline",
+            ),
+            (
+                r#"{"subject":"Weekly","intro":"Updates","items":[{"headline":"","summary":"Summary","evidenceIds":["123e4567-e89b-12d3-a456-426614174000"]}]}"#,
+                "proposal item 0 has no headline",
+            ),
+            (
+                r#"{"subject":"Weekly","intro":"Updates","items":[{"headline":"One","evidenceIds":["123e4567-e89b-12d3-a456-426614174000"]}]}"#,
+                "proposal item 0 has no summary",
+            ),
+            (
+                r#"{"subject":"Weekly","intro":"Updates","items":[{"headline":"One","summary":"","evidenceIds":["123e4567-e89b-12d3-a456-426614174000"]}]}"#,
+                "proposal item 0 has no summary",
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            assert!(
+                validated_proposal(raw).unwrap_err().to_string().contains(expected),
+                "{raw}"
+            );
+        }
+        assert!(
+            validated_proposal(&"x".repeat(65_537))
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+    }
+
+    #[test]
+    fn draft_proposal_with_every_item_cited_passes_unchanged() {
+        let raw = r#"{
+            "subject":"Weekly",
+            "intro":"Updates",
+            "items":[
+                {"headline":"One","summary":"First summary","evidenceIds":["123e4567-e89b-12d3-a456-426614174000"]},
+                {"headline":"Two","summary":"Second summary","evidenceIds":["123e4567-e89b-12d3-a456-426614174001"]}
+            ]
+        }"#;
+
+        assert_eq!(validated_proposal(raw).unwrap(), serde_json::from_str::<Value>(raw).unwrap());
     }
 }
