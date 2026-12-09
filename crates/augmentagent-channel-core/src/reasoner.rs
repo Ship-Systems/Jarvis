@@ -825,6 +825,8 @@ pub trait Reasoner: Send + Sync {
     /// Native adapters admit the model only after resource/launch readiness.
     /// HTTP implementations and test doubles retain fallback-owned admission.
     fn defers_model_admission(&self) -> bool { false }
+    /// Reset instant when every provider in this reasoner's chain is latched.
+    fn chain_latched_until(&self) -> Option<chrono::DateTime<chrono::Utc>> { None }
     async fn call(&self, opts: &ReasonerOpts, user_message: &str) -> anyhow::Result<String>;
     /// Optional calibrated guidance is admitted only by a transport that proves
     /// the replayed native route. Unknown adapters keep the original prompt.
