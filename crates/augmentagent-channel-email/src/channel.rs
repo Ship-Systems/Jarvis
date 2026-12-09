@@ -300,6 +300,11 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
     /// Not public since normal callers should rely on `run`, but tests call it
     /// directly to exercise the logic deterministically.
     pub async fn retry_once(&self) -> anyhow::Result<usize> {
+        if let Some(until) = self.reasoner.chain_latched_until() {
+            info!("retry tick deferred: every reasoner provider latched until {until}");
+            return Ok(0);
+        }
+
         let now_ms = now_millis();
         let candidates: Vec<RetryableReply> = self.store.list_retryable_replies(
             crate::inbound::PLATFORM,
@@ -2223,6 +2228,45 @@ mod tests {
             .unwrap();
         }
         (Arc::new(Store::open(file.path()).unwrap()), file)
+    }
+
+    #[tokio::test]
+    async fn retry_tick_defers_without_counting_while_chain_latched() {
+        use augmentagent_channel_core::{cooldown::CooldownLatch, fallback::FallbackReasoner};
+        use augmentagent_channel_core::providers::ProviderKind;
+
+        let (store, _file) = tmp_store();
+        let email = Email {
+            attachments: Vec::new(), to: String::new(), cc: String::new(),
+            message_id: "latched-retry".into(), thread_id: Some("latched-thread".into()),
+            from: "sender@example.com".into(), subject: "Question".into(),
+            body: "Can you help?".into(), date: "2026-04-18".into(),
+            account_entity_id: Some("acc1".into()), platform: "gmail".into(), kind: "dm".into(),
+        };
+        store.upsert_email(&email).unwrap();
+        let action_id = store.log_action(
+            &email.message_id, email.thread_id.as_deref(), &email.from, &email.subject,
+            Some(&email.body), Some("Response"), ActionStatus::Error,
+        ).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        latch.latch("claude", chrono::Utc::now() + chrono::Duration::minutes(1), "synthetic outage");
+        let reasoner = Arc::new(FallbackReasoner::for_tests(
+            vec![(ProviderKind::Claude, Arc::new(ScriptedReasoner::new([])))], latch,
+        ));
+        let channel = GmailChannel::new(
+            store.clone(), Arc::new(StubGmail { emails: vec![] }), reasoner,
+            Arc::new(RecordingBroker::default()),
+            GmailChannelConfig {
+                skill_dir: PathBuf::from("/tmp/nonexistent-skill"), dry_run: false,
+                retry_min_gap: Duration::ZERO, ..Default::default()
+            },
+        );
+
+        assert_eq!(channel.retry_once().await.unwrap(), 0);
+        let row = store.get_action_with_email(&action_id).unwrap().unwrap();
+        assert_eq!(row.retry_count, 0);
+        assert_eq!(row.action.status, "error");
     }
 
     #[tokio::test]
