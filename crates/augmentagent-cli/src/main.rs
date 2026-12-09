@@ -34,6 +34,7 @@ mod phone_runtime;
 mod phone_attention;
 mod phone_metrics;
 mod chat_metrics;
+mod chat_primer;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
@@ -11018,19 +11019,36 @@ fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool, include_memory: bool
 /// #3099 — search hits plus graph neighbours as a bounded `<wiki_context>`
 /// block, touching each page as `wiki_ask`. Empty on any graph failure.
 fn wiki_ask_context(wiki_root: &std::path::Path, store: &Store, question: &str, neighbors: usize) -> String {
+    let (context, touches) = wiki_ask_context_collect(wiki_root, store, question, neighbors);
+    for event in touches {
+        augmentagent_wiki::touch::record(store, event);
+    }
+    context
+}
+
+/// #3407 — [`wiki_ask_context`] without recording its touches: the chat
+/// primer records them only when it actually injects the block.
+pub(crate) fn wiki_ask_context_collect(
+    wiki_root: &std::path::Path,
+    store: &Store,
+    question: &str,
+    neighbors: usize,
+) -> (String, Vec<augmentagent_wiki::touch::TouchEvent>) {
     use augmentagent_wiki::ask_context::{build_ask_context, AskContextOpts};
     let resolve = |id: &str| store.evidence_first_seen_at(id).ok().flatten();
     let graph = match augmentagent_wiki::build_graph(wiki_root, &resolve) {
         Ok(graph) => graph,
         Err(error) => {
             warn!(%error, "wiki ask: graph context skipped");
-            return String::new();
+            return (String::new(), Vec::new());
         }
     };
-    let touch = |event| augmentagent_wiki::touch::record(store, event);
+    let touches = std::cell::RefCell::new(Vec::new());
+    let touch = |event| touches.borrow_mut().push(event);
     let opts = AskContextOpts { neighbors, ..Default::default() };
     let context = build_ask_context(wiki_root, &graph, question, opts, &touch).render();
-    if context.is_empty() { context } else { format!("{context}\n") }
+    let context = if context.is_empty() { context } else { format!("{context}\n") };
+    (context, touches.into_inner())
 }
 
 fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<()> {
@@ -12889,6 +12907,17 @@ impl QueryHandler for WikiQuerier {
             notify::router(),
             origin,
         )));
+        // #3407 — the #3099 wiki primer, built from the owner's current
+        // message (never the history above it), right before the question:
+        // time line, owner rules, primer, question, as `wiki ask` does.
+        let primed;
+        let question = match chat_primer::prime(&self.wiki_root, chat_primer::Mode::from_env()).await {
+            Some(primer) => {
+                primed = format!("{primer}{question}");
+                primed.as_str()
+            }
+            None => question,
+        };
         // #389 — prepend the owner's standing rules as a highest-priority
         // block so they apply on the first attempt, every turn.
         let prompt = match owner_rules_block(&self.wiki_root) {

@@ -118,3 +118,93 @@ async fn text_turns_record_timing_rows_and_voice_turns_do_not() {
     assert_eq!(rows[1].metric.keys, None);
     assert_ne!(rows[0].metric.turn_uid, rows[1].metric.turn_uid);
 }
+
+
+/// Records every prompt it is sent, joining the native session like [`Native`].
+struct Prompts(Arc<std::sync::Mutex<Vec<String>>>);
+#[async_trait::async_trait]
+impl Reasoner for Prompts {
+    async fn call(&self, opts: &ReasonerOpts, prompt: &str) -> anyhow::Result<String> {
+        self.0.lock().unwrap().push(prompt.to_string());
+        Native.call(opts, prompt).await
+    }
+}
+
+fn primer_block(prompt: &str) -> &str {
+    let start = prompt.find("<wiki_context>").expect("primer present");
+    let end = prompt.find("</wiki_context>").expect("primer closed");
+    &prompt[start..end]
+}
+
+/// #3407 — with the primer on, a chat turn's prompt carries the wiki pages
+/// the owner's *current* message names, never pages that only the history
+/// names, in the order time line, owner rules, primer, question. A voice
+/// turn gets no primer. The outcome lands in the turn's timing row.
+#[tokio::test]
+async fn chat_turns_get_the_wiki_primer_for_the_current_message_only() {
+    use crate::QueryHandler;
+    let Ok(root) = std::env::var("CHAT_PRIMER_TEST_ROOT") else {
+        let d = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "chat_turn_metrics_tests::chat_turns_get_the_wiki_primer_for_the_current_message_only", "--nocapture"])
+            .env("CHAT_PRIMER_TEST_ROOT", d.path())
+            .env("AUGMENTAGENT_CHAT_PRIMER", "on")
+            .env("DISCORD_QUERY_CHANNEL_ID", "2")
+            .env("AUGMENTAGENT_MODEL_SELECTION_CONFIG", d.path().join("selection.json"))
+            .env("AUGMENTAGENT_MODEL_ROUTER_CONFIG", d.path().join("router.json"))
+            .env("AUGMENTAGENT_STATE_DIR", d.path().join("state"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let wiki = root.join("wiki");
+    for (path, body) in [
+        ("about/me.md", "# Me\n\n## Writing style preferences\n\n- No emojis in drafts.\n"),
+        ("projects/harbor.md", "# Harbor Migration\n\nOwner: [Ben Ito](../people/ben-ito.md).\n"),
+        ("people/ben-ito.md", "# Ben Ito\n\nCutover scheduled for June 9.\n"),
+        ("orgs/bluefin.md", "# Bluefin Studio\n\nDesign agency.\n"),
+    ] {
+        let file = wiki.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+    }
+    let store = Arc::new(Store::open(root.join("db")).unwrap());
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![(ProviderKind::Claude, Arc::new(Prompts(Arc::clone(&prompts))))],
+        CooldownLatch::at(root.join("cooldowns.json")),
+    ));
+    let q = crate::wiki_querier(reasoner, wiki, root.clone(), store.clone(), true);
+    let current = "When is the Harbor migration cutover?";
+    let history = "user: what does Bluefin Studio do again?";
+
+    // Native (claimed) route and legacy route: history reaches the prompt on
+    // the legacy route, never the primer.
+    q.answer_turn(&ctx("2:1", true), history, current).await.unwrap();
+    q.answer_turn(&ctx("2:2", false), history, current).await.unwrap();
+    // A voice turn gets no primer.
+    augmentagent_approval_discord::interaction::voice_turn(
+        q.answer_turn(&ctx("2:3", true), "", current)).await.unwrap();
+
+    let prompts = prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    for prompt in &prompts[..2] {
+        let block = primer_block(prompt);
+        assert!(block.contains("projects/harbor"), "{block}");
+        assert!(!block.contains("bluefin"), "{block}");
+        let rules = prompt.find("<owner_rules>").expect("owner rules present");
+        let primer = prompt.find("<wiki_context>").unwrap();
+        let question = prompt.rfind(current).unwrap();
+        assert!(rules < primer && primer < question, "{prompt}");
+    }
+    assert!(prompts[1].contains("Bluefin Studio do again"), "legacy prompt keeps its history");
+    assert!(!prompts[2].contains("<wiki_context>"), "{}", prompts[2]);
+
+    let rows = store.chat_turn_metrics(0, None).unwrap();
+    let outcomes: Vec<_> = rows.iter().map(|r| r.metric.primer_outcome.clone()).collect();
+    assert_eq!(outcomes, vec![Some("ok".to_string()), Some("ok".to_string())]);
+    assert!(rows.iter().all(|r| r.metric.primer_chars.unwrap_or(0) > 0 && r.metric.primer_ms.is_some()));
+}
