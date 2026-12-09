@@ -25,7 +25,7 @@
 //! from an explicitly requested credential-access probe.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -237,6 +237,7 @@ pub async fn run(
     findings.push(check_calendar_scheduled(&store));
     // 13. reasoner chain — configured providers + the model each tier runs (#658)
     findings.push(check_reasoner_chain());
+    findings.push(check_gemini_cwd_env());
     findings.extend(check_reasoner_workloads());
     // 14. reasoner CLI gate — is the daemon's #898 gate wedged? (#954)
     findings.push(check_reasoner_gate());
@@ -1268,6 +1269,64 @@ fn reasoner_chain_finding(raw: &str, ineligible: &[(ProviderKind, String)]) -> F
             "reasoner_chain",
             format!("{chain} [{models}] — {}", problems.join("; ")),
             Some("AUGMENTAGENT_REASONER_CHAIN=claude,codex,gemini,cerebras"),
+        )
+    }
+}
+
+/// Finds dotenv files that Gemini loads while walking its pinned cwd ancestors.
+fn stray_env_files(start: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut current = Some(start);
+
+    while let Some(dir) = current {
+        for path in [dir.join(".env"), dir.join(".gemini/.env")] {
+            if path.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                files.push(path);
+            }
+        }
+        current = dir.parent();
+    }
+
+    files
+}
+
+fn check_gemini_cwd_env() -> Finding {
+    let raw = std::env::var("AUGMENTAGENT_REASONER_CHAIN").unwrap_or_default();
+    if !parse_chain(&raw).providers.contains(&ProviderKind::Gemini) {
+        return Finding::ok(
+            "gemini_cwd_env",
+            "gemini is not in AUGMENTAGENT_REASONER_CHAIN — skipped",
+        );
+    }
+    let Some(wiki_root) = std::env::var_os("WIKI_ROOT").map(PathBuf::from) else {
+        return Finding::ok("gemini_cwd_env", "WIKI_ROOT is not set — skipped");
+    };
+    gemini_cwd_env_finding(&raw, &wiki_root)
+}
+
+fn gemini_cwd_env_finding(raw: &str, wiki_root: &Path) -> Finding {
+    if !parse_chain(raw).providers.contains(&ProviderKind::Gemini) {
+        return Finding::ok(
+            "gemini_cwd_env",
+            "gemini is not in AUGMENTAGENT_REASONER_CHAIN — skipped",
+        );
+    }
+
+    let files = stray_env_files(wiki_root);
+    if files.is_empty() {
+        Finding::ok("gemini_cwd_env", "no .env files in the Gemini cwd chain")
+    } else {
+        Finding::warn(
+            "gemini_cwd_env",
+            format!(
+                "Gemini loads .env files from its cwd chain: {}",
+                files
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some("move these files out of the Gemini cwd chain"),
         )
     }
 }
@@ -2528,6 +2587,54 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn gemini_stray_env_finds_dotenv_files_in_wiki_root_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ancestor = dir.path().join("a");
+        let wiki = ancestor.join("b/wiki");
+        let gemini_dotenv = wiki.parent().unwrap().join(".gemini/.env");
+        std::fs::create_dir_all(&wiki).unwrap();
+        std::fs::create_dir_all(gemini_dotenv.parent().unwrap()).unwrap();
+        std::fs::write(ancestor.join(".env"), "synthetic=true\n").unwrap();
+        std::fs::write(&gemini_dotenv, "synthetic=true\n").unwrap();
+
+        let files = stray_env_files(&wiki);
+        assert_eq!(files, vec![gemini_dotenv, ancestor.join(".env")]);
+    }
+
+    #[test]
+    fn gemini_cwd_env_check_is_ok_when_gemini_not_in_chain() {
+        let finding =
+            gemini_cwd_env_finding("claude,codex", Path::new("/nonexistent-wiki-root"));
+        assert_eq!(finding.severity, Severity::Ok);
+        assert!(finding.message.contains("gemini is not in AUGMENTAGENT_REASONER_CHAIN"));
+    }
+
+    #[test]
+    fn gemini_cwd_env_check_is_ok_when_no_dotenv_files_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let finding = gemini_cwd_env_finding("gemini", dir.path());
+        assert_eq!(finding.severity, Severity::Ok);
+    }
+
+    #[test]
+    fn gemini_cwd_env_check_warns_with_paths_and_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path().join("wiki");
+        std::fs::create_dir_all(&wiki).unwrap();
+        let dotenv = wiki.join(".env");
+        std::fs::write(&dotenv, "synthetic-unread-content\n").unwrap();
+
+        let finding = gemini_cwd_env_finding("gemini", &wiki);
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(finding.message.contains(&dotenv.display().to_string()));
+        assert!(!finding.message.contains("synthetic-unread-content"));
+        assert_eq!(
+            finding.suggested_cmd.as_deref(),
+            Some("move these files out of the Gemini cwd chain")
+        );
+    }
 
     #[test]
     fn provider_supervision_finding_covers_linux_and_other_hosts() {
