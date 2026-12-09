@@ -688,7 +688,7 @@ impl Api {
             };
         }
         if !status.is_success() {
-            bail!("NewsletterBuddy HTTP {}", status.as_u16());
+            return Err(http_error("http_error").into());
         }
         let bytes = response.bytes().await.map_err(|error| NewsletterError {
             code: if error.is_timeout() {
@@ -1218,6 +1218,7 @@ mod tests {
             (403, "forbidden"),
             (404, "not_found"),
             (409, "conflict"),
+            (422, "http_error"),
             (429, "rate_limited"),
             (500, "server_error"),
             (204, "unexpected_empty_response"),
