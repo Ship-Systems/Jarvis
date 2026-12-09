@@ -253,13 +253,78 @@ fn browser_task_operation(newsletter_id: &str, run_id: &str, url: &str, scroll: 
     format!("browser-task:{digest:x}")
 }
 
-fn event_request_key(operation: &str) -> Result<String> {
-    let event_id = std::env::var("NEWSLETTERBUDDY_REQUEST_ID")
-        .context("NewsletterBuddy requires a trusted Discord request ID")?;
-    if !trusted_request_id(&event_id) {
+pub const AGENT_COMMANDS: &[&str] = &[
+    "create", "brief", "research", "run", "cancel", "browser-task", "browser-tasks",
+    "browser-task-get", "browser-task-cancel", "evidence", "feedback", "feedback-list",
+    "rank", "rank-reset", "schedule-create", "schedule-list", "schedule-get", "schedule-edit",
+    "schedule-run", "generate", "draft-submit", "draft", "deliveries",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Credential {
+    Research,
+    Editorial,
+}
+
+pub struct ApiRequest {
+    pub method: Method,
+    pub path: String,
+    pub body: Option<Value>,
+    pub idempotency_key: Option<String>,
+    pub credential: Credential,
+}
+
+fn key_for(event_id: Option<&str>, operation: &str) -> Result<String> {
+    let event_id = event_id.context("NewsletterBuddy requires a trusted Discord request ID")?;
+    if !trusted_request_id(event_id) {
         bail!("NewsletterBuddy request ID is invalid");
     }
-    Ok(request_key(&event_id, operation))
+    Ok(request_key(event_id, operation))
+}
+
+fn request(method: Method, path: String, body: Option<Value>, event_id: Option<&str>, operation: Option<String>, credential: Credential) -> Result<ApiRequest> {
+    let idempotency_key = if method == Method::POST || method == Method::PUT {
+        Some(key_for(event_id, &operation.context("missing idempotency operation")?)?)
+    } else {
+        None
+    };
+    Ok(ApiRequest { method, path, body, idempotency_key, credential })
+}
+
+pub fn request_for(command: &Command, event_id: Option<&str>) -> Result<ApiRequest> {
+    let research = Credential::Research;
+    let editorial = Credential::Editorial;
+    match command {
+        Command::Configure => bail!("configure does not make a NewsletterBuddy API request"),
+        Command::Create { name } => request(Method::POST, "v1/newsletters".into(), Some(json!({"name": name})), event_id, Some("create".into()), research),
+        Command::Brief { newsletter_id, prompt, topic, feed_urls, bluesky_profiles, browser_urls, browser_fallback, freshness_days, undated_policy } => {
+            let id = uuid(newsletter_id)?;
+            request(Method::POST, format!("v1/newsletters/{id}/briefs"), Some(brief_body(prompt, topic, feed_urls, bluesky_profiles, browser_urls, *browser_fallback, *freshness_days, undated_policy.as_deref())), event_id, Some(format!("brief:{id}")), research)
+        }
+        Command::Research { newsletter_id, brief_revision } => { let id=uuid(newsletter_id)?; request(Method::POST, format!("v1/newsletters/{id}/research-runs"), Some(json!({"briefRevision":brief_revision})), event_id, Some(format!("research:{id}:{brief_revision}")), research) }
+        Command::Run { newsletter_id, run_id } => { let id=uuid(newsletter_id)?; let run=uuid(run_id)?; request(Method::GET, format!("v1/newsletters/{id}/research-runs/{run}"), None, event_id, None, research) }
+        Command::Cancel { newsletter_id, run_id } => { let id=uuid(newsletter_id)?; let run=uuid(run_id)?; request(Method::DELETE, format!("v1/newsletters/{id}/research-runs/{run}"), None, event_id, None, research) }
+        Command::BrowserTask { newsletter_id, run_id, url, scroll } => { let id=uuid(newsletter_id)?; let run=uuid(run_id)?; let body=browser_task_body(url,*scroll)?; let normalized=body["task"]["startUrl"].as_str().context("invalid browser task URL")?; request(Method::POST, format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"), Some(body), event_id, Some(browser_task_operation(id,run,normalized,*scroll)), research) }
+        Command::BrowserTasks { newsletter_id, run_id } => { let id=uuid(newsletter_id)?; let run=uuid(run_id)?; request(Method::GET, format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),None,event_id,None,research) }
+        Command::BrowserTaskGet { newsletter_id, task_id } => { let id=uuid(newsletter_id)?; let task=uuid(task_id)?; request(Method::GET,format!("v1/newsletters/{id}/worker-tasks/{task}"),None,event_id,None,research) }
+        Command::BrowserTaskCancel { newsletter_id, task_id } => { let id=uuid(newsletter_id)?; let task=uuid(task_id)?; request(Method::DELETE,format!("v1/newsletters/{id}/worker-tasks/{task}"),None,event_id,None,research) }
+        Command::Evidence { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/evidence"),None,event_id,None,research) }
+        Command::Feedback { newsletter_id,candidate_id,label,reason,note,supersedes_event_id } => { let id=uuid(newsletter_id)?; let candidate=uuid(candidate_id)?; let supersedes=supersedes_event_id.as_deref().map(uuid).transpose()?; request(Method::POST,format!("v1/newsletters/{id}/feedback"),Some(feedback_body(candidate,label,reason,note.as_deref(),supersedes)),event_id,Some(format!("feedback:{id}:{candidate}")),research) }
+        Command::FeedbackList { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/feedback"),None,event_id,None,research) }
+        Command::Rank { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/rank"),None,event_id,None,research) }
+        Command::RankReset { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::POST,format!("v1/newsletters/{id}/rank/reset"),Some(json!({})),event_id,Some(format!("rank-reset:{id}")),research) }
+        Command::ScheduleCreate { newsletter_id,brief_revision,kind,local_time,timezone } => { let (local_time,timezone)=schedule_time(local_time,timezone)?; let id=uuid(newsletter_id)?; request(Method::POST,format!("v1/newsletters/{id}/schedules"),Some(json!({"briefRevision":brief_revision,"kind":kind,"schedulerOwner":"jarvis","localTime":local_time,"timezone":timezone})),event_id,Some(schedule_create_operation(id,*brief_revision,kind)),research) }
+        Command::ScheduleList { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/schedules"),None,event_id,None,research) }
+        Command::ScheduleGet { newsletter_id,schedule_id } => { let id=uuid(newsletter_id)?; let schedule=uuid(schedule_id)?; request(Method::GET,format!("v1/newsletters/{id}/schedules/{schedule}"),None,event_id,None,research) }
+        Command::ScheduleEdit { newsletter_id,schedule_id,expected_version,local_time,timezone,status } => { let (local_time,timezone)=schedule_time(local_time,timezone)?; let id=uuid(newsletter_id)?; let schedule=uuid(schedule_id)?; request(Method::PUT,format!("v1/newsletters/{id}/schedules/{schedule}"),Some(json!({"expectedVersion":expected_version,"localTime":local_time,"timezone":timezone,"status":status})),event_id,Some(format!("schedule-edit:{schedule}")),research) }
+        Command::ScheduleRun { newsletter_id,schedule_id } => { let id=uuid(newsletter_id)?; let schedule=uuid(schedule_id)?; request(Method::POST,format!("v1/newsletters/{id}/schedules/{schedule}/occurrences"),Some(json!({})),event_id,Some(format!("occurrence:{schedule}")),research) }
+        Command::Generate { newsletter_id,brief_revision } => { let id=uuid(newsletter_id)?; request(Method::POST,format!("v1/newsletters/{id}/drafts/generate"),Some(json!({"briefRevision":brief_revision})),event_id,Some(format!("draft:{id}:{brief_revision}")),research) }
+        Command::DraftSubmit { newsletter_id,brief_revision,proposal_json } => { let id=uuid(newsletter_id)?; let proposal=validated_proposal(proposal_json)?; request(Method::POST,format!("v1/newsletters/{id}/drafts"),Some(json!({"briefRevision":brief_revision,"proposal":proposal})),event_id,Some(format!("draft-submit:{id}:{brief_revision}")),research) }
+        Command::Draft { newsletter_id,revision } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/drafts/{revision}"),None,event_id,None,research) }
+        Command::Approve { newsletter_id,draft_revision,channel } => { let id=uuid(newsletter_id)?; request(Method::POST,format!("v1/newsletters/{id}/approvals"),Some(json!({"draftRevision":draft_revision,"channel":channel})),event_id,Some(format!("approve:{id}:{draft_revision}:{channel}")),editorial) }
+        Command::Release { newsletter_id,approval_id } => { let id=uuid(newsletter_id)?; let approval=uuid(approval_id)?; request(Method::POST,format!("v1/newsletters/{id}/approvals/{approval}/release"),Some(json!({})),event_id,Some(format!("release:{id}:{approval}")),editorial) }
+        Command::Deliveries { newsletter_id,approval_id } => { let id=uuid(newsletter_id)?; let approval=uuid(approval_id)?; request(Method::GET,format!("v1/newsletters/{id}/approvals/{approval}/deliveries"),None,event_id,None,editorial) }
+    }
 }
 
 pub fn trusted_request_id(value: &str) -> bool {
@@ -690,6 +755,46 @@ fn citation_check(draft: &Value, evidence: &Value) -> Value {
 pub async fn run(command: &Command) -> Result<()> {
     if matches!(command, Command::Configure) {
         let mut token = String::new();
+        io::stdin().take(4096).read_to_string(&mut token)
+            .context("read NewsletterBuddy token from stdin")?;
+        let token = token.trim();
+        if token.is_empty() {
+            bail!("NewsletterBuddy token cannot be empty");
+        }
+        augmentagent_auth::Auth::put(PLATFORM, ACCOUNT, token.as_bytes())
+            .context("store NewsletterBuddy token in OS credential store")?;
+        println!("NewsletterBuddy token stored for this host");
+        return Ok(());
+    }
+
+    let event_id = std::env::var("NEWSLETTERBUDDY_REQUEST_ID").ok();
+    let request = request_for(command, event_id.as_deref())?;
+    let api = match request.credential {
+        Credential::Research => Api::from_local_config()?,
+        Credential::Editorial => Api::from_editorial_config()?,
+    };
+    let result = api.call(
+        request.method,
+        &request.path,
+        request.body,
+        request.idempotency_key.as_deref(),
+    ).await?;
+    let result = if let Command::Draft { newsletter_id, .. } = command {
+        let id = uuid(newsletter_id)?;
+        let evidence = api.call(Method::GET, &format!("v1/newsletters/{id}/evidence"), None, None).await?;
+        let check = citation_check(&result, &evidence);
+        json!({"draft": result, "citationCheck": check})
+    } else {
+        result
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+#[cfg(any())]
+async fn legacy_run(command: &Command) -> Result<()> {
+    if matches!(command, Command::Configure) {
+        let mut token = String::new();
         io::stdin()
             .take(4096)
             .read_to_string(&mut token)
@@ -1100,6 +1205,82 @@ pub async fn run(command: &Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contract_command(name: &str) -> Command {
+        let id = || "123e4567-e89b-12d3-a456-426614174000".to_owned();
+        match name {
+            "create" => Command::Create { name: "test".into() },
+            "brief" => Command::Brief { newsletter_id:id(), prompt:"prompt".into(), topic:"topic".into(), feed_urls:vec![], bluesky_profiles:vec![], browser_urls:vec![], browser_fallback:false, freshness_days:None, undated_policy:None },
+            "research" => Command::Research { newsletter_id:id(), brief_revision:1 },
+            "run" => Command::Run { newsletter_id:id(), run_id:id() },
+            "cancel" => Command::Cancel { newsletter_id:id(), run_id:id() },
+            "browser-task" => Command::BrowserTask { newsletter_id:id(), run_id:id(), url:"https://news.example.com/a".into(), scroll:0 },
+            "browser-tasks" => Command::BrowserTasks { newsletter_id:id(), run_id:id() },
+            "browser-task-get" => Command::BrowserTaskGet { newsletter_id:id(), task_id:id() },
+            "browser-task-cancel" => Command::BrowserTaskCancel { newsletter_id:id(), task_id:id() },
+            "evidence" => Command::Evidence { newsletter_id:id() },
+            "feedback" => Command::Feedback { newsletter_id:id(), candidate_id:id(), label:"useful".into(), reason:"valuable".into(), note:None, supersedes_event_id:None },
+            "feedback-list" => Command::FeedbackList { newsletter_id:id() },
+            "rank" => Command::Rank { newsletter_id:id() },
+            "rank-reset" => Command::RankReset { newsletter_id:id() },
+            "schedule-create" => Command::ScheduleCreate { newsletter_id:id(), brief_revision:1, kind:"research".into(), local_time:"07:00".into(), timezone:"UTC".into() },
+            "schedule-list" => Command::ScheduleList { newsletter_id:id() },
+            "schedule-get" => Command::ScheduleGet { newsletter_id:id(), schedule_id:id() },
+            "schedule-edit" => Command::ScheduleEdit { newsletter_id:id(), schedule_id:id(), expected_version:1, local_time:"07:00".into(), timezone:"UTC".into(), status:"active".into() },
+            "schedule-run" => Command::ScheduleRun { newsletter_id:id(), schedule_id:id() },
+            "generate" => Command::Generate { newsletter_id:id(), brief_revision:1 },
+            "draft-submit" => Command::DraftSubmit { newsletter_id:id(), brief_revision:1, proposal_json:format!(r#"{"subject":"s","intro":"i","items":[{"headline":"h","summary":"s","evidenceIds":["{}"]}]}"#, id()) },
+            "draft" => Command::Draft { newsletter_id:id(), revision:1 },
+            "approve" => Command::Approve { newsletter_id:id(), draft_revision:1, channel:"email".into() },
+            "release" => Command::Release { newsletter_id:id(), approval_id:id() },
+            "deliveries" => Command::Deliveries { newsletter_id:id(), approval_id:id() },
+            _ => panic!("unknown fixture command"),
+        }
+    }
+
+    #[test]
+    fn contract_fixture_matches_every_command() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!("../tests/fixtures/newsletter_contract_v1.json")).unwrap();
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        for row in &rows {
+            let command = row["command"].as_str().unwrap();
+            let request = request_for(&contract_command(command), Some("123:456")).unwrap();
+            let expected_path = row["path"].as_str().unwrap()
+                .replace("{newsletter_id}", id).replace("{run_id}", id).replace("{task_id}", id)
+                .replace("{schedule_id}", id).replace("{approval_id}", id);
+            assert_eq!(request.method.as_str(), row["method"].as_str().unwrap());
+            assert_eq!(request.path, expected_path);
+            assert_eq!(request.credential, if row["credential"] == "Research" { Credential::Research } else { Credential::Editorial });
+            assert_eq!(request.idempotency_key.is_some(), row["idempotency"].as_bool().unwrap());
+        }
+        for command in AGENT_COMMANDS.iter().copied().chain(["approve", "release", "deliveries"]) {
+            assert_eq!(rows.iter().filter(|row| row["command"] == command).count(), 1);
+        }
+    }
+
+    #[test]
+    fn mutating_requests_need_trusted_event_and_keys_are_restart_stable() {
+        assert!(request_for(&contract_command("run"), None).is_ok());
+        for command in ["research", "feedback", "browser-task"] {
+            let command = contract_command(command);
+            assert!(request_for(&command, None).is_err());
+            assert!(request_for(&command, Some("not-an-event")).is_err());
+            assert_eq!(
+                request_for(&command, Some("123:456")).unwrap().idempotency_key,
+                request_for(&command, Some("123:456")).unwrap().idempotency_key,
+            );
+        }
+        let research = contract_command("research");
+        let other = Command::Research { newsletter_id:"123e4567-e89b-12d3-a456-426614174001".into(), brief_revision:1 };
+        assert_ne!(request_for(&research, Some("123:456")).unwrap().idempotency_key, request_for(&other, Some("123:456")).unwrap().idempotency_key);
+        assert_ne!(request_for(&research, Some("123:456")).unwrap().idempotency_key, request_for(&research, Some("123:457")).unwrap().idempotency_key);
+        assert_ne!(request_for(&research, Some("123:456")).unwrap().idempotency_key, request_for(&contract_command("feedback"), Some("123:456")).unwrap().idempotency_key);
+        let upper = Command::BrowserTask { newsletter_id:"123e4567-e89b-12d3-a456-426614174000".into(), run_id:"123e4567-e89b-12d3-a456-426614174000".into(), url:"HTTPS://News.Example.com/a".into(), scroll:0 };
+        let lower = Command::BrowserTask { newsletter_id:"123e4567-e89b-12d3-a456-426614174000".into(), run_id:"123e4567-e89b-12d3-a456-426614174000".into(), url:"https://news.example.com/a".into(), scroll:0 };
+        let different = Command::BrowserTask { newsletter_id:"123e4567-e89b-12d3-a456-426614174000".into(), run_id:"123e4567-e89b-12d3-a456-426614174000".into(), url:"https://news.example.com/b".into(), scroll:0 };
+        assert_eq!(request_for(&upper, Some("123:456")).unwrap().idempotency_key, request_for(&lower, Some("123:456")).unwrap().idempotency_key);
+        assert_ne!(request_for(&lower, Some("123:456")).unwrap().idempotency_key, request_for(&different, Some("123:456")).unwrap().idempotency_key);
+    }
 
     #[test]
     fn schedule_time_rejects_unknown_timezone_and_bad_local_time() {
