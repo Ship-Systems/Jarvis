@@ -280,11 +280,16 @@ impl WebTurnRunner {
             cwd: &self.cwd,
         };
         let store = &self.store;
+        // #3406 — a web turn runs as a chat turn so its calls are timed.
+        let chat_turn = augmentagent_channel_core::chat_turn::begin_text_turn(
+            current,
+            Some(Arc::clone(&self.store)),
+        );
         let failed_flag = AtomicBool::new(false);
         let answer_failed = &failed_flag;
         let started_flag = AtomicBool::new(false);
         let started = &started_flag;
-        let result = run_surface_turn_with_fallback(
+        let result = augmentagent_channel_core::chat_turn::within(chat_turn, run_surface_turn_with_fallback(
             store,
             request,
             || {
@@ -316,7 +321,7 @@ impl WebTurnRunner {
                 answer
             },
             || async { Ok(store.web_fallback_history(thread_id, turn_id)?) },
-        )
+        ))
         .await;
         // The model is done with the turn's attachment files; delete them
         // before the terminal write, so a finished turn leaves none behind.

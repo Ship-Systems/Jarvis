@@ -150,6 +150,8 @@ struct FakeAgent {
     seen: Mutex<Vec<AgentCall>>,
     /// #1779 D4 — fail the next answer the way a deploy restart does.
     interrupt_next: std::sync::atomic::AtomicBool,
+    /// #3406 — the chat turn each answer ran in: (current message, keys).
+    chat: Mutex<Vec<Option<(String, Option<augmentagent_store::ChatTurnKeys>)>>>,
 }
 
 impl FakeAgent {
@@ -158,6 +160,7 @@ impl FakeAgent {
             provider,
             seen: Mutex::new(Vec::new()),
             interrupt_next: std::sync::atomic::AtomicBool::new(false),
+            chat: Mutex::new(Vec::new()),
         })
     }
 }
@@ -173,6 +176,10 @@ impl QueryHandler for FakeAgent {
             "slack"
         );
         assert!(phone.speech.is_none());
+        self.chat.lock().unwrap().push(
+            augmentagent_channel_core::chat_turn::current()
+                .map(|t| (t.current_message().to_string(), t.keys())),
+        );
         let env = turn_env();
         let file_access = env
             .iter()
@@ -1402,4 +1409,31 @@ async fn the_shared_session_conformance_scenario_passes_for_slack() {
     };
     adapter.restart().await;
     native_session_conformance(&adapter, &provider).await;
+}
+
+
+/// #3406 — a Slack text turn reaches the agent inside a chat turn that
+/// carries the owner's message and the claimed Slack surface keys.
+#[tokio::test]
+async fn a_slack_turn_runs_as_a_chat_turn_with_its_surface_keys() {
+    let h = Harness::new();
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let agent = FakeAgent::new(Arc::clone(&provider));
+    let (connector, mut servers) = DuplexConnector::new();
+    let running = start(h.surface(
+        Arc::clone(&h.store),
+        connector,
+        harness_for(&h.store, agent.clone(), &h.wiki),
+        h.config(false, false),
+    ));
+    let mut server = Server::accept(&mut servers).await;
+    server.deliver(&channel_message("e1", "plan my week", A)).await;
+    eventually("A answered", || h.answers(CONTROL, Some(A)).len() == 1).await;
+    let chat = agent.chat.lock().unwrap().clone();
+    let (message, keys) = chat[0].clone().expect("Slack turn runs as a chat turn");
+    assert_eq!(message, "plan my week");
+    let keys = keys.expect("native Slack turn is claimed");
+    assert_eq!(keys.platform, "slack");
+    assert_eq!(keys.conversation_id, CONTROL);
+    running.stop().await;
 }

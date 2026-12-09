@@ -929,11 +929,14 @@ impl FallbackReasoner {
                 if let Some(logger) = &opts.audit_logger { logger.model_call_admitted(name)?; }
             }
             self.note_call(name);
-            let res = if transcript {
-                entry.reasoner.call_transcript(opts, &resumed_message).await
-            } else {
-                entry.reasoner.call(opts, &resumed_message).await
-            };
+            // #3406 — inside a chat turn, each attempt is one timing row.
+            let res = crate::chat_turn::call_scope(name, opts.model.as_deref(), None, async {
+                if transcript {
+                    entry.reasoner.call_transcript(opts, &resumed_message).await
+                } else {
+                    entry.reasoner.call(opts, &resumed_message).await
+                }
+            }).await;
             // Only a call that went through the gateway says anything about
             // it; the breaker logs the open and close transitions itself.
             if routed {
@@ -1888,6 +1891,29 @@ mod tests {
             message: "You've hit your session limit · resets 9:30am".into(),
             reset_at: None,
         })
+    }
+
+    /// #3406 — inside a chat turn each provider attempt is one timing row,
+    /// numbered in order, with its provider and outcome.
+    #[tokio::test]
+    async fn each_attempt_in_a_chat_turn_records_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(dir.path().join("data.db")).unwrap());
+        let claude = Scripted::err(rate_limited);
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch_in(&dir));
+        let turn = crate::chat_turn::ChatTurn::new("question", Some(Arc::clone(&store)));
+        let answer = turn.scope(crate::model_router::without_router(
+            chain.call(&text_only_opts(), "question"))).await.unwrap();
+        assert_eq!(answer, "codex answer");
+        let rows = store.chat_turn_metrics(0, None).unwrap();
+        let seen: Vec<_> = rows.iter()
+            .map(|r| (r.metric.call_seq, r.metric.provider.clone(), r.metric.outcome.clone()))
+            .collect();
+        assert_eq!(seen, vec![(0, "claude".to_string(), "error".to_string()),
+            (1, "codex".to_string(), "ok".to_string())]);
     }
 
     fn latch_in(dir: &tempfile::TempDir) -> CooldownLatch {

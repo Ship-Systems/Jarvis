@@ -2,7 +2,7 @@
 use crate::{ApprovalActionHandler, ApprovalActionOutcome};
 pub use augmentagent_store::approval_history::DecisionContext;
 use std::{future::Future, sync::Arc};
-tokio::task_local! { static CURRENT: DecisionContext; static HISTORY: bool; static YOLO: bool; }
+tokio::task_local! { static CURRENT: DecisionContext; static HISTORY: bool; static YOLO: bool; static VOICE: (); }
 pub fn current() -> Option<DecisionContext> {
     CURRENT.try_with(Clone::clone).ok()
 }
@@ -24,6 +24,15 @@ pub async fn yolo_turn<F: Future>(yolo: bool, f: F) -> F::Output {
 }
 pub fn is_yolo_turn() -> bool {
     YOLO.try_with(|v| *v).unwrap_or(false)
+}
+/// #3406 — run `f` as a voice turn. Discord voice sets this around its
+/// `answer_turn`; chat-turn timing and the chat wiki primer never start
+/// inside it.
+pub async fn voice_turn<F: Future>(f: F) -> F::Output {
+    VOICE.scope((), f).await
+}
+pub fn is_voice_turn() -> bool {
+    VOICE.try_with(|_| ()).is_ok()
 }
 struct Contextual {
     inner: Arc<dyn ApprovalActionHandler>,

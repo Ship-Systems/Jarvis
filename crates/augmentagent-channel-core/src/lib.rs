@@ -131,6 +131,8 @@ pub mod native_vm;
 // fixtures.
 pub mod surface_conformance;
 pub mod surface_turn;
+// #3406 — chat-turn context and per-call timing.
+pub mod chat_turn;
 
 pub mod phone_agent;
 pub mod phone_attention;
