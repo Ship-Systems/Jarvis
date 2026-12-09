@@ -1250,11 +1250,21 @@ mod tests {
                 .replace("{schedule_id}", id).replace("{approval_id}", id);
             assert_eq!(request.method.as_str(), row["method"].as_str().unwrap());
             assert_eq!(request.path, expected_path);
-            assert_eq!(request.credential, if row["credential"] == "Research" { Credential::Research } else { Credential::Editorial });
+            let credential = match row["credential"].as_str() {
+                Some("Research") => Credential::Research,
+                Some("Editorial") => Credential::Editorial,
+                other => panic!("unknown contract credential: {other:?}"),
+            };
+            assert_eq!(request.credential, credential);
             assert_eq!(request.idempotency_key.is_some(), row["idempotency"].as_bool().unwrap());
         }
         for command in AGENT_COMMANDS.iter().copied().chain(["approve", "release", "deliveries"]) {
-            assert_eq!(rows.iter().filter(|row| row["command"] == command).count(), 1);
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row["command"].as_str() == Some(command))
+                    .count(),
+                1
+            );
         }
     }
 
