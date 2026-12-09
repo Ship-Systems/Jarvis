@@ -662,7 +662,7 @@ impl Api {
             }
         })?;
         let status = response.status();
-        let http_error = |code| NewsletterError {
+        let http_error = |code: &'static str| NewsletterError {
             code,
             http_status: Some(status.as_u16()),
         };
