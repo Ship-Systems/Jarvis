@@ -2,8 +2,10 @@
 //! Credentials stay in a private host file or OS keyring; the reasoner receives only a
 //! request ID and an allowlisted command shape.
 
-use std::io::{self, Read};
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use chrono_tz::Tz;
@@ -38,6 +40,15 @@ impl std::error::Error for NewsletterError {}
 pub enum Command {
     /// Store an API token from stdin in the OS credential store (manual setup only).
     Configure,
+    /// Store the newsletter selection for the trusted owner context.
+    ContextSet {
+        #[arg(long)]
+        newsletter_id: String,
+        #[arg(long)]
+        brief_revision: u32,
+    },
+    /// Read the newsletter selection for the trusted owner context.
+    ContextGet,
     /// Create a newsletter desk.
     Create {
         #[arg(long)]
@@ -315,6 +326,94 @@ pub fn trusted_request_id(value: &str) -> bool {
         && value[5..]
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '-')
+}
+
+pub fn context_key(request_id: &str) -> Option<String> {
+    if !trusted_request_id(request_id) {
+        return None;
+    }
+    if let Some((channel, _)) = request_id.split_once(':') {
+        if channel.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("discord:{channel}"));
+        }
+    }
+    if let Some(rest) = request_id.strip_prefix("slack:") {
+        let mut parts = rest.split(':');
+        let (Some(team), Some(channel), Some(_timestamp)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        if parts.next().is_none() && !team.is_empty() && !channel.is_empty() {
+            return Some(format!("slack:{team}:{channel}"));
+        }
+    }
+    if let Some(rest) = request_id.strip_prefix("loop:") {
+        let mut parts = rest.split(':');
+        let id = parts.next()?;
+        if !id.is_empty() && parts.next().is_some_and(|part| !part.is_empty()) {
+            return Some(format!("loop:{id}"));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ContextSelection {
+    #[serde(rename = "newsletterId")]
+    newsletter_id: String,
+    #[serde(rename = "briefRevision")]
+    brief_revision: u32,
+    #[serde(rename = "updatedAtMs")]
+    updated_at_ms: u128,
+}
+
+fn context_state_path() -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .context("NewsletterBuddy context state directory is unavailable")?;
+    Ok(base.join("augmentagent/newsletter-context.json"))
+}
+
+fn load_contexts(path: &Path) -> Result<BTreeMap<String, ContextSelection>> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let contents = std::fs::read(path).context("read NewsletterBuddy context state")?;
+    serde_json::from_slice(&contents).context("parse NewsletterBuddy context state")
+}
+
+fn load_selection(path: &Path, key: &str) -> Result<Option<ContextSelection>> {
+    Ok(load_contexts(path)?.remove(key))
+}
+
+fn save_selection(path: &Path, key: &str, selection: &ContextSelection) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut contexts = load_contexts(path)?;
+    contexts.insert(key.to_owned(), selection.clone());
+    let parent = path.parent().context("NewsletterBuddy context state path has no parent")?;
+    std::fs::create_dir_all(parent).context("create NewsletterBuddy context state directory")?;
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+        .context("secure NewsletterBuddy context state directory")?;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
+        .context("read system time")?.as_nanos();
+    let temporary = parent.join(format!(".newsletter-context-{}-{nonce}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(&temporary).context("create NewsletterBuddy context state")?;
+    serde_json::to_writer(&mut file, &contexts).context("write NewsletterBuddy context state")?;
+    file.flush().context("flush NewsletterBuddy context state")?;
+    file.sync_all().context("sync NewsletterBuddy context state")?;
+    std::fs::rename(&temporary, path).context("replace NewsletterBuddy context state")?;
+    Ok(())
+}
+
+fn current_context_key() -> Result<String> {
+    let request_id = std::env::var("NEWSLETTERBUDDY_REQUEST_ID")
+        .context("NewsletterBuddy requires a trusted request ID")?;
+    context_key(&request_id).context("NewsletterBuddy request ID is invalid or unsupported")
 }
 
 fn validated_url(raw: &str) -> Result<Url> {
@@ -782,6 +881,41 @@ pub async fn run(command: &Command) -> Result<()> {
         println!("NewsletterBuddy token stored for this host");
         return Ok(());
     }
+    match command {
+        Command::ContextSet { newsletter_id, brief_revision } => {
+            let key = current_context_key()?;
+            let selection = ContextSelection {
+                newsletter_id: uuid(newsletter_id)?.to_owned(),
+                brief_revision: *brief_revision,
+                updated_at_ms: SystemTime::now().duration_since(UNIX_EPOCH)
+                    .context("read system time")?.as_millis(),
+            };
+            save_selection(&context_state_path()?, &key, &selection)?;
+            println!("{}", serde_json::to_string(&json!({
+                "context": key,
+                "newsletterId": selection.newsletter_id,
+                "briefRevision": selection.brief_revision,
+                "updatedAtMs": selection.updated_at_ms,
+            }))?);
+            return Ok(());
+        }
+        Command::ContextGet => {
+            let key = current_context_key()?;
+            let selection = load_selection(&context_state_path()?, &key)?;
+            let result = match selection {
+                Some(selection) => json!({
+                    "context": key,
+                    "newsletterId": selection.newsletter_id,
+                    "briefRevision": selection.brief_revision,
+                    "updatedAtMs": selection.updated_at_ms,
+                }),
+                None => json!({"context": key, "selection": null}),
+            };
+            println!("{}", serde_json::to_string(&result)?);
+            return Ok(());
+        }
+        _ => {}
+    }
     // Approval, release and delivery status need the editorial credential; the
     // research token cannot reach those endpoints.
     let api = if matches!(
@@ -793,7 +927,7 @@ pub async fn run(command: &Command) -> Result<()> {
         Api::from_local_config()?
     };
     let result = match command {
-        Command::Configure => unreachable!(),
+        Command::Configure | Command::ContextSet { .. } | Command::ContextGet => unreachable!(),
         Command::Create { name } => {
             let key = event_request_key("create")?;
             api.call(
@@ -1400,6 +1534,45 @@ mod tests {
 
         assert_eq!(result["ok"], Value::Null);
         assert_eq!(result["reason"], "evidence_shape_unrecognised");
+    }
+
+    #[test]
+    fn context_key_comes_only_from_trusted_request_id() {
+        assert_eq!(context_key("123:456").as_deref(), Some("discord:123"));
+        assert_eq!(
+            context_key("slack:T00000001:C00000001:1700000000.000100").as_deref(),
+            Some("slack:T00000001:C00000001")
+        );
+        assert_eq!(context_key("loop:abc-123:after:456").as_deref(), Some("loop:abc-123"));
+        for invalid in ["", "abc", "loop:", "loop:abc-123"] {
+            assert_eq!(context_key(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn context_selection_survives_reopen_and_is_isolated_per_channel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("newsletter-context.json");
+        let first = ContextSelection {
+            newsletter_id: "123e4567-e89b-12d3-a456-426614174000".into(),
+            brief_revision: 2,
+            updated_at_ms: 1,
+        };
+        save_selection(&path, "discord:1", &first).unwrap();
+        assert_eq!(load_selection(&path, "discord:1").unwrap(), Some(first.clone()));
+        assert_eq!(load_selection(&path, "discord:2").unwrap(), None);
+
+        let second = ContextSelection {
+            newsletter_id: "123e4567-e89b-12d3-a456-426614174001".into(),
+            brief_revision: 3,
+            updated_at_ms: 2,
+        };
+        save_selection(&path, "discord:2", &second).unwrap();
+        assert_eq!(load_selection(&path, "discord:1").unwrap(), Some(first));
+        assert_eq!(load_selection(&path, "discord:2").unwrap(), Some(second));
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

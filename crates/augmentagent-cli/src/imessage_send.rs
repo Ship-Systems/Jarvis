@@ -543,6 +543,7 @@ pub(crate) async fn run_cli_resolve(
         linkedin: None,
         discord: None,
         slack: Default::default(),
+        whatsapp_sender: None,
         telegram: Default::default(),
         github: None,
         socialapi: None,
