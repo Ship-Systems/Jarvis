@@ -372,7 +372,13 @@ mod tests {
 
     #[test]
     fn hourly_housekeeping_prunes_chat_metrics_older_than_90_days() {
-        let unit = include_str!("../../../scripts/systemd/augmentagent-disk-prune.service");
+        // Read at run time, not include_str!: an embedded file would make the
+        // unit a build input the updater must rebuild for.
+        let unit = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/systemd/augmentagent-disk-prune.service"),
+        )
+        .unwrap();
         assert!(
             unit.lines().any(|l| l
                 == "ExecStart=-%h/AugmentAgent/target/release/augmentagent chat metrics prune --days 90"),
