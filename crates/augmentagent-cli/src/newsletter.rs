@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use chrono_tz::Tz;
 use clap::Subcommand;
 use reqwest::{Client, Method, Url};
 use serde_json::{json, Value};
@@ -384,6 +385,40 @@ fn validated_proposal(raw: &str) -> Result<Value> {
     }
 
     Ok(proposal)
+}
+
+fn schedule_time(local_time: &str, timezone: &str) -> Result<(String, String)> {
+    let raw_timezone = timezone;
+    let timezone = timezone.trim();
+    if timezone != "UTC" && !timezone.contains('/') {
+        bail!("unknown IANA timezone: {}", raw_timezone);
+    }
+    let timezone = timezone
+        .parse::<Tz>()
+        .map_err(|_| anyhow::anyhow!("unknown IANA timezone: {}", raw_timezone))?;
+
+    let local_time = local_time.trim();
+    let Some((hour, minute)) = local_time.split_once(':') else {
+        bail!("local time must be HH:MM (24-hour)");
+    };
+    if !(1..=2).contains(&hour.len())
+        || minute.len() != 2
+        || !hour.bytes().all(|byte| byte.is_ascii_digit())
+        || !minute.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        bail!("local time must be HH:MM (24-hour)");
+    }
+    let hour: u8 = hour
+        .parse()
+        .map_err(|_| anyhow::anyhow!("local time must be HH:MM (24-hour)"))?;
+    let minute: u8 = minute
+        .parse()
+        .map_err(|_| anyhow::anyhow!("local time must be HH:MM (24-hour)"))?;
+    if hour > 23 || minute > 59 {
+        bail!("local time must be HH:MM (24-hour)");
+    }
+
+    Ok((format!("{hour:02}:{minute:02}"), timezone.name().to_owned()))
 }
 
 fn feedback_body(
@@ -899,6 +934,7 @@ pub async fn run(command: &Command) -> Result<()> {
             local_time,
             timezone,
         } => {
+            let (local_time, timezone) = schedule_time(local_time, timezone)?;
             let id = uuid(newsletter_id)?;
             let key = event_request_key(&schedule_create_operation(id, *brief_revision, kind))?;
             api.call(Method::POST, &format!("v1/newsletters/{id}/schedules"),
@@ -937,6 +973,7 @@ pub async fn run(command: &Command) -> Result<()> {
             timezone,
             status,
         } => {
+            let (local_time, timezone) = schedule_time(local_time, timezone)?;
             let id = uuid(newsletter_id)?;
             let schedule = uuid(schedule_id)?;
             let key = event_request_key(&format!("schedule-edit:{schedule}"))?;
@@ -1063,6 +1100,34 @@ pub async fn run(command: &Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_time_rejects_unknown_timezone_and_bad_local_time() {
+        for timezone in ["Mars/Olympus", "", "EST"] {
+            assert_eq!(
+                schedule_time("07:05", timezone).unwrap_err().to_string(),
+                format!("unknown IANA timezone: {timezone}")
+            );
+        }
+        for local_time in ["25:00", "07:60", "7pm", "0700"] {
+            assert_eq!(
+                schedule_time(local_time, "UTC").unwrap_err().to_string(),
+                "local time must be HH:MM (24-hour)"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_time_canonicalizes_timezone_and_zero_pads_time() {
+        assert_eq!(
+            schedule_time(" 7:05 ", " America/New_York ").unwrap(),
+            ("07:05".to_owned(), "America/New_York".to_owned())
+        );
+        assert_eq!(
+            schedule_time("23:59", "UTC").unwrap(),
+            ("23:59".to_owned(), "UTC".to_owned())
+        );
+    }
 
     #[test]
     fn citation_check_flags_evidence_ids_not_in_this_newsletter() {
