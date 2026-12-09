@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use augmentagent_store::{ActionStatus, Store, StoreError};
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, Method, StatusCode, Url};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -71,16 +71,22 @@ impl OutlookDrafts {
         message_id: &str,
         body: &str,
     ) -> Result<String, OutlookDraftError> {
-        let response = self.request(self.message_url(message_id, Some("createReply"))?)
-            .post("").send().await?;
+        let response = self
+            .request(Method::POST, self.message_url(message_id, Some("createReply"))?)
+            .body("")
+            .send()
+            .await?;
         let draft: CreatedDraft = self.graph(response).await?.json().await?;
         let draft_id = draft.id.filter(|id| !id.trim().is_empty())
             .ok_or(OutlookDraftError::MissingDraftId)?;
 
-        let response = self.request(self.message_url(&draft_id, None)?)
-            .patch(serde_json::json!({
+        let response = self
+            .request(Method::PATCH, self.message_url(&draft_id, None)?)
+            .json(&serde_json::json!({
                 "body": { "contentType": "Text", "content": body }
-            })).send().await?;
+            }))
+            .send()
+            .await?;
         self.graph(response).await?;
         Ok(draft_id)
     }
@@ -91,8 +97,11 @@ impl OutlookDrafts {
     /// approval, including one after a timeout, cannot send twice.
     pub async fn send_draft(&self, draft_id: &str) -> Result<(), OutlookDraftError> {
         let action_id = self.claim_send(draft_id)?;
-        let response = self.request(self.message_url(draft_id, Some("send"))?)
-            .post("").send().await;
+        let response = self
+            .request(Method::POST, self.message_url(draft_id, Some("send"))?)
+            .body("")
+            .send()
+            .await;
         match response {
             Ok(response) => match self.graph(response).await {
                 Ok(_) => {
@@ -118,7 +127,10 @@ impl OutlookDrafts {
     /// Deletes a stored draft for Skip. A missing Graph draft is idempotent.
     pub async fn delete_draft(&self, draft_id: &str) -> Result<(), OutlookDraftError> {
         self.owned_action(draft_id)?;
-        let response = self.request(self.message_url(draft_id, None)?).delete().send().await?;
+        let response = self
+            .request(Method::DELETE, self.message_url(draft_id, None)?)
+            .send()
+            .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(());
         }
@@ -166,8 +178,8 @@ impl OutlookDrafts {
         Ok(count > 0)
     }
 
-    fn request(&self, url: Url) -> reqwest::RequestBuilder {
-        self.client.request(reqwest::Method::GET, url).bearer_auth(&self.access_token)
+    fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
+        self.client.request(method, url).bearer_auth(&self.access_token)
     }
 
     fn message_url(&self, id: &str, suffix: Option<&str>) -> Result<Url, OutlookDraftError> {
