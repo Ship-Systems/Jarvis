@@ -15340,7 +15340,7 @@ impl ReplyApprover {
     /// surface as `Failed` and stamp the action `error`, mirroring the other
     /// channels. The human approval gate has already passed by the time this
     /// runs.
-    async fn approve_socialapi(
+    async fn send_claimed_socialapi(
         &self,
         action_id: &str,
         action: augmentagent_store::ActionWithEmail,
@@ -15465,6 +15465,49 @@ impl ReplyApprover {
                 ApprovalActionOutcome::Failed { message: msg }
             }
         }
+    }
+
+    async fn approve_socialapi(
+        &self,
+        action_id: &str,
+        action: augmentagent_store::ActionWithEmail,
+    ) -> ApprovalActionOutcome {
+        self.send_claimed_socialapi(action_id, action).await
+    }
+
+    fn socialapi_schedule_preflight(
+        &self,
+        action: &augmentagent_store::ActionWithEmail,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), String> {
+        use augmentagent_channel_core::trigger::kind;
+        use augmentagent_channel_socialapi::window;
+
+        if self.socialapi.is_none() {
+            return Err("SocialAPI.ai is not configured (no SOCIALAPI_API_KEY); run `setup oauth --provider socialapi`".into());
+        }
+        if !matches!(action.email.kind.as_str(), kind::DM | kind::OWN_POST_COMMENT) {
+            return Err(format!("unsupported socialapi action kind `{}`", action.email.kind));
+        }
+        if action.action.draft_body.as_deref().is_none_or(|body| body.trim().is_empty()) {
+            return Err("no draft to send; cannot schedule".into());
+        }
+        let Some(target) = action.email.thread_id.as_deref() else {
+            return Err("no thread id on email; cannot send socialapi reply".into());
+        };
+        if action.email.kind == kind::DM {
+            if let Some(reply_window) = window::ReplyWindow::for_conversation(&self.store, target)
+                .filter(|window| window.is_closed(at))
+            {
+                let body = action.action.draft_body.as_deref().unwrap_or_default();
+                return Err(window::window_closed_message(
+                    &reply_window.with,
+                    Some(reply_window.closes_at()),
+                    body,
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn skip_socialapi(
@@ -16024,7 +16067,9 @@ impl ApprovalActionHandler for ReplyApprover {
 #[async_trait]
 impl augmentagent_channel_email::ScheduledPlatformSender for ReplyApprover {
     fn handles(&self, platform: &str) -> bool {
-        platform == augmentagent_channel_slack::PLATFORM || platform == imessage_send::PLATFORM
+        platform == augmentagent_channel_slack::PLATFORM
+            || platform == imessage_send::PLATFORM
+            || platform == augmentagent_channel_socialapi::PLATFORM
     }
 
     /// The due-gated claim and the same send as an approval
@@ -16041,6 +16086,27 @@ impl augmentagent_channel_email::ScheduledPlatformSender for ReplyApprover {
         let Some(action) = self.handle_load(action_id) else {
             return PlatformFire::LostClaim;
         };
+        if action.email.platform == augmentagent_channel_socialapi::PLATFORM {
+            if let Err(message) = self.socialapi_schedule_preflight(
+                &action,
+                chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(chrono::Utc::now),
+            ) {
+                return PlatformFire::NotStarted(message);
+            }
+            match self.store.claim_due_action_for_send(action_id, now_ms, decision_source()) {
+                Ok(true) => {}
+                Ok(false) => return PlatformFire::LostClaim,
+                Err(e) => return PlatformFire::Failed(format!("claim for send failed: {e}")),
+            }
+            let Some(action) = self.handle_load(action_id) else {
+                return PlatformFire::LostClaim;
+            };
+            return match self.send_claimed_socialapi(action_id, action).await {
+                ApprovalActionOutcome::Approved => PlatformFire::Sent,
+                ApprovalActionOutcome::Failed { message } => PlatformFire::Failed(message),
+                _ => PlatformFire::LostClaim,
+            };
+        }
         if action.email.platform == imessage_send::PLATFORM {
             // Claimed due-gated, re-checked, then one outbox row. A refusal
             // found after the claim is already a retry-exempt error.
@@ -17060,17 +17126,24 @@ impl ReplyApprover {
         // #1640 — and iMessage, queued for the Mac sender when due.
         let slack = action.email.platform == augmentagent_channel_slack::PLATFORM;
         let imessage = action.email.platform == imessage_send::PLATFORM;
+        let socialapi = action.email.platform == augmentagent_channel_socialapi::PLATFORM;
         let unsupported = matches!(
             action.email.platform.as_str(),
             "discord" | "telegram" | "github" | "gcal"
-        ) || action.email.platform == augmentagent_channel_socialapi::PLATFORM
-            || is_linkedin_email(&action.email);
+        ) || is_linkedin_email(&action.email);
         if unsupported {
             return ApprovalActionOutcome::Failed {
                 message: "scheduling is only supported for email drafts, Slack messages, iMessages, SocialAPI replies and LinkedIn messages".into(),
             };
         }
-        if imessage {
+        if socialapi {
+            if let Err(message) = self.socialapi_schedule_preflight(
+                &action,
+                chrono::DateTime::from_timestamp_millis(at_ms).unwrap_or_else(chrono::Utc::now),
+            ) {
+                return ApprovalActionOutcome::Failed { message };
+            }
+        } else if imessage {
             // Refuse before arming what could never be sent: off, no
             // target, not allowed to receive sends, or an empty draft.
             if let Err(message) = self.imessage_preflight(&action) {
@@ -17167,6 +17240,30 @@ impl ReplyApprover {
     /// through `pending` — that would re-enter the nudge queue and, after
     /// #502, re-arm the proposal.
     async fn run_send_now(&self, action_id: &str) -> ApprovalActionOutcome {
+        if let Some(action) = self
+            .handle_load(action_id)
+            .filter(|a| a.email.platform == augmentagent_channel_socialapi::PLATFORM)
+        {
+            if let Err(message) = self.socialapi_schedule_preflight(&action, chrono::Utc::now()) {
+                return ApprovalActionOutcome::Failed { message };
+            }
+            match self.store.claim_action_for_send(action_id, ActionStatus::Scheduled, decision_source()) {
+                Ok(true) => {}
+                Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+                Err(e) => return ApprovalActionOutcome::Failed {
+                    message: format!("claim for send failed: {e}"),
+                },
+            }
+            let action = match self.handle_load(action_id) {
+                Some(action) => action,
+                None => return ApprovalActionOutcome::NotFound,
+            };
+            let outcome = self.send_claimed_socialapi(action_id, action).await;
+            if !matches!(outcome, ApprovalActionOutcome::AlreadyResolved { .. }) {
+                self.delete_stored_notice(action_id).await;
+            }
+            return outcome;
+        }
         // #1640 — a scheduled iMessage: claimed from `scheduled`, re-checked
         // and queued for the Mac sender, as the engine would at fire time.
         if let Some(action) = self
@@ -25036,15 +25133,25 @@ mod linkedin_composed_card_dispatch_tests {
                 "{label}: revise must reach the platform redraft path, got {out:?}"
             );
 
-            // Schedule is a deferred Gmail send_draft: these rows must be
-            // refused before arming, not failed hours later at fire time.
+            // SocialAPI rows are eligible for the platform sender, but this
+            // fixture has no configured client. Other social cards remain
+            // unsupported by the scheduled-send engine.
             match approver.run_schedule(&id, at_ms).await {
-                ApprovalActionOutcome::Failed { message } => assert!(
-                    message.starts_with("scheduling is only supported")
-                        && message.contains("SocialAPI")
-                        && message.contains("LinkedIn"),
-                    "{label}: {message:?}"
-                ),
+                ApprovalActionOutcome::Failed { message } => {
+                    if label.starts_with("socialapi") {
+                        assert!(
+                            message.contains("SocialAPI.ai is not configured"),
+                            "{label}: {message:?}"
+                        );
+                    } else {
+                        assert!(
+                            message.starts_with("scheduling is only supported")
+                                && message.contains("SocialAPI")
+                                && message.contains("LinkedIn"),
+                            "{label}: {message:?}"
+                        );
+                    }
+                }
                 other => panic!("{label}: schedule must be refused, got {other:?}"),
             }
 
@@ -25903,6 +26010,7 @@ mod linkedin_approval_tests;
 
 #[cfg(test)]
 mod socialapi_window_tests;
+mod socialapi_schedule_tests;
 
 /// Production read-command dispatch, with reader construction kept outside so
 /// command parsing and routing can be exercised against a local HTTP fixture.
