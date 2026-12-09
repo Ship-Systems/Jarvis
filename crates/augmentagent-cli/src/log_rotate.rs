@@ -687,6 +687,7 @@ mod tests {
 
     #[test]
     fn the_sync_policy_defaults_to_ten_megabytes_and_five_archives() {
+        let _lock = crate::test_env::test_env_lock();
         let saved: Vec<(&str, Option<String>)> = ["AUGMENTAGENT_SYNC_LOG_ROTATE_MB", "AUGMENTAGENT_SYNC_LOG_KEEP"]
             .iter()
             .map(|k| (*k, std::env::var(k).ok()))
