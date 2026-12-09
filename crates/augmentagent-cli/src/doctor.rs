@@ -2794,6 +2794,7 @@ mod tests {
 
     #[test]
     fn env_file_present_warns_in_empty_tempdir() {
+        let _lock = crate::test_env::test_env_lock();
         let tmp = tempfile::tempdir().unwrap();
         let prev = std::env::current_dir().unwrap();
         // Mask HOME so the ~/.config/augmentagent/.env candidate misses too.
@@ -2848,6 +2849,7 @@ mod tests {
     /// closed port: any attempt surfaces as the "could not list" warning.
     #[tokio::test]
     async fn cerebras_models_skips_the_call_when_cerebras_is_not_in_the_chain() {
+        let _lock = crate::test_env::test_env_lock();
         std::env::set_var("AUGMENTAGENT_REASONER_CHAIN", "claude,gemini");
         std::env::set_var("AUGMENTAGENT_CEREBRAS_BASE_URL", "http://127.0.0.1:1/v1");
         let f = check_cerebras_models().await;
