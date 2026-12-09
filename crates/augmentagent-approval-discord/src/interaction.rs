@@ -1,7 +1,7 @@
 //! Trusted transport metadata follows the handler through spawned tasks.
 use crate::{ApprovalActionHandler, ApprovalActionOutcome};
 pub use augmentagent_store::approval_history::DecisionContext;
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::{Arc, Mutex}};
 tokio::task_local! { static CURRENT: DecisionContext; static HISTORY: bool; static YOLO: bool; static VOICE: (); }
 pub fn current() -> Option<DecisionContext> {
     CURRENT.try_with(Clone::clone).ok()
@@ -34,6 +34,39 @@ pub async fn voice_turn<F: Future>(f: F) -> F::Output {
 pub fn is_voice_turn() -> bool {
     VOICE.try_with(|_| ()).is_ok()
 }
+type Followup = Box<dyn FnOnce() + Send>;
+tokio::task_local! { static REPLY_FOLLOWUP: Arc<Mutex<Option<Followup>>>; }
+
+/// A follow-up queued by the answering task. The Discord message handler
+/// drops it on a withheld reply and runs it only after successful delivery.
+#[derive(Default)]
+pub struct ReplyFollowup(Arc<Mutex<Option<Followup>>>);
+
+impl ReplyFollowup {
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        REPLY_FOLLOWUP.scope(Arc::clone(&self.0), future).await
+    }
+
+    pub fn complete(self, delivered: bool) {
+        if delivered {
+            let followup = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(followup) = followup {
+                followup();
+            }
+        }
+    }
+}
+
+pub fn can_follow_up_after_reply() -> bool {
+    REPLY_FOLLOWUP.try_with(|_| ()).is_ok()
+}
+
+pub fn after_reply(followup: impl FnOnce() + Send + 'static) {
+    let _ = REPLY_FOLLOWUP.try_with(|slot| {
+        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(followup));
+    });
+}
+
 struct Contextual {
     inner: Arc<dyn ApprovalActionHandler>,
     ctx: DecisionContext,

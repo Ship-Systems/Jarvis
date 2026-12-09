@@ -34,6 +34,7 @@ mod phone_runtime;
 mod phone_attention;
 mod phone_metrics;
 mod chat_metrics;
+mod deferred_filing;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
@@ -12889,6 +12890,16 @@ impl QueryHandler for WikiQuerier {
             notify::router(),
             origin,
         )));
+        // #404 — a chat turn can leave the durable-facts pass to a call that
+        // runs after its reply is sent (AUGMENTAGENT_DEFERRED_FILING=on).
+        let defer_filing = ctx.owner_authorized && deferred_filing::active();
+        let with_turn_rules;
+        let question = if defer_filing {
+            with_turn_rules = format!("{}{question}", deferred_filing::TURN_RULES);
+            with_turn_rules.as_str()
+        } else {
+            question
+        };
         // #389 — prepend the owner's standing rules as a highest-priority
         // block so they apply on the first attempt, every turn.
         let prompt = match owner_rules_block(&self.wiki_root) {
@@ -12948,6 +12959,23 @@ impl QueryHandler for WikiQuerier {
             turn.finish().await.context("compute task cleanup could not be verified")?;
         }
         sweep_imessage_attachments(&opts.env);
+        if let (true, Ok(reply), Some(turn)) =
+            (defer_filing, answer.as_ref(), augmentagent_channel_core::chat_turn::current())
+        {
+            let reasoner = Arc::clone(&self.reasoner);
+            let wiki_root = self.wiki_root.clone();
+            let repo_root = self.repo_root.clone();
+            let current = turn.current_message().to_string();
+            let reply = reply.clone();
+            augmentagent_approval_discord::interaction::after_reply(move || {
+                deferred_filing::spawn(
+                    reasoner,
+                    deferred_filing::opts(&wiki_root, &repo_root),
+                    current,
+                    reply,
+                );
+            });
+        }
         answer
     }
 
