@@ -97,6 +97,12 @@ pub enum Command {
         /// Scroll down this many screens (0–15), keeping every post seen, e.g. for feeds and search results.
         #[arg(long, default_value_t = 0)]
         scroll: u8,
+        /// Require a worker using Google Chrome rather than bundled Chromium.
+        #[arg(long)]
+        require_chrome: bool,
+        /// Require the selected browser's existing signed-in session.
+        #[arg(long)]
+        existing_session: bool,
     },
     /// List task IDs and statuses for one research run, including automatic fallbacks.
     BrowserTasks {
@@ -271,8 +277,17 @@ fn schedule_create_operation(newsletter_id: &str, brief_revision: u32, kind: &st
     format!("schedule-create:{newsletter_id}:{brief_revision}:{kind}")
 }
 
-fn browser_task_operation(newsletter_id: &str, run_id: &str, url: &str, scroll: u8) -> String {
-    let digest = Sha256::digest(format!("{newsletter_id}:{run_id}:{url}:{scroll}").as_bytes());
+fn browser_task_operation(
+    newsletter_id: &str,
+    run_id: &str,
+    url: &str,
+    scroll: u8,
+    require_chrome: bool,
+    existing_session: bool,
+) -> String {
+    let digest = Sha256::digest(
+        format!("{newsletter_id}:{run_id}:{url}:{scroll}:{require_chrome}:{existing_session}").as_bytes(),
+    );
     format!("browser-task:{digest:x}")
 }
 
@@ -679,7 +694,12 @@ fn credential_query_key(key: &str) -> bool {
         .any(|word| WORDS.contains(&word))
 }
 
-fn browser_task_body(raw: &str, scroll: u8) -> Result<Value> {
+fn browser_task_body(
+    raw: &str,
+    scroll: u8,
+    require_chrome: bool,
+    existing_session: bool,
+) -> Result<Value> {
     if scroll > MAX_BROWSER_SCROLLS {
         bail!("browser task scroll must be between 0 and {MAX_BROWSER_SCROLLS}");
     }
@@ -699,9 +719,80 @@ fn browser_task_body(raw: &str, scroll: u8) -> Result<Value> {
     let steps: Vec<Value> = (0..scroll)
         .map(|_| json!({ "kind": "scroll", "deltaY": 2000 }))
         .collect();
-    Ok(json!({ "capability": "research.browser", "task": {
+    let mut body = json!({ "capability": "research.browser", "task": {
         "startUrl": url.as_str(), "allowedHosts": [host], "steps": steps
-    } }))
+    } });
+    if require_chrome || existing_session {
+        let mut requirements = serde_json::Map::new();
+        if require_chrome {
+            requirements.insert("browser".to_owned(), json!("google-chrome"));
+        }
+        if existing_session {
+            requirements.insert("session".to_owned(), json!("existing"));
+        }
+        body["requirements"] = Value::Object(requirements);
+    }
+    Ok(body)
+}
+
+fn task_host(task: &Value) -> Option<String> {
+    ["/task/startUrl", "/startUrl", "/url"].into_iter().find_map(|path| {
+        let url = Url::parse(task.pointer(path)?.as_str()?).ok()?;
+        let host = url.host_str()?;
+        (url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && host.contains('.')
+            && host.parse::<std::net::IpAddr>().is_err())
+        .then(|| host.to_owned())
+    })
+}
+
+fn task_outcome_summary(task: &Value) -> String {
+    let Some(status) = task.get("status").and_then(Value::as_str) else {
+        return String::new();
+    };
+    match status {
+        "unavailable" => "unavailable: no matching worker is available; try again when one is available".to_owned(),
+        "needs_action" => {
+            let reason = task.get("reason").and_then(Value::as_str).unwrap_or("unknown");
+            match reason {
+                "login" => match task_host(task) {
+                    Some(host) => format!("needs_action(login): sign in to {host} in the selected Chrome profile, then resume"),
+                    None => "needs_action(login): sign in to the task site in the selected Chrome profile, then resume".to_owned(),
+                },
+                "captcha" => "needs_action(captcha): complete the CAPTCHA in the selected browser, then resume".to_owned(),
+                "permission" => "needs_action(permission): grant the required permission, then resume".to_owned(),
+                "debugging_required" => "needs_action(debugging_required): enable Chrome remote debugging, then resume".to_owned(),
+                "approval_required" => "needs_action(approval_required): approve the task, then resume".to_owned(),
+                _ => format!("needs_action({reason})"),
+            }
+        }
+        "session_unavailable" => "session_unavailable: open the selected Chrome profile with the required signed-in session, then resume".to_owned(),
+        "busy" => "busy: wait for the worker to become available, then resume".to_owned(),
+        "cleanup_required" => "cleanup_required: complete the required cleanup, then resume".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn task_outcome_summaries(value: &Value) -> Vec<String> {
+    let tasks = value
+        .as_array()
+        .or_else(|| value.get("tasks").and_then(Value::as_array))
+        .or_else(|| value.get("workerTasks").and_then(Value::as_array));
+    match tasks {
+        Some(tasks) => tasks
+            .iter()
+            .map(task_outcome_summary)
+            .filter(|summary| !summary.is_empty())
+            .collect(),
+        None => {
+            let task = value.get("task").unwrap_or(value);
+            let summary = task_outcome_summary(task);
+            (!summary.is_empty()).then_some(summary).into_iter().collect()
+        }
+    }
 }
 
 fn token_file(path: &std::path::Path) -> Result<String> {
@@ -1041,14 +1132,23 @@ pub async fn run(command: &Command) -> Result<()> {
             run_id,
             url,
             scroll,
+            require_chrome,
+            existing_session,
         } => {
             let id = uuid(newsletter_id)?;
             let run = uuid(run_id)?;
-            let body = browser_task_body(url, *scroll)?;
+            let body = browser_task_body(url, *scroll, *require_chrome, *existing_session)?;
             let normalized_url = body["task"]["startUrl"]
                 .as_str()
                 .context("invalid browser task URL")?;
-            let key = event_request_key(&browser_task_operation(id, run, normalized_url, *scroll))?;
+            let key = event_request_key(&browser_task_operation(
+                id,
+                run,
+                normalized_url,
+                *scroll,
+                *require_chrome,
+                *existing_session,
+            ))?;
             api.call(
                 Method::POST,
                 &format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),
@@ -1346,6 +1446,11 @@ pub async fn run(command: &Command) -> Result<()> {
         }
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
+    if matches!(command, Command::BrowserTasks { .. } | Command::BrowserTaskGet { .. }) {
+        for summary in task_outcome_summaries(&result) {
+            println!("{summary}");
+        }
+    }
     Ok(())
 }
 
@@ -1649,7 +1754,7 @@ mod tests {
 
     #[test]
     fn browser_task_payload_is_observe_only_and_bound_to_one_public_host() {
-        let body = browser_task_body("https://events.example/founders?day=friday", 0).unwrap();
+        let body = browser_task_body("https://events.example/founders?day=friday", 0, false, false).unwrap();
         assert_eq!(body["capability"], "research.browser");
         assert_eq!(
             body["task"]["startUrl"],
@@ -1663,13 +1768,13 @@ mod tests {
             "https://events.example/path?access_token=secret",
             "https://user:pass@events.example/",
         ] {
-            assert!(browser_task_body(url, 0).is_err(), "{url} should be refused");
+            assert!(browser_task_body(url, 0, false, false).is_err(), "{url} should be refused");
         }
     }
 
     #[test]
     fn browser_task_scrolls_feeds_and_accepts_search_urls() {
-        let body = browser_task_body("https://www.linkedin.com/feed/", 3).unwrap();
+        let body = browser_task_body("https://www.linkedin.com/feed/", 3, false, false).unwrap();
         assert_eq!(
             body["task"]["steps"],
             json!([
@@ -1678,42 +1783,125 @@ mod tests {
                 { "kind": "scroll", "deltaY": 2000 }
             ])
         );
-        assert!(browser_task_body("https://www.linkedin.com/feed/", MAX_BROWSER_SCROLLS + 1).is_err());
+        assert!(browser_task_body("https://www.linkedin.com/feed/", MAX_BROWSER_SCROLLS + 1, false, false).is_err());
         for url in [
             "https://www.linkedin.com/search/results/content/?keywords=seed%20round&sortBy=%22date_posted%22",
             "https://x.com/search?q=founder%20pricing&f=live",
         ] {
-            assert!(browser_task_body(url, 0).is_ok(), "{url} should be accepted");
+            assert!(browser_task_body(url, 0, false, false).is_ok(), "{url} should be accepted");
         }
         for url in [
             "https://events.example/?api_key=abc",
             "https://events.example/?code=abc",
             "https://events.example/?sessionid=abc",
         ] {
-            assert!(browser_task_body(url, 0).is_err(), "{url} should be refused");
+            assert!(browser_task_body(url, 0, false, false).is_err(), "{url} should be refused");
         }
+    }
+
+    #[test]
+    fn require_chrome_adds_requirements_and_changes_request_key() {
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        let chrome = browser_task_body("https://events.example/calendar", 0, true, false).unwrap();
+        let session = browser_task_body("https://events.example/calendar", 0, false, true).unwrap();
+        let default = browser_task_body("https://events.example/calendar", 0, false, false).unwrap();
+
+        assert_eq!(chrome["requirements"]["browser"], "google-chrome");
+        assert!(chrome["requirements"].get("session").is_none());
+        assert_eq!(session["requirements"]["session"], "existing");
+        assert!(session["requirements"].get("browser").is_none());
+        assert!(default.get("requirements").is_none());
+        assert_ne!(
+            browser_task_operation(id, id, "https://events.example/calendar", 0, true, false),
+            browser_task_operation(id, id, "https://events.example/calendar", 0, false, false)
+        );
+        assert_ne!(
+            browser_task_operation(id, id, "https://events.example/calendar", 0, false, true),
+            browser_task_operation(id, id, "https://events.example/calendar", 0, false, false)
+        );
+    }
+
+    #[test]
+    fn needs_action_reasons_map_to_actionable_summaries() {
+        let cases = [
+            (json!({"status": "unavailable"}), "unavailable: no matching worker is available; try again when one is available"),
+            (json!({"status": "needs_action", "reason": "login", "task": {"startUrl": "https://events.example/calendar"}}), "needs_action(login): sign in to events.example in the selected Chrome profile, then resume"),
+            (json!({"status": "needs_action", "reason": "captcha"}), "needs_action(captcha): complete the CAPTCHA in the selected browser, then resume"),
+            (json!({"status": "needs_action", "reason": "permission"}), "needs_action(permission): grant the required permission, then resume"),
+            (json!({"status": "needs_action", "reason": "debugging_required"}), "needs_action(debugging_required): enable Chrome remote debugging, then resume"),
+            (json!({"status": "needs_action", "reason": "approval_required"}), "needs_action(approval_required): approve the task, then resume"),
+            (json!({"status": "session_unavailable"}), "session_unavailable: open the selected Chrome profile with the required signed-in session, then resume"),
+            (json!({"status": "busy"}), "busy: wait for the worker to become available, then resume"),
+            (json!({"status": "cleanup_required"}), "cleanup_required: complete the required cleanup, then resume"),
+            (json!({"status": "needs_action", "reason": "network_reset"}), "needs_action(network_reset)"),
+        ];
+
+        for (task, expected) in cases {
+            assert_eq!(task_outcome_summary(&task), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_worker_is_reported_not_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            socket.read(&mut request).await.unwrap();
+            socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"status\":\"unavailable\"}").await.unwrap();
+        });
+        let api = Api {
+            base: validated_url(&format!("http://{address}")).unwrap(),
+            token: "test-secret".into(),
+            client: Client::new(),
+        };
+
+        let task = api.call(Method::GET, "v1/tasks/synthetic", None, None).await.unwrap();
+        assert_eq!(
+            task_outcome_summary(&task),
+            "unavailable: no matching worker is available; try again when one is available"
+        );
+        responder.await.unwrap();
+    }
+
+    #[test]
+    fn browser_task_read_summaries_preserve_json_outcomes() {
+        let task = json!({"status": "busy"});
+        assert_eq!(serde_json::to_string_pretty(&task).unwrap(), "{\n  \"status\": \"busy\"\n}");
+        assert_eq!(
+            task_outcome_summaries(&task),
+            vec!["busy: wait for the worker to become available, then resume"]
+        );
+        let tasks = json!({"tasks": [{"status": "cleanup_required"}]});
+        assert_eq!(
+            task_outcome_summaries(&tasks),
+            vec!["cleanup_required: complete the required cleanup, then resume"]
+        );
     }
 
     #[test]
     fn browser_task_request_key_distinguishes_scroll_depth() {
         let id = "123e4567-e89b-12d3-a456-426614174000";
         assert_ne!(
-            browser_task_operation(id, id, "https://www.linkedin.com/feed/", 0),
-            browser_task_operation(id, id, "https://www.linkedin.com/feed/", 5)
+            browser_task_operation(id, id, "https://www.linkedin.com/feed/", 0, false, false),
+            browser_task_operation(id, id, "https://www.linkedin.com/feed/", 5, false, false)
         );
     }
 
     #[test]
     fn browser_task_request_key_is_stable_per_page_and_distinct_per_url() {
         let id = "123e4567-e89b-12d3-a456-426614174000";
-        let first = browser_task_operation(id, id, "https://events.example/a", 0);
+        let first = browser_task_operation(id, id, "https://events.example/a", 0, false, false);
         assert_eq!(
             first,
-            browser_task_operation(id, id, "https://events.example/a", 0)
+            browser_task_operation(id, id, "https://events.example/a", 0, false, false)
         );
         assert_ne!(
             first,
-            browser_task_operation(id, id, "https://events.example/b", 0)
+            browser_task_operation(id, id, "https://events.example/b", 0, false, false)
         );
         assert!(request_key(&"1".repeat(100), &first).len() <= 200);
         assert!(!first.contains("events.example"));
