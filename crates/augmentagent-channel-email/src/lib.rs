@@ -14,6 +14,7 @@ pub mod inbound;
 pub mod outlook;
 pub mod outlook_client;
 pub mod outbound;
+pub mod outlook_outbound;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
 pub mod prefilter;
@@ -32,6 +33,7 @@ pub use channel::{
 };
 pub use compose_dispatch::{compose_idem_key, ComposeQueueConfig, ComposeReplay, QueuedCompose};
 pub use inbound::{email_to_work_item, GmailInbound};
+pub use outlook_outbound::{OutlookDraftError, OutlookDrafts};
 pub use outbound::{
     classify_outbound, parse_rfc2822_or_ms, Classification, OutboundEvent, OutboundObserver,
     ACTION_ID_HEADER,
