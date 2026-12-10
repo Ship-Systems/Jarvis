@@ -818,6 +818,7 @@ fn dedupe_captures(captures: &[Value]) -> Vec<Value> {
                         .expect("deduplicated capture task IDs");
                     if !task_ids.iter().any(|id| id.as_str() == Some(task_id)) {
                         task_ids.push(json!(task_id));
+                        task_ids.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
                     }
                 }
             }
@@ -1422,6 +1423,18 @@ mod tests {
         let deduplicated = dedupe_captures(&captures);
 
         assert_eq!(deduplicated.len(), 1);
+        assert_eq!(deduplicated[0]["taskIds"], json!(["task-a", "task-b"]));
+    }
+
+    #[test]
+    fn duplicate_capture_task_ids_are_deterministic() {
+        let captures = vec![
+            json!({"taskId": "task-b", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "artifact"}]}),
+            json!({"taskId": "task-a", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "artifact"}]}),
+        ];
+
+        let deduplicated = dedupe_captures(&captures);
+
         assert_eq!(deduplicated[0]["taskIds"], json!(["task-a", "task-b"]));
     }
 
