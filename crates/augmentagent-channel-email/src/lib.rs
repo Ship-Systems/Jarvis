@@ -12,6 +12,7 @@ pub mod gmail;
 pub mod google;
 pub mod inbound;
 pub mod outlook;
+pub mod outlook_client;
 pub mod outbound;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
