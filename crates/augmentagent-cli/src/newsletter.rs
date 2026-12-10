@@ -982,6 +982,84 @@ fn citation_check(draft: &Value, evidence: &Value) -> Value {
     result
 }
 
+fn redact_worker_payload(payload: &mut Value) {
+    redact_worker_value(payload, false);
+}
+
+fn redact_worker_value(value: &mut Value, is_session: bool) {
+    match value {
+        Value::Object(object) => {
+            if is_session {
+                if let Some(id) = object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    object.remove("id");
+                    let digest = Sha256::digest(id.as_bytes());
+                    object.insert(
+                        "sessionRef".to_owned(),
+                        Value::String(format!("{digest:x}")[..12].to_owned()),
+                    );
+                }
+            }
+
+            let sensitive_keys: Vec<_> = object
+                .keys()
+                .filter(|key| is_sensitive_worker_key(key))
+                .cloned()
+                .collect();
+            for key in sensitive_keys {
+                object.remove(&key);
+            }
+
+            for (key, value) in object.iter_mut() {
+                redact_worker_value(value, key.eq_ignore_ascii_case("session"));
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact_worker_value(value, false);
+            }
+        }
+        Value::String(value) if is_sensitive_worker_url(value) => {
+            *value = "[redacted]".to_owned();
+        }
+        _ => {}
+    }
+}
+
+fn is_sensitive_worker_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "cookie"
+            | "cookies"
+            | "set-cookie"
+            | "websocketdebuggerurl"
+            | "devtoolsactiveport"
+            | "debuggerurl"
+            | "userdatadir"
+            | "profilepath"
+    )
+}
+
+fn is_sensitive_worker_url(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    if value.starts_with("ws://") || value.starts_with("wss://") {
+        return true;
+    }
+
+    let Some(address) = value.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    let Some((port, path)) = address.split_once('/') else {
+        return false;
+    };
+    !port.is_empty()
+        && port.chars().all(|character| character.is_ascii_digit())
+        && (path == "json" || path.starts_with("json?") || path.starts_with("json#"))
+}
+
 pub async fn run(command: &Command) -> Result<()> {
     if matches!(command, Command::Configure) {
         let mut token = String::new();
@@ -1043,7 +1121,7 @@ pub async fn run(command: &Command) -> Result<()> {
     } else {
         Api::from_local_config()?
     };
-    let result = match command {
+    let mut result = match command {
         Command::Configure | Command::ContextSet { .. } | Command::ContextGet => unreachable!(),
         Command::Create { name } => {
             let key = event_request_key("create")?;
@@ -1445,6 +1523,12 @@ pub async fn run(command: &Command) -> Result<()> {
             .await?
         }
     };
+    if matches!(
+        command,
+        Command::BrowserTask { .. } | Command::BrowserTasks { .. } | Command::BrowserTaskGet { .. }
+    ) {
+        redact_worker_payload(&mut result);
+    }
     println!("{}", serde_json::to_string_pretty(&result)?);
     if matches!(command, Command::BrowserTasks { .. } | Command::BrowserTaskGet { .. }) {
         for summary in task_outcome_summaries(&result) {
@@ -2093,5 +2177,84 @@ mod tests {
         }"#;
 
         assert_eq!(validated_proposal(raw).unwrap(), serde_json::from_str::<Value>(raw).unwrap());
+    }
+
+    #[test]
+    fn worker_payload_cookies_and_debugger_urls_are_redacted() {
+        let mut payload = json!({
+            "cookie": "cookie-value",
+            "nested": {
+                "COOKIES": ["cookie-value"],
+                "set-cookie": "cookie-value",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/x",
+                "devtoolsActivePort": "9222",
+                "debuggerUrl": "wss://127.0.0.1:9222/devtools/browser/x",
+                "userDataDir": "profile-directory",
+                "profilePath": "profile-directory",
+                "urls": [
+                    "ws://127.0.0.1:9222/devtools/page/x",
+                    "wss://127.0.0.1:9222/devtools/page/x",
+                    "http://127.0.0.1:9222/json"
+                ],
+                "tasks": [{"COOKIE": "cookie-value", "endpoint": "ws://127.0.0.1:9222/devtools/page/x"}]
+            }
+        });
+
+        redact_worker_payload(&mut payload);
+
+        assert!(payload.get("cookie").is_none());
+        let nested = &payload["nested"];
+        for key in [
+            "COOKIES",
+            "set-cookie",
+            "webSocketDebuggerUrl",
+            "devtoolsActivePort",
+            "debuggerUrl",
+            "userDataDir",
+            "profilePath",
+        ] {
+            assert!(nested.get(key).is_none(), "{key} was not redacted");
+        }
+        assert_eq!(
+            nested["urls"],
+            json!(["[redacted]", "[redacted]", "[redacted]"])
+        );
+        assert_eq!(
+            nested["tasks"],
+            json!([{"endpoint": "[redacted]"}])
+        );
+    }
+
+    #[test]
+    fn session_identity_is_opaque_sessionref() {
+        let mut payload = json!({"session": {"id": "session-value", "status": "active"}});
+
+        redact_worker_payload(&mut payload);
+
+        let session = &payload["session"];
+        assert!(session.get("id").is_none());
+        let session_ref = session["sessionRef"].as_str().unwrap();
+        assert_eq!(session_ref.len(), 12);
+        assert_eq!(
+            session_ref,
+            &format!("{:x}", Sha256::digest(b"session-value"))[..12]
+        );
+        assert!(session_ref.chars().all(|character| character.is_ascii_hexdigit()));
+        assert_eq!(session["status"], "active");
+    }
+
+    #[test]
+    fn unrelated_fields_pass_through_unchanged() {
+        let mut payload = json!({
+            "status": "complete",
+            "url": "https://events.example/results",
+            "nested": {"count": 2, "enabled": true},
+            "items": ["one", {"name": "two"}]
+        });
+        let expected = payload.clone();
+
+        redact_worker_payload(&mut payload);
+
+        assert_eq!(payload, expected);
     }
 }
