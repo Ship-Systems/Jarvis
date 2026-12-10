@@ -114,7 +114,7 @@ impl OutlookClient {
         let status = response.status();
         let body = response.text().await?;
         if !status.is_success() {
-            if token_error(&body) == Some("invalid_grant") {
+            if token_error(&body).as_deref() == Some("invalid_grant") {
                 grant.revoked_at_ms = Some((self.clock)());
                 self.save(&grant)?;
                 return Err(OutlookError::Revoked { account: requested_account.to_string() });
@@ -156,8 +156,8 @@ struct TokenResponse {
 }
 fn default_expiry() -> i64 { 3600 }
 
-fn token_error(body: &str) -> Option<&str> {
-    serde_json::from_str::<serde_json::Value>(body).ok()?.get("error")?.as_str()
+fn token_error(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body).ok()?.get("error")?.as_str().map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -209,6 +209,11 @@ mod tests {
         let err = client.access_token(ACCOUNT).await.unwrap_err();
         assert!(matches!(err, OutlookError::NotConnected { .. }));
         assert_eq!(err.to_string(), "Outlook account operator@example.com is not connected; run augmentagent outlook connect");
+    }
+
+    #[test]
+    fn parses_invalid_grant_error() {
+        assert_eq!(token_error(r#"{"error":"invalid_grant"}"#), Some("invalid_grant"));
     }
 
     #[tokio::test]
