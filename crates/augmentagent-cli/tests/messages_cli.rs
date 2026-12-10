@@ -154,8 +154,8 @@ fn context_stdout_is_compact_when_prepared_evidence_is_large() {
     assert!(result.get("enabled").is_some());
     assert!(result.get("context").is_none());
     assert!(result.get("evidence").is_none());
-    assert!(stdout.find("\"receipt_id\"").unwrap() < stdout.find("\"approval_context_notice\"").unwrap());
-    assert!(stdout.find("\"approval_context_notice\"").unwrap() < stdout.find("\"enabled\"").unwrap());
+    // JSON object member order is not part of this command's interface.
+    assert!(stdout.len() < 2_000, "context output must not include prepared evidence");
 }
 
 #[test]
