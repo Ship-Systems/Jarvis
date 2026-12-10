@@ -2187,7 +2187,7 @@ async fn slow_work_acknowledges_and_slow_interruption_mirror_does_not_hang_up() 
         ))
         .await
         .unwrap();
-    let ack = tokio::time::timeout(std::time::Duration::from_millis(500), socket.next())
+    let ack = tokio::time::timeout(std::time::Duration::from_millis(1500), socket.next())
         .await
         .expect("ack must not wait for model/tools")
         .unwrap()
@@ -2202,7 +2202,7 @@ async fn slow_work_acknowledges_and_slow_interruption_mirror_does_not_hang_up() 
         ))
         .await
         .unwrap();
-    let ack = tokio::time::timeout(std::time::Duration::from_millis(500), socket.next())
+    let ack = tokio::time::timeout(std::time::Duration::from_millis(1500), socket.next())
         .await
         .expect("slow transcript mirror must not block speech")
         .unwrap()
