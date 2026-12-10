@@ -231,7 +231,12 @@ async fn calendar_events(
     };
     let parsed = DateTime::parse_from_rfc3339(after)
         .map(|time| time.with_timezone(&Utc))
-        .zip(DateTime::parse_from_rfc3339(before).map(|time| time.with_timezone(&Utc)));
+        .ok()
+        .zip(
+            DateTime::parse_from_rfc3339(before)
+                .map(|time| time.with_timezone(&Utc))
+                .ok(),
+        );
     let Some((after, before)) = parsed.filter(|(after, before)| before > after) else {
         return (json!({"error":"calendar request has invalid time bounds"}), Vec::new());
     };
