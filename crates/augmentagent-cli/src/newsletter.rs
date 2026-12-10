@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use chrono_tz::Tz;
 use clap::Subcommand;
 use reqwest::{Client, Method, Url};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -706,6 +707,63 @@ fn task_outcome_summaries(value: &Value) -> Vec<String> {
     }
 }
 
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Readiness {
+    Pending { waiting: Vec<Value> },
+    Partial {
+        failed: Vec<Value>,
+        cancelled: Vec<Value>,
+    },
+    Ready,
+}
+
+fn readiness_tasks(value: &Value) -> Option<&Vec<Value>> {
+    value
+        .as_array()
+        .or_else(|| value.get("tasks").and_then(Value::as_array))
+        .or_else(|| value.get("workerTasks").and_then(Value::as_array))
+}
+
+fn readiness_task(task: &Value) -> Value {
+    json!({
+        "id": task.get("id").cloned().unwrap_or(Value::Null),
+        "status": task.get("status").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn research_readiness(run: &Value, tasks: &Value) -> Readiness {
+    let evidence_ingested = run
+        .get("evidenceIngested")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let Some(tasks) = readiness_tasks(tasks) else {
+        return Readiness::Pending {
+            waiting: vec![readiness_task(tasks)],
+        };
+    };
+
+    let mut waiting = Vec::new();
+    let mut failed = Vec::new();
+    let mut cancelled = Vec::new();
+    for task in tasks {
+        match task.get("status").and_then(Value::as_str) {
+            Some("completed") => {}
+            Some("failed") => failed.push(readiness_task(task)),
+            Some("cancelled") => cancelled.push(readiness_task(task)),
+            _ => waiting.push(readiness_task(task)),
+        }
+    }
+
+    if !waiting.is_empty() || !evidence_ingested {
+        Readiness::Pending { waiting }
+    } else if !failed.is_empty() || !cancelled.is_empty() {
+        Readiness::Partial { failed, cancelled }
+    } else {
+        Readiness::Ready
+    }
+}
+
 fn token_file(path: &std::path::Path) -> Result<String> {
     private_token_file(path, "NewsletterBuddy")
 }
@@ -1157,13 +1215,25 @@ pub async fn run(command: &Command) -> Result<()> {
         } => {
             let id = uuid(newsletter_id)?;
             let run = uuid(run_id)?;
-            api.call(
+            let run_result = api.call(
                 Method::GET,
                 &format!("v1/newsletters/{id}/research-runs/{run}"),
                 None,
                 None,
             )
-            .await?
+            .await?;
+            let tasks = api.call(
+                Method::GET,
+                &format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),
+                None,
+                None,
+            )
+            .await?;
+            json!({
+                "readiness": research_readiness(&run_result, &tasks),
+                "run": run_result,
+                "tasks": tasks,
+            })
         }
         Command::Cancel {
             newsletter_id,
@@ -1651,6 +1721,66 @@ mod tests {
         assert_eq!(
             (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
             (Duration::from_secs(10), Duration::from_secs(75))
+        );
+    }
+
+    #[test]
+    fn readiness_is_pending_while_a_browser_task_is_queued() {
+        let run = json!({"status": "completed", "evidenceIngested": false});
+        let tasks = json!({"tasks": [{"id": "browser-1", "status": "queued"}]});
+
+        assert_eq!(
+            research_readiness(&run, &tasks),
+            Readiness::Pending {
+                waiting: vec![json!({"id": "browser-1", "status": "queued"})],
+            }
+        );
+    }
+
+    #[test]
+    fn readiness_turns_ready_once_task_completes_with_evidence() {
+        let run = json!({"status": "completed", "evidenceIngested": true});
+        let tasks = json!({"tasks": [{"id": "browser-1", "status": "completed"}]});
+
+        assert_eq!(research_readiness(&run, &tasks), Readiness::Ready);
+        assert_eq!(
+            research_readiness(&json!({"status": "completed"}), &tasks),
+            Readiness::Pending { waiting: vec![] }
+        );
+    }
+
+    #[test]
+    fn failed_or_cancelled_task_gives_partial_and_unknown_status_stays_pending() {
+        let run = json!({"evidenceIngested": true});
+        let terminal = json!({"workerTasks": [
+            {"id": "browser-1", "status": "failed"},
+            {"id": "browser-2", "status": "cancelled"}
+        ]});
+
+        assert_eq!(
+            research_readiness(&run, &terminal),
+            Readiness::Partial {
+                failed: vec![json!({"id": "browser-1", "status": "failed"})],
+                cancelled: vec![json!({"id": "browser-2", "status": "cancelled"})],
+            }
+        );
+        assert_eq!(
+            research_readiness(&run, &json!([{"id": "browser-3", "status": "mystery"}])),
+            Readiness::Pending {
+                waiting: vec![json!({"id": "browser-3", "status": "mystery"})],
+            }
+        );
+        assert_eq!(
+            research_readiness(&run, &json!({"tasks": [{"id": "browser-4"}]})),
+            Readiness::Pending {
+                waiting: vec![json!({"id": "browser-4", "status": null})],
+            }
+        );
+        assert_eq!(
+            research_readiness(&run, &json!({"tasks": {}})),
+            Readiness::Pending {
+                waiting: vec![json!({"id": null, "status": null})],
+            }
         );
     }
 
