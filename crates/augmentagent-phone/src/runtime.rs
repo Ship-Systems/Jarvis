@@ -319,6 +319,8 @@ async fn history_worker(
             _ = stop.cancelled() => return Ok(()),
             _ = tick.tick() => {},
         }
+        // Cancellation is raced inside each delivery so interrupted history
+        // remains durable instead of being acknowledged during shutdown.
         service
             .deliver_live_history_until(agent.as_ref(), &stop)
             .await?;
