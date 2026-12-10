@@ -3812,7 +3812,7 @@ mod tests {
 
             assert!(messages.iter().all(|message| message.len() <= DISCORD_MSG_LIMIT));
             assert_eq!(messages.iter().filter(|message| message.contains(draft)).count(), 1);
-            assert!(messages.iter().any(|message| message == draft));
+            assert!(messages.iter().any(|message| message.as_str() == draft));
             for message in messages.iter().filter(|message| message.as_str() != draft) {
                 assert!(draft.lines().filter(|line| !line.is_empty()).all(|line| !message.contains(line)));
             }
