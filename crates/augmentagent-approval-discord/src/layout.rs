@@ -151,7 +151,13 @@ const MAX_SOURCES: usize = 5;
 pub fn append_sources_marker(draft: &str, sources: &[String]) -> String {
     let lines: Vec<String> = sources
         .iter()
-        .map(|source| source.replace(['\n', '\r'], " ").trim().to_string())
+        .map(|source| {
+            source
+                .replace(['\n', '\r'], " ")
+                .replace("-->", "-- >")
+                .trim()
+                .to_string()
+        })
         .filter(|source| !source.is_empty())
         .take(MAX_SOURCES)
         .collect();
@@ -1739,6 +1745,18 @@ mod tests {
         let sources: Vec<_> = (0..9).map(|n| format!("calendar:{n} — fact {n}")).collect();
         let (_, sources) = split_sources(&append_sources_marker("Hi.", &sources));
         assert_eq!(sources.len(), 5);
+    }
+
+    #[test]
+    fn source_text_cannot_terminate_its_card_only_marker() {
+        let draft = append_sources_marker(
+            "Hello.",
+            &["calendar:abc123 — join URL --> card-only".to_string()],
+        );
+        let (human, sources) = split_sources(&draft);
+        assert_eq!(human, "Hello.");
+        assert_eq!(sources, ["calendar:abc123 — join URL -- > card-only"]);
+        assert_eq!(strip_assumes_for_send(&draft), "Hello.");
     }
 
     #[test]
