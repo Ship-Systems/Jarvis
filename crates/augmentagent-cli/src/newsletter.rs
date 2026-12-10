@@ -728,6 +728,151 @@ impl Api {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "class", rename_all = "snake_case")]
+enum CaptureClass {
+    Verified,
+    Unverified { missing: Vec<String> },
+    Failed,
+}
+
+fn non_empty_field(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+}
+
+fn artifact_hashes(capture: &Value) -> Vec<String> {
+    let mut hashes = capture
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|artifact| artifact.get("sha256").and_then(Value::as_str))
+        .filter(|hash| !hash.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    hashes.sort();
+    hashes.dedup();
+    hashes
+}
+
+fn classify_capture(capture: &Value) -> CaptureClass {
+    if matches!(
+        capture.get("status").and_then(Value::as_str),
+        Some("failed" | "failure")
+    ) {
+        return CaptureClass::Failed;
+    }
+
+    let mut missing = Vec::new();
+    if !non_empty_field(capture.get("taskId")) {
+        missing.push("taskId".to_owned());
+    }
+    if !non_empty_field(capture.get("sourceUrl")) {
+        missing.push("sourceUrl".to_owned());
+    }
+    if !capture
+        .get("retrievedAt")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty() && chrono::DateTime::parse_from_rfc3339(value).is_ok())
+    {
+        missing.push("retrievedAt".to_owned());
+    }
+    if !non_empty_field(capture.pointer("/worker/os")) {
+        missing.push("worker.os".to_owned());
+    }
+    if !non_empty_field(capture.pointer("/worker/backend")) {
+        missing.push("worker.backend".to_owned());
+    }
+    if artifact_hashes(capture).is_empty() {
+        missing.push("artifacts[].sha256".to_owned());
+    }
+
+    if missing.is_empty() {
+        CaptureClass::Verified
+    } else {
+        CaptureClass::Unverified { missing }
+    }
+}
+
+fn dedupe_captures(captures: &[Value]) -> Vec<Value> {
+    let mut deduplicated = Vec::new();
+    let mut positions = BTreeMap::new();
+
+    for capture in captures {
+        let source_url = capture.get("sourceUrl").and_then(Value::as_str).filter(|url| !url.is_empty());
+        let hashes = artifact_hashes(capture);
+        let Some(source_url) = source_url.filter(|_| !hashes.is_empty()) else {
+            deduplicated.push(capture.clone());
+            continue;
+        };
+        let key = (source_url.to_owned(), hashes);
+        if let Some(&position) = positions.get(&key) {
+            if let Some(task_id) = capture.get("taskId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                if let Some(object) = deduplicated[position].as_object_mut() {
+                    let task_ids = object
+                        .entry("taskIds")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                        .expect("deduplicated capture task IDs");
+                    if !task_ids.iter().any(|id| id.as_str() == Some(task_id)) {
+                        task_ids.push(json!(task_id));
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut capture = capture.clone();
+        if let Some(task_id) = capture.get("taskId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            if let Some(object) = capture.as_object_mut() {
+                object.insert("taskIds".to_owned(), json!([task_id]));
+            }
+        }
+        positions.insert(key, deduplicated.len());
+        deduplicated.push(capture);
+    }
+    deduplicated
+}
+
+fn research_readiness(captures: &[Value]) -> Value {
+    json!({
+        "ingestedEvidence": captures
+            .iter()
+            .filter(|capture| classify_capture(capture) == CaptureClass::Verified)
+            .count()
+    })
+}
+
+fn annotated_captures(captures: &[Value]) -> Vec<Value> {
+    dedupe_captures(captures)
+        .into_iter()
+        .map(|mut capture| {
+            let class = serde_json::to_value(classify_capture(&capture))
+                .expect("capture class serializes");
+            if let Some(object) = capture.as_object_mut() {
+                object.insert("captureClass".to_owned(), class);
+            }
+            capture
+        })
+        .collect()
+}
+
+fn displayed_captures(mut response: Value) -> Value {
+    if let Some(captures) = response.as_array() {
+        return Value::Array(annotated_captures(captures));
+    }
+    for field in ["captures", "tasks", "evidence", "items"] {
+        let Some(captures) = response.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        response[field] = Value::Array(annotated_captures(captures));
+        return response;
+    }
+    response
+}
+
 fn citation_check(draft: &Value, evidence: &Value) -> Value {
     let items = draft
         .get("items")
@@ -958,13 +1103,15 @@ pub async fn run(command: &Command) -> Result<()> {
         } => {
             let id = uuid(newsletter_id)?;
             let run = uuid(run_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),
-                None,
-                None,
+            displayed_captures(
+                api.call(
+                    Method::GET,
+                    &format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),
+                    None,
+                    None,
+                )
+                .await?,
             )
-            .await?
         }
         Command::BrowserTaskGet {
             newsletter_id,
@@ -996,13 +1143,15 @@ pub async fn run(command: &Command) -> Result<()> {
         }
         Command::Evidence { newsletter_id } => {
             let id = uuid(newsletter_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/evidence"),
-                None,
-                None,
+            displayed_captures(
+                api.call(
+                    Method::GET,
+                    &format!("v1/newsletters/{id}/evidence"),
+                    None,
+                    None,
+                )
+                .await?,
             )
-            .await?
         }
         Command::Feedback {
             newsletter_id,
@@ -1233,6 +1382,84 @@ pub async fn run(command: &Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_missing_provenance_is_unverified_with_missing_fields() {
+        let capture = json!({
+            "taskId": "task-a",
+            "sourceUrl": "https://news.example/article",
+            "retrievedAt": "2026-01-02T03:04:05Z",
+            "worker": { "os": "linux" }
+        });
+
+        assert_eq!(
+            classify_capture(&capture),
+            CaptureClass::Unverified {
+                missing: vec!["worker.backend".into(), "artifacts[].sha256".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn capture_requires_valid_retrieval_provenance() {
+        let mut capture = verified_capture("task-a", "https://news.example/article");
+        capture["retrievedAt"] = json!("not-a-timestamp");
+
+        assert_eq!(
+            classify_capture(&capture),
+            CaptureClass::Unverified {
+                missing: vec!["retrievedAt".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn duplicate_captures_collapse_and_keep_task_ids() {
+        let captures = vec![
+            json!({"taskId": "task-a", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "first"}, {"sha256": "second"}]}),
+            json!({"taskId": "task-b", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "second"}, {"sha256": "first"}, {"sha256": "first"}]}),
+        ];
+
+        let deduplicated = dedupe_captures(&captures);
+
+        assert_eq!(deduplicated.len(), 1);
+        assert_eq!(deduplicated[0]["taskIds"], json!(["task-a", "task-b"]));
+    }
+
+    #[test]
+    fn readiness_ignores_unverified_captures() {
+        let captures = vec![
+            verified_capture("task-a", "https://news.example/verified"),
+            json!({"taskId": "task-b", "sourceUrl": "https://news.example/incomplete"}),
+            json!({"status": "failed", "taskId": "task-c"}),
+        ];
+
+        assert_eq!(research_readiness(&captures), json!({"ingestedEvidence": 1}));
+    }
+
+    #[test]
+    fn displayed_capture_arrays_are_classified_and_deduplicated() {
+        let response = displayed_captures(json!({"captures": [
+            verified_capture("task-a", "https://news.example/article"),
+            verified_capture("task-b", "https://news.example/article"),
+            json!({"status": "failed", "taskId": "task-c"})
+        ]}));
+
+        assert_eq!(response["captures"].as_array().unwrap().len(), 2);
+        assert_eq!(response["captures"][0]["taskIds"], json!(["task-a", "task-b"]));
+        assert_eq!(response["captures"][0]["captureClass"]["class"], "verified");
+        assert_eq!(response["captures"][1]["captureClass"]["class"], "failed");
+    }
+
+    fn verified_capture(task_id: &str, source_url: &str) -> Value {
+        json!({
+            "taskId": task_id,
+            "sourceUrl": source_url,
+            "retrievedAt": "2026-01-02T03:04:05Z",
+            "worker": {"os": "linux", "backend": "browser"},
+            "artifacts": [{"sha256": "artifact"}]
+        })
+    }
+
     use super::*;
 
     #[test]
