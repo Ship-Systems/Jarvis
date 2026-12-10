@@ -213,6 +213,12 @@ pub enum Command {
         newsletter_id: String,
         #[arg(long)]
         brief_revision: u32,
+        /// Research run that supplied the draft evidence.
+        #[arg(long)]
+        run_id: String,
+        /// Generate with failed or cancelled browser research disclosed in the draft.
+        #[arg(long)]
+        allow_partial: bool,
     },
     /// Save a cited proposal written by the current Jarvis reasoner.
     DraftSubmit {
@@ -220,6 +226,12 @@ pub enum Command {
         newsletter_id: String,
         #[arg(long)]
         brief_revision: u32,
+        /// Research run that supplied the draft evidence.
+        #[arg(long)]
+        run_id: String,
+        /// Save with failed or cancelled browser research disclosed in the draft.
+        #[arg(long)]
+        allow_partial: bool,
         #[arg(long)]
         proposal_json: String,
     },
@@ -277,6 +289,99 @@ fn browser_task_operation(
         format!("{newsletter_id}:{run_id}:{url}:{scroll}:{require_chrome}:{existing_session}").as_bytes(),
     );
     format!("browser-task:{digest:x}")
+}
+
+fn generate_operation(newsletter_id: &str, brief_revision: u32, run_id: &str) -> String {
+    format!("draft:{newsletter_id}:{brief_revision}:{run_id}")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResearchReadiness {
+    Ready,
+    Pending(usize),
+    Partial { failed: Vec<String>, cancelled: Vec<String> },
+}
+
+fn research_readiness(response: &Value) -> Result<ResearchReadiness> {
+    if let Some(status) = response.get("status").and_then(Value::as_str) {
+        match status {
+            "ready" => return Ok(ResearchReadiness::Ready),
+            "pending" => {
+                let pending = response.get("pending").and_then(Value::as_u64)
+                    .context("research readiness response is missing pending task count")?;
+                return Ok(ResearchReadiness::Pending(usize::try_from(pending)
+                    .context("research readiness pending task count is too large")?));
+            }
+            "partial" => {
+                let ids = |name: &str| -> Result<Vec<String>> {
+                    response.get(name).and_then(Value::as_array)
+                        .context("research readiness response is missing task IDs")?
+                        .iter().map(|id| id.as_str().map(str::to_owned)
+                            .context("research readiness response has an invalid task ID"))
+                        .collect()
+                };
+                return Ok(ResearchReadiness::Partial { failed: ids("failed")?, cancelled: ids("cancelled")? });
+            }
+            _ => bail!("research readiness response has an invalid status"),
+        }
+    }
+
+    let tasks = response.as_array().or_else(|| response.get("tasks").and_then(Value::as_array))
+        .or_else(|| response.get("workerTasks").and_then(Value::as_array))
+        .context("research readiness response is missing browser tasks")?;
+    let mut pending = 0;
+    let mut failed = Vec::new();
+    let mut cancelled = Vec::new();
+    for task in tasks {
+        let id = task.get("id").and_then(Value::as_str)
+            .context("research readiness response has an invalid task ID")?;
+        match task.get("status").and_then(Value::as_str)
+            .context("research readiness response has an invalid task status")? {
+            "completed" | "succeeded" | "success" => {}
+            "failed" => failed.push(id.to_owned()),
+            "cancelled" => cancelled.push(id.to_owned()),
+            "queued" | "running" | "pending" => pending += 1,
+            _ => bail!("research readiness response has an invalid task status"),
+        }
+    }
+    if pending > 0 { Ok(ResearchReadiness::Pending(pending)) }
+    else if failed.is_empty() && cancelled.is_empty() { Ok(ResearchReadiness::Ready) }
+    else { Ok(ResearchReadiness::Partial { failed, cancelled }) }
+}
+
+fn draft_body(
+    brief_revision: u32,
+    proposal: Option<Value>,
+    run_id: &str,
+    allow_partial: bool,
+    readiness: &ResearchReadiness,
+) -> Result<Value> {
+    let mut body = json!({"briefRevision": brief_revision});
+    if let Some(proposal) = proposal { body["proposal"] = proposal; }
+    match readiness {
+        ResearchReadiness::Ready => {}
+        ResearchReadiness::Pending(pending) => bail!(
+            "research run {run_id} is not ready: {pending} browser task(s) still pending"
+        ),
+        ResearchReadiness::Partial { failed, cancelled } if !allow_partial => bail!(
+            "research run {run_id} has partial results: failed browser tasks: {}; cancelled browser tasks: {}",
+            failed.join(", "), cancelled.join(", ")
+        ),
+        ResearchReadiness::Partial { failed, cancelled } => {
+            body["partialResearch"] = json!({"failed": failed, "cancelled": cancelled});
+        }
+    }
+    Ok(body)
+}
+
+async fn draft_research_readiness(api: &Api, newsletter_id: &str, run_id: &str) -> Result<ResearchReadiness> {
+    let response = api.call(
+        Method::GET,
+        &format!("v1/newsletters/{newsletter_id}/research-runs/{run_id}/worker-tasks"),
+        None,
+        None,
+    ).await?;
+    research_readiness(&response)
 }
 
 fn event_request_key(operation: &str) -> Result<String> {
@@ -1318,23 +1423,36 @@ pub async fn run(command: &Command) -> Result<()> {
         Command::Generate {
             newsletter_id,
             brief_revision,
+            run_id,
+            allow_partial,
         } => {
             let id = uuid(newsletter_id)?;
-            let key = event_request_key(&format!("draft:{id}:{brief_revision}"))?;
+            let run = uuid(run_id)?;
+            let readiness = draft_research_readiness(&api, id, run).await?;
+            let body = draft_body(*brief_revision, None, run, *allow_partial, &readiness)?;
+            let key = event_request_key(&generate_operation(id, *brief_revision, run))?;
             api.call(
                 Method::POST,
                 &format!("v1/newsletters/{id}/drafts/generate"),
-                Some(json!({"briefRevision": brief_revision})),
+                Some(body),
                 Some(&key),
             )
             .await?
         }
-        Command::DraftSubmit { newsletter_id, brief_revision, proposal_json } => {
+        Command::DraftSubmit {
+            newsletter_id,
+            brief_revision,
+            run_id,
+            allow_partial,
+            proposal_json,
+        } => {
             let id = uuid(newsletter_id)?;
+            let run = uuid(run_id)?;
+            let readiness = draft_research_readiness(&api, id, run).await?;
             let proposal = validated_proposal(proposal_json)?;
-            let key = event_request_key(&format!("draft-submit:{id}:{brief_revision}"))?;
-            api.call(Method::POST, &format!("v1/newsletters/{id}/drafts"),
-                Some(json!({"briefRevision": brief_revision, "proposal": proposal})), Some(&key)).await?
+            let body = draft_body(*brief_revision, Some(proposal), run, *allow_partial, &readiness)?;
+            let key = event_request_key(&format!("draft-submit:{id}:{brief_revision}:{run}"))?;
+            api.call(Method::POST, &format!("v1/newsletters/{id}/drafts"), Some(body), Some(&key)).await?
         }
         Command::Draft {
             newsletter_id,
@@ -1423,6 +1541,69 @@ pub async fn run(command: &Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generate_refuses_while_research_pending() {
+        let run_id = "123e4567-e89b-12d3-a456-426614174001";
+        let readiness = research_readiness(&json!({
+            "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174002", "status": "running"}]
+        })).unwrap();
+
+        let error = draft_body(2, None, run_id, false, &readiness).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("research run {run_id} is not ready: 1 browser task(s) still pending")
+        );
+    }
+
+    #[test]
+    fn generate_partial_requires_flag_and_discloses_failures() {
+        let readiness = research_readiness(&json!({
+            "tasks": [
+                {"id": "123e4567-e89b-12d3-a456-426614174002", "status": "failed"},
+                {"id": "123e4567-e89b-12d3-a456-426614174003", "status": "cancelled"}
+            ]
+        })).unwrap();
+
+        let error = draft_body(2, None, "123e4567-e89b-12d3-a456-426614174001", false, &readiness)
+            .unwrap_err();
+        assert!(error.to_string().contains("123e4567-e89b-12d3-a456-426614174002"));
+        assert!(error.to_string().contains("123e4567-e89b-12d3-a456-426614174003"));
+
+        let body = draft_body(2, None, "123e4567-e89b-12d3-a456-426614174001", true, &readiness)
+            .unwrap();
+        assert_eq!(body["partialResearch"]["failed"], json!(["123e4567-e89b-12d3-a456-426614174002"]));
+        assert_eq!(body["partialResearch"]["cancelled"], json!(["123e4567-e89b-12d3-a456-426614174003"]));
+    }
+
+    #[test]
+    fn draft_submit_refuses_pending_and_discloses_allowed_partial_research() {
+        let run_id = "123e4567-e89b-12d3-a456-426614174001";
+        let pending = research_readiness(&json!({
+            "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174002", "status": "queued"}]
+        })).unwrap();
+        assert!(draft_body(2, Some(json!({"subject": "Synthetic"})), run_id, false, &pending)
+            .unwrap_err().to_string().contains("1 browser task(s) still pending"));
+
+        let partial = research_readiness(&json!({
+            "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174003", "status": "cancelled"}]
+        })).unwrap();
+        let body = draft_body(2, Some(json!({"subject": "Synthetic"})), run_id, true, &partial)
+            .unwrap();
+        assert_eq!(body["partialResearch"], json!({
+            "failed": [], "cancelled": ["123e4567-e89b-12d3-a456-426614174003"]
+        }));
+    }
+
+    #[test]
+    fn generate_request_key_includes_run_id() {
+        let newsletter_id = "123e4567-e89b-12d3-a456-426614174000";
+        assert_ne!(
+            request_key("123:456", &generate_operation(newsletter_id, 2, "123e4567-e89b-12d3-a456-426614174001")),
+            request_key("123:456", &generate_operation(newsletter_id, 2, "123e4567-e89b-12d3-a456-426614174002")),
+        );
+    }
 
     #[test]
     fn schedule_time_rejects_unknown_timezone_and_bad_local_time() {
