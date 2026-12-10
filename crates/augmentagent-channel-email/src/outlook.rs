@@ -34,6 +34,8 @@ pub struct GraphMessage {
     pub id: String,
     pub conversation_id: Option<String>,
     pub from: Option<String>,
+    pub to: String,
+    pub cc: String,
     pub subject: Option<String>,
     pub body: Option<String>,
     pub received_at: Option<String>,
@@ -86,7 +88,7 @@ impl GraphMailApi for OutlookGraphClient {
         let url = match link {
             Some(link) => link.to_string(),
             None => format!(
-                "{}/me/mailFolders/inbox/messages/delta?$select=id,conversationId,from,subject,body,receivedDateTime",
+                "{}/me/mailFolders/inbox/messages/delta?$select=id,conversationId,from,toRecipients,ccRecipients,subject,body,receivedDateTime",
                 self.base_url
             ),
         };
@@ -120,11 +122,30 @@ fn graph_message(value: &Value) -> Result<GraphMessage, OutlookError> {
         id: id.to_string(),
         conversation_id: value["conversationId"].as_str().map(str::to_string),
         from: value.pointer("/from/emailAddress/address").and_then(Value::as_str).map(str::to_string),
+        to: recipients(value, "toRecipients"),
+        cc: recipients(value, "ccRecipients"),
         subject: value["subject"].as_str().map(str::to_string),
         body: value.pointer("/body/content").and_then(Value::as_str).map(str::to_string),
         received_at: value["receivedDateTime"].as_str().map(str::to_string),
         removed: value.get("@removed").is_some(),
     })
+}
+
+fn recipients(value: &Value, field: &str) -> String {
+    value[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|recipient| {
+            let address = recipient.pointer("/emailAddress/address").and_then(Value::as_str)?;
+            let name = recipient.pointer("/emailAddress/name").and_then(Value::as_str);
+            Some(match name.filter(|name| !name.is_empty()) {
+                Some(name) => format!("{name} <{address}>"),
+                None => address.to_string(),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Stateful InboundSource over an Outlook inbox delta stream.
@@ -188,8 +209,8 @@ impl<G: GraphMailApi + 'static> InboundSource for OutlookInbound<G> {
 fn message_to_work_item(message: GraphMessage) -> WorkItem {
     let email = Email {
         attachments: Vec::new(),
-        to: String::new(),
-        cc: String::new(),
+        to: message.to,
+        cc: message.cc,
         message_id: message.id.clone(),
         thread_id: message.conversation_id,
         from: message.from.unwrap_or_default(),
@@ -237,6 +258,8 @@ mod tests {
                         id: "first".into(),
                         conversation_id: Some("thread".into()),
                         from: Some("sender@example.com".into()),
+                        to: String::new(),
+                        cc: String::new(),
                         subject: Some("One".into()),
                         body: Some("body".into()),
                         received_at: Some("2026-01-01T00:00:00Z".into()),
@@ -250,6 +273,8 @@ mod tests {
                         id: "deleted".into(),
                         conversation_id: None,
                         from: None,
+                        to: String::new(),
+                        cc: String::new(),
                         subject: None,
                         body: None,
                         received_at: None,
@@ -280,5 +305,30 @@ mod tests {
             *graph.links.lock().unwrap(),
             vec![None, Some("page-two".into()), Some("cursor-one".into())]
         );
+    }
+
+    #[test]
+    fn maps_graph_recipients_to_email_envelope() {
+        let message = graph_message(&serde_json::json!({
+            "id": "message-id",
+            "conversationId": "conversation-id",
+            "from": { "emailAddress": { "address": "sender@example.com" } },
+            "toRecipients": [
+                { "emailAddress": { "name": "Taylor", "address": "taylor@example.com" } },
+                { "emailAddress": { "address": "team@example.org" } }
+            ],
+            "ccRecipients": [
+                { "emailAddress": { "name": "Casey", "address": "casey@example.net" } }
+            ],
+            "subject": "Subject",
+            "body": { "content": "Body" },
+            "receivedDateTime": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+
+        let item = message_to_work_item(message);
+        let email: Email = serde_json::from_value(item.payload).unwrap();
+        assert_eq!(email.to, "Taylor <taylor@example.com>, team@example.org");
+        assert_eq!(email.cc, "Casey <casey@example.net>");
     }
 }
