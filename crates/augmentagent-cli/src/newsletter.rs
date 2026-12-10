@@ -716,7 +716,7 @@ fn readiness_task(task: &Value) -> Value {
     })
 }
 
-fn research_readiness(run: &Value, tasks: &Value) -> Readiness {
+fn run_readiness(run: &Value, tasks: &Value) -> Readiness {
     let evidence_ingested = run
         .get("evidenceIngested")
         .and_then(Value::as_bool)
@@ -1297,7 +1297,7 @@ pub async fn run(command: &Command) -> Result<()> {
             )
             .await?;
             json!({
-                "readiness": research_readiness(&run_result, &tasks),
+                "readiness": run_readiness(&run_result, &tasks),
                 "run": run_result,
                 "tasks": tasks,
             })
@@ -1740,7 +1740,7 @@ mod tests {
         let tasks = json!({"tasks": [{"id": "browser-1", "status": "queued"}]});
 
         assert_eq!(
-            research_readiness(&run, &tasks),
+            run_readiness(&run, &tasks),
             Readiness::Pending {
                 waiting: vec![json!({"id": "browser-1", "status": "queued"})],
             }
@@ -1752,9 +1752,9 @@ mod tests {
         let run = json!({"status": "completed", "evidenceIngested": true});
         let tasks = json!({"tasks": [{"id": "browser-1", "status": "completed"}]});
 
-        assert_eq!(research_readiness(&run, &tasks), Readiness::Ready);
+        assert_eq!(run_readiness(&run, &tasks), Readiness::Ready);
         assert_eq!(
-            research_readiness(&json!({"status": "completed"}), &tasks),
+            run_readiness(&json!({"status": "completed"}), &tasks),
             Readiness::Pending { waiting: vec![] }
         );
     }
@@ -1768,26 +1768,26 @@ mod tests {
         ]});
 
         assert_eq!(
-            research_readiness(&run, &terminal),
+            run_readiness(&run, &terminal),
             Readiness::Partial {
                 failed: vec![json!({"id": "browser-1", "status": "failed"})],
                 cancelled: vec![json!({"id": "browser-2", "status": "cancelled"})],
             }
         );
         assert_eq!(
-            research_readiness(&run, &json!([{"id": "browser-3", "status": "mystery"}])),
+            run_readiness(&run, &json!([{"id": "browser-3", "status": "mystery"}])),
             Readiness::Pending {
                 waiting: vec![json!({"id": "browser-3", "status": "mystery"})],
             }
         );
         assert_eq!(
-            research_readiness(&run, &json!({"tasks": [{"id": "browser-4"}]})),
+            run_readiness(&run, &json!({"tasks": [{"id": "browser-4"}]})),
             Readiness::Pending {
                 waiting: vec![json!({"id": "browser-4", "status": null})],
             }
         );
         assert_eq!(
-            research_readiness(&run, &json!({"tasks": {}})),
+            run_readiness(&run, &json!({"tasks": {}})),
             Readiness::Pending {
                 waiting: vec![json!({"id": null, "status": null})],
             }
