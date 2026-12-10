@@ -65,6 +65,150 @@ impl ConversationAgent for Agent {
         Ok(())
     }
 }
+
+struct BlockingHistoryAgent(tokio::sync::Notify);
+#[async_trait]
+impl ConversationAgent for BlockingHistoryAgent {
+    async fn answer(
+        &self,
+        _: &PhoneCall,
+        _: &str,
+        _: &str,
+        _: SpeechSender,
+        _: CancellationToken,
+    ) -> Result<String, AgentError> {
+        panic!("history delivery does not answer speech")
+    }
+    async fn interrupted(&self, _: &PhoneCall, _: &str) -> Result<(), AgentError> {
+        Ok(())
+    }
+    async fn mirror_transcript(&self, _: &PhoneCall, _: &str, _: &str) -> Result<(), AgentError> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+struct DeliveringHistoryAgent;
+#[async_trait]
+impl ConversationAgent for DeliveringHistoryAgent {
+    async fn answer(
+        &self,
+        _: &PhoneCall,
+        _: &str,
+        _: &str,
+        _: SpeechSender,
+        _: CancellationToken,
+    ) -> Result<String, AgentError> {
+        panic!("history delivery does not answer speech")
+    }
+    async fn interrupted(&self, _: &PhoneCall, _: &str) -> Result<(), AgentError> {
+        Ok(())
+    }
+    async fn mirror_transcript(&self, _: &PhoneCall, _: &str, _: &str) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn shutdown_cancels_slow_transcript_mirror_without_acknowledging_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
+    let account = SurfaceAccountRef::new(SurfacePlatform::new("slack").unwrap(), "team").unwrap();
+    let owner = SurfaceOwnerRef::new(account.clone(), "owner").unwrap();
+    let conversation = SurfaceConversationRef::new(account, "D-owner", None).unwrap();
+    store.bind_surface_owner(&owner, 0).unwrap();
+    store
+        .set_surface_control_conversation(&conversation, ControlConversationKind::Direct, 0)
+        .unwrap();
+    store.phone_import_destination("owner", "+12025550123", 0).unwrap();
+    let provider = Arc::new(Provider::default());
+    let service = Arc::new(PhoneService::new(
+        store.clone(),
+        provider.clone(),
+        Arc::new(Time(AtomicI64::new(100))),
+        PhoneConfig::new(
+            true,
+            "https://phone.example.test",
+            "runtime-test-verification-secret-32",
+            vec![OwnerLink {
+                surface_owner: owner.clone(),
+                owner_id: "owner".into(),
+            }],
+        )
+        .unwrap(),
+    ));
+    let grant = service.authorize(&owner, &conversation).unwrap();
+    let call = service
+        .tool(&grant, "call_owner", serde_json::json!({"request_id":"history"}))
+        .await
+        .unwrap();
+    let id = call["id"].as_str().unwrap();
+    store
+        .phone_provider_event(id, "CA-test", CallState::AwaitingAcceptance, 100)
+        .unwrap();
+    store.phone_accept(id, "CA-test", 101).unwrap();
+    store.phone_claim_relay(id, "CA-test").unwrap();
+    store.phone_bind_live_session(id, "session-test").unwrap();
+    store
+        .phone_append_live_transcript(
+            id,
+            "session-test",
+            &augmentagent_store::phone::LiveTranscript {
+                event_id: "history-event".into(),
+                user: true,
+                text: "Synthetic transcript".into(),
+                start_ms: 0.,
+                end_ms: 1.,
+            },
+        )
+        .unwrap();
+    let agent = Arc::new(BlockingHistoryAgent(tokio::sync::Notify::new()));
+    let runtime = PhoneRuntime::start(
+        service.clone(),
+        Arc::new(WebhookAuth::new("AC-test", "token")),
+        agent.clone(),
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), agent.0.notified())
+        .await
+        .expect("history mirror starts");
+    tokio::time::timeout(std::time::Duration::from_millis(500), runtime.shutdown())
+        .await
+        .expect("shutdown cancels the mirror")
+        .unwrap();
+    assert!(
+        store.phone_live_history_pending(id).unwrap(),
+        "cancelled delivery remains durable for retry"
+    );
+    assert_eq!(
+        *provider.starts.lock().unwrap(),
+        0,
+        "history shutdown does not probe the provider"
+    );
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        service.deliver_live_history(agent.as_ref()),
+    )
+    .await
+    .expect("bounded mirror delivery returns")
+    .unwrap();
+    assert!(
+        store.phone_live_history_pending(id).unwrap(),
+        "timed out delivery remains durable for retry"
+    );
+
+    service
+        .deliver_live_history(&DeliveringHistoryAgent)
+        .await
+        .unwrap();
+    assert!(
+        !store.phone_live_history_pending(id).unwrap(),
+        "a successful retry acknowledges the persisted batch"
+    );
+}
 #[tokio::test]
 async fn ac09_slow_cleanup_does_not_delay_other_deadlines_or_repeat_inflight_attempts() {
     let dir = tempfile::tempdir().unwrap();

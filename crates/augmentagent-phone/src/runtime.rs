@@ -319,21 +319,33 @@ async fn history_worker(
             _ = stop.cancelled() => return Ok(()),
             _ = tick.tick() => {},
         }
-        tokio::select! {
-            _ = stop.cancelled() => return Ok(()),
-            _ = service.deliver_live_history(agent.as_ref()) => {},
-        }
+        service
+            .deliver_live_history_until(agent.as_ref(), &stop)
+            .await?;
     }
 }
 
 impl PhoneService {
     pub async fn deliver_live_history(&self, agent: &dyn ConversationAgent) -> Result<(), Error> {
+        self.deliver_live_history_until(agent, &CancellationToken::new()).await
+    }
+
+    async fn deliver_live_history_until(
+        &self,
+        agent: &dyn ConversationAgent,
+        stop: &CancellationToken,
+    ) -> Result<(), Error> {
         self.store.phone_expire_live_history(self.clock.now_ms())?;
         for notice in self.store.phone_live_history_notices()? {
             let call = self.store.phone_provider_call(&notice.call_id)?;
             if self.authorize_call_origin(&call).is_err() { continue; }
-            if matches!(tokio::time::timeout(Duration::from_secs(5),
-                agent.call_ended(&call, &notice.key, &notice.text)).await, Ok(Ok(()))) {
+            let delivered = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                result = tokio::time::timeout(Duration::from_secs(5),
+                    agent.call_ended(&call, &notice.key, &notice.text)) => matches!(result, Ok(Ok(()))),
+            };
+            if delivered {
                 self.store.phone_live_history_notice_delivered(&call.id)?;
             }
         }
@@ -341,8 +353,13 @@ impl PhoneService {
             let call = self.store.phone_provider_call(&batch.call_id)?;
             // Call completion is allowed; revoked or changed chat authority is not.
             if self.authorize_call_origin(&call).is_err() { continue; }
-            if matches!(tokio::time::timeout(Duration::from_secs(5),
-                agent.mirror_transcript(&call, &batch.key, &batch.text)).await, Ok(Ok(()))) {
+            let delivered = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                result = tokio::time::timeout(Duration::from_secs(5),
+                    agent.mirror_transcript(&call, &batch.key, &batch.text)) => matches!(result, Ok(Ok(()))),
+            };
+            if delivered {
                 self.store.phone_live_history_delivered(&call.id, &batch.key)?;
             }
         }
