@@ -718,6 +718,32 @@ async fn revise_inner(
     }
 }
 
+fn append_revision_sources(draft: String, facts: &[crate::draft_evidence::GroundedFact]) -> String {
+    let sources: Vec<String> = facts
+        .iter()
+        .filter_map(|fact| {
+            let ids: Vec<_> = fact
+                .source_ids
+                .iter()
+                .map(|id| id.replace(['\n', '\r'], " ").trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            let text = fact.text.replace(['\n', '\r'], " ").trim().to_string();
+            (!ids.is_empty() && !text.is_empty()).then(|| {
+                format!("{} — {}", ids.join(", "), text.chars().take(240).collect::<String>())
+            })
+        })
+        .take(5)
+        .collect();
+    if sources.is_empty() {
+        return draft;
+    }
+    let (plain, needs) = augmentagent_approval_discord::split_needs_input(&draft);
+    let marked = augmentagent_approval_discord::append_sources_marker(&plain, &sources);
+    let asks: Vec<_> = needs.into_iter().map(|need| (need.kind, need.text)).collect();
+    augmentagent_approval_discord::append_needs_input_marker(&marked, &asks)
+}
+
 fn merge(record: &mut Value, extra: Value) {
     if let (Some(target), Some(source)) = (record.as_object_mut(), extra.as_object()) {
         for (key, value) in source {
@@ -786,7 +812,7 @@ async fn needs_context_redraft(
         "Could not attach revision evidence receipt"
     );
     Ok((
-        context.guard_draft(raw.trim()),
+        append_revision_sources(context.guard_draft(raw.trim()), &context.evidence.facts),
         evidence_ms,
         redraft_ms,
         mode,
@@ -836,7 +862,11 @@ async fn full_redraft(
         context.attach(store, action_id)?,
         "Could not attach revision evidence receipt"
     );
-    Ok((context.guard_draft(raw.trim()), evidence_ms, redraft_ms))
+    Ok((
+        append_revision_sources(context.guard_draft(raw.trim()), &context.evidence.facts),
+        evidence_ms,
+        redraft_ms,
+    ))
 }
 
 /// One line per revision so latency can be read straight from the log (#2012).

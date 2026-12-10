@@ -317,6 +317,22 @@ async fn needs_context_escalates_to_retrieval_once() {
 }
 
 #[tokio::test]
+async fn revision_with_grounded_facts_appends_sources_block() {
+    let f = fixture();
+    let agent = Recorder::default()
+        .edit("NEEDS_CONTEXT: the meeting link")
+        .evidence(json!({
+            "action":"ready",
+            "facts":[{"text":"join URL for Tue 10:00 sync","source_ids":["calendar:abc123"]}],
+            "gaps":[]
+        }))
+        .full("Here is the link.");
+    let draft = revise(&f, &agent, "include the meeting link", config()).await;
+    let (_, sources) = augmentagent_approval_discord::split_sources(&draft);
+    assert!(sources.iter().any(|source| source.contains("calendar:abc123")), "{sources:?}");
+}
+
+#[tokio::test]
 async fn malformed_edit_response_retries_then_falls_back_to_full_path() {
     let f = fixture();
     let agent = Recorder::default()
