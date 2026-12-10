@@ -266,6 +266,21 @@ pub(crate) fn awaits_initial_input(checkpoint:&Checkpoint)->bool {
 }
 /// Every reason → await pair an initial verifier hold can produce. #2370's
 /// guard proves each one leaves automatically; none waits on a human.
+/// Evidence and custody terminal parks that can be discarded and restarted.
+/// Guarded paths, credentials, and global-budget stops are deliberately absent.
+pub(crate) fn terminal_park_recovery_enabled() -> bool {
+    matches!(std::env::var("AUGMENTAGENT_AUTOSHIP_TERMINAL_PARK_RECOVERY").as_deref(), Ok("1") | Ok("true"))
+}
+
+pub(crate) const TERMINAL_PARK_RECOVERY_REASONS: &[(&str, &str)] = &[
+    ("acceptance_verifier_repair_exhausted", "await_acceptance_input_change"),
+    ("acceptance_verifier_amendment_declined", "await_acceptance_input_change"),
+    ("acceptance_contract_invalid", "await_acceptance_input_change"),
+    ("acceptance_strategies_exhausted", "await_new_execution_inputs"),
+    ("acceptance_verifier_evidence_unknown", "await_original_evidence_recovery"),
+    ("acceptance_verifier_infrastructure_unavailable", "await_verifier_infrastructure_recovery"),
+];
+
 pub(crate) const INITIAL_INPUT_WAITS:&[(&str,&str)]=&[
     ("acceptance_verifier_repair_exhausted","await_acceptance_input_change"),
     ("acceptance_verifier_amendment_declined","await_acceptance_input_change"),
