@@ -134,7 +134,7 @@ pub async fn run(store: Arc<Store>, op: Op, wiki_dir: Option<std::path::PathBuf>
             let reasoner=augmentagent_channel_core::build_reasoner();
             let prepared=augmentagent_channel_core::draft_workflow::prepare_latest(&store,reasoner.as_ref(),&source,&request,wiki_dir.as_deref()).await?;
             let approval_context_notice = prepared.guard_draft("");
-            println!("{}",serde_json::to_string(&json!({"enabled":prepared.enabled,"receipt_id":prepared.receipt_id,"context":prepared.seed,"evidence":prepared.evidence,"approval_context_notice":approval_context_notice}))?);
+            println!("{}",serde_json::to_string(&json!({"receipt_id":prepared.receipt_id,"approval_context_notice":approval_context_notice,"enabled":prepared.enabled}))?);
             Ok(())
         }
         Op::ContextReceipts {action_id} => {
