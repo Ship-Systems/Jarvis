@@ -139,6 +139,60 @@ pub fn append_assumes_marker(draft: &str, facts: &[String]) -> String {
     out
 }
 
+/// Sentinel fencing the grounded evidence sources used for a revision. Sources
+/// are card-only metadata, just like assumptions, and never reach recipients.
+const SOURCES_OPEN: &str = "<!--aa:sources\n";
+const SOURCES_CLOSE: &str = "\n-->";
+const SOURCES_OPEN_PREFIX: &str = "<!--aa:sources";
+const MAX_SOURCES: usize = 5;
+
+/// Append card-only grounded source lines to a draft. Empty lines leave the
+/// draft unchanged so source-free revisions retain their exact output.
+pub fn append_sources_marker(draft: &str, sources: &[String]) -> String {
+    let lines: Vec<String> = sources
+        .iter()
+        .map(|source| {
+            source
+                .replace(['\n', '\r'], " ")
+                .replace("-->", "-- >")
+                .trim()
+                .to_string()
+        })
+        .filter(|source| !source.is_empty())
+        .take(MAX_SOURCES)
+        .collect();
+    if lines.is_empty() {
+        return draft.to_string();
+    }
+    format!("{}\n\n{SOURCES_OPEN}{}{SOURCES_CLOSE}", draft.trim_end(), lines.join("\n"))
+}
+
+/// Split a persisted draft into its human-facing text and grounded source
+/// lines. Empty and malformed markers are removed from the card as metadata,
+/// but yield no source field.
+pub fn split_sources(draft: &str) -> (String, Vec<String>) {
+    let Some(open_at) = draft.rfind(SOURCES_OPEN_PREFIX) else {
+        return (draft.to_string(), Vec::new());
+    };
+    let after_open = match draft[open_at..].strip_prefix(SOURCES_OPEN) {
+        Some(_) => open_at + SOURCES_OPEN.len(),
+        None => return (draft[..open_at].trim_end().to_string(), Vec::new()),
+    };
+    let Some(rel_close) = draft[after_open..].find(SOURCES_CLOSE) else {
+        return (draft[..open_at].trim_end().to_string(), Vec::new());
+    };
+    let sources: Vec<String> = draft[after_open..after_open + rel_close]
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .take(MAX_SOURCES)
+        .collect();
+    let before = draft[..open_at].trim_end();
+    let after = draft[after_open + rel_close + SOURCES_CLOSE.len()..].trim_start();
+    let human = if after.is_empty() { before.to_string() } else { format!("{before}\n\n{after}") };
+    (human, sources)
+}
+
 /// Sentinel fencing the register (casing) warning the delivery layer attaches
 /// to a drafted DM whose sentence starts contradict the register the recipient
 /// writes in (#2014). Same carrier discipline as [`ASSUMES_OPEN`]: an HTML
@@ -270,11 +324,13 @@ pub fn unwrap_code_fence(text: &str) -> Option<String> {
 pub fn unwrap_fenced_draft(draft: &str) -> String {
     let (human, needs) = split_needs_input(draft);
     let (human, register) = split_register(&human);
+    let (human, sources) = split_sources(&human);
     let (prose, assumes) = split_assumes(&human);
     let Some(reply) = unwrap_code_fence(&prose) else {
         return draft.to_string();
     };
-    let mut out = append_assumes_marker(&reply, &assumes);
+    let mut out = append_sources_marker(&reply, &sources);
+    out = append_assumes_marker(&out, &assumes);
     if let Some(warning) = register {
         out = append_register_warning(&out, &warning);
     }
@@ -288,7 +344,7 @@ fn strip_markers_for_send(body: &str) -> String {
     // A complete marker comment anywhere (the model sometimes writes a
     // one-line `<!--aa:assumes …-->` before the reply) is spliced out; only
     // an unclosed one truncates, since everything after it is marker text.
-    while let Some(at) = [ASSUMES_OPEN_PREFIX, REGISTER_OPEN_PREFIX, "<!--aa:needs-input"].iter()
+    while let Some(at) = [ASSUMES_OPEN_PREFIX, SOURCES_OPEN_PREFIX, REGISTER_OPEN_PREFIX, "<!--aa:needs-input"].iter()
         .filter_map(|marker| clean.find(marker)).min()
     {
         touched = true;
@@ -557,6 +613,7 @@ fn card_embed_and_rows(
     // recipient's own messages is visible on the card without touching the
     // draft the owner approves.
     let (human_draft, register) = split_register(&human_draft);
+    let (human_draft, sources) = split_sources(&human_draft);
     // #785 — then lift out the assumed facts, so the preview is the reply the
     // recipient would get and the assumptions get their own field.
     let (human_draft, assumes) = split_assumes(&human_draft);
@@ -610,6 +667,9 @@ fn card_embed_and_rows(
     }
     if !assumes.is_empty() {
         embed = embed.field("⚠ Assumes", truncate(&format_assumes(&assumes), 1024), false);
+    }
+    if !sources.is_empty() {
+        embed = embed.field("Sourced from:", truncate(&sources.join("\n"), 1024), false);
     }
     if let Some(warning) = &register {
         embed = embed.field("⚠️ Register", truncate(warning, 1024), false);
@@ -1656,6 +1716,59 @@ mod tests {
         // Row-1 verbs untouched — the annotation is display-only.
         assert!(v.contains("aa:act-a1:approve"));
         assert!(v.contains("aa:act-a1:revise"));
+    }
+
+    #[test]
+    fn sources_block_renders_as_sourced_from_field() {
+        let draft = "Hi.\n\n<!--aa:sources\ncalendar:abc123 — join URL for Tue 10:00 sync\nwiki:plan — launch date\n-->";
+        let v = json(&approval_message("act-source", &email(), draft, 0));
+        assert!(v.contains("Sourced from:"), "missing sources field: {v}");
+        assert!(v.contains("calendar:abc123"));
+        assert!(v.contains("wiki:plan"));
+        assert!(!v.contains("aa:sources"), "raw fence leaked: {v}");
+    }
+
+    #[test]
+    fn empty_or_malformed_sources_blocks_are_not_card_fields() {
+        for draft in [
+            "Hi.\n\n<!--aa:sources\n-->",
+            "Hi.\n\n<!--aa:sources\ncalendar:abc123 — join URL",
+        ] {
+            let v = json(&approval_message("act-empty-source", &email(), draft, 0));
+            assert!(!v.contains("Sourced from:"), "unexpected sources field: {v}");
+            assert!(!v.contains("aa:sources"), "raw fence leaked: {v}");
+        }
+    }
+
+    #[test]
+    fn sources_marker_caps_at_five_non_empty_lines() {
+        let sources: Vec<_> = (0..9).map(|n| format!("calendar:{n} — fact {n}")).collect();
+        let (_, sources) = split_sources(&append_sources_marker("Hi.", &sources));
+        assert_eq!(sources.len(), 5);
+    }
+
+    #[test]
+    fn source_text_cannot_terminate_its_card_only_marker() {
+        let draft = append_sources_marker(
+            "Hello.",
+            &["calendar:abc123 — join URL --> card-only".to_string()],
+        );
+        let (human, sources) = split_sources(&draft);
+        assert_eq!(human, "Hello.");
+        assert_eq!(sources, ["calendar:abc123 — join URL -- > card-only"]);
+        assert_eq!(strip_assumes_for_send(&draft), "Hello.");
+    }
+
+    #[test]
+    fn strip_for_send_removes_sources_block() {
+        assert_eq!(
+            strip_assumes_for_send("Hello.\n\n<!--aa:sources\ncalendar:abc123 — join URL\n-->"),
+            "Hello."
+        );
+        assert_eq!(
+            strip_assumes_for_send("Hello.\n\n<!--aa:sources\ncalendar:abc123 — join URL"),
+            "Hello."
+        );
     }
 
     #[test]

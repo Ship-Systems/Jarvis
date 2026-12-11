@@ -718,6 +718,59 @@ async fn revise_inner(
     }
 }
 
+fn append_revision_sources(draft: String, facts: &[crate::draft_evidence::GroundedFact]) -> String {
+    let sources: Vec<String> = facts
+        .iter()
+        .filter_map(|fact| {
+            let ids: Vec<_> = fact
+                .source_ids
+                .iter()
+                .map(|id| id.replace(['\n', '\r'], " ").trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            let text = fact.text.replace(['\n', '\r'], " ").trim().to_string();
+            (!ids.is_empty() && !text.is_empty()).then(|| {
+                format!("{} — {}", ids.join(", "), text.chars().take(240).collect::<String>())
+            })
+        })
+        .take(5)
+        .collect();
+    if sources.is_empty() {
+        return draft;
+    }
+    let (plain, needs) = augmentagent_approval_discord::split_needs_input(&draft);
+    // A revision prompt can include the prior draft, including its card-only
+    // source marker. Replace that marker with the evidence for this revision
+    // so the card cannot render stale sources as part of the reply.
+    let (plain, _) = augmentagent_approval_discord::split_sources(&plain);
+    let marked = augmentagent_approval_discord::append_sources_marker(&plain, &sources);
+    let asks: Vec<_> = needs.into_iter().map(|need| (need.kind, need.text)).collect();
+    augmentagent_approval_discord::append_needs_input_marker(&marked, &asks)
+}
+
+#[cfg(test)]
+mod revision_sources_tests {
+    use super::*;
+    use crate::draft_evidence::GroundedFact;
+
+    #[test]
+    fn revision_sources_replace_prior_card_metadata_and_are_not_sent() {
+        let previous = "Hello.\n\n<!--aa:sources\ncalendar:old — old meeting time\n-->";
+        let draft = append_revision_sources(
+            previous.to_string(),
+            &[GroundedFact {
+                text: "join URL for Tue 10:00 sync".to_string(),
+                source_ids: vec!["calendar:abc123".to_string()],
+            }],
+        );
+
+        let (reply, sources) = augmentagent_approval_discord::split_sources(&draft);
+        assert_eq!(reply, "Hello.");
+        assert_eq!(sources, ["calendar:abc123 — join URL for Tue 10:00 sync"]);
+        assert_eq!(augmentagent_approval_discord::strip_assumes_for_send(&draft), "Hello.");
+    }
+}
+
 fn merge(record: &mut Value, extra: Value) {
     if let (Some(target), Some(source)) = (record.as_object_mut(), extra.as_object()) {
         for (key, value) in source {
@@ -786,7 +839,7 @@ async fn needs_context_redraft(
         "Could not attach revision evidence receipt"
     );
     Ok((
-        context.guard_draft(raw.trim()),
+        append_revision_sources(context.guard_draft(raw.trim()), &context.evidence.facts),
         evidence_ms,
         redraft_ms,
         mode,
@@ -836,7 +889,11 @@ async fn full_redraft(
         context.attach(store, action_id)?,
         "Could not attach revision evidence receipt"
     );
-    Ok((context.guard_draft(raw.trim()), evidence_ms, redraft_ms))
+    Ok((
+        append_revision_sources(context.guard_draft(raw.trim()), &context.evidence.facts),
+        evidence_ms,
+        redraft_ms,
+    ))
 }
 
 /// One line per revision so latency can be read straight from the log (#2012).
