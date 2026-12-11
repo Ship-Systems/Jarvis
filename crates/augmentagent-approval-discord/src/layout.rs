@@ -1200,17 +1200,53 @@ fn mime_boundary(headers: &str, lowered: &str) -> Option<String> {
     (!boundary.is_empty()).then(|| boundary.to_string())
 }
 
+/// Common elements that identify an HTML body when they appear as complete tags.
+const HTML_TAGS: &[&str] = &[
+    "html", "body", "head", "title", "script", "style", "div", "table", "tr", "td", "p",
+    "br", "span", "a", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "strong",
+    "em", "b", "i", "img", "hr", "font", "center", "blockquote",
+];
+
 /// Does this body look like an HTML document rather than plain text?
 fn looks_like_html(body: &str) -> bool {
-    let head = body.chars().take(4000).collect::<String>().to_ascii_lowercase();
-    ["<html", "<body", "<div", "<table", "<p>", "<p ", "<br", "<span", "</a>"]
-        .iter()
-        .any(|tag| head.contains(tag))
+    let head = body.chars().take(4000).collect::<String>();
+    head.match_indices('<')
+        .any(|(at, _)| is_html_tag(&head[at + 1..]))
+}
+
+fn is_html_tag(tag: &str) -> bool {
+    let (tag, closing) = match tag.strip_prefix('/') {
+        Some(tag) => (tag, true),
+        None => (tag, false),
+    };
+    HTML_TAGS.iter().any(|name| {
+        let Some(rest) = tag.get(name.len()..) else {
+            return false;
+        };
+        if !tag[..name.len()].eq_ignore_ascii_case(name) {
+            return false;
+        }
+        let Some(boundary) = rest.as_bytes().first() else {
+            return false;
+        };
+        if *boundary != b'>' && *boundary != b'/' && !boundary.is_ascii_whitespace() {
+            return false;
+        }
+        if *boundary == b'/' && !rest[1..].starts_with('>') {
+            return false;
+        }
+        let Some(end) = rest.find('>') else {
+            return false;
+        };
+        !rest[..end].contains('<')
+            && (!closing || rest[..end].bytes().all(|byte| byte.is_ascii_whitespace()))
+    })
 }
 
 /// Block-level tags whose boundary is a line break in the rendered text.
-const HTML_BLOCK_TAGS: [&str; 11] = [
-    "br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "table", "blockquote",
+const HTML_BLOCK_TAGS: [&str; 15] = [
+    "br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol",
+    "blockquote",
 ];
 
 /// Visible text of an HTML document: tags removed, `<head>`/`<title>`/
@@ -1583,6 +1619,66 @@ mod tests {
         assert_eq!(parse_reminder_action_id(&packed), Some((loop_id, 12_345)));
         // A raw action id with no cycle marker isn't a loop-nag id.
         assert_eq!(parse_reminder_action_id(loop_id), None);
+    }
+
+    #[test]
+    fn discord_body_normalizes_list_heading_and_anchor_fragments() {
+        let list = discord_body("<ul><li>One</li><li>Two</li></ul>");
+        assert_eq!(list, "One\nTwo\n");
+        assert!(!list.contains('<'));
+
+        let heading = discord_body("<h5>Title</h5>");
+        assert_eq!(heading, "Title\n");
+        assert!(!heading.contains('<'));
+
+        let anchor = discord_body("<a href=\"https://x.test\">Link</a>");
+        assert_eq!(anchor, "Link (https://x.test)\n");
+        assert!(!anchor.contains('<'));
+    }
+
+    #[test]
+    fn discord_body_leaves_plain_text_with_angle_brackets() {
+        let plain = "a < b and <3 from <john@example.com>";
+        assert_eq!(discord_body(plain), plain);
+    }
+
+    #[test]
+    fn looks_like_html_requires_a_supported_tag_boundary() {
+        for tag in [
+            "<a href=\"https://x.test\">",
+            "</ul>",
+            "<ol>",
+            "<li>",
+            "<h1>",
+            "<h2>",
+            "<h3>",
+            "<h4>",
+            "<h5>",
+            "<H6>",
+            "<strong>",
+            "<em>",
+            "<b>",
+            "<i>",
+            "<img src=\"image.test\">",
+            "<hr>",
+            "<font>",
+            "<center>",
+            "<td>",
+        ] {
+            assert!(looks_like_html(tag), "did not recognize {tag}");
+        }
+
+        for text in [
+            "<article>",
+            "<stronger>",
+            "<a",
+            "<a/invalid>",
+            "<3>",
+            "<john@example.com>",
+            "a < b",
+        ] {
+            assert!(!looks_like_html(text), "mistook {text} for HTML");
+        }
     }
 
     #[test]

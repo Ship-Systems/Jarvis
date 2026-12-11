@@ -37,6 +37,7 @@ use augmentagent_store::{
 use crate::gmail::{extract_bare_email, split_recipients, GmailApi};
 use crate::outbound::parse_rfc2822_or_ms;
 use crate::sigextract::{is_cc_only_bystander, is_event_blast, is_human_sender, is_meeting_invite};
+use crate::verification_code::is_verification_code_email;
 
 fn gmail_ingest_trigger(store: &Store, email: &Email, fallback: IngestTrigger) -> IngestTrigger {
     if !is_human_sender(&email.from, &email.body) {
@@ -490,6 +491,22 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             self.store
                 .mark_email_processed(&email.message_id, TriageResult::Skip)?;
             println!("[skip:loop-delivery] {} from={}", email.message_id, email.from);
+            return Ok(Some(DispatchOutcome::Skipped));
+        }
+        if is_verification_code_email(&email.from, &email.subject, &email.body) {
+            self.store.record_email_guard(&email.message_id, retry.map(|r| r.0), augmentagent_store::email_guards::EmailGuard::VerificationCode)?;
+            self.store.log_action(
+                &email.message_id,
+                email.thread_id.as_deref(),
+                &email.from,
+                &email.subject,
+                Some(&email.body),
+                None,
+                ActionStatus::Skipped,
+            )?;
+            self.store
+                .mark_email_processed(&email.message_id, TriageResult::Skip)?;
+            println!("[skip:verification-code] {} from={}", email.message_id, email.from);
             return Ok(Some(DispatchOutcome::Skipped));
         }
         if !self.config.dry_run {
@@ -2737,6 +2754,54 @@ mod tests {
         assert_eq!(broker.flag_posts.lock().unwrap().len(), 0);
         // Email is terminally processed so the next tick won't re-spawn.
         assert!(store.is_email_complete("m-bot").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_verification_code_email_is_skipped_without_a_model_call() {
+        let (store, _f) = tmp_store();
+        let gmail = Arc::new(StubGmail {
+            emails: vec![Email {
+                attachments: Vec::new(),
+                to: "owner@example.com".into(),
+                cc: String::new(),
+                message_id: "m-verification-code".into(),
+                thread_id: Some("t-verification-code".into()),
+                from: "noreply@accounts.example.com".into(),
+                subject: "Your sign-in code".into(),
+                body: "123456".into(),
+                date: "2026-05-27".into(),
+                account_entity_id: Some("acc1".into()),
+                platform: "gmail".into(),
+                kind: "dm".into(),
+            }],
+        });
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"reply","reason":"should not be used"}"#,
+        ]));
+        let broker = Arc::new(RecordingBroker::default());
+        let ch = GmailChannel::new(
+            store.clone(),
+            gmail,
+            reasoner.clone(),
+            broker.clone(),
+            GmailChannelConfig {
+                skill_dir: PathBuf::from("/tmp/nonexistent-skill"),
+                dry_run: false,
+                ..Default::default()
+            },
+        );
+
+        let out = ch.poll_once().await.unwrap();
+
+        assert_eq!(out.skipped, 1);
+        assert!(reasoner.prompts.lock().unwrap().is_empty());
+        assert!(broker.posts.lock().unwrap().is_empty());
+        assert!(broker.flag_posts.lock().unwrap().is_empty());
+        assert!(store.is_email_complete("m-verification-code").unwrap());
+        assert_eq!(
+            store.email_guard_history("m-verification-code").unwrap(),
+            "attempt 1: verification_code => skip"
+        );
     }
 
     /// #2246: the inbound copy of an email a loop sent to the owner's own
