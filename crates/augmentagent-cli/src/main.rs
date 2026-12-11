@@ -11620,6 +11620,66 @@ async fn git_run_as_committer(dir: &std::path::Path, args: &[&str]) -> Result<bo
     Ok(st.success())
 }
 
+/// Pull owner edits with the documented owner-wins policy, then restore only
+/// daemon-added schema list values that text conflict resolution omitted.
+async fn wiki_sync_pull_reconciled(dir: &std::path::Path) -> Result<(bool, String)> {
+    if !git_run(dir, &["fetch", "origin", "main"]).await? {
+        let head = git_capture(dir, &["rev-parse", "HEAD"]).await?.trim().to_string();
+        return Ok((true, head));
+    }
+    let pre_pull_head = git_capture(dir, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    let merge_base = git_capture(dir, &["merge-base", &pre_pull_head, "origin/main"])
+        .await?
+        .trim()
+        .to_string();
+    let pulled = git_run_as_committer(
+        dir,
+        &["pull", "--rebase", "-X", "ours", "origin", "main"],
+    )
+    .await?;
+    if !pulled {
+        return Ok((false, pre_pull_head));
+    }
+
+    let touched = git_capture(dir, &["diff", "--name-only", &merge_base, &pre_pull_head]).await?;
+    let mut changed = 0usize;
+    for rel in touched.lines().map(str::trim).filter(|path| {
+        path.starts_with("people/") && path.ends_with(".md")
+    }) {
+        let base_spec = format!("{merge_base}:{rel}");
+        let daemon_spec = format!("{pre_pull_head}:{rel}");
+        let base = git_capture(dir, &["show", &base_spec]).await.ok();
+        let daemon = match git_capture(dir, &["show", &daemon_spec]).await {
+            Ok(page) => page,
+            Err(_) => continue,
+        };
+        let path = dir.join(rel);
+        let Ok(rebased) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let result = augmentagent_wiki::crm::reconcile_rebased_page(
+            base.as_deref(),
+            &daemon,
+            &rebased,
+        );
+        if result.changed {
+            std::fs::write(&path, result.content)
+                .with_context(|| format!("write reconciled wiki page {}", path.display()))?;
+            changed += 1;
+        }
+    }
+    if changed != 0 {
+        if !git_run(dir, &["add", "people"]).await? {
+            anyhow::bail!("git add reconciled people pages failed");
+        }
+        let message = format!("wiki: reconcile {changed} page(s) after owner-wins rebase");
+        if !git_run_as_committer(dir, &["commit", "-m", &message]).await? {
+            anyhow::bail!("git commit reconciled wiki pages failed");
+        }
+    }
+    Ok((true, pre_pull_head))
+}
+
 /// Push current HEAD to `origin/main`. If the remote moved under us
 /// (someone edited on GitHub between our fetch and push), re-pull
 /// owner-wins once and retry.
@@ -11631,10 +11691,7 @@ async fn wiki_sync_push(dir: &std::path::Path) -> Result<()> {
         }
         if attempt == 0 {
             eprintln!("[wiki sync] push rejected (remote moved); re-pulling owner-wins and retrying");
-            let _ = git_run(dir, &["fetch", "origin", "main"]).await;
-            let _ =
-                git_run_as_committer(dir, &["pull", "--rebase", "-X", "ours", "origin", "main"])
-                    .await;
+            let _ = wiki_sync_pull_reconciled(dir).await;
         }
     }
     anyhow::bail!("wiki sync: push to origin/main failed after one retry");
@@ -12051,7 +12108,7 @@ async fn verify_private_wiki_remote(wiki_root: &std::path::Path) -> Result<()> {
 mod wiki_sync_lock_tests {
     use super::{
         acquire_wiki_sync_lock, git_run_as_committer, verify_private_wiki_remote,
-        wiki_sync_push, wiki_sync_remote,
+        wiki_sync_pull_reconciled, wiki_sync_push, wiki_sync_remote,
     };
 
     fn git(dir: &std::path::Path, args: &[&str]) {
@@ -12180,6 +12237,42 @@ mod wiki_sync_lock_tests {
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), "owner edit\n");
     }
+
+    #[tokio::test]
+    async fn reconcile_after_owner_wins_rebase_keeps_the_daemon_added_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("mirror.git");
+        let owner = dir.path().join("owner");
+        let agent = dir.path().join("agent");
+        git(dir.path(), &["init", "-q", "--bare", "--initial-branch=main", bare.to_str().unwrap()]);
+        git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), owner.to_str().unwrap()]);
+        git(&owner, &["config", "user.name", "Owner Example"]);
+        git(&owner, &["config", "user.email", "owner@example.invalid"]);
+        std::fs::create_dir(owner.join("people")).unwrap();
+        std::fs::write(owner.join("people/jane.md"), "---\nkind: person\nidentities:\n  email: [a@x.example]\n---\n\n# Jane\n").unwrap();
+        git(&owner, &["add", "people/jane.md"]);
+        git(&owner, &["commit", "-qm", "initial"]);
+        git(&owner, &["push", "-q", "origin", "main"]);
+        git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), agent.to_str().unwrap()]);
+        git(&agent, &["config", "user.name", "Agent Example"]);
+        git(&agent, &["config", "user.email", "agent@example.invalid"]);
+        std::fs::write(agent.join("people/jane.md"), "---\nkind: person\nidentities:\n  email: [a@x.example, b@z.example]\n---\n\n# Jane\n").unwrap();
+        git(&agent, &["commit", "-am", "daemon identity"]);
+        std::fs::write(owner.join("people/jane.md"), "---\nkind: person\nidentities:\n  email: [a@y.example]\n---\n\n# Jane\n").unwrap();
+        git(&owner, &["commit", "-am", "owner edit"]);
+        git(&owner, &["push", "-q", "origin", "main"]);
+
+        assert!(wiki_sync_pull_reconciled(&agent).await.unwrap().0);
+        wiki_sync_push(&agent).await.unwrap();
+        let output = std::process::Command::new("git")
+            .args(["--git-dir", bare.to_str().unwrap(), "show", "main:people/jane.md"])
+            .output()
+            .unwrap();
+        let page = String::from_utf8_lossy(&output.stdout);
+        assert!(page.contains("a@y.example"));
+        assert!(page.contains("b@z.example"));
+        assert!(!page.contains("a@x.example"));
+    }
 }
 
 async fn run_wiki_sync(cli: &Cli, dry_run: bool, no_pull: bool) -> Result<()> {
@@ -12274,17 +12367,7 @@ async fn run_wiki_sync(cli: &Cli, dry_run: bool, no_pull: bool) -> Result<()> {
     // (owner's GitHub state) is "ours", so `-X ours` makes OWNER edits win
     // same-line conflicts — the confirmed policy. Non-conflicting edits on
     // both sides still merge cleanly.
-    if !git_run(&wiki_root, &["fetch", "origin", "main"]).await? {
-        // No remote branch yet or offline — nothing to reconcile; push.
-        return wiki_sync_push(&wiki_root).await;
-    }
-    let pre_pull_head = git_capture(&wiki_root, &["rev-parse", "HEAD"]).await?;
-    let pre_pull_head = pre_pull_head.trim().to_string();
-    let pulled = git_run_as_committer(
-        &wiki_root,
-        &["pull", "--rebase", "-X", "ours", "origin", "main"],
-    )
-    .await?;
+    let (pulled, pre_pull_head) = wiki_sync_pull_reconciled(&wiki_root).await?;
     if !pulled {
         // Rebase couldn't auto-resolve (e.g. delete/modify). Preserve the
         // daemon's work on a backup branch, abort, and fail loudly. NO
