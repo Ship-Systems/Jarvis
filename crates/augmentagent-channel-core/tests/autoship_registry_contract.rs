@@ -38,6 +38,9 @@ fn registered_stages(document: &str) -> Result<BTreeSet<String>, String> {
     if stages.is_empty() {
         return Err("registry has no stages".into());
     }
+    if stages.len() != rows.len() {
+        return Err("duplicate stage row".into());
+    }
     for (_, next) in rows {
         if next.split(", ").any(|stage| !stages.contains(stage)) {
             return Err(format!("unknown legal next stage: {next}"));
@@ -234,4 +237,5 @@ fn registry_rejects_unregistered_pair_duplicate_owner_and_malformed_rows() {
     let original_stage_table = "| From | Legal next stages |\n| --- | --- |\n| intake | scope, held, retired |\n| scope | build, held, retired |\n| held | intake, scope, retired |\n| retired | retired |";
     assert!(registered_stages(original_stage_table).is_ok());
     assert!(registered_stages(&original_stage_table.replace("scope, held, retired", "scope, unregistered")).is_err());
+    assert!(registered_stages(&format!("{original_stage_table}\n| scope | held |"))).is_err();
 }
