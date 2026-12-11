@@ -375,9 +375,9 @@ pub const WIKI_DIR_ENV: &str = "AUGMENTAGENT_WIKI_DIR";
 /// Everything one poll pass needs to evaluate new DMs, resolved once.
 struct DmAlertPass {
     policy: DmAlertPolicy,
-    /// `None` when the configured wiki is unreadable, suppressing DM alerts
-    /// rather than calling a known person a stranger; an empty index (no wiki
-    /// configured) still allows first contacts.
+    /// `None` when the configured wiki is unreadable. Identity-dependent
+    /// modes are suppressed rather than calling a known person a stranger;
+    /// first-contact mode can safely use an empty index.
     index: Option<IdentityIndex>,
     source_url: String,
 }
@@ -400,7 +400,15 @@ impl DmAlertPass {
     /// `poll_once` stores it. An evaluation failure is logged and swallowed:
     /// a missed notification must never drop a message.
     fn evaluate(&self, store: &Store, conv: &Conversation, entry: &MessageEntry, prior: bool) {
-        let Some(index) = self.index.as_ref() else { return };
+        let empty_index;
+        let index = match self.index.as_ref() {
+            Some(index) => index,
+            None if self.policy.mode("imessage") == dm_alert::DmAlertMode::FirstContact => {
+                empty_index = IdentityIndex::default();
+                &empty_index
+            }
+            None => return,
+        };
         let title = clean_title(&conv.title);
         let mut event =
             DmEvent::inbound_dm("imessage", &conv.identifier, &entry.sender, &self.source_url);
@@ -565,7 +573,10 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tempfile::TempDir;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn fixture_bundle(dir: &std::path::Path, convs: &[(&str, &str, &str, &str)]) -> Bundle {
         // (identifier, dir, title, messages.md content)
@@ -948,6 +959,124 @@ mod tests {
         assert!(page.contains("iMessage group 'Ski Trip'"), "page:\n{page}");
     }
 
+    struct EnvGuard {
+        policy: Option<std::ffi::OsString>,
+        wiki_dir: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn capture() -> Self {
+            Self {
+                policy: std::env::var_os(dm_alert::POLICY_ENV),
+                wiki_dir: std::env::var_os(WIKI_DIR_ENV),
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.policy {
+                Some(value) => std::env::set_var(dm_alert::POLICY_ENV, value),
+                None => std::env::remove_var(dm_alert::POLICY_ENV),
+            }
+            match &self.wiki_dir {
+                Some(value) => std::env::set_var(WIKI_DIR_ENV, value),
+                None => std::env::remove_var(WIKI_DIR_ENV),
+            }
+        }
+    }
+
+    #[test]
+    fn poll_first_contact_alert_survives_unreadable_wiki() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::capture();
+        let (dir, _layout, store) = fresh_env();
+        let baseline = "---\n---\n\n### [2026-08-26T10:00:00-04:00] +14155550123\nold\n";
+        let incoming = "---\n---\n\n### [2026-08-26T11:00:00-04:00] +14155550456\nhello\n";
+        poll_once(
+            &fixture_bundle(
+                dir.path(),
+                &[("+14155550123", "Baseline", "Baseline", baseline)],
+            ),
+            &store,
+        )
+        .unwrap();
+
+        let unreadable_wiki = dir.path().join("unreadable-wiki");
+        std::fs::write(&unreadable_wiki, "not a directory").unwrap();
+        std::env::set_var(dm_alert::POLICY_ENV, "imessage=first-contact");
+        std::env::set_var(WIKI_DIR_ENV, &unreadable_wiki);
+        poll_once(
+            &fixture_bundle(
+                dir.path(),
+                &[
+                    ("+14155550123", "Baseline", "Baseline", baseline),
+                    ("+14155550456", "New Contact", "New Contact", incoming),
+                ],
+            ),
+            &store,
+        )
+        .unwrap();
+
+        let high: i64 = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM owner_alerts WHERE urgency='high'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(high, 1);
+    }
+
+    #[test]
+    fn poll_all_mode_stays_suppressed_with_unreadable_wiki() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::capture();
+        let baseline = "---\n---\n\n### [2026-08-26T10:00:00-04:00] +14155550123\nold\n";
+        let incoming = "---\n---\n\n### [2026-08-26T11:00:00-04:00] +14155550456\nhello\n";
+
+        for mode in ["all", "priority"] {
+            let (dir, _layout, store) = fresh_env();
+            poll_once(
+                &fixture_bundle(
+                    dir.path(),
+                    &[("+14155550123", "Baseline", "Baseline", baseline)],
+                ),
+                &store,
+            )
+            .unwrap();
+
+            let unreadable_wiki = dir.path().join("unreadable-wiki");
+            std::fs::write(&unreadable_wiki, "not a directory").unwrap();
+            std::env::set_var(dm_alert::POLICY_ENV, format!("imessage={mode}"));
+            std::env::set_var(WIKI_DIR_ENV, &unreadable_wiki);
+            poll_once(
+                &fixture_bundle(
+                    dir.path(),
+                    &[
+                        ("+14155550123", "Baseline", "Baseline", baseline),
+                        ("+14155550456", "New Contact", "New Contact", incoming),
+                    ],
+                ),
+                &store,
+            )
+            .unwrap();
+
+            let high: i64 = store
+                .with_conn(|c| {
+                    c.query_row(
+                        "SELECT COUNT(*) FROM owner_alerts WHERE urgency='high'",
+                        [],
+                        |r| r.get(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(high, 0, "{mode} alerts are suppressed");
+        }
+    }
+
     /// #2422 — every new DM is evaluated against the policy before it is
     /// stored: nothing until the owner opts the platform in, then one alert
     /// for a conversation's first inbound contact and nothing after it. A
@@ -955,6 +1084,8 @@ mod tests {
     /// alerts; one whose messages predate the previous poll is a backfill.
     #[test]
     fn poll_alerts_once_on_a_new_dm_only_once_the_policy_opts_imessage_in() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::capture();
         let (dir, _layout, store) = fresh_env();
         let entry = |ts: &str, handle: &str| format!("\n### [{ts}] {handle}\nyo\n");
         let page = |entries: &[String]| format!("---\n---\n{}", entries.concat());
