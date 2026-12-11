@@ -8,6 +8,7 @@ use crate::{
 };
 use augmentagent_store::{Email, Store};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -101,6 +102,121 @@ impl PreparedDraftContext {
             &receipt(&self.seed, &self.evidence, self.timings),
         )?;
         store.attach_draft_context_receipt(&copy, action_id)
+    }
+}
+
+fn trim_lookup_value(value: &str) -> &str {
+    value.trim_matches(|c: char| {
+        matches!(
+            c,
+            ' ' | '\t' | '\r' | '\n' | '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '['
+                | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+        )
+    })
+}
+
+fn lookup_values(text: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut push = |value: &str| {
+        let value = trim_lookup_value(value);
+        if !value.is_empty() && !values.iter().any(|known| known == value) {
+            values.push(value.to_string());
+        }
+    };
+
+    for word in text.split_whitespace() {
+        let lookup = trim_lookup_value(word);
+        if lookup.starts_with("https://") || lookup.starts_with("http://") {
+            push(lookup);
+        }
+        let email = lookup;
+        if email.matches('@').count() == 1 {
+            let (local, domain) = email.split_once('@').unwrap();
+            if !local.is_empty() && domain.contains('.') && !domain.starts_with('.') {
+                push(email);
+            }
+        }
+    }
+
+    let mut start = None;
+    for (index, character) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), '\0')))
+    {
+        if character.is_ascii_digit() || matches!(character, '+' | '-' | '(' | ')' | ' ') {
+            start.get_or_insert(index);
+            continue;
+        }
+        if let Some(begin) = start.take() {
+            let value = trim_lookup_value(&text[begin..index]);
+            let digits = value.chars().filter(char::is_ascii_digit).count();
+            if digits >= 7
+                && (value.starts_with('+')
+                    || value.contains('-')
+                    || value.contains(' ')
+                    || value.contains('('))
+            {
+                push(value);
+            }
+        }
+    }
+    values
+}
+
+fn revision_source_texts(
+    previous: &str,
+    email: &Email,
+    seed: &ContextSeed,
+    evidence: &EvidenceOutcome,
+    reused: &[Value],
+) -> Vec<String> {
+    let mut sources = vec![
+        previous.to_string(),
+        email.body.clone(),
+        email.subject.clone(),
+        email.from.clone(),
+        email.to.clone(),
+        email.cc.clone(),
+    ];
+    sources.push(serde_json::to_string(seed).expect("context is serializable"));
+    sources.extend(seed.messages.iter().map(|message| message.body.clone()));
+    sources.extend(seed.wiki.iter().map(|page| page.text.clone()));
+    sources.extend(
+        evidence
+            .reads
+            .iter()
+            .filter(|read| read.result.get("error").is_none())
+            .map(|read| read.result.to_string()),
+    );
+    sources.extend(reused.iter().map(Value::to_string));
+    sources
+}
+
+fn guard_unsourced_revision(draft: String, sources: &[String]) -> String {
+    let (plain, existing) = augmentagent_approval_discord::split_needs_input(&draft);
+    let sourced: HashSet<_> = sources
+        .iter()
+        .flat_map(|source| lookup_values(source))
+        .collect();
+    let mut gaps: Vec<_> = existing
+        .iter()
+        .map(|gap| (gap.kind.clone(), gap.text.clone()))
+        .collect();
+    for value in lookup_values(&plain) {
+        if !sourced.contains(&value) {
+            let gap = (
+                "unsourced".to_string(),
+                format!("Unverified value inserted by revision: {value}"),
+            );
+            if !gaps.contains(&gap) {
+                gaps.push(gap);
+            }
+        }
+    }
+    if gaps.len() == existing.len() {
+        draft
+    } else {
+        augmentagent_approval_discord::append_needs_input_marker(&plain, &gaps)
     }
 }
 
@@ -536,6 +652,7 @@ async fn revise_inner(
             &prior_feedback,
             &base,
             None,
+            &[],
             wiki_root,
             system_prompt,
             crate::draft_evidence::BUDGET_DEFAULT,
@@ -653,7 +770,16 @@ async fn revise_inner(
                 0,
                 started,
             );
-            Ok(draft)
+            Ok(guard_unsourced_revision(
+                draft,
+                &revision_source_texts(
+                    previous,
+                    email,
+                    &seed,
+                    &empty_evidence(),
+                    &reused.sources,
+                ),
+            ))
         }
         Some(EditResponse::NeedsContext(need)) => {
             let request = json!({"operation":"revise","previous_draft":previous,"prior_owner_instructions":prior_feedback,"latest_owner_instruction":feedback,"needed_information":need}).to_string();
@@ -663,9 +789,11 @@ async fn revise_inner(
                 reasoner,
                 email,
                 action_id,
+                previous,
                 &base,
                 &request,
                 &reused_block,
+                &reused.sources,
                 &need,
                 wiki_root,
                 system_prompt,
@@ -696,6 +824,7 @@ async fn revise_inner(
                 &prior_feedback,
                 &base,
                 Some(&reused_block),
+                &reused.sources,
                 wiki_root,
                 system_prompt,
                 crate::draft_evidence::BUDGET_DEFAULT,
@@ -733,9 +862,11 @@ async fn needs_context_redraft(
     reasoner: &dyn Reasoner,
     email: &Email,
     action_id: &str,
+    previous: &str,
     base: &str,
     request: &str,
     reused_block: &str,
+    reused_sources: &[Value],
     need: &str,
     wiki_root: Option<&Path>,
     system_prompt: &str,
@@ -786,7 +917,16 @@ async fn needs_context_redraft(
         "Could not attach revision evidence receipt"
     );
     Ok((
-        context.guard_draft(raw.trim()),
+        guard_unsourced_revision(
+            context.guard_draft(raw.trim()),
+            &revision_source_texts(
+                previous,
+                email,
+                &context.seed,
+                &context.evidence,
+                reused_sources,
+            ),
+        ),
         evidence_ms,
         redraft_ms,
         mode,
@@ -805,6 +945,7 @@ async fn full_redraft(
     prior_feedback: &[&str],
     base: &str,
     reused_block: Option<&str>,
+    reused_sources: &[Value],
     wiki_root: Option<&Path>,
     system_prompt: &str,
     budget: Duration,
@@ -836,7 +977,50 @@ async fn full_redraft(
         context.attach(store, action_id)?,
         "Could not attach revision evidence receipt"
     );
-    Ok((context.guard_draft(raw.trim()), evidence_ms, redraft_ms))
+    Ok((
+        guard_unsourced_revision(
+            context.guard_draft(raw.trim()),
+            &revision_source_texts(
+                previous,
+                email,
+                &context.seed,
+                &context.evidence,
+                reused_sources,
+            ),
+        ),
+        evidence_ms,
+        redraft_ms,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_inserted_url_absent_from_sources_is_flagged() {
+        let value = "https://meet.example.test/abc-defg-hij";
+        let draft = guard_unsourced_revision(format!("Join here: {value}"), &[]);
+        let (_, gaps) = augmentagent_approval_discord::split_needs_input(&draft);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].kind, "unsourced");
+        assert_eq!(
+            gaps[0].text,
+            format!("Unverified value inserted by revision: {value}")
+        );
+    }
+
+    #[test]
+    fn revision_value_present_in_previous_draft_or_evidence_is_not_flagged() {
+        let value = "https://meet.example.test/abc-defg-hij";
+        let draft = format!("Join here: {value}");
+        for sources in [
+            vec![format!("Previous draft: {value}")],
+            vec![format!("Read evidence: {value}")],
+        ] {
+            assert_eq!(guard_unsourced_revision(draft.clone(), &sources), draft);
+        }
+    }
 }
 
 /// One line per revision so latency can be read straight from the log (#2012).
