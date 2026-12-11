@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Durable workflow events
 
 `WorkflowStore::latest_workflow_events(now_ms)` returns

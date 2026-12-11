@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Required-workflow native VM transport
 
 Required autoship loggers select the common VM launcher for Claude, Codex and the

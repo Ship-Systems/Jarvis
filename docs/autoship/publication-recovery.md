@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Publication recovery
 
 The protected workflow retains the original repository, issue, branch, reviewed

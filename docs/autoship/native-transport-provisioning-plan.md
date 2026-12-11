@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Native provider confinement: implementation and provisioning plan
 
 Status: #1453 remains open. This plan does not authorize a production privilege,

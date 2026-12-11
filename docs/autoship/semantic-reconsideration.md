@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Authenticated semantic reconsideration (#2038)
 
 This is the implementation contract for recovering an autoship workflow held on

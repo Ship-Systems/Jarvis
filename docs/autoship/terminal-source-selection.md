@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Completed-work selection (#2076)
 
 Status: second engineering-review amendment validated locally: 2,061 CLI

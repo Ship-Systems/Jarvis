@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Codex 0.164.0 refresh protocol evidence
 
 The installed executable symlink inspected on 2026-10-26 resolved to the

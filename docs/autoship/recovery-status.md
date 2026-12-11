@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Autoship recovery and acceptance
 
 Status recorded November 11, 2026. GitHub PR/issue state and the deployed

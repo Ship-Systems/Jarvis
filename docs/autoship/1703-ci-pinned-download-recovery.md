@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Pinned CI download recovery
 
 Release-download HTTP 504s blocked recovery PR #1758 at head

@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Stale PR sweep
 
 The stale PR sweep finishes pull requests nobody is working. It is its own
