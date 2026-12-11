@@ -109,10 +109,22 @@ impl ClaudeHooks {
             .ok_or_else(|| anyhow::anyhow!("invalid primary settings"))?;
         let hooks = object.entry("hooks").or_insert_with(|| json!({})).as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("invalid primary hooks"))?;
-        let command = journal_hook_command(&script, journal, HOOK_CHECKPOINT_SECS, HOOK_KILL_GRACE_SECS);
+        let pre_tool_guards = hooks.remove("PreToolUse").unwrap_or_else(|| json!([]));
+        anyhow::ensure!(pre_tool_guards.is_array(), "invalid primary hook groups");
+        let guards = directory.path().join("pre-tool-guards.json");
+        let mut guard_file = std::fs::OpenOptions::new().write(true).create_new(true)
+            .mode(0o600).open(&guards)?;
+        serde_json::to_writer(&mut guard_file, &pre_tool_guards)?;
+        let pre_command = composed_journal_hook_command(&script, journal, &guards,
+            HOOK_CHECKPOINT_SECS, HOOK_KILL_GRACE_SECS);
+        // Run retained guards and checkpoint in one hook: sibling PreToolUse
+        // groups run in parallel, which could otherwise strand a started row.
+        hooks.insert("PreToolUse".into(), json!([{"matcher": ".*", "hooks": [{
+            "type": "command", "command": pre_command, "timeout": HOOK_CLAUDE_TIMEOUT_SECS
+        }]}]));
         // PermissionRequest marks a call refused by --allowedTools (non-interactive
         // runs cannot grant it), so its PreToolUse row does not block later calls.
-        for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"] {
+        for event in ["PostToolUse", "PostToolUseFailure", "PermissionRequest"] {
             let groups = hooks.entry(event).or_insert_with(|| json!([])).as_array_mut()
                 .ok_or_else(|| anyhow::anyhow!("invalid primary hook groups"))?;
             groups.push(json!({"matcher": ".*", "hooks": [{
@@ -167,15 +179,35 @@ const _: () = assert!(hook_answer_secs(HOOK_CHECKPOINT_SECS, HOOK_KILL_GRACE_SEC
 
 /// One command for every journal hook event.
 fn journal_hook_command(script: &Path, journal: &Path, checkpoint_secs: u64, kill_grace_secs: u64) -> String {
-    fn shell_quote(path: &Path) -> String {
-        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
-    }
-    let (script, journal) = (shell_quote(script), shell_quote(journal));
+    hook_command(script, &format!("--handoff-hook {}", shell_quote(journal)), checkpoint_secs, kill_grace_secs)
+}
+
+fn composed_journal_hook_command(
+    script: &Path,
+    journal: &Path,
+    guards: &Path,
+    checkpoint_secs: u64,
+    kill_grace_secs: u64,
+) -> String {
+    hook_command(
+        script,
+        &format!("--handoff-pre-hook {} {}", shell_quote(journal), shell_quote(guards)),
+        checkpoint_secs,
+        kill_grace_secs,
+    )
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn hook_command(script: &Path, arguments: &str, checkpoint_secs: u64, kill_grace_secs: u64) -> String {
+    let script = shell_quote(script);
     let answer_secs = hook_answer_secs(checkpoint_secs, kill_grace_secs);
     // fd 3: the relay pipe (checkpoint stderr). fd 4: the status pipe, read
     // by `$( )`. Neither the checkpoint nor the relay keeps fd 4, so a stuck
     // checkpoint cannot hold the status read open either.
-    format!("st=$( {{ {{ timeout -k {kill_grace_secs} {checkpoint_secs} python3 -I {script} --handoff-hook {journal} \
+    format!("st=$( {{ {{ timeout -k {kill_grace_secs} {checkpoint_secs} python3 -I {script} {arguments} \
         2>&3 3>&- 4>&- >/dev/null; echo \"$?\" >&4; }} 3>&1 | timeout {answer_secs} head -c 65536 >&2 4>&-; }} 4>&1 ); \
         case $st in 0) exit 0;; 2) exit 2;; esac; \
         echo 'Handoff checkpoint failed or did not finish in time; reconciliation required.' >&2; exit 2")
@@ -1008,7 +1040,12 @@ for line in sys.stdin:
         }).to_string());
         let launch = ClaudeHooks::prepare(&opts).unwrap().unwrap();
         let settings: Value = serde_json::from_str(&launch.settings_json).unwrap();
-        assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "existing-guard");
+        assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        let retained: Value = serde_json::from_slice(&std::fs::read(
+            launch._directory.path().join("pre-tool-guards.json")).unwrap()).unwrap();
+        assert_eq!(retained, json!([{"matcher": "Write", "hooks": [{
+            "type": "command", "command": "existing-guard"
+        }]}]));
         assert_eq!(settings["mcpServers"]["fixture"]["command"], "synthetic-server");
         for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"] {
             let groups = settings["hooks"][event].as_array().unwrap();
@@ -1016,7 +1053,7 @@ for line in sys.stdin:
             assert!(command.ends_with("exit 2"));
             assert!(command.contains("'\\''"));
         }
-        let command = settings["hooks"]["PreToolUse"][1]["hooks"][0]["command"].as_str().unwrap();
+        let command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
         let run = |event: Value| {
             use std::process::{Command, Stdio};
             let mut child = Command::new("sh").args(["-c", command])
@@ -1078,6 +1115,62 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn denied_sibling_guard_leaves_no_started_row() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = temp.path().join("operations.json");
+        let mut opts = crate::reasoner::loop_parse_opts();
+        opts.handoff_path = Some(journal.clone());
+        opts.settings_json = Some(json!({"hooks": {"PreToolUse": [{
+            "matcher": ".*", "hooks": [{"type": "command", "command": "sh -c 'exit 2'"}]
+        }]}}).to_string());
+        let launch = ClaudeHooks::prepare(&opts).unwrap().unwrap();
+        let settings: Value = serde_json::from_str(&launch.settings_json).unwrap();
+        let event = primary_event("PreToolUse", "synthetic-denied");
+        let codes: Vec<_> = settings["hooks"]["PreToolUse"].as_array().unwrap().iter()
+            .flat_map(|group| group["hooks"].as_array().unwrap().iter())
+            .map(|hook| run_hook(hook["command"].as_str().unwrap(), &event, None).0)
+            .collect();
+        assert!(codes.contains(&Some(2)));
+        let operations = std::fs::read(&journal).ok().map(|state| {
+            serde_json::from_slice::<Value>(&state).unwrap()["operations"].clone()
+        }).unwrap_or_else(|| json!([]));
+        assert_eq!(operations, json!([]));
+    }
+
+    #[test]
+    fn allowed_sibling_guard_still_journals_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = temp.path().join("operations.json");
+        let mut opts = crate::reasoner::loop_parse_opts();
+        opts.handoff_path = Some(journal.clone());
+        opts.settings_json = Some(json!({"hooks": {"PreToolUse": [
+            {"matcher": "mcp__fixture__send", "hooks": [{"type": "command", "command": "sh -c 'exit 0'"}]},
+            {"matcher": "Write", "hooks": [{"type": "command", "command": "sh -c 'exit 2'"}]}
+        ]}}).to_string());
+        let launch = ClaudeHooks::prepare(&opts).unwrap().unwrap();
+        let settings: Value = serde_json::from_str(&launch.settings_json).unwrap();
+        let pre = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        let post = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        let event = primary_event("PreToolUse", "synthetic-allowed");
+        assert_eq!(run_hook(pre, &event, None).0, Some(0));
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(state["operations"], json!([{
+            "tool": "mcp__fixture__send", "arguments": {"to": "synthetic"},
+            "primary_id": "synthetic-allowed", "status": "started"
+        }]));
+        let mut completed = event;
+        completed["hook_event_name"] = json!("PostToolUse");
+        completed["tool_response"] = json!({"content": [{"type": "text", "text": "synthetic-receipt"}]});
+        assert_eq!(run_hook(post, &completed, None).0, Some(0));
+        state = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(state["operations"][0]["status"], "completed");
+    }
+
+    #[test]
     fn journal_hook_is_one_pinned_fail_closed_command_for_every_event() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -1093,10 +1186,14 @@ for line in sys.stdin:
             echo 'Handoff checkpoint failed or did not finish in time; reconciliation required.' >&2; exit 2",
             shell_quoted(&script), shell_quoted(&journal));
         let settings: Value = serde_json::from_str(&launch.settings_json).unwrap();
-        for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"] {
+        for event in ["PostToolUse", "PostToolUseFailure", "PermissionRequest"] {
             assert_eq!(settings["hooks"][event], json!([{"matcher": ".*", "hooks": [{
                 "type": "command", "command": expected, "timeout": 60}]}]), "{event}");
         }
+        let pre = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(pre.contains("--handoff-pre-hook"));
+        assert!(pre.contains(&shell_quoted(&journal)));
+        assert!(pre.contains(&shell_quoted(&launch._directory.path().join("pre-tool-guards.json"))));
     }
 
     /// C1 without a model: the hook answers "block" within its bound however the
