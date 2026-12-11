@@ -1063,12 +1063,120 @@ fn mime_display_part(body: &str) -> Option<String> {
                 return Some(nested);
             }
         } else if part_type.contains("text/plain") {
-            return Some(part_body.trim_end_matches(['\r', '\n']).to_string());
+            let display_body = decode_transfer_encoding(part_headers, part_body)
+                .unwrap_or_else(|| part_body.to_string());
+            return Some(display_body.trim_end_matches(['\r', '\n']).to_string());
         } else if html.is_none() && part_type.contains("text/html") {
-            html = Some(html_display_text(part_body));
+            let display_body = decode_transfer_encoding(part_headers, part_body)
+                .unwrap_or_else(|| part_body.to_string());
+            html = Some(html_display_text(&display_body));
         }
     }
     html
+}
+
+/// Decode the two transfer encodings commonly used by text MIME parts.
+/// Malformed payloads return None so the caller can retain the raw part.
+fn decode_transfer_encoding(headers: &str, body: &str) -> Option<String> {
+    let encoding = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("Content-Transfer-Encoding")
+            .then(|| value.trim())
+    })?;
+
+    match encoding {
+        value if value.eq_ignore_ascii_case("base64") => decode_base64(body),
+        value if value.eq_ignore_ascii_case("quoted-printable") => decode_quoted_printable(body),
+        _ => None,
+    }
+}
+
+fn decode_base64(body: &str) -> Option<String> {
+    let encoded: Vec<u8> = body
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if encoded.len() % 4 != 0 {
+        return None;
+    }
+
+    let mut decoded = Vec::with_capacity(encoded.len() / 4 * 3);
+    for (index, chunk) in encoded.chunks_exact(4).enumerate() {
+        let last = index + 1 == encoded.len() / 4;
+        let padding = match (chunk[2], chunk[3]) {
+            (b'=', b'=') => 2,
+            (_, b'=') => 1,
+            (b'=', _) => return None,
+            _ => 0,
+        };
+        if padding > 0 && !last {
+            return None;
+        }
+        let sextets = [
+            base64_value(chunk[0])?,
+            base64_value(chunk[1])?,
+            if padding == 2 { 0 } else { base64_value(chunk[2])? },
+            if padding == 0 { base64_value(chunk[3])? } else { 0 },
+        ];
+        if (padding == 2 && sextets[1] & 0x0f != 0)
+            || (padding == 1 && sextets[2] & 0x03 != 0)
+        {
+            return None;
+        }
+        decoded.push(sextets[0] << 2 | sextets[1] >> 4);
+        if padding < 2 {
+            decoded.push(sextets[1] << 4 | sextets[2] >> 2);
+        }
+        if padding == 0 {
+            decoded.push(sextets[2] << 6 | sextets[3]);
+        }
+    }
+    Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_quoted_printable(body: &str) -> Option<String> {
+    let bytes = body.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'=' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        match bytes.get(index + 1) {
+            Some(b'\r') if bytes.get(index + 2) == Some(&b'\n') => index += 3,
+            Some(b'\n') => index += 2,
+            Some(high) => {
+                let low = *bytes.get(index + 2)?;
+                decoded.push(hex_value(*high)? << 4 | hex_value(low)?);
+                index += 3;
+            }
+            None => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Split a MIME entity into its header block and its body at the first blank
@@ -2545,6 +2653,66 @@ mod tests {
         assert!(d.contains("The plain alternative the sender wrote."), "{d}");
         assert!(!d.contains("Content-Type"), "MIME headers never render: {d}");
         assert!(!d.contains("ab-1"), "MIME boundaries never render: {d}");
+    }
+
+    #[test]
+    fn discord_body_decodes_base64_text_part() {
+        let body = concat!(
+            "Content-Type: multipart/alternative; boundary=encoded\r\n\r\n",
+            "--encoded\r\nContent-Type: text/plain\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "Q2Fmw6kgbWVl\r\n dGluZyBhdCAzcG0=\r\n--encoded--\r\n",
+        );
+
+        assert_eq!(discord_body(body), "Café meeting at 3pm");
+    }
+
+    #[test]
+    fn discord_body_decodes_quoted_printable_html_part() {
+        let body = concat!(
+            "Content-Type: multipart/alternative; boundary=encoded\r\n\r\n",
+            "--encoded\r\nContent-Type: text/html\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<p>Plan=3Dde=\r\ntails=C3=A9</p>\r\n--encoded--\r\n",
+        );
+
+        assert_eq!(discord_body(body), "Plan=detailsé\n");
+    }
+
+    #[test]
+    fn discord_body_malformed_base64_falls_back_to_raw() {
+        let body = concat!(
+            "Content-Type: multipart/alternative; boundary=encoded\r\n\r\n",
+            "--encoded\r\nContent-Type: text/plain\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "not valid base64!\r\n--encoded--\r\n",
+        );
+
+        assert_eq!(discord_body(body), "not valid base64!");
+    }
+
+    #[test]
+    fn discord_body_preserves_unsupported_and_malformed_encodings() {
+        for encoding in ["7bit", "8bit", "binary", "unknown", "quoted-printable"] {
+            let payload = if encoding == "quoted-printable" {
+                "not=ZZencoded"
+            } else {
+                "raw text"
+            };
+            let body = format!(concat!(
+                "Content-Type: multipart/alternative; boundary=encoded\r\n\r\n",
+                "--encoded\r\nContent-Type: text/plain\r\n",
+                "Content-Transfer-Encoding: {encoding}\r\n\r\n",
+                "{payload}\r\n--encoded--\r\n",
+            ));
+            assert_eq!(discord_body(&body), payload, "{encoding}");
+        }
+        let body = concat!(
+            "Content-Type: multipart/alternative; boundary=encoded\r\n\r\n",
+            "--encoded\r\nContent-Type: text/plain\r\n\r\n",
+            "raw text\r\n--encoded--\r\n",
+        );
+        assert_eq!(discord_body(body), "raw text");
     }
 
     // ---------------------------------------------------------------------
