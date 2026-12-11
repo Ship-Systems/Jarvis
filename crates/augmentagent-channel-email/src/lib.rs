@@ -23,6 +23,7 @@ pub mod scheduled;
 pub mod sender_auth;
 pub mod sigextract;
 pub mod tone;
+pub mod verification_code;
 mod channel;
 #[cfg(all(test, target_os = "linux"))]
 mod argv_stub;
