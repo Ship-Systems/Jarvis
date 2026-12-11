@@ -3170,7 +3170,9 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
         additional subdirectory. Resolve page and log paths against this root. \
         `journal/` under this root is machine-managed — never create or edit \
         anything there; record durable facts on people/threads/about pages and \
-        cite the message id instead (#1094). \
+        cite the message id instead (#1094). Never create or edit about/me.md: \
+        its owner profile and rules are owner-only; record owner facts on another \
+        about/ page. \
         After completing the updates, return a short final acknowledgement naming \
         the changed relative paths. If an operation fails, report the failure; \
         do not silently finish or claim that failed updates were completed.",
@@ -3814,6 +3816,20 @@ mod tests {
         assert_eq!(
             select_final_text(&blocks, None, TextCapture::AllBlocks),
             "first\n\nsecond"
+        );
+    }
+
+    #[test]
+    fn ingest_prompt_forbids_owner_profile_edits() {
+        let wiki = tempfile::tempdir().expect("wiki tmpdir");
+        let opts = ingest_opts("sys".into(), wiki.path().to_path_buf());
+
+        assert!(
+            opts.system_prompt
+                .to_ascii_lowercase()
+                .contains("never create or edit about/me.md"),
+            "{}",
+            opts.system_prompt
         );
     }
 
