@@ -16,6 +16,36 @@ const REQUIRED_COLUMNS: [&str; 7] = [
     "Spend limit",
 ];
 
+fn registered_stages(document: &str) -> Result<BTreeSet<String>, String> {
+    let start = document
+        .lines()
+        .position(|line| line.trim() == "| From | Legal next stages |")
+        .ok_or("stage table header missing")?;
+    let rows: Vec<_> = document
+        .lines()
+        .skip(start + 2)
+        .map(str::trim)
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| {
+            let cells: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+            if cells.len() != 2 || cells.iter().any(|cell| cell.is_empty()) {
+                return Err(format!("malformed stage row: {line}"));
+            }
+            Ok((cells[0], cells[1]))
+        })
+        .collect::<Result<_, _>>()?;
+    let stages: BTreeSet<_> = rows.iter().map(|(stage, _)| (*stage).to_owned()).collect();
+    if stages.is_empty() {
+        return Err("registry has no stages".into());
+    }
+    for (_, next) in rows {
+        if next.split(", ").any(|stage| !stages.contains(stage)) {
+            return Err(format!("unknown legal next stage: {next}"));
+        }
+    }
+    Ok(stages)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry {
     reason: String,
@@ -63,11 +93,7 @@ fn table_rows(document: &str) -> Result<Vec<Entry>, String> {
     Ok(rows)
 }
 
-fn validate(entries: &[Entry]) -> Result<(), String> {
-    let stages = BTreeSet::from([
-        "intake", "scope", "build", "verify", "review", "reconcile", "publish",
-        "await_checks", "merge", "held", "retired", "merged",
-    ]);
+fn validate(entries: &[Entry], stages: &BTreeSet<String>) -> Result<(), String> {
     let mut pairs = BTreeSet::new();
     let mut owners = BTreeMap::new();
     for entry in entries {
@@ -166,8 +192,9 @@ fn require_coverage(entries: &[Entry], emitted: &BTreeSet<(String, String)>) -> 
 
 #[test]
 fn registry_is_complete_and_historical_documents_link_to_it() {
+    let stages = registered_stages(REGISTRY).expect("stage registry parses");
     let entries = table_rows(REGISTRY).expect("registry parses");
-    validate(&entries).expect("registry is internally consistent");
+    validate(&entries, &stages).expect("registry is internally consistent");
     require_coverage(&entries, &source_emitted_pairs().expect("autoship sources parse"))
         .expect("every emitted pair is registered");
 
@@ -191,7 +218,8 @@ fn registry_is_complete_and_historical_documents_link_to_it() {
 fn registry_rejects_unregistered_pair_duplicate_owner_and_malformed_rows() {
     let valid = "| Reason | Action | Stage | Owner | Automatic exit | Backoff | Spend limit |\n| --- | --- | --- | --- | --- | --- | --- |\n| known | continue | scope | scope-controller | completion | none | bounded 1 attempt |";
     let entries = table_rows(valid).unwrap();
-    validate(&entries).unwrap();
+    let stages = BTreeSet::from([String::from("scope")]);
+    validate(&entries, &stages).unwrap();
 
     let emitted = BTreeSet::from([(String::from("unknown"), String::from("continue"))]);
     assert!(require_coverage(&entries, &emitted).is_err());
@@ -200,6 +228,10 @@ fn registry_rejects_unregistered_pair_duplicate_owner_and_malformed_rows() {
         "| known | continue | scope | scope-controller | completion | none | bounded 1 attempt |",
         "| known | continue | scope | scope-controller | completion | none | bounded 1 attempt |\n| known | wait | scope | recovery-sweep | completion | none | bounded 1 attempt |",
     );
-    assert!(validate(&table_rows(&duplicate_owner).unwrap()).is_err());
-    assert!(table_rows("| Reason | Action | Stage | Owner | Automatic exit | Backoff | Spend limit |\n| --- | --- | --- | --- | --- | --- | --- |\n| broken |").is_err());
+    assert!(validate(&table_rows(&duplicate_owner).unwrap(), &stages).is_err());
+    assert!(table_rows("| Reason | Action | Stage | Owner | Automatic exit | Backoff | Spend limit |\n| --- | --- | --- | --- | --- | --- |\n| broken |").is_err());
+
+    let original_stage_table = "| From | Legal next stages |\n| --- | --- |\n| intake | scope, held, retired |\n| scope | build, held, retired |\n| held | intake, scope, retired |\n| retired | retired |";
+    assert!(registered_stages(original_stage_table).is_ok());
+    assert!(registered_stages(&original_stage_table.replace("scope, held, retired", "scope, unregistered")).is_err());
 }
