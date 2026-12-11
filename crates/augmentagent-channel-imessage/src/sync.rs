@@ -386,9 +386,17 @@ impl DmAlertPass {
     fn open() -> Self {
         let index = match std::env::var_os(WIKI_DIR_ENV).filter(|root| !root.is_empty()) {
             None => Some(IdentityIndex::default()),
-            Some(root) => IdentityIndex::build(&WikiLayout::new(PathBuf::from(root)))
-                .inspect_err(|e| warn!(error = %e, "wiki index unavailable; skipping DM alerts"))
-                .ok(),
+            Some(root) => {
+                let root = PathBuf::from(root);
+                if !root.is_dir() {
+                    warn!(path = %root.display(), "wiki index unavailable; skipping DM alerts");
+                    None
+                } else {
+                    IdentityIndex::build(&WikiLayout::new(root))
+                        .inspect_err(|e| warn!(error = %e, "wiki index unavailable; skipping DM alerts"))
+                        .ok()
+                }
+            },
         };
         Self {
             policy: DmAlertPolicy::from_env(), index,
@@ -1006,6 +1014,10 @@ mod tests {
         std::fs::write(&unreadable_wiki, "not a directory").unwrap();
         std::env::set_var(dm_alert::POLICY_ENV, "imessage=first-contact");
         std::env::set_var(WIKI_DIR_ENV, &unreadable_wiki);
+        assert!(
+            DmAlertPass::open().index.is_none(),
+            "a non-directory wiki is unreadable"
+        );
         poll_once(
             &fixture_bundle(
                 dir.path(),
