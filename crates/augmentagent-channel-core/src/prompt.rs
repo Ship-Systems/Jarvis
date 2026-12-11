@@ -4,8 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use augmentagent_store::Email;
+use chrono::DateTime;
 
 use crate::code_mode::ToolManifest;
+use crate::relative_dates::annotate;
 
 /// Neutralize prompt-injection from untrusted inbound text before it is
 /// interpolated into a reasoner prompt (#299).
@@ -318,10 +320,14 @@ pub fn format_thread_history(messages: &[(String, String, String)]) -> String {
     let chunks: Vec<String> = messages
         .iter()
         .map(|(from, date, body)| {
+            let body = sanitize_untrusted(body.trim());
+            let body = DateTime::parse_from_rfc2822(date)
+                .or_else(|_| DateTime::parse_from_rfc3339(date))
+                .map(|sent| annotate(&body, sent))
+                .unwrap_or(body);
             format!(
-                "--- message ---\nFrom: {}\nDate: {date}\n\n{}\n",
+                "--- message ---\nFrom: {}\nDate: {date}\n\n{body}\n",
                 sanitize_untrusted(from),
-                sanitize_untrusted(body.trim()),
             )
         })
         .collect();
@@ -1238,6 +1244,27 @@ mod tests {
         // Only the real structural close tag survives.
         assert_eq!(out.matches("</thread_history>").count(), 1);
         assert!(out.contains("&lt;/thread_history&gt;"));
+    }
+
+    #[test]
+    fn format_thread_history_anchors_relative_dates() {
+        let messages = vec![
+            (
+                "sender@example.com".into(),
+                "Wed, 25 Nov 2026 09:00:00 -0500".into(),
+                "can we meet tomorrow?".into(),
+            ),
+            (
+                "sender@example.com".into(),
+                "garbage".into(),
+                "can we meet tomorrow?".into(),
+            ),
+        ];
+
+        let out = format_thread_history(&messages);
+
+        assert!(out.contains("tomorrow [=2026-11-26]?"));
+        assert!(out.contains("Date: garbage\n\ncan we meet tomorrow?\n"));
     }
 
     #[test]
