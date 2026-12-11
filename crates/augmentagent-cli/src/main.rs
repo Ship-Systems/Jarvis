@@ -9,6 +9,7 @@ mod team_coverage;
 mod owner_reply_sweep;
 mod linkedin_archive;
 mod disk_pressure;
+mod digest_coverage;
 mod autoship_worktree_cleanup;
 mod document_signing;
 mod loop_mailer;
@@ -10392,6 +10393,34 @@ async fn run_digest(
     // message limit. Backpressure (#99) keeps `pending` well under this in
     // practice; the digest prompt is told to enumerate every listed row.
     const DIGEST_LIST_CAP: usize = 25;
+    let digest_rows = flagged
+        .iter()
+        .take(DIGEST_LIST_CAP)
+        .map(|(from, subject, _)| digest_coverage::DigestRow {
+            section: "Flagged",
+            from: from.clone(),
+            subject: truncate(subject, 120),
+        })
+        .chain(pending_rows.iter().take(DIGEST_LIST_CAP).map(|(from, subject, _)| {
+            digest_coverage::DigestRow {
+                section: "Pending",
+                from: from.clone(),
+                subject: truncate(subject, 120),
+            }
+        }))
+        .collect::<Vec<_>>();
+    let digest_overflows = [
+        ("Flagged", flagged.len()),
+        ("Pending", pending_rows.len()),
+    ]
+    .into_iter()
+    .filter_map(|(section, total)| {
+        (total > DIGEST_LIST_CAP).then_some(digest_coverage::Overflow {
+            section,
+            count: total - DIGEST_LIST_CAP,
+        })
+    })
+    .collect::<Vec<_>>();
 
     let mut ctx = String::new();
     ctx.push_str(&format!(
@@ -10516,6 +10545,7 @@ async fn run_digest(
     let opts = digest_opts(cli.wiki_dir.clone());
     info!(window_hours = since_hours, post_discord, "composing digest");
     let mut digest = reasoner.call(&opts, &ctx).await?;
+    digest = digest_coverage::ensure_coverage(&digest, &digest_rows, &digest_overflows);
     // #2255: appended after composition so a dead LinkedIn session is in every
     // digest while it lasts, whatever the model chose to summarise.
     match augmentagent_channel_linkedin::session_guard::digest_line(&store) {
