@@ -50,7 +50,7 @@ class LogRotateInstallerTest(unittest.TestCase):
                     "LAUNCHCTL_LOADED": str(self.root / "loaded")}
 
     def run_script(self, action):
-        return subprocess.run([str(self.repo / f"scripts/{action}-log-rotate.sh")],
+        return subprocess.run(["bash", str(self.repo / f"scripts/{action}-log-rotate.sh")],
                               cwd=self.repo, env=self.env, text=True, capture_output=True)
 
     @property
