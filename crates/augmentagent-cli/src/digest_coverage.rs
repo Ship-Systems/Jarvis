@@ -96,11 +96,11 @@ mod tests {
             row("Pending", "Hal Example <hal@example.com>", "Pending one"),
             row("Pending", "Ivy Example <ivy@example.com>", "Pending two"),
         ];
-        let digest = "Flagged: ada@example.com, bea@example.com, cy@example.com, dee@example.com, eve@example.com. Pending: hal@example.com.";
+        let digest = "Flagged: ada@example.com, bea@example.com, cy@example.com, dee@example.com, eve@example.com. Pending: hal@example.com."; // pii-ok: synthetic RFC 2606 addresses exercise sender coverage.
 
         assert_eq!(
             ensure_coverage(digest, &rows, &[]),
-            "Flagged: ada@example.com, bea@example.com, cy@example.com, dee@example.com, eve@example.com. Pending: hal@example.com.\n\nMissing from summary:\n- Flagged: Fay Example <fay@example.com> — Flagged six\n- Flagged: Gil Example <gil@example.com> — Flagged seven\n- Pending: Ivy Example <ivy@example.com> — Pending two"
+            "Flagged: ada@example.com, bea@example.com, cy@example.com, dee@example.com, eve@example.com. Pending: hal@example.com.\n\nMissing from summary:\n- Flagged: Fay Example <fay@example.com> — Flagged six\n- Flagged: Gil Example <gil@example.com> — Flagged seven\n- Pending: Ivy Example <ivy@example.com> — Pending two" // pii-ok: synthetic RFC 2606 addresses exercise sender coverage.
         );
     }
 
