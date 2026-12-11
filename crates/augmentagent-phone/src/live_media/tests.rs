@@ -874,7 +874,9 @@ async fn queued_audio_barge_in(transcript: &str) -> (usize, u64) {
         let mut ws = accept_async(tcp).await.unwrap();
         let _ = next_non_progress(&mut ws).await.unwrap().unwrap();
         ws.send(Message::Text(json!({"type":"session.started","session":{"id":"live-test","model":"gpt-live-1","audio":{"format":{"type":"audio/pcmu","rate":8000},"output":{"voice":"gleam"}},"delegation":{"type":"client"}}}).to_string().into())).await.unwrap();
-        ws.send(Message::Text(json!({"type":"session.output_audio.delta","delta":STANDARD.encode([128; 160])}).to_string().into())).await.unwrap();
+        for _ in 0..101 {
+            ws.send(Message::Text(json!({"type":"session.output_audio.delta","delta":STANDARD.encode([128; 160])}).to_string().into())).await.unwrap();
+        }
         ws.send(Message::Text(json!({"type":"session.input_transcript.delta","event_id":"caller","delta":transcript,"start_ms":0,"end_ms":100}).to_string().into())).await.unwrap();
         let close = next_non_progress(&mut ws).await.unwrap().unwrap();
         let close: serde_json::Value = serde_json::from_str(close.to_text().unwrap()).unwrap();

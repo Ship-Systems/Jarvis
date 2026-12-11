@@ -128,8 +128,8 @@ async fn conversation(
     let barge_in = crate::relay::BargeIn::default();
     let mut caller_utterance = String::new();
     let mut output_cleared = false;
-    // At most one validated provider frame (16 KB) waits locally. Stop reading
-    // provider events while it waits; caller input, marks and stop remain live.
+    // At most one validated provider audio frame (16 KB) waits locally. Keep
+    // receiving provider events so caller transcripts can barge in.
     let mut pending_audio: Option<Vec<u8>> = None;
     let outcome:Result<(),LiveError>=async {
         let mut coordinator = LiveCall::new(service.clone(), &call.id, &session_id)?;
@@ -211,14 +211,19 @@ async fn conversation(
                         _=>return Err(LiveError::ConnectionLost),
                     }
                 }
-                input=connection.next(), if pending_audio.is_none()=>{
+                input=connection.next()=>{
                     let input=input?;
                     match &input {
                         LiveInput::Audio(audio)=>{
-                            caller_utterance.clear();
-                            output_cleared = false;
                             playback.received_output(audio.len());
-                            pending_audio = Some(audio.clone());
+                            if pending_audio.is_none() {
+                                caller_utterance.clear();
+                                output_cleared = false;
+                                pending_audio = Some(audio.clone());
+                            }
+                            // Keep receiving while the phone queue is full so
+                            // caller transcripts can barge in; newer audio is
+                            // stale rather than an unbounded local backlog.
                         }
                         LiveInput::Transcript { user: true, text, .. } => {
                             if !caller_utterance.is_empty() {
