@@ -41,7 +41,8 @@ fn parse_table(source: &str, heading: &str, columns: &[&str]) -> Result<Vec<Vec<
 
     let mut rows = Vec::new();
     for line in lines.iter().skip(start + 3) {
-        if line.trim().is_empty() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
             break;
         }
         let row = cells(line)?;
@@ -129,10 +130,28 @@ fn complete_valid_fixture_covers_controller_stages() {
 fn registry_rejects_malformed_and_incomplete_rows() {
     let malformed = complete_fixture().replace("| intake | none |", "intake | none |");
     assert!(validate(&malformed).is_err());
-    for field in ["intake", "intake_reason", "intake_action", "controller", "on_event", "event", "0"] {
-        let incomplete = complete_fixture().replacen(field, "", 1);
+    let row = "| intake | intake_reason | intake_action | controller | on_event | event | 0 |";
+    for (field, incomplete_row) in [
+        ("stage", "|  | intake_reason | intake_action | controller | on_event | event | 0 |"),
+        ("reason", "| intake |  | intake_action | controller | on_event | event | 0 |"),
+        ("action", "| intake | intake_reason |  | controller | on_event | event | 0 |"),
+        ("owner", "| intake | intake_reason | intake_action |  | on_event | event | 0 |"),
+        ("exit", "| intake | intake_reason | intake_action | controller |  | event | 0 |"),
+        ("backoff", "| intake | intake_reason | intake_action | controller | on_event |  | 0 |"),
+        ("spend", "| intake | intake_reason | intake_action | controller | on_event | event |  |"),
+    ] {
+        let incomplete = complete_fixture().replacen(row, incomplete_row, 1);
         assert!(validate(&incomplete).is_err(), "field {field}");
     }
+}
+
+#[test]
+fn registry_table_ends_at_a_following_heading_without_a_blank_line() {
+    let source = complete_fixture().replace(
+        "\n\n## Canonical entries",
+        "\n## Canonical entries",
+    );
+    assert!(validate(&source).is_ok());
 }
 
 #[test]
