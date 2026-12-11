@@ -1679,6 +1679,20 @@
     "evidence": null
   },
   {
+    "id": "installer:install-log-rotate.sh",
+    "source": "scripts/install-log-rotate.sh",
+    "linux_baseline": "Linux log rotation is provided by the existing housekeeping timer.",
+    "macos_target": "Mac install-log-rotate.sh installs a daily launchd agent that runs log rotation without changing unrelated services.",
+    "prerequisites": [
+      "release binary",
+      "private test home"
+    ],
+    "owner_issue": "https://example.com/issues/2600",
+    "test_plan": "Run scripts/tests/log_rotate_installer_test.py against stubbed launchd in a disposable home; check file, schedule and rollback.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "installer:install-omniroute.sh",
     "source": "scripts/install-omniroute.sh",
     "linux_baseline": "Explicit opt-in pinned OmniRoute systemd user installer; direct routing remains default.",
@@ -1866,6 +1880,20 @@
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1250",
     "test_plan": "Run scheduled_sync_installers_test for uninstall-finance-sync.sh in a disposable home, then verify two real Mac triggers and sleep/wake behavior.",
     "status": "in_progress",
+    "evidence": null
+  },
+  {
+    "id": "installer:uninstall-log-rotate.sh",
+    "source": "scripts/uninstall-log-rotate.sh",
+    "linux_baseline": "Linux log rotation is provided by the existing housekeeping timer.",
+    "macos_target": "Mac uninstall-log-rotate.sh unloads and removes only the daily log-rotation launchd agent.",
+    "prerequisites": [
+      "private test home",
+      "stubbed launchd"
+    ],
+    "owner_issue": "https://example.com/issues/2600",
+    "test_plan": "Run scripts/tests/log_rotate_installer_test.py against stubbed launchd in a disposable home; check file, schedule and rollback.",
+    "status": "unverified",
     "evidence": null
   },
   {

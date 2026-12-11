@@ -19,6 +19,13 @@ class ParityInventoryTests(unittest.TestCase):
         found = {**discover(), "channel:synthetic-new-channel": "crates/new/Cargo.toml"}
         self.assertIn("untracked capability: channel:synthetic-new-channel", validate(rows, found))
 
+    def test_log_rotate_installers_are_owned(self):
+        rows = {row["id"]: row for row in json.loads(MANIFEST.read_text())}
+        self.assertEqual(rows["installer:install-log-rotate.sh"]["source"],
+                         "scripts/install-log-rotate.sh")
+        self.assertEqual(rows["installer:uninstall-log-rotate.sh"]["source"],
+                         "scripts/uninstall-log-rotate.sh")
+
     def test_sidecar_without_readme_is_discovered(self):
         self.assertIn("sidecar:discord-voice", discover())
 
