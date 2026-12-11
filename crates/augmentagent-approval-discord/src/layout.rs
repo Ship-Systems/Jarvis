@@ -1042,13 +1042,20 @@ pub(crate) fn discord_body(email_body: &str) -> String {
     email_body.to_string()
 }
 
-/// The displayable part of a MIME `multipart/*` container: the sender's
-/// plain-text alternative when there is one, else its HTML part as text.
-/// `None` for anything that is not a container, which is the passthrough.
+/// The displayable text of a MIME body: a transfer-decoded top-level text
+/// entity, or a multipart container's plain-text alternative (falling back to
+/// its HTML part). `None` leaves non-MIME bodies unchanged.
 fn mime_display_part(body: &str) -> Option<String> {
-    let (headers, _) = split_mime_headers(body)?;
+    let (headers, part_body) = split_mime_headers(body)?;
     let lowered = headers.to_ascii_lowercase();
     if !lowered.contains("multipart/") {
+        let display_body = decode_transfer_encoding(headers, part_body)?;
+        if lowered.contains("text/plain") {
+            return Some(display_body.trim_end_matches(['\r', '\n']).to_string());
+        }
+        if lowered.contains("text/html") {
+            return Some(html_display_text(&display_body));
+        }
         return None;
     }
     let delimiter = format!("--{}", mime_boundary(headers, &lowered)?);
@@ -2761,6 +2768,23 @@ mod tests {
         );
 
         assert_eq!(discord_body(body), "Café meeting at 3pm");
+    }
+
+    #[test]
+    fn discord_body_decodes_transfer_encoded_single_part_body() {
+        let plain = concat!(
+            "Content-Type: text/plain; charset=UTF-8\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "Q2Fmw6kgbWVldGluZyBhdCAzcG0=",
+        );
+        assert_eq!(discord_body(plain), "Café meeting at 3pm");
+
+        let html = concat!(
+            "Content-Type: text/html; charset=UTF-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<p>Plan=3Ddetails=C3=A9</p>",
+        );
+        assert_eq!(discord_body(html), "Plan=detailsé\n");
     }
 
     #[test]
