@@ -106,6 +106,21 @@ if [[ "$ABS" != "$WIKI_ROOT_ABS"/* ]]; then
   exit 0
 fi
 
+# The owner profile carries writing preferences and agent behavior rules that
+# become instructions for every query. Check both the requested spelling and
+# resolved target so case variation and symlink/path normalization cannot bypass
+# this owner-only boundary.
+RESOLVED_REL="${ABS#"$WIKI_ROOT_ABS"/}"
+# Bash 3.2 (the macOS system shell) has no ${value,,} expansion.
+REQUESTED_REL_LOWER=$(printf '%s' "$REQUESTED_REL" | tr '[:upper:]' '[:lower:]')
+RESOLVED_REL_LOWER=$(printf '%s' "$RESOLVED_REL" | tr '[:upper:]' '[:lower:]')
+if [[ "$REQUESTED_REL_LOWER" == "about/me.md" || "$RESOLVED_REL_LOWER" == "about/me.md" ]]; then
+  REASON="about/me.md contains owner profile and rules and is owner-only. Ingest must not edit it; record durable owner facts on another about/ page instead. Tool=$TOOL path=$ABS"
+  jq -n --arg r "$REASON" \
+    '{decision:"block", reason:$r, hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$r}}'
+  exit 0
+fi
+
 # #1078 — deny writes to instruction/config files Claude Code or Codex
 # auto-load (CLAUDE.md, CLAUDE.local.md, .claude, .mcp.json, AGENTS.md). One
 # planted here would steer every later wiki call and survive in the private
