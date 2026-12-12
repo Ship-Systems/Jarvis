@@ -13331,7 +13331,10 @@ fn configure_newsletter_tools(
     // and `release` are deliberately NOT allowlisted: an approval binds an
     // audience and a release sends real email, so they stay owner-operated from
     // a terminal, never driven by the reasoner over untrusted research content.
-    for op in ["context-set", "context-get", "create", "brief", "research", "run", "cancel", "browser-task", "browser-tasks", "browser-task-get", "browser-task-cancel", "evidence", "feedback", "feedback-list", "rank", "rank-reset", "schedule-create", "schedule-list", "schedule-get", "schedule-edit", "schedule-run", "generate", "draft-submit", "draft", "deliveries"] {
+    for op in ["context-set", "context-get"]
+        .into_iter()
+        .chain(newsletter::AGENT_COMMANDS.iter().copied())
+    {
         opts.allowed_tools.push(format!("Bash(augmentagent newsletter {op} *)"));
         if let Some(bin) = &bin {
             opts.allowed_tools.push(format!("Bash({} newsletter {op} *)", bin.display()));
