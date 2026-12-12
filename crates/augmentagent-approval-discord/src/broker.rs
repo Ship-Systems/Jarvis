@@ -14,11 +14,11 @@ use augmentagent_store::{Email, Store};
 use crate::event_handler::Handler;
 use crate::layout::{
     approval_edit_message, approval_message, approval_message_noted, flag_notice_message,
-    scheduled_notice_message,
+    owner_dm_link_message, scheduled_notice_message,
 };
 use crate::loops::LoopCommandParser;
 use crate::voice_bridge::VoiceBridge;
-use crate::{ApprovalActionHandler, ApprovalBroker, ApprovalError, JournalOps, QueryHandler};
+use crate::{ApprovalActionHandler, ApprovalBroker, ApprovalError, JournalOps, OwnerDm, QueryHandler};
 
 #[derive(Clone)]
 pub struct DiscordConfig {
@@ -325,6 +325,24 @@ impl ApprovalBroker for DiscordApprovalBroker {
             .map_err(|e|ApprovalError::Discord(e.to_string()))?;
         Ok(format!("https://discord.com/channels/{}/{}/{}",guild,self.channel_id,posted.id))
     }
+    async fn post_owner_dm(&self, message: OwnerDm) -> Result<(), ApprovalError> {
+        let owner = self.owner_id.ok_or_else(|| {
+            ApprovalError::Discord("DISCORD_ALLOWED_USER_ID is required for owner DMs".into())
+        })?;
+        let channel = owner
+            .create_dm_channel(&*self.http)
+            .await
+            .map_err(|error| ApprovalError::Discord(error.to_string()))?;
+        let message = match message {
+            OwnerDm::Link { url } => owner_dm_link_message(&url),
+        };
+        channel
+            .id
+            .send_message(&*self.http, message)
+            .await
+            .map_err(|error| ApprovalError::Discord(error.to_string()))?;
+        Ok(())
+    }
     async fn note_compose_activity(&self, action_id: &str, email: &Email) -> Result<(), ApprovalError> {
         match crate::note_compose_card(&self.http, self.channel_id, action_id).await {
             Ok(true) => Ok(()),
@@ -531,6 +549,7 @@ mod inbox_mirror_tests {
     use augmentagent_store::alert_schedule::AlertNotice;
     use augmentagent_store::owner_alerts::{AlertState, OwnerAlert, Urgency};
     use augmentagent_store::web_chat::INBOX_THREAD_ID;
+    use mockito::{Matcher, Server};
 
     /// A broker whose Discord HTTP goes to a closed local port, so every
     /// Discord call fails fast: the inbox must not depend on it.
@@ -623,5 +642,52 @@ mod inbox_mirror_tests {
         let mut broker = offline_broker(Arc::new(Store::open(tempfile::tempdir().unwrap().path().join("x.db")).unwrap()));
         broker.store = None;
         assert!(broker.post_flag_notice(&email(), "r").await.is_err(), "Discord is still attempted");
+    }
+
+    #[tokio::test]
+    async fn post_owner_dm_opens_a_private_channel_and_sends_there() {
+        let mut server = Server::new_async().await;
+        // Serenity serializes its Snowflake newtype as a JSON number when
+        // opening a DM; Discord accepts that representation for recipient_id.
+        let open_dm = server
+            .mock("POST", "/api/v10/users/@me/channels")
+            .match_body(Matcher::PartialJson(serde_json::json!({"recipient_id": 42})))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"id":"77","type":1,"last_message_id":null,"last_pin_timestamp":null,"recipients":[{"id":"42","username":"owner","discriminator":"0001","avatar":null,"bot":false,"system":false,"mfa_enabled":false,"banner":null,"accent_color":null,"locale":null,"verified":false,"flags":0,"premium_type":0,"public_flags":0}]}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let send_dm = server
+            .mock("POST", "/api/v10/channels/77/messages")
+            .match_body(Matcher::PartialJson(serde_json::json!({
+                "content": "A private link is ready to open.",
+                "components": [{"components": [{"url": "https://portal.example/open"}]}]
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(serde_json::to_string(&serenity::all::Message::default()).unwrap())
+            .expect(1)
+            .create_async()
+            .await;
+        let http = serenity::http::HttpBuilder::new("test-token")
+            .proxy(server.url())
+            .ratelimiter_disabled(true)
+            .build();
+        let broker = DiscordApprovalBroker {
+            http: Arc::new(http),
+            bot_user_id: None,
+            channel_id: ChannelId::new(999),
+            owner_id: Some(UserId::new(42)),
+            store: None,
+        };
+
+        broker
+            .post_owner_dm(OwnerDm::Link { url: "https://portal.example/open".into() })
+            .await
+            .expect("owner DM posts through the private channel");
+
+        open_dm.assert_async().await;
+        send_dm.assert_async().await;
     }
 }

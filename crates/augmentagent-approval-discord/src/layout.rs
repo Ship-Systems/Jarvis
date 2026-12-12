@@ -14,6 +14,15 @@ use crate::custom_id::{CustomId, Verb};
 use crate::presets::{MAX_REDRAFT_ITERATIONS, PRESETS};
 
 const MAX_EMBED_DESCRIPTION: usize = 3800;
+
+/// Render an owner-DM link without exposing its target in message content.
+pub fn owner_dm_link_message(url: &str) -> CreateMessage {
+    CreateMessage::new()
+        .content("A private link is ready to open.")
+        .components(vec![CreateActionRow::Buttons(vec![
+            CreateButton::new_link(url).label("Open link"),
+        ])])
+}
 const SEPARATOR: &str = "\n\n— DRAFT —\n\n";
 
 /// Names of the display-only envelope markers the card carries as trailing
@@ -1559,6 +1568,16 @@ pub fn extract_feedback(rows: &[serenity::all::ActionRow]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_dm_link_layout_serializes_url_only_in_button() {
+        let url = "https://portal.example/open?token=unusual%26value";
+        let message = owner_dm_link_message(url);
+        let value = serde_json::to_value(message).expect("owner DM serializes");
+        let content = value["content"].as_str().expect("owner DM has content");
+        assert!(!content.contains(url), "URL leaked into content: {content}");
+        assert_eq!(value["components"][0]["components"][0]["url"], url);
+    }
 
     #[test]
     fn reminder_action_id_packs_and_unpacks_the_cycle_marker() {
