@@ -16316,6 +16316,45 @@ impl ApprovalActionHandler for ReplyApprover {
     }
 }
 
+fn do_not_contact_refusal(
+    wiki_root: Option<&Path>,
+    email: &augmentagent_store::Email,
+) -> Option<String> {
+    let root = wiki_root?;
+    let layout = augmentagent_wiki::WikiLayout::new(root.to_path_buf());
+    let index = augmentagent_wiki::IdentityIndex::build(&layout).ok()?;
+    let platform = if email.platform == "gmail" {
+        "email"
+    } else {
+        email.platform.as_str()
+    };
+    let handles = std::iter::once(email.from.as_str())
+        .chain(email.to.split(','))
+        .chain(email.cc.split(','));
+
+    for raw in handles {
+        let handle = raw
+            .split_once('<')
+            .and_then(|(_, rest)| rest.split_once('>').map(|(handle, _)| handle))
+            .unwrap_or(raw)
+            .trim();
+        let tagged = augmentagent_messages::handles::canonical(raw);
+        let (platform, handle) = match tagged.split_once(':') {
+            Some((tag @ ("discord" | "linkedin" | "slack" | "instagram" | "twitter"), value)) => {
+                (tag, value)
+            }
+            _ => (platform, handle),
+        };
+        if let Some(person) = index.do_not_contact(platform, handle) {
+            return Some(format!(
+                "refused: {} is marked do_not_contact in people/{}.md",
+                person.slug, person.slug
+            ));
+        }
+    }
+    None
+}
+
 /// #1291 — the shared scheduler hands due Slack contact sends here, and
 /// (#1640) due iMessage sends.
 #[async_trait]
@@ -16340,6 +16379,9 @@ impl augmentagent_channel_email::ScheduledPlatformSender for ReplyApprover {
         let Some(action) = self.handle_load(action_id) else {
             return PlatformFire::LostClaim;
         };
+        if let Some(message) = do_not_contact_refusal(self.wiki_root.as_deref(), &action.email) {
+            return PlatformFire::NotStarted(message);
+        }
         if action.email.platform == augmentagent_channel_socialapi::PLATFORM {
             if let Err(message) = self.socialapi_schedule_preflight(
                 &action,
@@ -16411,6 +16453,20 @@ impl ReplyApprover {
         let Some(action) = self.handle_load(action_id) else {
             return ApprovalActionOutcome::NotFound;
         };
+        // #927 — kind first: a merge card carries platform "wiki" and no draft.
+        if action.email.kind == IDENTITY_MERGE_KIND {
+            if action.action.status != "pending" {
+                return ApprovalActionOutcome::AlreadyResolved {
+                    status: action.action.status,
+                    detail: action.action.error_message,
+                };
+            }
+            let wiki = self.wiki_root.as_deref();
+            return Self::approve_identity_merge(&self.store, wiki, action_id, action);
+        }
+        if let Some(message) = do_not_contact_refusal(self.wiki_root.as_deref(), &action.email) {
+            return ApprovalActionOutcome::Failed { message };
+        }
         // #1290 — a Slack contact send that failed after approval is retried
         // by approving again; the contact path decides whether the row is
         // retryable and never sends a delivered message twice.
@@ -16438,11 +16494,6 @@ impl ReplyApprover {
                 status: action.action.status,
                 detail: action.action.error_message,
             };
-        }
-        // #927 — kind first: a merge card carries platform "wiki" and no draft.
-        if action.email.kind == IDENTITY_MERGE_KIND {
-            let wiki = self.wiki_root.as_deref();
-            return Self::approve_identity_merge(&self.store, wiki, action_id, action);
         }
         if action.email.platform == "discord" {
             return self.approve_discord(action_id, action).await;
@@ -17325,6 +17376,9 @@ impl ReplyApprover {
         if let Some(out) = Self::reject_identity_merge_verb(&action.email) {
             return out;
         }
+        if let Some(message) = do_not_contact_refusal(self.wiki_root.as_deref(), &action.email) {
+            return ApprovalActionOutcome::Failed { message };
+        }
         // The scheduled pipeline is a deferred Gmail send_draft (#499), but
         // the Schedule select rides on EVERY card — gate non-email cards out
         // BEFORE arming, or the engine would claim the row at fire time and
@@ -17449,6 +17503,12 @@ impl ReplyApprover {
     /// through `pending` — that would re-enter the nudge queue and, after
     /// #502, re-arm the proposal.
     async fn run_send_now(&self, action_id: &str) -> ApprovalActionOutcome {
+        let Some(current) = self.handle_load(action_id) else {
+            return ApprovalActionOutcome::NotFound;
+        };
+        if let Some(message) = do_not_contact_refusal(self.wiki_root.as_deref(), &current.email) {
+            return ApprovalActionOutcome::Failed { message };
+        }
         if let Some(action) = self
             .handle_load(action_id)
             .filter(|a| a.email.platform == augmentagent_channel_socialapi::PLATFORM)
@@ -26185,6 +26245,41 @@ fn the_until_bound_covers_the_whole_final_day() {
     let to_ms = day_bound_ms(&Some("2026-10-05".into()), "--until", 0, true).unwrap();
     let late = chrono::DateTime::parse_from_rfc3339("2026-10-05T23:59:59.500Z").unwrap();
     assert_eq!(to_ms, late.timestamp_millis() + 499, "23:59:59.500Z must be inside --until");
+}
+
+#[cfg(test)]
+mod do_not_contact_send_guard_tests {
+    use super::*;
+
+    #[test]
+    fn approve_schedule_and_send_now_refuse_a_do_not_contact_recipient() {
+        let wiki = tempfile::TempDir::new().unwrap();
+        let people = wiki.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        std::fs::write(
+            people.join("jane.md"),
+            "---\nkind: person\ndo_not_contact: true\nidentities:\n  email: [jane@corp.example]\n---\n",
+        )
+        .unwrap();
+        let email = augmentagent_store::Email {
+            attachments: Vec::new(),
+            to: String::new(),
+            cc: String::new(),
+            message_id: "message-1".into(),
+            thread_id: None,
+            from: "Jane <jane@corp.example>".into(),
+            subject: String::new(),
+            body: String::new(),
+            date: String::new(),
+            account_entity_id: None,
+            platform: "gmail".into(),
+            kind: "dm".into(),
+        };
+        assert_eq!(
+            do_not_contact_refusal(Some(wiki.path()), &email),
+            Some("refused: jane is marked do_not_contact in people/jane.md".into())
+        );
+    }
 }
 
 /// Test builders shared by sibling modules (`imessage_send`).
