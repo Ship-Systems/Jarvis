@@ -22,6 +22,7 @@ pub mod auth;
 pub mod channel;
 pub mod contact;
 pub mod control;
+pub mod conversation_view;
 mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
