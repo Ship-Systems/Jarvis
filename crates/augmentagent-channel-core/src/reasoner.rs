@@ -3201,7 +3201,6 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
         }
     };
     let wiki_root_env = wiki_root.to_string_lossy().into_owned();
-    let [wiki_attach_bare, wiki_attach_abs] = wiki_attach_patterns(&self_binary_path());
     ReasonerOpts {
         system_prompt,
         model: Some(HAIKU_MODEL.into()),
@@ -3211,10 +3210,6 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
             "Glob".into(),
             "Write".into(),
             "Edit".into(),
-            // #2940 — this preset writes pages, so it may also keep an
-            // owner-requested image next to the page that cites it.
-            wiki_attach_bare,
-            wiki_attach_abs,
         ],
         add_dirs: vec![wiki_root.clone()],
         permission_mode: "acceptEdits".into(),
@@ -3272,68 +3267,36 @@ mod tests {
     /// absolute-binary form (#214). Nothing else under `wiki` is granted:
     /// a wildcard there would hand the agent `migrate` and `lint`.
     #[test]
-    fn wiki_writing_presets_allow_only_the_scoped_attach_command() {
+    fn restricted_wiki_turn_allows_only_the_scoped_attach_command() {
+        let root = tempfile::tempdir().unwrap();
+        let wiki = root.path().to_path_buf();
+        let opts = ask_opts(wiki.clone(), wiki);
+        assert!(opts.restrict_env, "wiki ask is the restricted wiki turn");
+        let wiki_commands: Vec<_> = opts
+            .allowed_tools
+            .iter()
+            .filter(|t| t.starts_with("Bash(") && t.contains(" wiki "))
+            .collect();
+        assert!(wiki_commands
+            .iter()
+            .any(|t| *t == "Bash(augmentagent wiki attach *)"));
+        assert!(wiki_commands
+            .iter()
+            .any(|t| t.starts_with("Bash(/") && t.ends_with(" wiki attach *)")));
+        assert_eq!(wiki_commands.len(), 2, "{wiki_commands:?}");
+    }
+
+    /// #2940 only authorizes the restricted wiki query turn. Other presets
+    /// must not gain a command merely because they can write pages.
+    #[test]
+    fn non_restricted_wiki_presets_do_not_allow_attach() {
         let root = tempfile::tempdir().unwrap();
         let wiki = root.path().to_path_buf();
         for (name, opts) in [
-            ("ask", ask_opts(wiki.clone(), wiki.clone())),
             ("ingest", ingest_opts(String::new(), wiki.clone())),
             ("resume", resume_opts(wiki.clone())),
         ] {
-            assert!(
-                opts.allowed_tools.iter().any(|t| t == "Write"),
-                "{name} is listed here as a wiki-writing preset"
-            );
-            let wiki_commands: Vec<_> = opts
-                .allowed_tools
-                .iter()
-                .filter(|t| t.starts_with("Bash(") && t.contains(" wiki "))
-                .collect();
-            assert!(
-                wiki_commands
-                    .iter()
-                    .any(|t| *t == "Bash(augmentagent wiki attach *)"),
-                "{name} must allow the bare form: {wiki_commands:?}"
-            );
-            assert!(
-                wiki_commands
-                    .iter()
-                    .any(|t| t.starts_with("Bash(/") && t.ends_with(" wiki attach *)")),
-                "{name} must allow the absolute-binary form: {wiki_commands:?}"
-            );
-            assert_eq!(
-                wiki_commands.len(),
-                2,
-                "{name} must gain no other wiki command: {wiki_commands:?}"
-            );
-        }
-    }
-
-    /// The other half of #2940: a preset that cannot write the wiki has no
-    /// business copying an image into it.
-    #[test]
-    fn presets_without_wiki_writes_do_not_allow_attach() {
-        let root = tempfile::tempdir().unwrap();
-        let wiki = root.path().to_path_buf();
-        for (name, opts) in [
-            ("triage", triage_opts(Some(wiki.clone()))),
-            ("draft", draft_opts(String::new(), Some(wiki.clone()))),
-            ("lint", lint_opts(String::new(), wiki.clone())),
-            ("digest", digest_opts(Some(wiki.clone()))),
-            ("wiki_migrate", wiki_migrate_opts(String::new(), wiki.clone())),
-            ("tone_summarize", tone_summarize_opts()),
-            ("social_adapter", social_adapter_opts(String::new())),
-            ("loop_parse", loop_parse_opts()),
-            ("archetype_pick", archetype_pick_opts()),
-            ("autonomy_plan", autonomy_plan_opts()),
-        ] {
-            assert!(
-                !opts
-                    .allowed_tools
-                    .iter()
-                    .any(|t| t == "Write" || t == "Edit" || t == "NotebookEdit"),
-                "{name} is listed here as a preset that cannot write"
-            );
+            assert!(!opts.restrict_env, "{name} is not a restricted wiki turn");
             assert!(
                 !opts.allowed_tools.iter().any(|t| t.contains("wiki attach")),
                 "{name} must not allow wiki attach"
@@ -4964,7 +4927,6 @@ pub fn resume_opts(wiki_root: PathBuf) -> ReasonerOpts {
         }
     };
     let wiki_root_env = wiki_root.to_string_lossy().into_owned();
-    let [wiki_attach_bare, wiki_attach_abs] = wiki_attach_patterns(&self_binary_path());
     ReasonerOpts {
         system_prompt: include_str!("../../../schema/resume-ingest.md").to_string(),
         model: Some(opus_model()), // Opus — seeding the wiki is high-leverage and one-shot
@@ -4974,10 +4936,6 @@ pub fn resume_opts(wiki_root: PathBuf) -> ReasonerOpts {
             "Glob".into(),
             "Write".into(),
             "Edit".into(),
-            // #2940 — a resume often arrives with a photo the owner wants
-            // kept; this preset writes the page that would cite it.
-            wiki_attach_bare,
-            wiki_attach_abs,
         ],
         add_dirs: vec![wiki_root.clone()],
         permission_mode: "acceptEdits".into(),
