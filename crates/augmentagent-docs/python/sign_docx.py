@@ -232,6 +232,37 @@ def candidates(doc):
     return out
 
 
+def signable_parts(z, doc):
+    """Body followed by package-order headers and footers."""
+    parts = [(DOC, doc)]
+    for name in z.namelist():
+        if re.fullmatch(r"word/(?:header|footer)\d+\.xml", name):
+            xml = z.read(name).decode("utf-8")
+            try:
+                ET.fromstring(xml.encode("utf-8"))
+            except ET.ParseError:
+                raise ValueError(f"not a readable .docx: {name} is not valid XML")
+            parts.append((name, xml))
+    return parts
+
+
+def all_candidates(z, doc):
+    out = []
+    for package_part, xml in signable_parts(z, doc):
+        for candidate in candidates(xml):
+            candidate = dict(candidate, line=len(out) + 1, part=package_part)
+            out.append(candidate)
+    return out
+
+
+def rels_part(package_part):
+    if package_part == DOC:
+        return RELS
+    if not re.fullmatch(r"word/(?:header|footer)\d+\.xml", package_part):
+        raise ValueError("chosen Word package part is not signable")
+    return "word/_rels/" + package_part.rsplit("/", 1)[1] + ".rels"
+
+
 def norm(text):
     return " ".join(text.casefold().split())
 
@@ -264,9 +295,9 @@ def refuse_manual_documents(z, doc):
 def resolve(data):
     _, z, doc = load(data)
     text = refuse_manual_documents(z, doc)
-    if not text.strip():
+    if not text.strip() and not any(readable_text(xml).strip() for _, xml in signable_parts(z, doc)):
         raise ValueError("document must have readable text for signing review")
-    found = candidates(doc)
+    found = all_candidates(z, doc)
     target = data["target"]
     if "line" in target:
         match = [c for c in found if c["line"] == target["line"]]
@@ -289,7 +320,8 @@ def resolve(data):
     width = float(data.get("width") or DEFAULT_WIDTH_PT)
     if not 24 <= width <= 432:
         raise ValueError("signature width must be between 24 and 432 points")
-    return dict(paragraph=choice["paragraph"], line=choice["line"], text=choice["text"], width=width)
+    return dict(paragraph=choice["paragraph"], line=choice["line"], text=choice["text"], width=width,
+                part=choice["part"])
 
 
 def ink_png(png_bytes):
@@ -360,6 +392,31 @@ def effective_spacing(doc, start, end, styles):
     return rule, line
 
 
+def table_style_row_heights(doc, cell, styles):
+    """Row properties inherited from the table style's basedOn chain."""
+    table = max(doc.rfind("<w:tbl>", 0, cell[0]), doc.rfind("<w:tbl ", 0, cell[0]))
+    if table < 0 or not styles:
+        return []
+    table_pr = re.search(r"<w:tblPr>.*?</w:tblPr>", doc[table:cell[0]], re.S)
+    style = re.search(r'<w:tblStyle\b[^>]*\bw:val="([^"]+)"', table_pr.group(0) if table_pr else "")
+    if not style:
+        return []
+    style_id, seen, tags = style.group(1), set(), []
+    while style_id and style_id not in seen and len(seen) < 32:
+        seen.add(style_id)
+        m = re.search(rf'<w:style\b[^>]*\bw:type="table"[^>]*\bw:styleId="{re.escape(style_id)}"[^>]*>(.*?)</w:style>', styles, re.S)
+        if not m:
+            raise ValueError("the table style row height cannot be resolved; sign by hand")
+        trpr = re.search(r"<w:trPr>.*?</w:trPr>", m.group(1), re.S)
+        if trpr:
+            tags.extend(EXACT_ROW.findall(trpr.group(0)))
+        based = re.search(r'<w:basedOn\b[^>]*\bw:val="([^"]+)"', m.group(1))
+        style_id = based.group(1) if based else None
+    if style_id:
+        raise ValueError("the table style row height cannot be resolved; sign by hand")
+    return tags
+
+
 def refuse_clipping(doc, start, end, height_pt, styles=None):
     """An inline picture taller than a fixed line height (exact paragraph
     spacing) or a fixed table row height is clipped in Word, while the
@@ -372,9 +429,14 @@ def refuse_clipping(doc, start, end, height_pt, styles=None):
     if cell is not None:
         row = max(doc.rfind("<w:tr>", 0, cell[0]), doc.rfind("<w:tr ", 0, cell[0]))
         trpr = re.search(r"<w:trPr>.*?</w:trPr>", doc[row:cell[0]], re.S) if row >= 0 else None
-        for tag in EXACT_ROW.findall(trpr.group(0) if trpr else ""):
+        tags = EXACT_ROW.findall(trpr.group(0) if trpr else "") + table_style_row_heights(doc, cell, styles)
+        for tag in tags:
+            if 'w:hRule="exact"' not in tag:
+                continue
             val = twips_attr(tag, "val")
-            if 'w:hRule="exact"' in tag and val is not None and val / 20 < height_pt:
+            if val is None:
+                raise ValueError("the table style row height cannot be resolved; sign by hand")
+            if val / 20 < height_pt:
                 raise ValueError(f"the signature cell's row has a fixed height of {val / 20:g} pt, shorter than the "
                                  f"{height_pt:.0f} pt signature; use a smaller --width or sign by hand")
 
@@ -483,28 +545,34 @@ def sign(data):
     date = data.get("date")
     if date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
         raise ValueError("date must be YYYY-MM-DD")
-    found = {c["paragraph"]: c for c in candidates(doc)}
+    package_part = placement.get("part", DOC)
+    parts = dict(signable_parts(z, doc))
+    if package_part not in parts:
+        raise ValueError("the chosen Word package part is no longer signable; propose again")
+    selected_doc = parts[package_part]
+    found = {c["paragraph"]: c for c in candidates(selected_doc)}
     index = placement["paragraph"]
     if index not in found:
         raise ValueError("the chosen paragraph is no longer a signature line; propose again")
-    paras = paragraphs(doc)
+    paras = paragraphs(selected_doc)
     start, end, _ = paras[index]
     png, (w, h) = ink_png(base64.b64decode(data["png"], validate=True))
     width = float(placement["width"])
     cx = int(round(width * EMU_PER_PT))
     cy = int(round(width * h / w * EMU_PER_PT))
     styles = z.read(STYLES).decode("utf-8", "replace") if STYLES in z.namelist() else None
-    refuse_clipping(doc, start, end, width * h / w, styles)
+    refuse_clipping(selected_doc, start, end, width * h / w, styles)
     names = set(z.namelist())
     media = unique(names, lambda n: f"word/media/jarvis-signature-{n}.png")
-    rels = z.read(RELS).decode("utf-8") if RELS in names else (
+    relationships = rels_part(package_part)
+    rels = z.read(relationships).decode("utf-8") if relationships in names else (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>')
     rels = re.sub(r"<Relationships(\s[^>]*)?/>", lambda m: f"<Relationships{m.group(1) or ''}></Relationships>", rels)
     rid = unique(set(re.findall(r'Id="([^"]+)"', rels)), lambda n: f"rIdJarvisSignature{n}")
-    docpr = max([int(x) for x in re.findall(r'<wp:docPr[^>]*\bid="(\d+)"', doc)] + [0]) + 1
+    docpr = max([int(x) for x in re.findall(r'<wp:docPr[^>]*\bid="(\d+)"', selected_doc)] + [0]) + 1
     drawing = drawing_run(rid, docpr, cx, cy)
-    signed_doc = doc[:start] + place_in_paragraph(doc[start:end], drawing, date) + doc[end:]
+    signed_doc = selected_doc[:start] + place_in_paragraph(selected_doc[start:end], drawing, date) + selected_doc[end:]
     rel = (f'<Relationship Id="{rid}" '
            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
            f'Target="media/{media.rsplit("/", 1)[1]}"/>')
@@ -516,7 +584,7 @@ def sign(data):
     if "png" not in default_extensions(types):
         close = types.rfind("</Types>")
         types = types[:close] + '<Default Extension="png" ContentType="image/png"/>' + types[close:]
-    changed = {DOC: signed_doc.encode("utf-8"), RELS: signed_rels.encode("utf-8"), TYPES: types.encode("utf-8")}
+    changed = {package_part: signed_doc.encode("utf-8"), relationships: signed_rels.encode("utf-8"), TYPES: types.encode("utf-8")}
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as dst:
         for info in z.infolist():
@@ -524,18 +592,18 @@ def sign(data):
             if data_bytes is None:
                 data_bytes = z.read(info.filename)
             dst.writestr(info, data_bytes, compress_type=info.compress_type)
-        for name, data_bytes in [(RELS, changed.pop(RELS, None)), (media, png)]:
+        for name, data_bytes in [(relationships, changed.pop(relationships, None)), (media, png)]:
             if data_bytes is None:
                 continue
             info = zipfile.ZipInfo(name, date_time=FIXED_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED if name != media else zipfile.ZIP_STORED
             dst.writestr(info, data_bytes)
     signed = out.getvalue()
-    verify(raw, signed, start, end, media)
+    verify(raw, signed, package_part, relationships, start, end, media)
     return signed
 
 
-def verify(original, signed, start, end, media):
+def verify(original, signed, package_part, relationships, start, end, media):
     """Refuse output that changed anything but the chosen paragraph, the image
     relationship, the png content type and the new image."""
     a = zipfile.ZipFile(io.BytesIO(original))
@@ -544,16 +612,16 @@ def verify(original, signed, start, end, media):
         raise ValueError("signed package failed its integrity check; nothing was signed")
     before = set(a.namelist())
     after = set(b.namelist())
-    if not before <= after or after - before - {media, RELS}:
+    if not before <= after or after - before - {media, relationships}:
         raise ValueError("signing would add or remove document parts; nothing was signed")
-    for name in before - {DOC, RELS, TYPES}:
+    for name in before - {package_part, relationships, TYPES}:
         if a.read(name) != b.read(name):
             raise ValueError(f"signing would change {name}; nothing was signed")
-    old, new = a.read(DOC).decode("utf-8"), b.read(DOC).decode("utf-8")
+    old, new = a.read(package_part).decode("utf-8"), b.read(package_part).decode("utf-8")
     tail = len(old) - end
     if new[:start] != old[:start] or new[len(new) - tail:] != old[end:]:
         raise ValueError("signing would change text outside the signature line; nothing was signed")
-    for name in (DOC, RELS, TYPES):
+    for name in (package_part, relationships, TYPES):
         ET.fromstring(b.read(name))
     exts = default_extensions(b.read(TYPES))
     if len(exts) != len(set(exts)):
@@ -561,8 +629,8 @@ def verify(original, signed, start, end, media):
 
 
 def lines(data):
-    _, _, doc = load(data)
-    return dict(lines=candidates(doc))
+    _, z, doc = load(data)
+    return dict(lines=all_candidates(z, doc))
 
 
 # The paragraph as laid out: breaks start a row, tabs are wide spaces.
@@ -589,7 +657,12 @@ def preview(data):
     paragraphs before and after for context, and the line itself with the
     signature drawn where it is inserted. Word documents have no fixed page
     layout without a renderer, so this shows placement, not pagination."""
-    _, _, doc = load(data)
+    _, z, doc = load(data)
+    package_part = data["placement"].get("part", DOC)
+    parts = dict(signable_parts(z, doc))
+    if package_part not in parts:
+        raise ValueError("the chosen Word package part is no longer signable; propose again")
+    doc = parts[package_part]
     paras = paragraphs(doc)
     index = data["placement"]["paragraph"]
     before = paras[index - 1][2].strip() if index > 0 else ""
