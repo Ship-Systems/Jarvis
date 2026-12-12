@@ -2030,6 +2030,8 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailChannel<G, R> {
         let retry_interval = if retry_enabled {
             self.config.retry_interval
         } else if compose_sweep_enabled {
+            // Compose retries use the existing daemon ticker even when reply
+            // retries are disabled; their persisted due time remains the gate.
             self.config.poll_interval
         } else {
             Duration::from_secs(3600)
