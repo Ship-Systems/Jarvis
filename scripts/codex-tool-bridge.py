@@ -3517,6 +3517,61 @@ def serve(config_path):
             os.close(parent_fd)
 
 
+def observe_composed_pre_hook(journal_path, guards_path, event):
+    """Run retained Claude PreToolUse guards before recording the operation."""
+    try:
+        groups = json.loads(Path(guards_path).read_text())
+        if not isinstance(groups, list):
+            raise Denied('invalid preserved hooks')
+        tool = event.get('tool_name')
+        if not isinstance(tool, str):
+            raise Denied('invalid hook event')
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get('hooks'), list):
+                raise Denied('invalid preserved hooks')
+            matcher = re.compile(group.get('matcher', '.*'))
+            if not matcher.fullmatch(tool):
+                continue
+            for hook in group['hooks']:
+                if (not isinstance(hook, dict) or hook.get('type') != 'command'
+                        or hook.get('async', False) or not isinstance(hook.get('command'), str)):
+                    raise Denied('unsupported enforcement hook')
+                command = shlex.split(hook['command'])
+                if not command:
+                    raise Denied('empty enforcement hook')
+                try:
+                    outcome = subprocess.run(command, input=json.dumps(event), text=True,
+                                             capture_output=True, timeout=10)
+                except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                    raise Denied('enforcement hook failed closed') from exc
+                if outcome.returncode:
+                    if outcome.stderr:
+                        print(outcome.stderr, end='', file=sys.stderr)
+                    raise Denied('enforcement hook failed')
+                if outcome.stdout.strip():
+                    decision = json.loads(outcome.stdout)
+                    if (not isinstance(decision, dict)
+                            or not isinstance(decision.get('hookSpecificOutput', {}), dict)):
+                        raise Denied('invalid enforcement decision')
+                    if (decision.get('decision') == 'block'
+                            or decision.get('hookSpecificOutput', {}).get('permissionDecision') == 'deny'):
+                        if outcome.stderr:
+                            print(outcome.stderr, end='', file=sys.stderr)
+                        raise Denied('enforcement hook denied the operation')
+        HandoffJournal(journal_path).observe_hook(event)
+    except CompletedOperation:
+        print('External operation already completed for this request; use its prior result instead of repeating it.',
+              file=sys.stderr)
+        return 2
+    except Exception:
+        # As with the standalone checkpoint, neither malformed retained hooks
+        # nor an unavailable journal may leave a call running unrecorded.
+        if not isinstance(sys.exc_info()[1], Denied):
+            print('Handoff checkpoint unavailable or uncertain; reconciliation required.', file=sys.stderr)
+        return 2
+    return 0
+
+
 if __name__ == '__main__':
     import sys
     if len(sys.argv) == 3 and sys.argv[1] == '--inspect-build-readiness':
@@ -3553,6 +3608,8 @@ if __name__ == '__main__':
         except Exception:
             print('Handoff recovery refused: invalid/stale decision, untrusted state, or unverified request cleanup.', file=sys.stderr)
             sys.exit(2)
+    elif len(sys.argv) == 4 and sys.argv[1] == '--handoff-pre-hook':
+        sys.exit(observe_composed_pre_hook(sys.argv[2], sys.argv[3], json.load(sys.stdin)))
     elif len(sys.argv) == 3 and sys.argv[1] == '--handoff-hook':
         try:
             HandoffJournal(sys.argv[2]).observe_hook(json.load(sys.stdin))
