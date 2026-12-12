@@ -6884,29 +6884,15 @@ mod message_tool_wiring {
         assert!(checked > 0, "no preset carries the recall tools any more");
     }
 
-    /// The operator table in the ask schema is locked to the parser: adding an
-    /// operator without documenting it (or vice versa) fails here.
+    /// #2302 — the prompt stays compact while the on-demand command guide
+    /// contains the search grammar.
     #[test]
-    fn ask_schema_documents_every_search_operator() {
+    fn ask_schema_points_message_searches_to_the_guide() {
         let schema = include_str!("../../../schema/wiki-ask.md");
-        for op in augmentagent_messages::query::OPERATORS {
-            assert!(
-                schema.contains(&format!("`{op}:")) || schema.contains(&format!("{op}:<")),
-                "operator `{op}:` is not documented in schema/wiki-ask.md"
-            );
-        }
-        for doc_only in [
-            "conversation_stats",
-            "search_messages",
-            "search_notes",
-            "is:latest",
-            "ambiguous",
-        ] {
-            assert!(
-                schema.contains(doc_only),
-                "{doc_only} missing from the ask schema"
-            );
-        }
+        assert!(
+            schema.contains("augmentagent messages guide"),
+            "the ask schema must direct message searches to their command guide"
+        );
     }
 }
 
