@@ -238,6 +238,13 @@ mod status;
 mod trust_cmd;
 mod autonomy_cmd;
 
+const RECALL_GUIDE: &str = include_str!("../../../schema/recall-guide.md");
+
+fn print_recall_guide(mut output: impl std::io::Write) -> Result<()> {
+    output.write_all(RECALL_GUIDE.as_bytes())?;
+    Ok(())
+}
+
 #[derive(Parser)]
 #[command(name = "augmentagent", version, about = "AugmentAgent Rust daemon")]
 struct Cli {
@@ -268,7 +275,18 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum RecallOp {
+    /// Print the recall tool selection and usage guide.
+    Guide,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Recall tools and guidance.
+    Recall {
+        #[command(subcommand)]
+        op: RecallOp,
+    },
     /// Research and draft newsletters through NewsletterBuddy.
     Newsletter {
         #[command(subcommand)]
@@ -3483,6 +3501,9 @@ async fn drain_then_stop_phone(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Recall { op: RecallOp::Guide } = cli.cmd {
+        return print_recall_guide(std::io::stdout());
+    }
     if let Cmd::Imessage { op: ImessageOp::Alerts { op: owner_alerts::Op::Calibrate { ref input } } } = cli.cmd {
         return owner_alerts::calibrate(input);
     }
@@ -26121,6 +26142,31 @@ mod linkedin_approval_tests;
 #[cfg(test)]
 mod socialapi_window_tests;
 mod socialapi_schedule_tests;
+
+#[cfg(test)]
+mod recall_guide_tests {
+    use super::*;
+
+    #[test]
+    fn recall_guide_parses_and_prints_embedded_guide_without_store_setup() {
+        let cli = Cli::try_parse_from(["augmentagent", "recall", "guide"])
+            .expect("recall guide parses without database options");
+        assert!(matches!(cli.cmd, Cmd::Recall { op: RecallOp::Guide }));
+
+        let mut output = Vec::new();
+        print_recall_guide(&mut output).expect("guide prints without store setup");
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output, RECALL_GUIDE);
+        assert!(output.contains("Which recall tool:"));
+        assert!(output.contains("search_messages"));
+        assert!(output.contains("conversation_stats"));
+    }
+
+    #[test]
+    fn recall_requires_a_nested_command() {
+        assert!(Cli::try_parse_from(["augmentagent", "recall"]).is_err());
+    }
+}
 
 /// Production read-command dispatch, with reader construction kept outside so
 /// command parsing and routing can be exercised against a local HTTP fixture.
