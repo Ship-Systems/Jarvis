@@ -2166,6 +2166,30 @@ pub(crate) fn resolve_db_path(repo_root: &std::path::Path) -> PathBuf {
     }
 }
 
+/// The bare and absolute-binary `Bash(...)` patterns for `augmentagent wiki
+/// attach` (#2940) — the one `wiki` verb a reasoner may run.
+///
+/// Scoped to `attach` on purpose: `Bash(augmentagent wiki *)` would also hand
+/// the agent `migrate` and `lint`. Both forms for the same #214 reason as the
+/// other `augmentagent` subcommands — the permission matcher compares
+/// literally and the model types the bare command.
+fn wiki_attach_patterns(bin: &std::path::Path) -> [String; 2] {
+    [
+        "Bash(augmentagent wiki attach *)".to_string(),
+        format!("Bash({} wiki attach *)", bin.display()),
+    ]
+}
+
+/// The `augmentagent` binary for presets that are not handed a `repo_root`:
+/// the daemon runs as `<repo>/target/release/augmentagent`, so its own
+/// directory holds the binary a spawned agent would re-invoke.
+fn self_binary_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("augmentagent")))
+        .unwrap_or_else(|| PathBuf::from("augmentagent"))
+}
+
 /// Preset builders for the three call types.
 /// Model pinned for email triage (#448). Explicit rather than `None`, so the
 /// daemon can never again inherit the owner's interactive model choice.
@@ -2319,7 +2343,7 @@ pub fn lint_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
 ///   `socialapi`/`linkedin` dm and comment; `linkedin recent-dms`;
 ///   `repo-docs`; `doc render-pdf`; `imessage fetch-attachment`, `imessage compose`,
 ///   `uploads list`/`uploads fetch` (#995),
-///   `whatsapp compose`,
+///   `whatsapp compose`, `wiki attach` (#2940),
 ///   and read-only `imessage allowlist`) and
 ///   `aa-gh issue` create/list/view/comment.
 ///
@@ -2467,6 +2491,10 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     let bash_uploads_list_bare_noargs = "Bash(augmentagent uploads list)".to_string();
     let bash_uploads_fetch_abs = format!("Bash({} uploads fetch *)", bin.display());
     let bash_uploads_fetch_bare = "Bash(augmentagent uploads fetch *)".to_string();
+    // #2940 — `wiki attach <image> <page-key>` copies one owner-requested
+    // image into the knowledge base (#2915) and links it from the page this
+    // preset already writes with Write/Edit.
+    let [bash_wiki_attach_bare, bash_wiki_attach_abs] = wiki_attach_patterns(&bin);
     // The sub-CLI inherits our cwd = wiki_root, so its default `data.db`
     // lookup would fail. Ship an absolute `AUGMENTAGENT_DB` so `main.rs`
     // resolves the db regardless of cwd.
@@ -2750,6 +2778,8 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
             bash_uploads_list_bare_noargs,
             bash_uploads_fetch_abs,
             bash_uploads_fetch_bare,
+            bash_wiki_attach_bare,
+            bash_wiki_attach_abs,
             format!("Bash({} issue create *)", aa_gh.display()),
             format!("Bash({} issue list *)", aa_gh.display()),
             format!("Bash({} issue view *)", aa_gh.display()),
@@ -3223,6 +3253,48 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    /// #2940 — a restricted wiki turn asked to keep an owner-supplied image
+    /// needs `augmentagent wiki attach`, in both the bare and the
+    /// absolute-binary form (#214). Nothing else under `wiki` is granted:
+    /// a wildcard there would hand the agent `migrate` and `lint`.
+    #[test]
+    fn restricted_wiki_turn_allows_only_the_scoped_attach_command() {
+        let root = tempfile::tempdir().unwrap();
+        let wiki = root.path().to_path_buf();
+        let opts = ask_opts(wiki.clone(), wiki);
+        assert!(opts.restrict_env, "wiki ask is the restricted wiki turn");
+        let wiki_commands: Vec<_> = opts
+            .allowed_tools
+            .iter()
+            .filter(|t| t.starts_with("Bash(") && t.contains(" wiki "))
+            .collect();
+        assert!(wiki_commands
+            .iter()
+            .any(|t| *t == "Bash(augmentagent wiki attach *)"));
+        assert!(wiki_commands
+            .iter()
+            .any(|t| t.starts_with("Bash(/") && t.ends_with(" wiki attach *)")));
+        assert_eq!(wiki_commands.len(), 2, "{wiki_commands:?}");
+    }
+
+    /// #2940 only authorizes the restricted wiki query turn. Other presets
+    /// must not gain a command merely because they can write pages.
+    #[test]
+    fn non_restricted_wiki_presets_do_not_allow_attach() {
+        let root = tempfile::tempdir().unwrap();
+        let wiki = root.path().to_path_buf();
+        for (name, opts) in [
+            ("ingest", ingest_opts(String::new(), wiki.clone())),
+            ("resume", resume_opts(wiki.clone())),
+        ] {
+            assert!(!opts.restrict_env, "{name} is not a restricted wiki turn");
+            assert!(
+                !opts.allowed_tools.iter().any(|t| t.contains("wiki attach")),
+                "{name} must not allow wiki attach"
+            );
+        }
+    }
 
     /// #1004 — every preset audits now. The regression this guards is the one
     /// that existed for months: the agent that edits the repo and pushes
