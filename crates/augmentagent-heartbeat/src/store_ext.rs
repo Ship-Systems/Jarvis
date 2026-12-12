@@ -438,10 +438,18 @@ mod tests {
              INSERT INTO heartbeat_items (item_key, ref, source, state, first_seen_ms, updated_ms) VALUES ('promise:m1', 'r', 'promise', 'surfaced', 1, 1);",
         )).unwrap();
 
-        assert!(store.set_item_state("promise:m1", item_state::DONE, None, 3).unwrap());
-        let resolved: Option<i64> = store.with_conn(|c| c.query_row(
-            "SELECT resolved_at_ms FROM heartbeat_promises WHERE message_id = 'm1'", [], |r| r.get(0),
-        )).unwrap();
+        assert!(store
+            .set_item_state("promise:m1", item_state::DONE, None, 3)
+            .unwrap());
+        let resolved: Option<i64> = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT resolved_at_ms FROM heartbeat_promises WHERE message_id = 'm1'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
         assert_eq!(resolved, Some(3));
     }
 

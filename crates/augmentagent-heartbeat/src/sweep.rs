@@ -486,7 +486,12 @@ mod tests {
             )
         }).unwrap();
 
-        let candidates = promises(&store, Window { now_ms: 2 * DAY_MS + 800 });
+        let candidates = promises(
+            &store,
+            Window {
+                now_ms: 2 * DAY_MS + 800,
+            },
+        );
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].key, "promise:due");
         assert_eq!(candidates[0].source, Source::Promise);
