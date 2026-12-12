@@ -51,6 +51,7 @@ class PhoneOfflineCiTest(unittest.TestCase):
         supplied = {"PATH": "/usr/bin", "HOME": "/home/synthetic", "CARGO_PROFILE_TEST_DEBUG": "0",
                     "GITHUB_TOKEN": "synthetic", "OPENAI_API_KEY": "synthetic",
                     "TWILIO_AUTH_TOKEN": "synthetic", "TWILIO_ACCOUNT_SID": "synthetic",
+                    "AUGMENTAGENT_PHONE_TOOL_GRANT": "synthetic",
                     "AUGMENTAGENT_PHONE_VERIFICATION_KEY": "synthetic",
                     "AUGMENTAGENT_SLACK_SIGNING_SECRET": "synthetic"}
         self.assertEqual(module.suite_environment(supplied),

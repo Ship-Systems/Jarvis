@@ -8,6 +8,8 @@ pub const BUILD_VM_CONFIG_ENV: &str = "AUGMENTAGENT_BUILD_VM_CONFIG";
 pub const BUILD_VM_MODE_ENV: &str = "AUGMENTAGENT_BUILD_VM";
 /// Default runtime configuration, relative to `$HOME`.
 pub const BUILD_VM_DEFAULT_CONFIG: &str = ".local/share/augmentagent/build-vm/runtime.json";
+pub const BUILD_VM_UNAVAILABLE_REASON: &str =
+    "the isolated build VM needs Linux KVM; no build backend exists on this host yet (#1253)";
 
 /// Which runner executes Codex `cargo`/`npm`/`npx` commands (#1041).
 ///
@@ -36,8 +38,11 @@ impl BuildRunner {
     }
 }
 
-fn configured_build_runner(override_path: Option<std::ffi::OsString>, mode: Option<std::ffi::OsString>,
+fn configured_build_runner(os: &str, override_path: Option<std::ffi::OsString>, mode: Option<std::ffi::OsString>,
                            home: Option<std::ffi::OsString>) -> BuildRunner {
+    if os != "linux" {
+        return BuildRunner::Unavailable { reason: BUILD_VM_UNAVAILABLE_REASON };
+    }
     if let Some(path) = override_path.filter(|p| !p.is_empty()) {
         // A broken explicit override must fail, never silently select another runtime.
         return BuildRunner::Vm(PathBuf::from(path));
@@ -74,8 +79,8 @@ fn is_build_tool_pattern(tool: &str) -> bool {
 /// The daemon's build runner, from the daemon's own environment. Task or
 /// profile environment (`ReasonerOpts::env`) can never select it.
 pub fn build_runner() -> BuildRunner {
-    configured_build_runner(std::env::var_os(BUILD_VM_CONFIG_ENV), std::env::var_os(BUILD_VM_MODE_ENV),
-                            std::env::var_os("HOME"))
+    configured_build_runner(std::env::consts::OS, std::env::var_os(BUILD_VM_CONFIG_ENV),
+                            std::env::var_os(BUILD_VM_MODE_ENV), std::env::var_os("HOME"))
 }
 
 /// Only the required native guest + VM-build route can release host build
@@ -496,6 +501,8 @@ impl BridgeLaunch {
         private_file(&server_path, include_bytes!("../../../scripts/codex-tool-bridge.py"))?;
         private_file(&directory.join("codex-command-sandbox.py"), include_bytes!("../../../scripts/codex-command-sandbox.py"))?;
         private_file(&directory.join("codex-build-vm.py"), include_bytes!("../../../scripts/codex-build-vm.py"))?;
+        private_file(&directory.join("sandbox_backend.py"), include_bytes!("../../../scripts/sandbox_backend.py"))?;
+        private_file(&directory.join("gvisor-wrapper.py"), include_bytes!("../../../scripts/gvisor-wrapper.py"))?;
         private_file(&directory.join("build-dependency-proxy.py"), include_bytes!("../../../scripts/build-dependency-proxy.py"))?;
         private_file(&directory.join("provider-supervisor.py"), include_bytes!("../../../scripts/provider-supervisor.py"))?;
         let native_cwd = directory.join("native-workspace");
@@ -734,9 +741,9 @@ mod tests {
         let default = home.path().join(".local/share/augmentagent/build-vm/runtime.json");
         std::fs::create_dir_all(default.parent().unwrap()).unwrap();
         std::fs::write(&default, "{}").unwrap();
-        assert_eq!(configured_build_runner(None, None, home_arg.clone()), BuildRunner::Vm(default));
+        assert_eq!(configured_build_runner("linux", None, None, home_arg.clone()), BuildRunner::Vm(default));
         let explicit = home.path().join("missing-explicit.json");
-        assert_eq!(configured_build_runner(Some(explicit.as_os_str().to_owned()), Some("host".into()), home_arg),
+        assert_eq!(configured_build_runner("linux", Some(explicit.as_os_str().to_owned()), Some("host".into()), home_arg),
                    BuildRunner::Vm(explicit), "an explicit configuration beats the opt-out");
     }
 
@@ -744,15 +751,45 @@ mod tests {
     fn missing_vm_configuration_is_unavailable_not_a_silent_host_runner() {
         let home = tempfile::tempdir().unwrap();
         let home_arg = Some(home.path().as_os_str().to_owned());
-        let runner = configured_build_runner(None, None, home_arg.clone());
+        let runner = configured_build_runner("linux", None, None, home_arg.clone());
         assert!(matches!(runner, BuildRunner::Unavailable { .. }), "{runner:?}");
         assert_eq!(runner.label(), "unavailable");
         assert!(runner.vm_config().is_none());
-        assert!(matches!(configured_build_runner(None, None, None), BuildRunner::Unavailable { .. }));
-        assert!(matches!(configured_build_runner(Some("".into()), Some("vm".into()), home_arg.clone()),
+        assert!(matches!(configured_build_runner("linux", None, None, None), BuildRunner::Unavailable { .. }));
+        assert!(matches!(configured_build_runner("linux", Some("".into()), Some("vm".into()), home_arg.clone()),
                          BuildRunner::Unavailable { .. }), "only `host` opts out");
-        assert_eq!(configured_build_runner(None, Some("host".into()), home_arg), BuildRunner::Host);
+        assert_eq!(configured_build_runner("linux", None, Some("host".into()), home_arg), BuildRunner::Host);
         assert_eq!(BuildRunner::Host.label(), "host");
+    }
+
+    #[test]
+    fn build_runner_is_unavailable_on_a_non_linux_host() {
+        let home = tempfile::tempdir().unwrap();
+        let home_arg = Some(home.path().as_os_str().to_owned());
+        let explicit = home.path().join("runtime.json");
+        let expected = BuildRunner::Unavailable {
+            reason: "the isolated build VM needs Linux KVM; no build backend exists on this host yet (#1253)",
+        };
+
+        for (override_path, mode) in [
+            (None, None),
+            (Some(explicit.as_os_str().to_owned()), None),
+            (None, Some("host".into())),
+        ] {
+            assert_eq!(
+                configured_build_runner("macos", override_path, mode, home_arg.clone()),
+                expected,
+            );
+        }
+
+        assert_eq!(
+            configured_build_runner("linux", Some(explicit.as_os_str().to_owned()), None, home_arg.clone()),
+            BuildRunner::Vm(explicit),
+        );
+        assert_eq!(
+            configured_build_runner("linux", None, Some("host".into()), home_arg),
+            BuildRunner::Host,
+        );
     }
 
     #[test]
@@ -796,7 +833,7 @@ mod tests {
             serde_json::json!(crate::build_scratch::BuildScratchLimits::from_env())
         );
         assert_ne!(policy["build_scratch_limits"]["headroom_bytes"], serde_json::json!(1024u64 * 1024 * 1024));
-        for helper in ["codex-build-vm.py", "build-dependency-proxy.py", "provider-supervisor.py"] {
+        for helper in ["codex-build-vm.py", "sandbox_backend.py", "gvisor-wrapper.py", "build-dependency-proxy.py", "provider-supervisor.py"] {
             assert_eq!(std::fs::metadata(launch_dir.join(helper)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert_eq!(policy["write_roots"], serde_json::json!([wiki]));

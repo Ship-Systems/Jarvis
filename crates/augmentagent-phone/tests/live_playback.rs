@@ -117,3 +117,34 @@ fn prepared_but_unsent_audio_does_not_enter_playback_backlog() {
     assert_eq!(evidence.peak_pending_bytes, 0);
     store.phone_save_live_playback(&id, &evidence, true).unwrap();
 }
+
+#[test]
+fn interruption_counters_round_trip_and_old_evidence_defaults() {
+    let (_dir, store, id) = fixture();
+    let mut tracker = PlaybackTracker::default();
+    tracker.interrupted();
+    let first_interruption_ms = tracker.snapshot().first_interruption_ms;
+    tracker.interrupted();
+    assert_eq!(
+        tracker.snapshot().first_interruption_ms,
+        first_interruption_ms,
+        "only the first interruption establishes its timing"
+    );
+    tracker.backchannel();
+    store
+        .phone_save_live_playback(&id, &tracker.snapshot(), true)
+        .unwrap();
+
+    let saved = store.phone_live_playback(1).unwrap().remove(0).0;
+    assert_eq!(saved.interruptions, 2);
+    assert_eq!(saved.backchannels, 1);
+    assert!(saved.first_interruption_ms.is_some());
+
+    let old: augmentagent_store::phone::PhoneLivePlayback = serde_json::from_str(
+        r#"{"input_bytes":0,"output_received_bytes":0,"output_sent_bytes":0,"played_bytes":0,"clear_requested_bytes":0,"cleared_receipt_bytes":0,"pending_bytes":0,"peak_pending_bytes":0,"first_output_received_ms":null,"first_output_sent_ms":null,"first_playback_receipt_ms":null}"#,
+    )
+    .unwrap();
+    assert_eq!(old.interruptions, 0);
+    assert_eq!(old.backchannels, 0);
+    assert_eq!(old.first_interruption_ms, None);
+}

@@ -318,15 +318,15 @@ pub fn failed_turn_reply(error: &impl std::fmt::Display, interrupted: bool) -> S
     }
 }
 
-/// #2413 — the prefix of a hosted bank-link URL. A hosted link authorizes a
-/// bank connection for whoever opens it, so a generated reply carrying one is
-/// never posted. Mirrors
-/// `augmentagent_channel_core::outbound_scrub::HOSTED_LINK_URL` but kept local
-/// so the approval crate doesn't take a dependency on channel-core (the dep
-/// edge runs the other way); the test pins the two together.
-const HOSTED_LINK_URL: &str = "secure.plaid.com/";
+/// #2413 — the host serving a hosted bank-link URL. A hosted link authorizes
+/// a bank connection for whoever opens it, so a generated reply carrying one
+/// is never posted. Mirrors
+/// `augmentagent_channel_core::outbound_scrub::HOSTED_LINK_HOST` but kept
+/// local so the approval crate doesn't take a dependency on channel-core (the
+/// dep edge runs the other way); the test pins the two together.
+const HOSTED_LINK_HOST: &str = "secure.plaid.com";
 
-/// What we log and show for a reply [`HOSTED_LINK_URL`] made unsendable. The
+/// What we log and show for a reply [`HOSTED_LINK_HOST`] made unsendable. The
 /// matched URL never reaches a log line, the notice, or the channel.
 const HOSTED_LINK_CLASSIFICATION: &str = "hosted_link_url";
 
@@ -334,9 +334,26 @@ const HOSTED_LINK_CLASSIFICATION: &str = "hosted_link_url";
 /// reply goes rather than the line carrying the link: an answer with that line
 /// removed is still an answer written around handing the link over.
 fn unsendable_reply_classification(answer: &str) -> Option<&'static str> {
-    answer
-        .contains(HOSTED_LINK_URL)
-        .then_some(HOSTED_LINK_CLASSIFICATION)
+    carries_hosted_link(answer).then_some(HOSTED_LINK_CLASSIFICATION)
+}
+
+/// Does `text` carry a URL served by [`HOSTED_LINK_HOST`]?
+///
+/// The *parsed host* is what matches, not a substring of the text (#2641): a
+/// mixed-case host and an explicit port address the same hosted link, while
+/// the same name sitting in a path, a query, a userinfo field or a longer host
+/// addresses something else entirely. Scanning lowercased text lets a shouted
+/// scheme parse too; only the host is read, so nothing else cares.
+fn carries_hosted_link(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    lowered
+        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']'))
+        .filter_map(|token| {
+            let start = token.find("http")?;
+            let raw = token[start..].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+            reqwest::Url::parse(raw).ok()
+        })
+        .any(|url| url.host_str() == Some(HOSTED_LINK_HOST))
 }
 
 /// #2413 — the owner-facing text for a withheld reply. It names the
@@ -912,16 +929,25 @@ impl EventHandler for Handler {
             let mut downloaded_txts = download_text_files(&text_files, msg_id.get()).await;
             let signable_root = signable_root(wiki_root.as_deref(), allowed_user_id);
             let extracted_docs = extract_doc_attachments(&docs, msg_id.get(), signable_root).await;
-            downloaded_txts.extend(extracted_docs.text.iter().cloned());
-
-            // #2914 — the owner's own images are archived to S3 (a silent
-            // no-op without a bucket); yolo and relayed turns have none here.
+            // #2914/#995 — the owner's own files (images, text files and
+            // document originals, not the extractions) are archived to S3 and
+            // indexed (a silent no-op without a bucket); yolo and relayed
+            // turns have none here.
             let archived = if allowed_user_id.is_some() && !relayed && !yolo_thread {
                 let today = chrono::Utc::now().with_timezone(&crate::timeparse::owner_zone()).date_naive();
-                crate::owner_images::archive_turn_images(&downloaded_imgs, msg_id.get(), today).await
+                let conversation = channel_id.get().to_string();
+                let source = crate::owner_images::TurnSource {
+                    surface: "discord",
+                    conversation: &conversation,
+                    turn: msg_id.get(),
+                    date: today,
+                };
+                let files = owner_files(&downloaded_imgs, &downloaded_txts, &extracted_docs);
+                crate::owner_images::archive_owner_files(&source, &files).await
             } else {
                 Vec::new()
             };
+            downloaded_txts.extend(extracted_docs.text.iter().cloned());
             let mut current = build_owner_prompt(&user_text, &downloaded_imgs, &downloaded_txts, &archived);
             if yolo_thread && had_attachments {
                 current.push_str("\n[attachments are not available in a yolo thread]");
@@ -1760,6 +1786,26 @@ impl EventHandler for Handler {
                             }
                         });
                     }
+                    Verb::ShowConversation => {
+                        // #3108 — read-only and owner-only (checked above):
+                        // the answer is ephemeral, never a channel post.
+                        if let Err(e) = defer_ephemeral(&ctx, &comp).await {
+                            warn!("failed to defer Show conversation: {e}");
+                            return;
+                        }
+                        let reader = self.state.conversations.clone();
+                        let action_id = cid.action_id.clone();
+                        let ctx_clone = ctx.clone();
+                        let comp_clone = comp.clone();
+                        tokio::spawn(async move {
+                            let text = show_conversation_text(reader.as_deref(), &action_id).await;
+                            if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
+                                show_conversation_followup(&text)).await
+                            {
+                                warn!(%action_id, "failed to send conversation view: {e}");
+                            }
+                        });
+                    }
                     Verb::ReviseModal | Verb::FillAskModal | Verb::ScheduleModal => {
                         debug!("unexpected modal verb on component interaction");
                     }
@@ -2322,6 +2368,39 @@ fn log_resolved(
     );
 }
 
+/// #3108 — the text of the ephemeral "Show conversation" answer for
+/// `action_id`. Every failure is a short sentence for the owner, never an
+/// error surfaced in the channel.
+async fn show_conversation_text(
+    reader: Option<&dyn crate::conversation_card::ConversationReader>,
+    action_id: &str,
+) -> String {
+    let Some(reader) = reader else {
+        return "Conversation view is not available on this daemon.".into();
+    };
+    match reader.recent(action_id, crate::conversation_card::SHOW_LIMIT).await {
+        Ok(Some(snapshot)) => {
+            let link = crate::conversation_card::dashboard_public_base()
+                .map(|base| crate::conversation_card::conversation_url(&base, action_id));
+            crate::conversation_card::format_conversation(&snapshot, link.as_deref())
+        }
+        Ok(None) => "This approval no longer exists.".into(),
+        Err(e) => {
+            warn!(%action_id, "conversation view failed: {e}");
+            "Could not load the conversation. Try again, or open it in the dashboard.".into()
+        }
+    }
+}
+
+/// #3108 — the followup carrying the conversation: ephemeral, and with every
+/// mention disabled so a quoted `@everyone` stays text.
+fn show_conversation_followup(text: &str) -> CreateInteractionResponseFollowup {
+    CreateInteractionResponseFollowup::new()
+        .content(text)
+        .ephemeral(true)
+        .allowed_mentions(serenity::all::CreateAllowedMentions::new())
+}
+
 /// Non-deferred immediate ephemeral ack — used only for the authorization
 /// rejection path, where we have no slow work to do.
 async fn ack_ephemeral(
@@ -2672,7 +2751,10 @@ fn classify_custom_id(raw: &str) -> Option<(String, SweptKind)> {
         | Verb::LoopDismiss
         // #1224 — an auto-accept notice records a completed RSVP; it is
         // informational and must survive restarts with its Decline button.
-        | Verb::CalendarDecline => return None,
+        | Verb::CalendarDecline
+        // #3108 — a read-only view control; the card's Approve button
+        // already classifies it.
+        | Verb::ShowConversation => return None,
     };
     Some((parsed.action_id, kind))
 }
@@ -3028,12 +3110,28 @@ fn original_doc_path(att: &Attachment, msg_id: u64) -> Option<PathBuf> {
 }
 
 fn original_doc_history_note(att: &Attachment, msg_id: u64) -> Option<String> {
+    original_doc_history_note_in(att, msg_id, crate::owner_images::archive_index())
+}
+
+/// #995 — once the `/tmp` original has expired, point at the archived copy
+/// when the index has one.
+fn original_doc_history_note_in(att: &Attachment, msg_id: u64, index: Option<&Path>) -> Option<String> {
     let path = original_doc_path(att, msg_id)?;
-    Some(if path.is_file() {
-        format!("Owner-supplied original {:?}: {} (Discord drop {msg_id}, attachment {}). Attach directly; prefer the newest drop for revisions.", att.filename, path.display(), att.id)
-    } else {
-        format!("Original {:?} from Discord drop {msg_id} unavailable or expired; request another upload, never silently reconstruct it.", att.filename)
+    if path.is_file() {
+        return Some(format!("Owner-supplied original {:?}: {} (Discord drop {msg_id}, attachment {}). Attach directly; prefer the newest drop for revisions.", att.filename, path.display(), att.id));
+    }
+    let archived = index.and_then(|index| crate::owner_images::find_archived(index, "discord", msg_id, &att.filename));
+    Some(match archived {
+        Some(uri) => format!("Owner-supplied original {:?} from Discord drop {msg_id} is archived at {uri}. Run `augmentagent uploads fetch {uri}` and use the printed path; prefer the newest drop for revisions.", att.filename),
+        None => format!("Original {:?} from Discord drop {msg_id} unavailable or expired; request another upload, never silently reconstruct it.", att.filename),
     })
+}
+
+/// #995 — a saved copy of an earlier image or text file, for the history.
+fn archived_history_note(att: &Attachment, msg_id: u64) -> Option<String> {
+    let index = crate::owner_images::archive_index()?;
+    let uri = crate::owner_images::find_archived(index, "discord", msg_id, &att.filename)?;
+    Some(format!("{:?} is archived at {uri} (`augmentagent uploads fetch {uri}` to open it again).", att.filename))
 }
 
 // The task owns one reference through the history window; an active answer owns
@@ -3190,7 +3288,29 @@ fn build_prompt(
     inbound::build_prompt(user_text, images, text_files)
 }
 
-/// #2914 — [`build_prompt`] plus an `ARCHIVED: s3://…` line after each archived image.
+/// #995 — this turn's owner files for the archive, each with the name the owner gave it.
+fn owner_files(
+    images: &[PathBuf],
+    text_files: &[DownloadedTextFile],
+    docs: &DownloadedDocs,
+) -> Vec<crate::owner_images::OwnerFile> {
+    use crate::owner_images::{FileKind, OwnerFile};
+    let named = |path: &Path, kind| OwnerFile {
+        path: path.to_path_buf(),
+        name: inbound::recorded_original_name(path).unwrap_or_else(|| {
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        }),
+        kind,
+    };
+    images
+        .iter()
+        .map(|p| named(p, FileKind::Image))
+        .chain(text_files.iter().map(|t| named(&t.path, FileKind::Text)))
+        .chain(docs.originals.iter().map(|o| named(&***o, FileKind::Document)))
+        .collect()
+}
+
+/// #2914/#995 — [`build_prompt`] plus an `ARCHIVED: s3://…` line for each archived file.
 fn build_owner_prompt(
     user_text: &str,
     images: &[PathBuf],
@@ -3355,7 +3475,9 @@ pub async fn fetch_owner_history(
             body.push_str(attachment_kind_label(&m.attachments));
             if role == "user" {
                 for attachment in &m.attachments {
-                    if let Some(note) = original_doc_history_note(attachment, m.id.get()) {
+                    let note = original_doc_history_note(attachment, m.id.get())
+                        .or_else(|| archived_history_note(attachment, m.id.get()));
+                    if let Some(note) = note {
                         body.push('\n');
                         body.push_str(&note);
                     }
@@ -3560,16 +3682,40 @@ pub fn chunk_for_discord(full: &str) -> Vec<String> {
 
 fn hard_split(s: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
-    let mut buf = String::with_capacity(max);
-    for c in s.chars() {
-        if buf.len() + c.len_utf8() > max {
-            out.push(std::mem::replace(&mut buf, String::with_capacity(max)));
+    let mut remaining = s;
+
+    while !remaining.is_empty() {
+        if remaining.len() <= max {
+            out.push(remaining.to_string());
+            break;
         }
-        buf.push(c);
+
+        let mut prefix_end = 0;
+        for (index, character) in remaining.char_indices() {
+            let end = index + character.len_utf8();
+            if end > max {
+                break;
+            }
+            prefix_end = end;
+        }
+
+        let prefix = &remaining[..prefix_end];
+        let newline = prefix.rfind('\n').filter(|&index| index > 0);
+        let whitespace = prefix
+            .char_indices()
+            .rev()
+            .find_map(|(index, character)| {
+                (index > 0 && character != '\n' && character.is_whitespace()).then_some(index)
+            });
+        if let Some(boundary) = newline.or(whitespace) {
+            out.push(remaining[..boundary].to_string());
+            remaining = remaining[boundary..].trim_start_matches(char::is_whitespace);
+        } else {
+            out.push(prefix.to_string());
+            remaining = &remaining[prefix_end..];
+        }
     }
-    if !buf.is_empty() {
-        out.push(buf);
-    }
+
     out
 }
 
@@ -3654,13 +3800,57 @@ mod tests {
         let deliver = handler.find("prepare_answer_delivery(").expect("answer delivery");
         assert!(gate < deliver, "the #2413 gate must precede answer delivery");
 
-        // The literal is duplicated from channel-core (the dep edge runs the
-        // other way); pin them together so neither can drift.
+        // The guard is duplicated from channel-core (the dep edge runs the
+        // other way); pin the host and the way it is matched so neither can
+        // drift.
+        let mirror = include_str!("../../augmentagent-channel-core/src/outbound_scrub.rs");
         assert!(
-            include_str!("../../augmentagent-channel-core/src/outbound_scrub.rs")
-                .contains(&format!("{HOSTED_LINK_URL:?}")),
-            "channel-core no longer classifies this hosted-link prefix"
+            mirror.contains(&format!("{HOSTED_LINK_HOST:?}")),
+            "channel-core no longer classifies this hosted-link host"
         );
+        assert!(
+            mirror.contains("url.host_str() == Some(HOSTED_LINK_HOST)"),
+            "channel-core no longer matches the hosted link by parsed host"
+        );
+    }
+
+    /// #2641 — the gate reads the URL's *hostname*, so neither hostname case
+    /// nor an explicit port carries a hosted link past it.
+    #[test]
+    fn hosted_link_host_variants_are_refused() {
+        for answer in [
+            "Open https://SECURE.PLAID.COM/hl/session-token to connect your bank.",
+            "Open https://Secure.Plaid.Com/hl/session-token to connect your bank.",
+            "Open HTTPS://SECURE.PLAID.COM/hl/session-token to connect your bank.",
+            "Open https://secure.plaid.com:443/hl/session-token to connect your bank.",
+            "Open <https://SECURE.PLAID.COM:8443/hl/session-token> to connect.",
+        ] {
+            let classification = unsendable_reply_classification(answer)
+                .expect("a hosted-link host variant must be refused");
+            assert_eq!(classification, HOSTED_LINK_CLASSIFICATION, "{answer:?}");
+            let notice = withheld_reply_notice(classification);
+            assert!(
+                !notice.to_ascii_lowercase().contains(HOSTED_LINK_HOST),
+                "the notice echoed the URL: {notice}"
+            );
+            assert!(!notice.contains("session-token"), "the notice echoed the URL: {notice}");
+        }
+    }
+
+    /// A host that merely carries the protected hostname as text is a
+    /// different host, and defanged or truncated URL-like prose is not a link
+    /// at all: neither costs the reply.
+    #[test]
+    fn hosted_link_lookalikes_and_malformed_urls_still_send() {
+        for answer in [
+            "The docs live at https://secure.plaid.com.example.net/hl/overview.",
+            "The docs live at https://docs.example.com/secure.plaid.com/hl.",
+            "The docs live at https://example.com/?ref=secure.plaid.com.",
+            "The defanged form hxxps://secure.plaid.com/hl/session-token is not a link.",
+            "A bare https:// with nothing after it is not a link.",
+        ] {
+            assert_eq!(unsendable_reply_classification(answer), None, "{answer:?}");
+        }
     }
 
     use augmentagent_docs::doc_command_for;
@@ -4349,6 +4539,48 @@ mod tests {
     }
 
     #[test]
+    fn chunk_long_list_splits_on_line_boundaries_without_breaking_urls() {
+        let evidence: Vec<_> = (0..100)
+            .map(|index| {
+                let uuid = format!("00000000-0000-4000-8000-{index:012}");
+                format!("- Item {index} https://example.com/evidence/{uuid}")
+            })
+            .collect();
+        let full = evidence.join("\n");
+        assert!(full.len() >= 6000);
+
+        let chunks = chunk_for_discord(&full);
+
+        for chunk in &chunks {
+            assert!(chunk.len() <= DISCORD_MSG_LIMIT);
+            assert!(chunk.lines().all(|line| evidence.iter().any(|item| item == line)));
+        }
+        for line in &evidence {
+            let url = line.split_whitespace().last().unwrap();
+            let uuid = url.rsplit('/').next().unwrap();
+            assert_eq!(chunks.iter().filter(|chunk| chunk.contains(url)).count(), 1);
+            assert_eq!(chunks.iter().filter(|chunk| chunk.contains(uuid)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn chunk_long_prose_splits_on_whitespace_and_keeps_all_words() {
+        let words: Vec<_> = (0..625).map(|index| format!("word{index:04}")).collect();
+        let full = words.join(" ");
+        assert!(full.len() >= 5000);
+
+        let chunks = chunk_for_discord(&full);
+
+        for chunk in &chunks {
+            assert!(chunk.len() <= DISCORD_MSG_LIMIT);
+        }
+        assert_eq!(
+            chunks.iter().flat_map(|chunk| chunk.split_whitespace()).collect::<Vec<_>>(),
+            words.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn transcript_empty_for_empty_input() {
         assert_eq!(format_transcript(&[], 10_000), "");
     }
@@ -4523,6 +4755,22 @@ mod tests {
         assert!(original_doc_history_note(&first, id.wrapping_add(2))
             .unwrap()
             .contains("unavailable or expired"));
+        // #995 — an expired original that was archived points at its S3 copy.
+        let index_dir = tempfile::tempdir().unwrap();
+        let index = index_dir.path().join("owner-uploads.jsonl");
+        crate::owner_images::append_records(&index, &[crate::owner_images::UploadRecord {
+            at: 1,
+            surface: "discord".into(),
+            conversation: "c".into(),
+            turn: id.wrapping_add(2).to_string(),
+            kind: crate::owner_images::FileKind::Document,
+            name: first.filename.clone(),
+            size: 1,
+            uri: "s3://owner-bucket/owner-uploads/discord/2026-11-29/x.pdf".into(),
+        }]);
+        let note = original_doc_history_note_in(&first, id.wrapping_add(2), Some(&index)).unwrap();
+        assert!(note.contains("archived at s3://owner-bucket/owner-uploads/discord/2026-11-29/x.pdf"), "{note}");
+        assert!(note.contains("augmentagent uploads fetch") && !note.contains("expired"), "{note}");
         assert!(old.text.is_empty());
         assert!(old
             .notices

@@ -75,7 +75,7 @@ SUITES = [
 SUMMARY = re.compile(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;")
 # These suites are offline and must never receive provider, forge or messaging
 # credentials, even when the surrounding job exports them for other work.
-CREDENTIAL = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|ACCOUNT_SID|SID$|_KEY|KEY_|^KEY$", re.IGNORECASE)
+CREDENTIAL = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|GRANT|ACCOUNT_SID|SID$|_KEY|KEY_|^KEY$", re.IGNORECASE)
 
 def suite_environment(environ):
     env = {name: value for name, value in environ.items() if not CREDENTIAL.search(name)}

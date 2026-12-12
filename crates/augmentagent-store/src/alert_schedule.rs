@@ -38,6 +38,16 @@ pub struct AlertNotice {
     pub attempt: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct AlertStarved {
+    pub starved: bool,
+    pub triaged: i64,
+    pub assessed: i64,
+    pub threshold: i64,
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+}
+
 pub(crate) fn migrate(c: &Connection) -> StoreResult<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS owner_alert_details (
         alert_id TEXT PRIMARY KEY REFERENCES owner_alerts(id), payload TEXT NOT NULL);
@@ -212,6 +222,37 @@ impl Store {
             )?;
             let rows = q.query_map(params![account, now], |r| r.get(0))?;
             rows.collect()
+        })
+    }
+
+    pub fn owner_alert_starved(
+        &self,
+        now_ms: i64,
+        min_triaged: i64,
+    ) -> StoreResult<AlertStarved> {
+        let window_start_ms = now_ms - 86_400_000;
+        let (triaged, assessed) = self.with_conn(|c| {
+            let triaged = c.query_row(
+                "SELECT COUNT(*) FROM emails
+                 WHERE triageResult IS NOT NULL AND firstSeenAt>=?1 AND firstSeenAt<?2",
+                params![window_start_ms, now_ms],
+                |r| r.get(0),
+            )?;
+            let assessed = c.query_row(
+                "SELECT COUNT(*) FROM owner_alert_assessments
+                 WHERE assessed_at_ms>=?1 AND assessed_at_ms<?2",
+                params![window_start_ms, now_ms],
+                |r| r.get(0),
+            )?;
+            Ok((triaged, assessed))
+        })?;
+        Ok(AlertStarved {
+            starved: assessed == 0 && triaged > min_triaged,
+            triaged,
+            assessed,
+            threshold: min_triaged,
+            window_start_ms,
+            window_end_ms: now_ms,
         })
     }
 

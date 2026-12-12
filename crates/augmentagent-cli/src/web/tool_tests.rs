@@ -63,6 +63,30 @@ fn configure_replaces_native_web_with_the_jarvis_tools() {
 }
 
 #[test]
+fn configure_includes_search_escalation_guidance() {
+    let mut opts = ask();
+    let bin = std::path::Path::new("/fixture/augmentagent");
+    tool::configure_with(&mut opts, &ctx(true), false, true, bin, &brave_only);
+
+    assert!(opts
+        .system_prompt
+        .contains("treat quoted wording as potentially paraphrased"));
+    assert!(opts.system_prompt.contains("multiple loose query variants"));
+    assert!(opts
+        .system_prompt
+        .contains("If mcp__web__fetch is available, use it for relevant authoritative or domain-specific public sources"));
+    assert!(opts
+        .system_prompt
+        .contains("summarize the query variants tried and remaining uncertainty"));
+    assert!(opts
+        .system_prompt
+        .contains("best-guess candidates only when the evidence supports them"));
+    assert!(opts
+        .system_prompt
+        .contains("Keep escalation within the per-turn web call cap"));
+}
+
+#[test]
 fn set_provider_needs_an_owner_and_a_normal_turn() {
     let bin = std::path::Path::new("/fixture/augmentagent");
     for (owner, allow) in [(false, true), (true, false)] {
@@ -95,6 +119,9 @@ fn configure_changes_nothing_without_a_usable_provider_or_a_channel() {
     assert_eq!(opts.allowed_tools, before.allowed_tools);
     assert_eq!(opts.settings_json, before.settings_json);
     assert_eq!(opts.system_prompt, before.system_prompt);
+    assert!(!opts
+        .system_prompt
+        .contains("multiple loose query variants"));
     let mut no_channel = ctx(true);
     no_channel.channel_id = None;
     tool::configure_with(&mut opts, &no_channel, false, true, bin, &brave_only);

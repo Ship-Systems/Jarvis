@@ -31,7 +31,13 @@ export type ApprovalVerb =
   | "schedule"
   | "send_now"
   | "cancel_schedule"
-  | "back_to_queue";
+  | "back_to_queue"
+  // #3234 — a quick-refine preset (`preset`), the Discord select's.
+  | "quick_refine"
+  // #3234 — restore a superseded draft (the Discord recovery button).
+  | "recompose"
+  // #3234 — Decline on a calendar auto-accept answer.
+  | "cal_decline";
 
 export interface ApprovalOutcome {
   kind: string;
@@ -40,11 +46,17 @@ export interface ApprovalOutcome {
   link?: string;
   local?: string;
   message?: string;
+  /** #3234 — on a `superseded` outcome: Recompose can restore the draft. */
+  recompose?: boolean;
 }
 
 export interface ThreadResult { thread: WebThread }
 export interface TurnResult { turn_id: string; status: TurnStatus }
 export interface ActionResult { outcome: ApprovalOutcome }
+export type LoopVerb = "ack" | "dismiss";
+export type AlertVerb = "ack" | "snooze" | "resolve";
+export interface AlertResult { alert_id: string; state: string; message: string }
+export interface LoopResult { turn_id: string; outcome: "acknowledged" | "dismissed" | "already_handled" }
 
 /** Test and tuning hooks; production callers pass nothing. */
 export interface RequestOptions {
@@ -193,7 +205,7 @@ export async function threadResetSession(args: { thread_id: string }, opts?: Req
 }
 
 export async function turnSubmit(
-  args: { thread_id: string; turn_id: string; text: string },
+  args: { thread_id: string; turn_id: string; text: string; attachments?: string[] },
   opts?: RequestOptions,
 ): Promise<TurnResult> {
   const res = await request("turn.submit", args, RESPONSE_TIMEOUT_MS, opts);
@@ -206,9 +218,63 @@ export async function turnCancel(args: { turn_id: string }, opts?: RequestOption
 }
 
 export async function actionResolve(
-  args: { action_id: string; verb: ApprovalVerb; note?: string; when?: string },
+  args: { action_id: string; verb: ApprovalVerb; note?: string; when?: string; preset?: string },
   opts?: RequestOptions,
 ): Promise<ActionResult> {
   const res = await request("action.resolve", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
+  return { outcome: res.outcome as ApprovalOutcome };
+}
+
+/** #2817 — Acknowledge or Dismiss a loop reminder posted in a thread. */
+export async function loopResolve(args: { turn_id: string; verb: LoopVerb }, opts?: RequestOptions): Promise<LoopResult> {
+  const res = await request("loop.resolve", args, RESPONSE_TIMEOUT_MS, opts);
+  return { turn_id: res.turn_id as string, outcome: res.outcome as LoopResult["outcome"] };
+}
+
+/** #3234 — one page of the conversation an approval answers (conversation.read, #3106). */
+export interface ConversationMessage {
+  message_id: string;
+  sender: string;
+  body: string;
+  timestamp_ms: number;
+  from_me: boolean;
+  is_trigger: boolean;
+}
+export interface ConversationPage {
+  action_id: string;
+  status: string;
+  platform: string | null;
+  counterpart: string;
+  subject: string;
+  compose: boolean;
+  messages: ConversationMessage[];
+  has_more: boolean;
+  next_before: number | null;
+  partial: boolean;
+  reason: string | null;
+  source: string;
+  open_link: string | null;
+}
+
+export async function conversationRead(
+  args: { action_id: string; before?: number },
+  opts?: RequestOptions,
+): Promise<ConversationPage> {
+  const res = await request("conversation.read", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
+  return res.conversation as ConversationPage;
+}
+
+/** #3233 — an owner alert's Mark as seen / Snooze / Mark done. */
+export async function alertControl(args: { alert_id: string; verb: AlertVerb }, opts?: RequestOptions): Promise<AlertResult> {
+  const res = await request("alert.control", args, RESPONSE_TIMEOUT_MS, opts);
+  return { alert_id: res.alert_id as string, state: res.state as string, message: res.message as string };
+}
+
+/** action.resolve verb fill_ask (#2818): `answers[i]` answers the draft's i-th open ask. */
+export async function actionFillAsk(
+  args: { action_id: string; answers: string[] },
+  opts?: RequestOptions,
+): Promise<ActionResult> {
+  const res = await request("action.resolve", { ...args, verb: "fill_ask" }, ACTION_RESOLVE_TIMEOUT_MS, opts);
   return { outcome: res.outcome as ApprovalOutcome };
 }

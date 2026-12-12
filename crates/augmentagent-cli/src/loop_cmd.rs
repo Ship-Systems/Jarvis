@@ -14,17 +14,18 @@
 //!
 //! Module is named `loop_cmd` because `loop` is a Rust keyword.
 
-use std::sync::Arc;
+use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};
 
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use augmentagent_approval_discord::{
     max_active_per_user, min_interval_secs, normalize_and_validate_cron, parse_interval,
     own_send_addresses, self_send_allowed, validate_prompt_file, validate_tz, SELF_SEND_ENV,
 };
 use augmentagent_store::{rusqlite, LoopOptions, Store};
+use augmentagent_store::rusqlite::OptionalExtension;
 
 /// #2246 — what a loop reads and where its findings go. All off by default.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -108,9 +109,34 @@ pub enum LoopOp {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Write declared loops as a version-1 loop specification.
+    Export {
+        /// Include loops that were not created by a declaration.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Write the document to this file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Print one loop in specification form plus its runtime state.
+    Show { id: String },
+    /// Apply a version-1 loop specification.
+    Apply { file: PathBuf },
     /// #2256 — print how to set up a scheduled scan, followed by the
     /// addresses findings may be emailed to. Read-only.
     Guide,
+    /// Show the changes needed to reconcile a declarative JSON loop file.
+    Diff {
+        /// JSON file containing `{\"loops\":[...]}` declarations.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Reconcile a declarative JSON loop file into sqlite.
+    Reconcile {
+        /// JSON file containing `{\"loops\":[...]}` declarations.
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Stop a single loop by id, or every active loop with `--all`. Marks
     /// the row `status='stopped'` — the scheduler skips non-active rows on
     /// its next tick (within ~30s).
@@ -197,6 +223,30 @@ struct LoopRow {
     options: Option<LoopOptions>,
 }
 
+/// Version-controlled desired state for scheduled loops.
+#[derive(Debug, Deserialize)]
+struct DeclarativeLoopFile {
+    loops: Vec<DeclarativeLoop>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeclarativeLoop {
+    id: String,
+    owner: String,
+    channel_ref: String,
+    interval_secs: i64,
+    prompt: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopChange {
+    Create,
+    Update,
+    Unchanged,
+}
+
 pub async fn run(store: Arc<Store>, op: LoopOp) -> Result<()> {
     let code = run_with(&store, op)?;
     if code != 0 {
@@ -209,9 +259,44 @@ pub async fn run(store: Arc<Store>, op: LoopOp) -> Result<()> {
 /// a tokio runtime.
 pub fn run_with(store: &Store, op: LoopOp) -> Result<i32> {
     match op {
+        LoopOp::Export { all, out } => {
+            let document = export_document(store, all)?;
+            if let Some(out) = out {
+                fs::write(out, document)?;
+            } else {
+                print!("{document}");
+            }
+            Ok(0)
+        }
+        LoopOp::Show { id } => {
+            println!("{}", show_document(store, &id)?);
+            Ok(0)
+        }
+        LoopOp::Apply { file } => {
+            for result in apply_document(store, &fs::read_to_string(file)?)? {
+                println!("{result}");
+            }
+            Ok(0)
+        }
         LoopOp::Guide => {
             let own = own_send_addresses(store, &env_lookup(SELF_SEND_ENV).unwrap_or_default());
             print!("{}", scan_guide(&own));
+            Ok(0)
+        }
+        LoopOp::Diff { file } => {
+            for (id, change) in declarative_diff(store, &read_declarative_file(&file)?)? {
+                println!("{} {}", change_name(change), id);
+            }
+            Ok(0)
+        }
+        LoopOp::Reconcile { file } => {
+            let desired = read_declarative_file(&file)?;
+            for (id, change) in declarative_diff(store, &desired)? {
+                if change != LoopChange::Unchanged {
+                    apply_declarative_loop(store, desired.loops.iter().find(|loop_| loop_.id == id).expect("diff ids come from declaration"))?;
+                }
+                println!("{} {}", change_name(change), id);
+            }
             Ok(0)
         }
         LoopOp::List { all, json } => {
@@ -498,6 +583,73 @@ where
     })
 }
 
+fn read_declarative_file(path: &PathBuf) -> Result<DeclarativeLoopFile> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| anyhow!("loop file `{}`: {error}", path.display()))?;
+    let file: DeclarativeLoopFile = serde_json::from_str(&text)
+        .map_err(|error| anyhow!("loop file `{}`: {error}", path.display()))?;
+    let mut ids = HashSet::new();
+    for loop_ in &file.loops {
+        if loop_.id.trim().is_empty() || loop_.owner.trim().is_empty() || loop_.channel_ref.trim().is_empty() || loop_.prompt.trim().is_empty() || loop_.interval_secs <= 0 {
+            return Err(anyhow!("loop file `{}`: each loop needs non-empty id, owner, channel_ref, prompt, and positive interval_secs", path.display()));
+        }
+        if !ids.insert(loop_.id.as_str()) {
+            return Err(anyhow!("loop file `{}`: duplicate loop id `{}`", path.display(), loop_.id));
+        }
+        if let Some(model) = loop_.model.as_deref() {
+            if !matches!(model, "claude" | "qwen" | "glm" | "codex") {
+                return Err(anyhow!("loop file `{}`: `{model}` is not a supported model", path.display()));
+            }
+        }
+    }
+    Ok(file)
+}
+
+fn declarative_diff(store: &Store, file: &DeclarativeLoopFile) -> Result<Vec<(String, LoopChange)>> {
+    let mut changes = Vec::with_capacity(file.loops.len());
+    for loop_ in &file.loops {
+        let actual = store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT owner, channel, channel_ref, interval_secs, prompt, model_profile, status FROM user_loops WHERE id=?1",
+                rusqlite::params![loop_.id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?, row.get::<_, String>(6)?)),
+            ).optional()
+        })?;
+        let change = match actual {
+            None => LoopChange::Create,
+            Some((owner, channel, channel_ref, interval_secs, prompt, model, status))
+                if owner == loop_.owner && channel == "discord" && channel_ref == loop_.channel_ref
+                    && interval_secs == loop_.interval_secs && prompt == loop_.prompt
+                    && model == loop_.model && status == "active" => LoopChange::Unchanged,
+            Some(_) => LoopChange::Update,
+        };
+        changes.push((loop_.id.clone(), change));
+    }
+    Ok(changes)
+}
+
+fn apply_declarative_loop(store: &Store, loop_: &DeclarativeLoop) -> Result<()> {
+    let now = now_millis();
+    store.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO user_loops (id, owner, channel, channel_ref, interval_secs, prompt, status, fail_count, model_profile, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, 'discord', ?3, ?4, ?5, 'active', 0, ?6, ?7, ?7) \
+             ON CONFLICT(id) DO UPDATE SET owner=excluded.owner, channel=excluded.channel, channel_ref=excluded.channel_ref, interval_secs=excluded.interval_secs, prompt=excluded.prompt, model_profile=excluded.model_profile, status='active', updated_at_ms=excluded.updated_at_ms",
+            rusqlite::params![loop_.id, loop_.owner, loop_.channel_ref, loop_.interval_secs, loop_.prompt, loop_.model, now],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn change_name(change: LoopChange) -> &'static str {
+    match change {
+        LoopChange::Create => "create",
+        LoopChange::Update => "update",
+        LoopChange::Unchanged => "unchanged",
+    }
+}
+
 fn count_active_for(store: &Store, owner: &str) -> Result<i64> {
     let n = store.with_conn(|c| {
         c.query_row(
@@ -584,6 +736,178 @@ fn stop_all_active(store: &Store) -> Result<Vec<String>> {
         )
     })?;
     Ok(ids)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LoopSpecDocument {
+    version: u8,
+    loops: Vec<LoopSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LoopSpec {
+    id: String,
+    owner: String,
+    channel_ref: String,
+    prompt: String,
+    interval_secs: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cron_expr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tz: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    nag_until_ack: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<LoopOptions>,
+}
+
+#[derive(Serialize)]
+struct ShownLoop {
+    #[serde(flatten)]
+    spec: LoopSpec,
+    status: String,
+    last_run_ms: Option<i64>,
+    fail_count: i64,
+}
+
+fn ensure_declarations(store: &Store) -> Result<()> {
+    store.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS loop_declarations \
+             (loop_id TEXT PRIMARY KEY, declared_key TEXT NOT NULL UNIQUE)",
+        )
+    })?;
+    Ok(())
+}
+
+fn stored_specs(store: &Store, all: bool) -> Result<Vec<(String, LoopSpec, String, Option<i64>, i64)>> {
+    let declarations_exist = store.with_conn(|c| c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_declarations')",
+        [], |r| r.get::<_, bool>(0),
+    ))?;
+    if !all && !declarations_exist {
+        return Ok(Vec::new());
+    }
+    let rows = store.with_conn(|c| {
+        let sql = match (all, declarations_exist) {
+            (true, true) => "SELECT l.id, d.declared_key, l.owner, l.channel_ref, l.prompt, l.interval_secs, l.cron_expr, l.tz, l.model_profile, l.nag_until_ack, l.status, l.last_run_ms, l.fail_count FROM user_loops l LEFT JOIN loop_declarations d ON d.loop_id=l.id",
+            (false, true) => "SELECT l.id, d.declared_key, l.owner, l.channel_ref, l.prompt, l.interval_secs, l.cron_expr, l.tz, l.model_profile, l.nag_until_ack, l.status, l.last_run_ms, l.fail_count FROM user_loops l JOIN loop_declarations d ON d.loop_id=l.id",
+            (true, false) => "SELECT l.id, NULL, l.owner, l.channel_ref, l.prompt, l.interval_secs, l.cron_expr, l.tz, l.model_profile, l.nag_until_ack, l.status, l.last_run_ms, l.fail_count FROM user_loops l",
+            (false, false) => unreachable!(),
+        };
+        let mut stmt = c.prepare(sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get::<_, bool>(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })?;
+    rows.into_iter().map(|(store_id, declared, owner, channel_ref, prompt, interval_secs, cron_expr, tz, model_profile, nag_until_ack, status, last_run_ms, fail_count)| {
+        let id = declared.or_else(|| chat_id(&store_id)).ok_or_else(|| anyhow!("loop `{store_id}` is not UUID-backed and has no declared key"))?;
+        let options = store.loop_options(&store_id)?;
+        Ok((store_id, LoopSpec { id, owner, channel_ref, prompt, interval_secs, cron_expr, tz, model_profile, nag_until_ack, options: (!options.is_default()).then_some(options) }, status, last_run_ms, fail_count))
+    }).collect()
+}
+
+fn chat_id(id: &str) -> Option<String> {
+    let uuid = uuid::Uuid::parse_str(id).ok()?;
+    uuid.hyphenated()
+        .to_string()
+        .eq_ignore_ascii_case(id)
+        .then(|| format!("chat-{}", &id[..8]))
+}
+
+fn export_document(store: &Store, all: bool) -> Result<String> {
+    let mut loops: Vec<_> = stored_specs(store, all)?
+        .into_iter()
+        .map(|(_, spec, _, _, _)| spec)
+        .collect();
+    loops.sort_by(|a, b| a.id.cmp(&b.id));
+    if loops.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        return Err(anyhow!("loop export: duplicate loop specification id"));
+    }
+    Ok(format!(
+        "{}\n",
+        serde_json::to_string_pretty(&LoopSpecDocument { version: 1, loops })?
+    ))
+}
+
+fn show_document(store: &Store, id: &str) -> Result<String> {
+    let matches: Vec<_> = stored_specs(store, true)?
+        .into_iter()
+        .filter(|(store_id, spec, _, _, _)| store_id == id || spec.id == id)
+        .collect();
+    if matches.len() != 1 {
+        return Err(anyhow!("loop show: no unique loop matches `{id}`"));
+    }
+    let (_, spec, status, last_run_ms, fail_count) = matches.into_iter().next().unwrap();
+    Ok(serde_json::to_string_pretty(&ShownLoop {
+        spec,
+        status,
+        last_run_ms,
+        fail_count,
+    })?)
+}
+
+fn apply_document(store: &Store, text: &str) -> Result<Vec<String>> {
+    let document: LoopSpecDocument = serde_json::from_str(text)?;
+    if document.version != 1 {
+        return Err(anyhow!("unsupported loop spec version"));
+    }
+    ensure_declarations(store)?;
+    let mut results = Vec::new();
+    for spec in document.loops {
+        let existing = stored_specs(store, false)?
+            .into_iter()
+            .find(|(_, current, _, _, _)| current.id == spec.id);
+        if let Some((_, current, _, _, _)) = existing {
+            if current == spec {
+                results.push("Unchanged".into());
+                continue;
+            }
+            return Err(anyhow!("loop apply: updating declared loops is not supported"));
+        }
+        let store_id = store.create_user_loop_with_model(
+            &spec.owner,
+            "discord",
+            &spec.channel_ref,
+            spec.interval_secs,
+            &spec.prompt,
+            None,
+            spec.cron_expr.as_deref(),
+            spec.tz.as_deref(),
+            spec.model_profile.as_deref(),
+            spec.nag_until_ack,
+        )?;
+        if let Some(options) = &spec.options {
+            store.set_loop_options(&store_id, options)?;
+        }
+        store.with_conn(|c| {
+            c.execute(
+                "INSERT INTO loop_declarations (loop_id, declared_key) VALUES (?1, ?2)",
+                rusqlite::params![store_id, spec.id],
+            )
+        })?;
+        results.push("Created".into());
+    }
+    Ok(results)
 }
 
 fn now_millis() -> i64 {
@@ -728,7 +1052,84 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        ensure_declarations(&s).unwrap();
+        s.with_conn(|c| {
+            for id in ["a-active-1", "b-active-2", "c-stopped"] {
+                c.execute("INSERT INTO loop_declarations (loop_id, declared_key) VALUES (?1, ?1)", params![id])?;
+            }
+            Ok(())
+        }).unwrap();
         (tmp, s)
+    }
+
+    #[test]
+    fn export_then_apply_roundtrips() {
+        let (_tmp, store) = seed_store();
+        let exported = export_document(&store, false).unwrap();
+        assert!(
+            apply_document(&store, &exported)
+                .unwrap()
+                .iter()
+                .all(|result| result == "Unchanged")
+        );
+    }
+
+    #[test]
+    fn export_all_adopts_chat_loop_without_changing_it() {
+        let (_tmp, store) = seed_store();
+        let chat_id = "12345678-1234-1234-1234-123456789abc";
+        store.with_conn(|c| {
+            c.execute("DELETE FROM loop_declarations WHERE loop_id=?1", params!["a-active-1"])?;
+            c.execute("UPDATE user_loops SET id=?1 WHERE id='a-active-1'", params![chat_id])?;
+            Ok(())
+        }).unwrap();
+
+        let exported = export_document(&store, true).unwrap();
+        let document: LoopSpecDocument = serde_json::from_str(&exported).unwrap();
+        assert!(document.loops.iter().any(|spec| spec.id == "chat-12345678"));
+        let results = apply_document(&store, &exported).unwrap();
+        assert_eq!(results.iter().filter(|result| *result == "Created").count(), 1);
+        let chat_rows = store.with_conn(|c| c.query_row(
+            "SELECT COUNT(*) FROM user_loops WHERE id=?1",
+            params![chat_id],
+            |row| row.get::<_, i64>(0),
+        )).unwrap();
+        assert_eq!(chat_rows, 1);
+    }
+
+    #[test]
+    fn export_is_stable_and_sorted() {
+        let (_tmp, store) = seed_store();
+        store.with_conn(|c| {
+            c.execute("UPDATE loop_declarations SET declared_key='z-loop' WHERE loop_id='a-active-1'", [])?;
+            c.execute("UPDATE loop_declarations SET declared_key='a-loop' WHERE loop_id='b-active-2'", [])?;
+            c.execute("UPDATE loop_declarations SET declared_key='m-loop' WHERE loop_id='c-stopped'", [])?;
+            Ok(())
+        }).unwrap();
+        let first = export_document(&store, false).unwrap();
+        let second = export_document(&store, false).unwrap();
+        assert_eq!(first, second);
+        let ids: Vec<String> = serde_json::from_str::<LoopSpecDocument>(&first)
+            .unwrap().loops.into_iter().map(|loop_spec| loop_spec.id).collect();
+        assert_eq!(ids, vec!["a-loop", "m-loop", "z-loop"]);
+    }
+
+    #[test]
+    fn show_finds_loop_by_declared_key() {
+        let (_tmp, store) = seed_store();
+        store.with_conn(|c| {
+            c.execute("UPDATE user_loops SET id=?1 WHERE id='a-active-1'", params!["12345678-1234-1234-1234-123456789abc"])?;
+            c.execute("UPDATE loop_declarations SET loop_id=?1, declared_key='declared-a' WHERE loop_id='a-active-1'", params!["12345678-1234-1234-1234-123456789abc"])?;
+            Ok(())
+        }).unwrap();
+        let by_key = show_document(&store, "declared-a").unwrap();
+        let by_id = show_document(&store, "12345678-1234-1234-1234-123456789abc").unwrap();
+        assert_eq!(by_key, by_id);
+        let value: serde_json::Value = serde_json::from_str(&by_key).unwrap();
+        assert_eq!(value["id"], "declared-a");
+        assert!(value.get("status").is_some());
+        assert!(value.get("last_run_ms").is_some());
+        assert!(value.get("fail_count").is_some());
     }
 
     #[test]
@@ -1255,6 +1656,50 @@ mod tests {
 
     // ----- #2246 delivery options -----
 
+    #[test]
+    fn declarative_diff_reports_create_update_and_unchanged() {
+        let (_tmp, store) = seed_store();
+        let desired = DeclarativeLoopFile {
+            loops: vec![
+                DeclarativeLoop {
+                    id: "a-active-1".into(),
+                    owner: "u1".into(),
+                    channel_ref: "ch1".into(),
+                    interval_secs: 300,
+                    prompt: "say hello".into(),
+                    model: None,
+                },
+                DeclarativeLoop {
+                    id: "b-active-2".into(),
+                    owner: "u1".into(),
+                    channel_ref: "ch2".into(),
+                    interval_secs: 60,
+                    prompt: "changed".into(),
+                    model: Some("codex".into()),
+                },
+                DeclarativeLoop {
+                    id: "new-loop".into(),
+                    owner: "u2".into(),
+                    channel_ref: "ch3".into(),
+                    interval_secs: 600,
+                    prompt: "new".into(),
+                    model: None,
+                },
+            ],
+        };
+        assert_eq!(declarative_diff(&store, &desired).unwrap(), vec![
+            ("a-active-1".into(), LoopChange::Unchanged),
+            ("b-active-2".into(), LoopChange::Update),
+            ("new-loop".into(), LoopChange::Create),
+        ]);
+        for loop_ in &desired.loops {
+            apply_declarative_loop(&store, loop_).unwrap();
+        }
+        assert!(declarative_diff(&store, &desired).unwrap()
+            .iter()
+            .all(|(_, change)| *change == LoopChange::Unchanged));
+    }
+
     fn own() -> Vec<String> {
         vec!["owner@example.com".to_string(), "second@example.com".to_string()]
     }
@@ -1418,6 +1863,34 @@ mod tests {
     fn guide_parses_as_a_loop_subcommand() {
         let cli = crate::Cli::try_parse_from(["augmentagent", "loop", "guide"]).unwrap();
         assert!(matches!(cli.cmd, crate::Cmd::Loop { op: LoopOp::Guide }));
+    }
+
+    #[test]
+    fn export_and_show_parse_as_loop_subcommands() {
+        let export = crate::Cli::try_parse_from([
+            "augmentagent",
+            "loop",
+            "export",
+            "--all",
+            "--out",
+            "loops.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            export.cmd,
+            crate::Cmd::Loop {
+                op: LoopOp::Export { all: true, out: Some(_) }
+            }
+        ));
+
+        let show = crate::Cli::try_parse_from(["augmentagent", "loop", "show", "declared-loop"])
+            .unwrap();
+        assert!(matches!(
+            show.cmd,
+            crate::Cmd::Loop {
+                op: LoopOp::Show { id }
+            } if id == "declared-loop"
+        ));
     }
 
     #[test]

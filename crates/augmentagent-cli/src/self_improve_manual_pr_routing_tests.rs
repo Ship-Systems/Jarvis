@@ -576,7 +576,7 @@ async fn automatic_pr_routes_skip_manual_work_before_ownership_and_advance_peer(
         for case in ["cross-repository-source","push-failed-recovery","create-manual-auto","create-manual-explicit","merge-label-during-policy","ready-pause-during-routing","source-reopened-during-close-routing","fresh-uncertain-branch-changed","push-empty-destination","push-multiple-destination","push-nonbare-destination","fresh-uncertain-access-denied","fresh-uncertain-destination-changed","push-valid-ccat","push-shadowed-ccat","push-push-instead-of","push-missing-ccat","push-before-config-change","push-after-config-change","push-hook-composition","push-rewrite-once","push-separate-remotes","post-rabbit-label","post-rabbit-pause","post-rabbit-unknown","post-rabbit-ordinary","round-pause-during-push","post-control-pause","post-control-followup","fresh-uncertain-missing-peer","fresh-uncertain-other-fetch","round-label-during-push","fresh-uncertain-unbound","paused-unlabelled","pending-pr-unlabelled","fresh-uncertain-unobserved","late-fresh-recheck","post-note-manual","post-note-unknown","post-note-between","changed-owned-source","missing-owned-source","fresh-uncertain","late-fresh-claim","late-adopted-retry","late-mutation","pr-label","source-label","ci-agent-pr-label","ci-agent-branch","ci-agent-source-label","unknown-pr","unknown-source","race","malformed-pr","malformed-source","malformed-reference","saturated-pr-labels","saturated-references","explicit-revoked","paused-pr","paused-issue"] {
             if std::env::var("MANUAL_PR_FOCUS").is_ok_and(|focus|focus!=case) {continue;}
             for draft in [false,true] {
-                let dir=tempfile::tempdir_in("/tmp").unwrap();let base=dir.path().canonicalize().unwrap();let root=base.join("repo");
+                let dir=augmentagent_test_support::canonical_tempdir("manual-pr-routing-").unwrap();let base=dir.path().to_path_buf();let root=base.join("repo");
                 std::fs::create_dir(&root).unwrap();
                 for args in [vec!["init","-q"],vec!["remote","add","origin","https://github.com/owner/repo.git"]] {
                     assert!(std::process::Command::new("/usr/bin/git").args(args).current_dir(&root)
@@ -627,6 +627,7 @@ prs=json.loads((root/'prs.json').read_text());issues=json.loads((root/'issues.js
 case=os.environ['MANUAL_PR_CASE']
 with (root/'calls').open('a') as out:out.write(json.dumps(a)+'\n')
 if a[:2]==['repo','view']: print(('READ' if case=='explicit-revoked' else 'ADMIN') if 'viewerPermission' in a else 'owner/repo')
+elif a[:2]==['api','graphql'] and 'query=query AutoshipViewer { viewer { login } }' in a:print(json.dumps({'data':{'viewer':{'login':'owner'}}}))
 elif a[:2]==['pr','list']:
  if case.startswith('create-manual-'):print('[]');sys.exit(0)
  if case=='late-fresh-recheck':
@@ -702,7 +703,6 @@ elif a[:2] in (['pr','comment'],['issue','comment']) and (case.startswith('post-
  with (root/'note-writes').open('a') as out:out.write(json.dumps(a)+'\n')
  (root/'manual-after-admission').write_text('owner changed routing during publication note');print('ok')
 elif a[:2]==['pr','close'] and case=='source-reopened-during-close-routing':(root/'close-writes').write_text('closed');print('')
-elif a[:2]==['api','user']:print('owner')
 elif a[:2]==['pr','ready'] and case=='late-mutation' and '--undo' in a:(root/'draft-restored').write_text('restored')
 else:raise AssertionError('Unexpected or mutating GitHub call: '+repr(a))
 "#).unwrap();

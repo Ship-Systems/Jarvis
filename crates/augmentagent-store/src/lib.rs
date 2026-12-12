@@ -21,7 +21,9 @@ pub mod imessage;
 pub mod imessage_owner;
 pub mod whatsapp_outbox;
 pub mod models;
+pub mod merge_suggestions;
 pub mod linkedin_archive;
+pub mod loop_declared;
 pub mod notes;
 pub mod owner;
 // #2284 — cross-channel "has the owner replied?" signal.
@@ -49,6 +51,9 @@ pub mod surface_reply_modes;
 // Jarvis Dashboard chat threads, turns and messages (web-dashboard-v2 §5.1).
 pub mod web_chat;
 
+pub use loop_declared::{DeclaredLoop, UpsertOutcome};
+pub use merge_suggestions::{MergeSuggestion, ProposeOutcome};
+
 pub use imessage::{
     ImessageOutboxItem, ImessageOutboxStatus, ImessageSendOutcome, ImessageTargetKind,
     NewImessageOutboxItem,
@@ -74,7 +79,7 @@ pub use store::{
     NativeConversation, NewComposeQueueEntry, PendingActionRow, whatsapp_default_coverable, MANUAL_SEND_PENDING,
     MANUAL_SEND_UNCONFIRMED, PendingNudge, RetryableReply, RevisionRecord, Store,
     StoreError, StoreResult, SurfaceTurnResolution, SurfaceTurnState, SurfaceTurnStatus,
-    NUDGE_INTERVAL_MS,
+    NUDGE_INTERVAL_MS, WikiTouch, WIKI_TOUCH_KINDS, WIKI_TOUCH_RETENTION_MS,
 };
 
 /// Re-exported so extension crates (`augmentagent-proactive`, …) can write

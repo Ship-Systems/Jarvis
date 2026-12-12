@@ -165,13 +165,19 @@ pub fn message_time_ms(raw: &str) -> i64 {
 }
 
 /// A conversation id that is 1:1 by construction: Slack `D…` channels,
-/// positive Telegram chat ids, and iMessage threads keyed by a person's
-/// phone or email (groups are keyed by a chat id). The rule never runs on these.
+/// positive Telegram chat ids, iMessage threads keyed by a person's phone or
+/// email (groups are keyed by a chat id), and every WhatsApp thread outside the
+/// archive's group namespace. The rule never runs on these.
 fn one_to_one_by_id(platform: &str, thread: &str) -> bool {
     match platform {
         "slack" => thread.starts_with('D'),
         "telegram" => thread.parse::<i64>().is_ok_and(|id| id > 0),
-        "whatsapp" => !thread.ends_with("@g.us"),
+        // Only the archive raises a WhatsApp group card with every member's
+        // messages stored; the live bridge drops groups, so a thread outside
+        // `whatsapp-history:` is 1:1 as far as this rule is concerned.
+        "whatsapp" => !thread
+            .strip_prefix(augmentagent_channel_whatsapp_history::THREAD_PREFIX)
+            .is_some_and(|jid| jid.ends_with("@g.us")),
         // Same handle shape the iMessage allowlist treats as a person.
         "imessage" => thread.strip_prefix("imessage:").is_none_or(|id| {
             id.strip_prefix('+').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
@@ -821,12 +827,14 @@ mod tests {
     }
 
     #[test]
-    fn whatsapp_unmapped_lid_sender_never_covers() {
+    fn whatsapp_group_jid_outside_the_archive_never_retires() {
         let (_d, store) = temp_store();
-        store.upsert_email(&wa_msg(WA_GROUP, "g-in", WA_DANA, "2026-01-01T00:00:00-05:00", "deck?")).unwrap();
-        let card = card_for(&store, "g-in", WA_GROUP, WA_DANA);
-        // The exporter could not map this privacy id to Ana's phone.
-        store.upsert_email(&wa_msg(WA_GROUP, "g-x", "Ana <999999999999999@lid>", "2026-01-02T00:00:00-05:00", "sent")).unwrap();
+        // A bare group JID is the live bridge's thread shape, and that channel
+        // drops groups: only the archive namespace stores every member.
+        let thread = "120363001234567890@g.us";
+        store.upsert_email(&chat_email("whatsapp", thread, "l-in", WA_DANA, "2026-01-01T00:00:00-05:00", "deck?")).unwrap();
+        let card = card_for(&store, "l-in", thread, WA_DANA);
+        store.upsert_email(&chat_email("whatsapp", thread, "l-ana", WA_ANA, "2026-01-02T00:00:00-05:00", "sent it")).unwrap();
         assert_eq!(tick(&store, &wa_cfg()), 0);
         assert_eq!(status(&store, &card).0, "pending");
     }
@@ -839,6 +847,83 @@ mod tests {
         store.upsert_email(&wa_msg(WA_GROUP, "g-ana", WA_ANA, "2026-01-02T00:00:00-05:00", "Sam can you send it?")).unwrap();
         assert_eq!(tick(&store, &wa_cfg()), 0);
         assert_eq!(status(&store, &card).0, "pending");
+    }
+
+    // Senders exactly as the importer writes them, so coverage only ever
+    // sees the exporter's own identity map. A `@lid` is a WhatsApp-internal
+    // privacy id, never the member's phone number.
+    use augmentagent_channel_imessage::{Conversation, MessageEntry};
+
+    const ANA_LID: &str = "555000111222333@lid";
+    const ANA_JID: &str = "14155550123@s.whatsapp.net"; // pii-ok synthetic
+    const DANA_JID: &str = "14155550124@s.whatsapp.net"; // pii-ok synthetic
+
+    /// The group as `conversations/index.json` describes it: the member names
+    /// the exporter resolved, plus its `@lid` → phone-JID identity map.
+    fn wa_conversation(ana_lid: &str, identity: &[(&str, &str)]) -> Conversation {
+        Conversation {
+            identifier: "120363001234567890@g.us".into(),
+            dir: "deck-crew".into(),
+            title: "Deck crew".into(),
+            participants: vec![ana_lid.into(), DANA_JID.into()],
+            service: "WhatsApp".into(),
+            participant_names: [(ana_lid, "Ana"), (DANA_JID, "Dana")]
+                .into_iter()
+                .map(|(handle, name)| (handle.to_string(), name.to_string()))
+                .collect(),
+            identity: identity.iter().map(|(lid, jid)| (lid.to_string(), jid.to_string())).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Import one archive entry the way the poll does, so `from` is whatever
+    /// the identity map yields and never a hand-written sender.
+    fn wa_import(store: &Store, conv: &Conversation, idx: usize, sender: &str, timestamp: &str, body: &str) -> Email {
+        let entry = MessageEntry {
+            timestamp: timestamp.into(),
+            sender: sender.into(),
+            body: body.into(),
+            attachments: Vec::new(),
+        };
+        let email = augmentagent_channel_whatsapp_history::email(conv, idx, &entry);
+        store.upsert_email(&email).unwrap();
+        email
+    }
+
+    fn wa_card(store: &Store, inbound: &Email) -> String {
+        card_for(store, &inbound.message_id, inbound.thread_id.as_deref().unwrap(), &inbound.from)
+    }
+
+    #[test]
+    fn whatsapp_lid_sender_matches_roster_phone_only_via_identity_map() {
+        let (_d, store) = temp_store();
+        let conv = wa_conversation(ANA_LID, &[(ANA_LID, ANA_JID)]);
+        let inbound = wa_import(&store, &conv, 0, DANA_JID, "2026-01-01T00:00:00-05:00", "where is the deck?");
+        let card = wa_card(&store, &inbound);
+        let reply = wa_import(&store, &conv, 1, ANA_LID, "2026-01-02T00:00:00-05:00", "sent it");
+        assert_eq!(reply.from, format!("Ana <{ANA_JID}>"), "the identity map resolves the lid");
+        assert_eq!(tick(&store, &wa_cfg()), 1);
+        assert_eq!(status(&store, &card), ("superseded".into(), Some("superseded: covered by teammate Ana".into())));
+        let decisions = store.team_coverage_decisions(0).unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].covering_message_id, reply.message_id);
+    }
+
+    #[test]
+    fn whatsapp_unmapped_lid_sender_never_covers() {
+        let (_d, store) = temp_store();
+        // No identity-map entry for Ana, and a privacy id whose digits read
+        // like her rostered phone: unmapped stays unclassifiable, never
+        // guessed, however familiar the display name looks.
+        let unmapped = "14155550123@lid"; // pii-ok synthetic
+        let conv = wa_conversation(unmapped, &[]);
+        let inbound = wa_import(&store, &conv, 0, DANA_JID, "2026-01-01T00:00:00-05:00", "where is the deck?");
+        let card = wa_card(&store, &inbound);
+        let reply = wa_import(&store, &conv, 1, unmapped, "2026-01-02T00:00:00-05:00", "sent it");
+        assert_eq!(reply.from, format!("Ana <{unmapped}>"), "unmapped lid stays raw");
+        assert_eq!(tick(&store, &wa_cfg()), 0);
+        assert_eq!(status(&store, &card).0, "pending");
+        assert!(store.team_coverage_decisions(0).unwrap().is_empty());
     }
 
     #[test]

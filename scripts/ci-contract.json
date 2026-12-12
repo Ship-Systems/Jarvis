@@ -352,7 +352,7 @@
       "shell": "bash"
     },
     "macos/platform-macos/30": {
-      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin mini-update; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\n",
+      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\n",
       "shell": "bash"
     },
     "macos/platform-macos/31": {
@@ -527,6 +527,10 @@
       "body": "python3 -m unittest discover -s scripts/runpod-adapter -p test_verify_deployment.py -v",
       "shell": "bash"
     },
+    "model-router/mac-paths/1": {
+      "body": "if [ -z \"${MACOS_PATHS_BASE:-}\" ]; then\n  echo \"macos=true\" | tee -a \"$GITHUB_OUTPUT\"\n  exit 0\nfi\nchanged=\"$(git diff --name-only \"${MACOS_PATHS_BASE}...${MACOS_PATHS_HEAD}\")\"\nmacos=false\nwhile IFS= read -r path; do\n  case \"$path\" in\n    scripts/*omniroute*|scripts/*runpod-adapter*|scripts/*model-router*|scripts/tests/model_router*|\\\n    scripts/lib/install-launchd-plist.sh|scripts/macos_parity_inventory.py|scripts/tests/macos_parity_inventory_test.py|\\\n    docs/macos-parity-inventory.json|.github/workflows/model-router.yml|\\\n    scripts/ci-contract.py|scripts/ci-contract.json|scripts/ci-contract-sync.py|scripts/tests/ci_contract_test.py)\n      echo \"macOS-relevant: $path\"\n      macos=true ;;\n  esac\ndone <<< \"$changed\"\necho \"macos=$macos\" | tee -a \"$GITHUB_OUTPUT\"\n",
+      "shell": "bash"
+    },
     "model-router/pinned-gateway/1": {
       "body": "python3 -B -m unittest discover -s scripts/tests -p model_router_retirement_test.py -v",
       "shell": "bash"
@@ -632,7 +636,7 @@
       "shell": "bash"
     },
     "platform/platform/32": {
-      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin mini-update; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\n",
+      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\n",
       "shell": "bash"
     },
     "platform/platform/33": {
@@ -1488,7 +1492,32 @@
       "defaults": {},
       "env": {},
       "events": {
-        "pull_request": null,
+        "pull_request": {
+          "paths": [
+            "src/**",
+            "test/**",
+            "views/**",
+            "public/**",
+            "package.json",
+            "package-lock.json",
+            "tsconfig.json",
+            "tailwind.config.js",
+            "tailwind.input.css",
+            "scripts/connect-google.mjs",
+            "scripts/luma-events.mjs",
+            "scripts/meetup-events.mjs",
+            "scripts/wix-events-sync.mjs",
+            "crates/augmentagent-approval-discord/src/timeparse.rs",
+            "**/node_modules/**",
+            ".github/workflows/dashboard-sessions.yml",
+            "scripts/ci-contract.py",
+            "scripts/ci-contract.json",
+            "scripts/ci-contract-sync.py",
+            "scripts/tests/ci_contract_test.py",
+            "scripts/ci-pinned-tools.py",
+            "scripts/tests/ci_pinned_tools_test.py"
+          ]
+        },
         "push": {
           "branches": [
             "main"
@@ -1592,7 +1621,7 @@
         }
       },
       "role": "validation",
-      "sha256": "f1326df68099f880f3f424b57947a1b43ba03e9b0637f381bc984d9ec6265830"
+      "sha256": "66cbbba07f891a3b58545a3951f75168511c03bd575c9f19dcc648c99f857f70"
     },
     ".github/workflows/discord-voice.yml": {
       "defaults": {},
@@ -1671,6 +1700,11 @@
       },
       "role": "validation",
       "sha256": "2d73f657173af44ceaed93529f3cc1cb489dc7c32d3f7660bdb5034031d68f81"
+    },
+    ".github/workflows/gvisor-conformance.yml": {
+      "reason": "main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation",
+      "role": "excluded",
+      "sha256": "81c66b625a532b05861d141c78855ab73ec7cd925c5dce27040ac987ef7f765e"
     },
     ".github/workflows/imessage.yml": {
       "defaults": {},
@@ -2343,9 +2377,11 @@
             "cancel-in-progress": false,
             "group": "${{ github.workflow }}-installer-macos-${{ github.event.pull_request.number || github.ref }}"
           },
+          "if": "needs.mac-paths.outputs.macos == 'true'",
           "name": "installer (macos-latest)",
           "needs": [
-            "installer"
+            "installer",
+            "mac-paths"
           ],
           "runs-on": "macos-latest",
           "steps": [
@@ -2393,6 +2429,30 @@
           ],
           "timeout-minutes": 5
         },
+        "mac-paths": {
+          "outputs": {
+            "macos": "${{ steps.paths.outputs.macos }}"
+          },
+          "runs-on": "ubuntu-latest",
+          "steps": [
+            {
+              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "with": {
+                "fetch-depth": 0,
+                "persist-credentials": false
+              }
+            },
+            {
+              "command_id": "model-router/mac-paths/1",
+              "env": {
+                "MACOS_PATHS_BASE": "${{ github.event.pull_request.base.sha }}",
+                "MACOS_PATHS_HEAD": "${{ github.event.pull_request.head.sha }}"
+              },
+              "id": "paths"
+            }
+          ],
+          "timeout-minutes": 5
+        },
         "pinned-gateway": {
           "runs-on": "ubuntu-latest",
           "steps": [
@@ -2415,7 +2475,7 @@
         }
       },
       "role": "validation",
-      "sha256": "14ba00232f5c139a185b401874336ec0c21cac03e1d0697b4a313c3d1bd78315"
+      "sha256": "991e5ba16700f0b664c9ab10dcb592b858de73a4f3ef5fada2ee1eb76373bda2"
     },
     ".github/workflows/no-gmail-authors.yml": {
       "defaults": {},

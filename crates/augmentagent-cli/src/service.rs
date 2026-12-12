@@ -32,6 +32,7 @@ use clap::Subcommand;
 use serde_json::json;
 use tokio::process::Command;
 
+use crate::installers::valid_tenant_name;
 use crate::platform::ServiceManager;
 
 /// The verbs we forward to `systemctl --user`.
@@ -127,17 +128,16 @@ async fn resolve_units(unit: &str) -> Result<Vec<String>> {
 
 /// Pure alias → unit-name mapping. Tested below.
 fn resolve_alias(unit: &str) -> Vec<String> {
-    // Full unit name with extension (e.g. `augmentagent-digest.timer`).
-    if unit.contains('.') {
-        return vec![unit.to_string()];
-    }
     // tenant:<name> → augmentagent-tenant-<name>.service
     if let Some(name) = unit.strip_prefix("tenant:") {
-        let name = name.trim();
-        if name.is_empty() {
+        if valid_tenant_name(name).is_err() {
             return vec![];
         }
         return vec![format!("augmentagent-tenant-{name}.service")];
+    }
+    // Full unit name with extension (e.g. `augmentagent-digest.timer`).
+    if unit.contains('.') {
+        return vec![unit.to_string()];
     }
     match unit {
         // The main daemon. Accept a few obvious spellings.
@@ -579,6 +579,17 @@ mod tests {
         );
         // Empty tenant name → no expansion (caller will bail).
         assert!(resolve_alias("tenant:").is_empty());
+    }
+
+    #[test]
+    fn alias_tenant_rejects_invalid_names() {
+        assert!(resolve_alias("tenant:../x").is_empty());
+        assert!(resolve_alias("tenant:A").is_empty());
+        assert!(resolve_alias("tenant: acme").is_empty());
+        assert_eq!(
+            resolve_alias("tenant:acme"),
+            vec!["augmentagent-tenant-acme.service"]
+        );
     }
 
     #[test]

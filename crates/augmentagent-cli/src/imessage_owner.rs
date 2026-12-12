@@ -138,6 +138,13 @@ pub(crate) async fn owner_command(
                 "A request is running. Send cancel, wait for it to stop, then reset.".into(),
             );
         }
+        if let (Some(s), Some(origin)) = (store, augmentagent_phone::context::current()) {
+            return Some(match s.reset_surface_conversation(&origin.origin.conversation) {
+                Ok(_) => "Conversation reset. Earlier actions remain consumed; nothing is replayed."
+                    .into(),
+                Err(e) => format!("Reset failed: {e}"),
+            });
+        }
         return Some(match (store, ctx.guild_id) {
             (Some(s), Some(guild)) => match s
                 .reset_imessage_owner_conversation(&guild.to_string(), &channel.to_string())

@@ -11,12 +11,18 @@ pub struct PhoneLivePlayback {
     pub cleared_receipt_bytes: u64,
     pub pending_bytes: u64,
     pub peak_pending_bytes: u64,
+    #[serde(default)]
+    pub interruptions: u64,
+    #[serde(default)]
+    pub backchannels: u64,
     pub first_output_received_ms: Option<u64>,
     pub first_output_sent_ms: Option<u64>,
     pub first_playback_receipt_ms: Option<u64>,
+    #[serde(default)]
+    pub first_interruption_ms: Option<u64>,
 }
 impl PhoneLivePlayback {
-    fn counters(&self) -> [u64; 7] {
+    fn counters(&self) -> [u64; 9] {
         [
             self.input_bytes,
             self.output_received_bytes,
@@ -25,6 +31,8 @@ impl PhoneLivePlayback {
             self.clear_requested_bytes,
             self.cleared_receipt_bytes,
             self.peak_pending_bytes,
+            self.interruptions,
+            self.backchannels,
         ]
     }
     fn validate(&self) -> PhoneResult<()> {
@@ -41,6 +49,7 @@ impl PhoneLivePlayback {
             || self.first_output_received_ms.is_some() != (self.output_received_bytes > 0)
             || self.first_output_sent_ms.is_some() != (self.output_sent_bytes > 0)
             || self.first_playback_receipt_ms.is_some() != (self.played_bytes > 0)
+            || self.first_interruption_ms.is_some() != (self.interruptions > 0)
             || self
                 .first_output_sent_ms
                 .zip(self.first_output_received_ms)
@@ -92,12 +101,14 @@ impl Store {
                         old.first_output_received_ms,
                         old.first_output_sent_ms,
                         old.first_playback_receipt_ms,
+                        old.first_interruption_ms,
                     ]
                     .iter()
                     .zip([
                         evidence.first_output_received_ms,
                         evidence.first_output_sent_ms,
                         evidence.first_playback_receipt_ms,
+                        evidence.first_interruption_ms,
                     ])
                     .any(|(old, new)| old.is_some() && *old != new)
                 {

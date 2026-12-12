@@ -19,6 +19,7 @@
   <script src="/vendor/sse.min.js" integrity="sha384-A986SAtodyH8eg8x8irJnYUk7i9inVQqYigD6qZ9evobksGNIXfeFvDwLSHcp31N"></script>
   <script src="/vendor/tabagent-replay-player.js" integrity="sha384-CxMyPi3jF4SqNg8iWIleoN0Oq7Q0PxQbBygU3CDtAUBGdI/7Om/MBnfZa4/oIZf/" defer></script>
   <script src="/web.js" defer></script>
+  <script src="/web-live.js" defer></script>
 </head>
 <body class="j-body" hx-ext="sse" sse-connect="/api/web/events" data-thread="<%= thread ? thread.id : '' %>" data-pane="<%= pane %>" data-rail="<%= pane === 'approvals' ? 'open' : 'auto' %>">
   <div id="sse-bus" hidden hx-trigger="sse:changed"></div>
@@ -31,6 +32,7 @@
           <div class="j-menu-panel" role="menu">
             <% legacyPages.forEach((p) => { %><a role="menuitem" href="<%= p.href %>"><%= p.label %></a><% }) %>
             <% if (kbUrl) { %><a role="menuitem" href="<%= kbUrl %>" target="_blank" rel="noopener noreferrer">Knowledge base <%- include('icon', { name: 'external' }) %></a><% } %>
+            <button type="button" role="menuitem" data-action="enable-push">Turn on notifications</button>
           </div>
         </details>
         <button type="button" id="new-thread" class="j-btn j-btn-primary" hx-post="/web/threads" hx-target="#threads" hx-swap="outerHTML" aria-label="New thread (⌘N)" title="New thread (⌘N)"><%- include('icon', { name: 'plus' }) %></button>
@@ -65,7 +67,10 @@
       <div class="j-composer-wrap">
         <form id="composer" class="j-composer" hx-post="/web/threads/<%= encodeURIComponent(thread.id) %>/turns" hx-target="#log" hx-swap="outerHTML" hx-disabled-elt="find button">
           <div id="composer-error" class="j-composer-error"></div>
+          <div id="attach-list" class="j-attach-list" aria-live="polite"></div>
           <div class="j-composer-box">
+            <button type="button" class="j-attach" data-action="attach" aria-label="Attach files"><%- include('icon', { name: 'clip' }) %></button>
+            <input type="file" id="attach-input" multiple hidden accept="image/*,.pdf,.docx,.doc,.txt,.md,.csv,.tsv,.json,.yaml,.yml,.toml,.xml,.log,.html,.css,.js,.ts,.py,.rs,.go,.java,.rb,.sh,.sql">
             <textarea name="text" rows="1" placeholder="Message Jarvis" aria-label="Message Jarvis" enterkeyhint="send" autocomplete="off"></textarea>
             <input type="hidden" name="turn_id" value="">
             <button type="submit" class="j-send" aria-label="Send"><%- include('icon', { name: 'send' }) %></button>
@@ -82,6 +87,7 @@
         <button type="button" class="j-btn j-rail-toggle" data-action="toggle-rail" aria-label="Hide approvals" title="Hide approvals">×</button></header>
       <div class="j-scroll">
         <div id="approval-outcomes" class="j-outcomes"></div>
+        <%- include('alerts', locals) %>
         <%- include('approvals', { ...locals, oob: false, outcome: null }) %>
       </div>
     </aside>

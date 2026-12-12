@@ -95,8 +95,9 @@ print(json.dumps({'type':'result','result':answer}))
             .unwrap(),
     );
     assert_eq!(result["enabled"], true);
-    assert_eq!(result["context"]["person_slug"], "peer");
-    assert_eq!(result["evidence"]["complete"], true);
+    assert!(result["receipt_id"].as_str().unwrap().len() > 0);
+    assert!(result.get("context").is_none());
+    assert!(result.get("evidence").is_none());
     let notice = result["approval_context_notice"].as_str().unwrap();
     assert_eq!(
         augmentagent_approval_discord::split_needs_input(notice)

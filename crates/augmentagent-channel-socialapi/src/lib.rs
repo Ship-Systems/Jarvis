@@ -20,6 +20,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod history;
 pub mod inbound;
 mod media;
 pub mod own_posts;
@@ -27,7 +28,7 @@ pub mod types;
 pub mod window;
 
 pub use auth::{SocialApiAuth, AuthError, CONFIG_KEY, ENV_VAR, KEYCHAIN_PLATFORM};
-pub use client::{SocialApiClient, ClientError, DEFAULT_BASE_URL};
+pub use client::{SocialApiClient, ClientError, Page, DEFAULT_BASE_URL};
 pub use inbound::{
     platform_label, SocialApiDmChannel, SocialApiDmConfig, SocialApiDmPayload, SocialApiDmSource,
     DEFAULT_DM_MAX_PER_TICK, DEFAULT_DM_POLL_SECS,
