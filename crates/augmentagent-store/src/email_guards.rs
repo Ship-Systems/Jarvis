@@ -16,6 +16,7 @@ pub enum EmailGuard {
     /// #2246 — a finding email one of the owner's own loops sent.
     LoopDelivery,
     VerificationCode,
+    GmailPiiRefusal,
 }
 impl EmailGuard {
     fn fields(self) -> (&'static str, &'static str) {
@@ -30,6 +31,7 @@ impl EmailGuard {
             Self::MeetingInvite => ("meeting_invite", "flag_without_draft"),
             Self::LoopDelivery => ("loop_delivery", "skip"),
             Self::VerificationCode => ("verification_code", "skip"),
+            Self::GmailPiiRefusal => ("gmail_pii_refusal", "refuse"),
         }
     }
 }
@@ -84,6 +86,26 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gmail_pii_refusal_observation_is_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let store = Store::open(&path).unwrap();
+        store
+            .record_email_guard("message-synthetic", None, EmailGuard::GmailPiiRefusal)
+            .unwrap();
+
+        let observations = store.email_guards_since(0, 1).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].message_id, "message-synthetic");
+        assert_eq!(observations[0].action_id, "");
+        assert_eq!(observations[0].guard, "gmail_pii_refusal");
+        assert_eq!(observations[0].disposition, "refuse");
+        let serialized = format!("{observations:?}");
+        assert!(!serialized.contains("synthetic draft body"));
+        assert!(!serialized.contains("15555550123")); // pii-ok: synthetic redaction assertion
+    }
+
     #[test]
     fn guard_memory_survives_restart_is_idempotent_and_never_creates_retry_work() {
         let dir = tempfile::tempdir().unwrap();
