@@ -295,6 +295,7 @@ pub fn unwrap_code_fence(text: &str) -> Option<String> {
 /// reply is not wrapped whole in a fence.
 pub fn unwrap_fenced_draft(draft: &str) -> String {
     let (human, needs) = split_needs_input(draft);
+    let (human, time_warnings) = split_time_warning(&human);
     let (human, register) = split_register(&human);
     let (prose, assumes) = split_assumes(&human);
     let Some(reply) = unwrap_code_fence(&prose) else {
@@ -304,6 +305,7 @@ pub fn unwrap_fenced_draft(draft: &str) -> String {
     if let Some(warning) = register {
         out = append_register_warning(&out, &warning);
     }
+    out = append_time_warning(&out, &time_warnings);
     let asks: Vec<(String, String)> = needs.into_iter().map(|n| (n.kind, n.text)).collect();
     append_needs_input_marker(&out, &asks)
 }
@@ -382,6 +384,18 @@ mod unwrap_code_fence_tests {
         // Not fenced: the stored draft is untouched, metadata and all.
         let plain = append_needs_input_marker("See you at 7.", &asks);
         assert_eq!(unwrap_fenced_draft(&plain), plain);
+    }
+
+    #[test]
+    fn a_fenced_reply_keeps_its_time_warning() {
+        let warning = "draft says \"tomorrow\" (= Tue 2026-11-24); it is now Thu 2026-11-26";
+        let carded = append_time_warning("```
+Tomorrow works.
+```", &[warning.to_string()]);
+        let unwrapped = unwrap_fenced_draft(&carded);
+
+        assert_eq!(split_time_warning(&unwrapped).1, [warning]);
+        assert_eq!(strip_assumes_for_send(&unwrapped), "Tomorrow works.");
     }
 }
 
