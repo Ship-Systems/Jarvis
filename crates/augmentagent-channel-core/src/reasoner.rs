@@ -2387,6 +2387,16 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     let aa_gh = repo_root.join("scripts/aa-gh");
     let bash_gmail_abs = format!("Bash({} gmail *)", bin.display());
     let bash_gmail_bare = "Bash(augmentagent gmail *)".to_string();
+    let bash_gmail_guide_abs = format!("Bash({} gmail guide)", bin.display());
+    let bash_gmail_guide_bare = "Bash(augmentagent gmail guide)".to_string();
+    let bash_messages_guide_abs = format!("Bash({} messages guide)", bin.display());
+    let bash_messages_guide_bare = "Bash(augmentagent messages guide)".to_string();
+    let bash_gdrive_guide_abs = format!("Bash({} gdrive guide)", bin.display());
+    let bash_gdrive_guide_bare = "Bash(augmentagent gdrive guide)".to_string();
+    let bash_calendar_guide_abs = format!("Bash({} calendar guide)", bin.display());
+    let bash_calendar_guide_bare = "Bash(augmentagent calendar guide)".to_string();
+    let bash_loop_guide_abs = format!("Bash({} loop guide)", bin.display());
+    let bash_loop_guide_bare = "Bash(augmentagent loop guide)".to_string();
     // #212 — `loop` (singular) reads/updates the sqlite `user_loops` table
     // that backs the Discord `/loop` scheduler (#104). The COMMON case for
     // "kill the hello world loop" — runs inside the daemon, no claude PID.
@@ -2712,6 +2722,16 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
             format!("Bash({} doc render-pdf *)", bin.display()),
             bash_gmail_abs,
             bash_gmail_bare,
+            bash_gmail_guide_abs,
+            bash_gmail_guide_bare,
+            bash_messages_guide_abs,
+            bash_messages_guide_bare,
+            bash_gdrive_guide_abs,
+            bash_gdrive_guide_bare,
+            bash_calendar_guide_abs,
+            bash_calendar_guide_bare,
+            bash_loop_guide_abs,
+            bash_loop_guide_bare,
             format!("Bash({} gdrive accounts)", bin.display()),
             "Bash(augmentagent gdrive accounts)".into(),
             format!("Bash({} gdrive accounts *)", bin.display()),
@@ -4213,6 +4233,30 @@ mod tests {
                 .any(|d| d.as_path() == transcripts.path()),
             "transcript clone must be in add_dirs"
         );
+    }
+
+    #[test]
+    fn ask_opts_exposes_command_guides_referenced_by_the_query_prompt() {
+        let repo = tempfile::tempdir().unwrap();
+        let wiki = tempfile::tempdir().unwrap();
+        let opts = ask_opts(wiki.path().into(), repo.path().into());
+        let binary = repo.path().join("target/release/augmentagent");
+
+        for command in ["gmail", "messages", "calendar", "gdrive", "loop"] {
+            assert!(opts.system_prompt.contains(&format!("augmentagent {command} guide")));
+            assert!(opts
+                .allowed_tools
+                .contains(&format!("Bash(augmentagent {command} guide)")));
+            assert!(opts.allowed_tools.contains(&format!(
+                "Bash({} {command} guide)",
+                binary.display()
+            )));
+        }
+
+        assert!(!opts.system_prompt.contains("augmentagent gdrive search --query"));
+        assert!(!opts.system_prompt.contains("Cron field order"));
+        assert!(opts.system_prompt.contains("approval flow"));
+        assert!(opts.system_prompt.contains("do not invent recipients"));
     }
 
     #[test]
