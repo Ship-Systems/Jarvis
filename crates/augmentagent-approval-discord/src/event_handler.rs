@@ -1047,7 +1047,7 @@ impl EventHandler for Handler {
                         answer.push_str("\n\n");
                         answer.push_str(f);
                     }
-                    let chunks = chunk_for_discord(&answer);
+                    let chunks = split_drafts_for_discord(&answer);
                     let chunks = match &yolo_tag {
                         Some(tag) => crate::owner_text::tag_chunks(tag, chunks, DISCORD_MSG_LIMIT),
                         None => chunks,
@@ -3648,6 +3648,69 @@ async fn send_one_with_retry(
     None
 }
 
+fn split_drafts_for_discord(answer: &str) -> Vec<String> {
+    let mut messages = Vec::new();
+    let mut prose_start = 0;
+    let mut scan_start = 0;
+    let mut found_draft = false;
+
+    while let Some((opening_start, opening_end)) = next_fence_line(answer, scan_start, false) {
+        let Some((closing_start, closing_end)) = next_fence_line(answer, opening_end, true) else {
+            break;
+        };
+
+        found_draft = true;
+        let prose = &answer[prose_start..opening_start];
+        if !prose.is_empty() {
+            messages.extend(chunk_for_discord(prose));
+        }
+
+        let draft = answer[opening_end..closing_start]
+            .strip_suffix("\r\n")
+            .or_else(|| answer[opening_end..closing_start].strip_suffix('\n'))
+            .unwrap_or(&answer[opening_end..closing_start]);
+        if draft.len() <= DISCORD_MSG_LIMIT {
+            messages.push(draft.to_string());
+        } else {
+            messages.extend(hard_split(draft, DISCORD_MSG_LIMIT, false));
+        }
+
+        prose_start = closing_end;
+        scan_start = closing_end;
+    }
+
+    if !found_draft {
+        return chunk_for_discord(answer);
+    }
+
+    let prose = &answer[prose_start..];
+    if !prose.is_empty() {
+        messages.extend(chunk_for_discord(prose));
+    }
+    messages
+}
+
+fn next_fence_line(answer: &str, start: usize, closing: bool) -> Option<(usize, usize)> {
+    let mut line_start = start;
+    while line_start < answer.len() {
+        let line_end = answer[line_start..]
+            .find('\n')
+            .map_or(answer.len(), |offset| line_start + offset + 1);
+        let line = &answer[line_start..line_end];
+        let content = line.trim_end_matches(['\r', '\n']);
+        let is_fence = if closing {
+            content == "```"
+        } else {
+            content.starts_with("```") && !content.starts_with("````")
+        };
+        if is_fence {
+            return Some((line_start, line_end));
+        }
+        line_start = line_end;
+    }
+    None
+}
+
 pub fn chunk_for_discord(full: &str) -> Vec<String> {
     if full.len() <= DISCORD_MSG_LIMIT {
         return vec![full.to_string()];
@@ -3668,7 +3731,7 @@ pub fn chunk_for_discord(full: &str) -> Vec<String> {
             if paragraph.len() <= DISCORD_MSG_LIMIT {
                 current.push_str(paragraph);
             } else {
-                for piece in hard_split(paragraph, DISCORD_MSG_LIMIT) {
+                for piece in hard_split(paragraph, DISCORD_MSG_LIMIT, true) {
                     chunks.push(piece);
                 }
             }
@@ -3680,7 +3743,7 @@ pub fn chunk_for_discord(full: &str) -> Vec<String> {
     chunks
 }
 
-fn hard_split(s: &str, max: usize) -> Vec<String> {
+fn hard_split(s: &str, max: usize, trim_leading_whitespace: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut remaining = s;
 
@@ -3709,7 +3772,11 @@ fn hard_split(s: &str, max: usize) -> Vec<String> {
             });
         if let Some(boundary) = newline.or(whitespace) {
             out.push(remaining[..boundary].to_string());
-            remaining = remaining[boundary..].trim_start_matches(char::is_whitespace);
+            remaining = if trim_leading_whitespace {
+                remaining[boundary..].trim_start_matches(char::is_whitespace)
+            } else {
+                &remaining[boundary..]
+            };
         } else {
             out.push(prefix.to_string());
             remaining = &remaining[prefix_end..];
@@ -3722,6 +3789,72 @@ fn hard_split(s: &str, max: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fenced_draft_is_its_own_message_with_exact_content() {
+        let answer = "Here you go:\n\n```\nHi Riven, see you at 5.\n```\n\nLogged to register.";
+
+        let messages = split_drafts_for_discord(answer);
+
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1], "Hi Riven, see you at 5.");
+    }
+
+    #[test]
+    fn prose_messages_never_contain_draft_text() {
+        for (prose, draft) in [
+            ("Social post follows.", "Launch day is here!"),
+            ("Plain text follows.", "Bring the blue folder."),
+            ("Email body follows.", "Subject: Update\n\nHello Riven,"),
+        ] {
+            let answer = format!("{prose}\n\n```text\n{draft}\n```\n\nLogged to register.");
+            let messages = split_drafts_for_discord(&answer);
+
+            assert!(messages.iter().all(|message| message.len() <= DISCORD_MSG_LIMIT));
+            assert_eq!(messages.iter().filter(|message| message.contains(draft)).count(), 1);
+            assert!(messages.iter().any(|message| message.as_str() == draft));
+            for message in messages.iter().filter(|message| message.as_str() != draft) {
+                assert!(draft.lines().filter(|line| !line.is_empty()).all(|line| !message.contains(line)));
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_draft_splits_into_draft_only_pieces() {
+        let draft = format!("{} {}", "x".repeat(DISCORD_MSG_LIMIT - 1), "y".repeat(3_000));
+        let answer = format!("Before draft.\n\n```\n{draft}\n```\n\nAfter draft.");
+
+        let messages = split_drafts_for_discord(&answer);
+        let draft_pieces: Vec<_> = messages
+            .iter()
+            .filter(|message| !message.contains("Before draft.") && !message.contains("After draft."))
+            .collect();
+
+        assert!(draft_pieces.len() > 1);
+        assert!(draft_pieces.iter().all(|piece| piece.len() <= DISCORD_MSG_LIMIT));
+        assert_eq!(draft_pieces.concat(), draft);
+    }
+
+    #[test]
+    fn drafts_splitter_matches_chunking_without_fences() {
+        let answer = format!("first paragraph\n\n{}", "x".repeat(DISCORD_MSG_LIMIT));
+        assert_eq!(split_drafts_for_discord(&answer), chunk_for_discord(&answer));
+
+        let unmatched = "Before an unfinished fence.\n```\nDraft-like prose";
+        assert_eq!(split_drafts_for_discord(unmatched), chunk_for_discord(unmatched));
+    }
+
+    #[test]
+    fn wiki_answer_delivery_uses_draft_splitter() {
+        let source = include_str!("event_handler.rs");
+        let preparation = source
+            .find("prepare_answer_delivery(&answer, wiki_root.as_deref())")
+            .expect("wiki answers prepare attachments");
+        let delivery = &source[preparation..];
+        let send = delivery.find("send_chunks_reply_chain(").expect("wiki answer send");
+        assert!(delivery[..send].contains("split_drafts_for_discord(&answer)"));
+        assert!(delivery[send..].contains("chunks,\n                        attachments,"));
+    }
 
     // #1396 — where the owner is told about a turn a restart interrupted.
     fn interrupted(channel: &str, turn_id: &str) -> augmentagent_store::InterruptedDiscordTurn {
