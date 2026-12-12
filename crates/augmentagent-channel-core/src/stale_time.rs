@@ -28,16 +28,24 @@ pub fn stale_time_lines(
     }).collect()
 }
 
+fn timestamp_in_offset(ms: i64, offset: FixedOffset) -> Option<DateTime<FixedOffset>> {
+    DateTime::from_timestamp_millis(ms).map(|time| time.with_timezone(&offset))
+}
+
 /// Resolve an action's draft date warnings from its newest revision timestamp.
 pub fn card_time_warnings(store: &Store, action: &ActionRecord, now_ms: i64) -> Vec<String> {
     let Some(draft) = action.draft_body.as_deref() else { return Vec::new(); };
+    let created = action.created_at.parse::<DateTime<FixedOffset>>().ok();
+    let offset = created
+        .as_ref()
+        .map(|time| *time.offset())
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset is valid"));
     let drafted_ms = store.list_revisions_for_action(&action.id).ok()
         .and_then(|rows| rows.last().map(|row| row.created_at_ms));
-    let drafted = match drafted_ms {
-        Some(ms) => DateTime::from_timestamp_millis(ms).map(|time| time.fixed_offset()),
-        None => action.created_at.parse::<DateTime<FixedOffset>>().ok(),
-    };
-    let now = DateTime::from_timestamp_millis(now_ms).map(|time| time.fixed_offset());
+    let drafted = drafted_ms
+        .and_then(|ms| timestamp_in_offset(ms, offset))
+        .or(created);
+    let now = timestamp_in_offset(now_ms, offset);
     match (drafted, now) {
         (Some(drafted), Some(now)) => stale_time_lines(draft, drafted, now),
         _ => Vec::new(),
@@ -47,6 +55,17 @@ pub fn card_time_warnings(store: &Store, action: &ActionRecord, now_ms: i64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_timestamps_keep_the_action_timezone() {
+        let offset = FixedOffset::west_opt(5 * 60 * 60).unwrap();
+        let instant = "2026-11-24T01:00:00Z".parse::<DateTime<FixedOffset>>().unwrap();
+
+        assert_eq!(
+            timestamp_in_offset(instant.timestamp_millis(), offset).unwrap().date_naive(),
+            "2026-11-23".parse::<NaiveDate>().unwrap(),
+        );
+    }
 
     #[test]
     fn flags_phrases_whose_date_moved_since_drafting() {
