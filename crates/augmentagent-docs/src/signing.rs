@@ -222,6 +222,9 @@ pub struct Placement {
     /// is inserted into. `page`, `x` and `y` are unused (0) for these.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paragraph: Option<u32>,
+    /// Word documents: the package XML part containing `paragraph`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct InkBox {
@@ -452,7 +455,7 @@ async fn sign_docx_bytes(docx: &[u8], png: &[u8], placement: &Placement) -> Resu
         "op": "sign",
         "docx": STANDARD.encode(docx),
         "png": STANDARD.encode(png),
-        "placement": {"paragraph": paragraph, "width": placement.width},
+        "placement": {"paragraph": paragraph, "width": placement.width, "part": placement.part},
         "date": placement.date,
     }))
     .await
@@ -606,11 +609,12 @@ async fn propose_docx(
         date_x: None,
         date_y: None,
         paragraph: Some(resolved["paragraph"].as_u64().context("resolved paragraph")? as u32),
+        part: resolved["part"].as_str().map(str::to_string),
     };
     let signed = sign_docx_bytes(&docx, &png, &placement).await?;
     let preview_png = worker_with(DocFormat::Docx, serde_json::json!({
         "op": "preview", "docx": encoded, "png": STANDARD.encode(&png),
-        "placement": {"paragraph": placement.paragraph, "width": placement.width},
+        "placement": {"paragraph": placement.paragraph, "width": placement.width, "part": placement.part},
         "date": placement.date,
     }))
     .await?;
