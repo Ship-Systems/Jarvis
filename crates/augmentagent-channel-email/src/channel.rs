@@ -2026,8 +2026,11 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailChannel<G, R> {
         ));
 
         let retry_enabled = !self.config.retry_interval.is_zero();
+        let compose_sweep_enabled = self.config.compose_queue.enabled;
         let retry_interval = if retry_enabled {
             self.config.retry_interval
+        } else if compose_sweep_enabled {
+            self.config.poll_interval
         } else {
             Duration::from_secs(3600)
         };
@@ -2044,11 +2047,18 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailChannel<G, R> {
                         info!("gmail channel: retry loop shutdown signal received");
                         return;
                     }
-                    _ = retry_ticker.tick(), if retry_enabled => {
-                        match retry_self.retry_once().await {
-                            Ok(n) if n > 0 => info!(retried = n, "retry tick complete"),
-                            Ok(_) => {}
-                            Err(e) => error!("retry tick failed: {e:#}"),
+                    _ = retry_ticker.tick(), if retry_enabled || compose_sweep_enabled => {
+                        if retry_enabled {
+                            match retry_self.retry_once().await {
+                                Ok(n) if n > 0 => info!(retried = n, "retry tick complete"),
+                                Ok(_) => {}
+                                Err(e) => error!("retry tick failed: {e:#}"),
+                            }
+                        }
+                        if compose_sweep_enabled {
+                            if let Err(e) = retry_self.sweep_due_composes().await {
+                                error!("compose retry sweep failed: {e:#}");
+                            }
                         }
                     }
                 }
@@ -5875,6 +5885,47 @@ Where: Microsoft Teams
             ch.poll_once().await.unwrap();
             assert_eq!(*gmail.drafts.lock().unwrap(), 1);
             assert_eq!(broker.posts.lock().unwrap().len(), 1);
+        }
+
+        /// The production daemon uses `ChannelRunner`, not `poll_once`; its
+        /// sibling retry ticker must therefore also sweep due composes.
+        #[tokio::test]
+        async fn daemon_sweeps_due_compose_when_reply_retries_are_disabled() {
+            let (store, _f) = tmp_store();
+            let replay = ComposeReplay {
+                version: crate::compose_dispatch::REPLAY_VERSION,
+                entity_id: "acc1".into(), action_id: "a-daemon".into(), message_id: "m-daemon".into(),
+                to: "person@example.com".into(), cc: Vec::new(), subject: "Re: daemon".into(),
+                body: "queued body".into(), draft_body: "queued body".into(), thread_id: None,
+                max_attempts: 2, deadline_ms: now_millis() + 60_000,
+            };
+            let key = compose_idem_key(&replay);
+            store.enqueue_gmail_compose(&augmentagent_store::NewComposeQueueEntry {
+                entity: replay.entity_id.clone(), payload: serde_json::to_string(&replay).unwrap(),
+                retry_after_ms: now_millis() - 1, idem_key: key.clone(),
+            }, now_millis()).unwrap();
+            let gmail = Arc::new(LandingGmail::default());
+            let channel = Arc::new(GmailChannel::new(
+                Arc::clone(&store), Arc::clone(&gmail), Arc::new(ScriptedReasoner::new([])),
+                Arc::new(RecordingBroker::default()),
+                GmailChannelConfig {
+                    retry_interval: Duration::ZERO,
+                    compose_queue: ComposeQueueConfig { enabled: true, ..Default::default() },
+                    ..Default::default()
+                },
+            ));
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(Arc::clone(&channel).run_arc(shutdown.clone()));
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while store.gmail_compose(&key).unwrap().unwrap().status
+                    != augmentagent_store::ComposeQueueStatus::Landed
+                {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("daemon should sweep the due compose");
+            shutdown.cancel();
+            task.await.unwrap().unwrap();
+            assert_eq!(*gmail.drafts.lock().unwrap(), 1);
         }
 
         #[tokio::test]
