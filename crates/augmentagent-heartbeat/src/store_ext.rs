@@ -2,6 +2,8 @@
 //! extension trait. The DDL lives in `augmentagent-store`'s `migrate()`;
 //! this crate never runs schema changes of its own.
 
+use std::collections::HashMap;
+
 use augmentagent_store::{rusqlite, Store, StoreResult};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -37,7 +39,26 @@ pub struct Outcome<'a> {
     pub message_hash: Option<&'a str>,
 }
 
+/// Locally verified contact metadata used to refresh warm-touch state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmTouchContact {
+    pub slug: String,
+    pub cadence_days: i64,
+}
+
+/// An overdue row suitable for the relationship-gap collector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverdueWarmTouch {
+    pub slug: String,
+    pub last_interaction_ms: i64,
+    pub cadence_days: i64,
+}
+
 pub trait HeartbeatStore {
+    /// Refresh eligible contacts from indexed messages, retaining their snoozes.
+    fn refresh_warm_touch(&self, contacts: &[WarmTouchContact]) -> StoreResult<()>;
+    /// Overdue, non-snoozed warm-touch rows, oldest interaction first.
+    fn overdue_warm_touches(&self, now_ms: i64, limit: usize) -> StoreResult<Vec<OverdueWarmTouch>>;
     /// Insert a `running` row; returns its id.
     fn start_run(&self, now_ms: i64) -> StoreResult<i64>;
     fn finish_run(&self, id: i64, now_ms: i64, outcome: &Outcome<'_>) -> StoreResult<()>;
@@ -158,6 +179,52 @@ fn run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HeartbeatRun> {
 }
 
 impl HeartbeatStore for Store {
+    fn refresh_warm_touch(&self, contacts: &[WarmTouchContact]) -> StoreResult<()> {
+        self.with_conn(|c| {
+            let tx = c.unchecked_transaction()?;
+            let snoozes: HashMap<String, Option<i64>> = {
+                let mut stmt = tx.prepare("SELECT wiki_slug, snoozed_until_ms FROM warm_touch_state")?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            tx.execute("DELETE FROM warm_touch_state", [])?;
+            let mut latest = tx.prepare(
+                "SELECT MAX(m.ts_ms) FROM message_index m JOIN message_people p                  ON p.handle = m.sender_handle OR p.handle = m.counterpart_handle                  WHERE p.person_key = ?1",
+            )?;
+            let mut insert = tx.prepare(
+                "INSERT INTO warm_touch_state                  (wiki_slug, last_interaction_ms, snoozed_until_ms, cadence_days)                  VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for contact in contacts.iter().filter(|c| c.cadence_days > 0) {
+                let last: Option<i64> = latest.query_row([&contact.slug], |r| r.get(0))?;
+                if let Some(last_interaction_ms) = last {
+                    insert.execute(params![
+                        contact.slug,
+                        last_interaction_ms,
+                        snoozes.get(&contact.slug).copied().flatten(),
+                        contact.cadence_days,
+                    ])?;
+                }
+            }
+            drop(insert);
+            drop(latest);
+            tx.commit()
+        })
+    }
+
+    fn overdue_warm_touches(&self, now_ms: i64, limit: usize) -> StoreResult<Vec<OverdueWarmTouch>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT wiki_slug, last_interaction_ms, cadence_days FROM warm_touch_state                  WHERE last_interaction_ms IS NOT NULL AND cadence_days > 0                    AND last_interaction_ms + cadence_days * 86400000 <= ?1                    AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?1)                  ORDER BY last_interaction_ms ASC, wiki_slug ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![now_ms, limit as i64], |r| Ok(OverdueWarmTouch {
+                slug: r.get(0)?,
+                last_interaction_ms: r.get(1)?,
+                cadence_days: r.get(2)?,
+            }))?;
+            rows.collect()
+        })
+    }
+
     fn start_run(&self, now_ms: i64) -> StoreResult<i64> {
         self.with_conn(|c| {
             c.execute(

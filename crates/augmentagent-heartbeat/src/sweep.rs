@@ -13,7 +13,7 @@
 //! 3. Open promises in the owner's sent messages: follow-up.
 //! 4. Calendar invites never answered: follow-up (the store holds no
 //!    invites yet).
-//! 5. Relationship gaps: follow-up.
+//! 5. Relationship gaps.
 //! 6. Money (unpaid invoices, failed payments): follow-up.
 
 use std::collections::{HashMap, HashSet};
@@ -101,6 +101,8 @@ pub enum Source {
     Unanswered,
     /// Automated mail triage skipped.
     Automated,
+    /// An important person has gone longer than their cadence without contact.
+    RelationshipGap,
 }
 
 impl Source {
@@ -109,6 +111,7 @@ impl Source {
             Source::Snoozed => "snoozed",
             Source::Unanswered => "unanswered",
             Source::Automated => "automated",
+            Source::RelationshipGap => "relationship-gap",
         }
     }
 }
@@ -390,6 +393,34 @@ fn sender_volume(store: &Store, since_ms: i64) -> (HashMap<String, usize>, HashM
         *by_address.entry(address).or_insert(0) += 1;
     }
     (by_address, by_domain)
+}
+
+/// Source 5: locally verified important contacts whose indexed interaction is
+/// older than their configured cadence. The period in the key changes only
+/// once per cadence, so an earlier offer cannot suppress a later gap.
+pub fn relationship_gaps(store: &Store, w: Window, limit: usize) -> Vec<Candidate> {
+    use crate::store_ext::HeartbeatStore;
+
+    let rows = store.overdue_warm_touches(w.now_ms, limit).unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|row| {
+            let period = w.now_ms / (row.cadence_days * DAY_MS);
+            let key = format!("gap:{}:{}", row.slug, period);
+            if store.find_items(&key).ok()?.is_empty() {
+                Some(Candidate {
+                    key,
+                    source: Source::RelationshipGap,
+                    at_ms: row.last_interaction_ms,
+                    channel: "relationship".into(),
+                    who: row.slug.clone(),
+                    title: format!("No recent interaction with {}", row.slug),
+                    snippet: format!("Contact cadence is {} days", row.cadence_days),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

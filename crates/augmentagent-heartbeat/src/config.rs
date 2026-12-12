@@ -18,6 +18,8 @@ pub const DEFAULT_MAX_ITEMS: usize = 5;
 pub const STALE_AFTER: chrono::Duration = chrono::Duration::hours(26);
 pub const DEFAULT_DAILY_CAP: u32 = 6;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_RELATIONSHIP_GAP_CADENCE_DAYS: i64 = 30;
+pub const DEFAULT_RELATIONSHIP_GAP_MAX_ITEMS: usize = 5;
 
 /// A daily window in minutes since local midnight. `start` is inclusive,
 /// `end` exclusive; `end < start` crosses midnight and `start == end` is
@@ -88,6 +90,12 @@ pub struct HeartbeatConfig {
     pub daily_cap: u32,
     /// Wall-clock budget for one model call.
     pub timeout: Duration,
+    /// Opt-in local collector for overdue important contacts.
+    pub relationship_gaps_enabled: bool,
+    /// Fallback cadence for eligible people pages without a cadence.
+    pub relationship_gap_default_cadence_days: i64,
+    /// Relationship gaps read per sweep at most.
+    pub relationship_gap_max_items: usize,
     /// Human-readable problems found while parsing; logged at startup and
     /// shown by `heartbeat status`.
     pub warnings: Vec<String>,
@@ -103,6 +111,9 @@ impl Default for HeartbeatConfig {
             tz: None,
             daily_cap: DEFAULT_DAILY_CAP,
             timeout: DEFAULT_TIMEOUT,
+            relationship_gaps_enabled: false,
+            relationship_gap_default_cadence_days: DEFAULT_RELATIONSHIP_GAP_CADENCE_DAYS,
+            relationship_gap_max_items: DEFAULT_RELATIONSHIP_GAP_MAX_ITEMS,
             warnings: Vec::new(),
         }
     }
@@ -181,6 +192,25 @@ impl HeartbeatConfig {
             match raw.parse::<u64>() {
                 Ok(secs) if secs > 0 => c.timeout = Duration::from_secs(secs),
                 _ => c.warnings.push(format!("AUGMENTAGENT_HEARTBEAT_TIMEOUT_SECS `{raw}` is not a positive number; using 300")),
+            }
+        }
+        c.relationship_gaps_enabled = get("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAPS").is_some_and(|v| {
+            matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        });
+        if let Some(raw) = get("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS") {
+            match raw.parse::<i64>() {
+                Ok(days) if days > 0 => c.relationship_gap_default_cadence_days = days,
+                _ => c.warnings.push(format!(
+                    "AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS `{raw}` is not positive; using {DEFAULT_RELATIONSHIP_GAP_CADENCE_DAYS}"
+                )),
+            }
+        }
+        if let Some(raw) = get("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_MAX_ITEMS") {
+            match raw.parse::<usize>() {
+                Ok(count) if count > 0 => c.relationship_gap_max_items = count,
+                _ => c.warnings.push(format!(
+                    "AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_MAX_ITEMS `{raw}` is not positive; using {DEFAULT_RELATIONSHIP_GAP_MAX_ITEMS}"
+                )),
             }
         }
         c
@@ -411,6 +441,26 @@ mod tests {
         assert_eq!(c.timeout, Duration::from_secs(90));
         let c = cfg(&[("AUGMENTAGENT_HEARTBEAT_TIMEOUT_SECS", "0")]);
         assert_eq!(c.timeout, DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn relationship_gap_options_are_opt_in_and_validate() {
+        let c = cfg(&[
+            ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAPS", "on"),
+            ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS", "14"),
+            ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_MAX_ITEMS", "2"),
+        ]);
+        assert!(c.relationship_gaps_enabled);
+        assert_eq!(c.relationship_gap_default_cadence_days, 14);
+        assert_eq!(c.relationship_gap_max_items, 2);
+
+        let c = cfg(&[
+            ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS", "zero"),
+            ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_MAX_ITEMS", "0"),
+        ]);
+        assert_eq!(c.relationship_gap_default_cadence_days, DEFAULT_RELATIONSHIP_GAP_CADENCE_DAYS);
+        assert_eq!(c.relationship_gap_max_items, DEFAULT_RELATIONSHIP_GAP_MAX_ITEMS);
+        assert_eq!(c.warnings.len(), 2);
     }
 
     #[test]

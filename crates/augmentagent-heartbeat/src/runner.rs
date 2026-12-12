@@ -26,7 +26,7 @@ use crate::config::HeartbeatConfig;
 use crate::decision::{self, Pick, Sweep};
 use crate::outreach::{Outreach, OutreachResult};
 use crate::replies::{ReplyEvidence, StoreReplyEvidence};
-use crate::store_ext::{item_state, status, HeartbeatStore, ItemRecord, Outcome};
+use crate::store_ext::{item_state, status, HeartbeatStore, ItemRecord, Outcome, WarmTouchContact};
 use crate::sweep::{self, Candidate, Source, Window};
 
 /// How often the loop checks whether a run is due. The cadence itself comes
@@ -237,6 +237,57 @@ enum CallError {
     Reasoner(String),
 }
 
+/// Minimal read-only view of people-page frontmatter for the local
+/// relationship-gap cache. Pages without a valid frontmatter block are not
+/// eligible rather than guessed at.
+fn important_contacts(root: &Path, default_cadence_days: i64) -> Result<Vec<WarmTouchContact>> {
+    let people = root.join("people");
+    let mut contacts = Vec::new();
+    for entry in std::fs::read_dir(people)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let text = std::fs::read_to_string(&path)?;
+        let Some(rest) = text.strip_prefix("---\n") else {
+            continue;
+        };
+        let Some((frontmatter, _)) = rest.split_once("\n---") else {
+            continue;
+        };
+        let value = |key: &str| {
+            frontmatter.lines().find_map(|line| {
+                line.split_once(':').and_then(|(k, v)| (k.trim() == key).then(|| v.trim()))
+            })
+        };
+        if value("close") != Some("true")
+            || matches!(value("crm_exclude"), Some("true"))
+            || value("redirect").is_some()
+            || matches!(value("deprecated"), Some("true"))
+        {
+            continue;
+        }
+        let cadence_days = match value("cadence") {
+            None => default_cadence_days,
+            Some("daily") => 1,
+            Some("weekly") => 7,
+            Some("bi-weekly" | "biweekly" | "fortnightly") => 14,
+            Some("monthly") => 30,
+            Some("quarterly") => 90,
+            Some(_) => continue,
+        };
+        contacts.push(WarmTouchContact {
+            slug: slug.to_string(),
+            cadence_days,
+        });
+    }
+    Ok(contacts)
+}
+
 pub struct HeartbeatRunner<R: Reasoner + ?Sized> {
     store: Arc<Store>,
     broker: Arc<dyn ApprovalBroker>,
@@ -425,6 +476,20 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
         let window = Window { now_ms };
         let mut candidates = sweep::unanswered(&self.store, self.replies.as_ref(), window);
         candidates.extend(sweep::automated(&self.store, window));
+        if self.config.relationship_gaps_enabled {
+            if let Ok(contacts) = important_contacts(
+                &self.wiki_root,
+                self.config.relationship_gap_default_cadence_days,
+            ) {
+                if self.store.refresh_warm_touch(&contacts).is_ok() {
+                    candidates.extend(sweep::relationship_gaps(
+                        &self.store,
+                        window,
+                        self.config.relationship_gap_max_items,
+                    ));
+                }
+            }
+        }
         candidates.retain(|c| !snoozed.iter().any(|(s, _)| s.key == c.key));
         Ok((snoozed, candidates))
     }
