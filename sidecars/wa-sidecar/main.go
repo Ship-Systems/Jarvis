@@ -23,7 +23,7 @@
 //	   "push_name":"...","text":"...","timestamp":1700000000,"from_me":false}
 //	  {"version":1,"event":"receipt","chat":"...","message_ids":["..."],...}
 //
-// Ops: status, list_chats, fetch_history, send_text.
+// Ops: status, list_chats, fetch_history, send_text, send_file.
 //
 // Lifecycle: on first run with no stored session the sidecar emits `qr`
 // events and retains the latest one for the pairing CLI (#1228). It never
@@ -61,6 +61,13 @@ import (
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
+
+func outgoingDir() string {
+	if p := os.Getenv("AUGMENTAGENT_WA_OUTGOING_DIR"); p != "" {
+		return p
+	}
+	return filepath.Join(filepath.Dir(socketPath()), "wa-outgoing")
+}
 
 func socketPath() string {
 	if p := os.Getenv("AUGMENTAGENT_WA_SOCK"); p != "" {
@@ -147,6 +154,7 @@ type sidecar struct {
 	history       *historyLedger
 	media         *mediaCache
 	downloadMedia func(context.Context, *waE2E.ImageMessage) ([]byte, error)
+	uploadMedia   mediaUploader
 	// writeMu protects clients/lastQR and serializes writes to each socket.
 	writeMu sync.Mutex
 	clients map[net.Conn]struct{}
@@ -444,6 +452,8 @@ func (s *sidecar) dispatch(conn net.Conn, req rpcRequest) {
 		s.opFetchHistory(conn, req)
 	case "send_text":
 		s.opSendText(conn, req)
+	case "send_file":
+		s.opSendFile(conn, req)
 	case "lookup_delivery":
 		s.opLookupDelivery(conn, req)
 	case "download_media":
@@ -513,6 +523,7 @@ func (s *sidecar) opSendText(conn net.Conn, req rpcRequest) {
 		Text    string `json:"text"`
 		Key     string `json:"delivery_key"`
 		Account string `json:"account"`
+		ReplyTo string `json:"reply_to"`
 	}
 	if err := json.Unmarshal(req.Params, &p); err != nil || p.ChatJID == "" || p.Text == "" {
 		s.fail(conn, req.RequestID, "BadRequest", "chat_jid and text required")
@@ -561,6 +572,10 @@ func (s *sidecar) opSendText(conn net.Conn, req rpcRequest) {
 		return
 	}
 	msg := &waE2E.Message{Conversation: &p.Text}
+	if p.ReplyTo != "" {
+		msg.Conversation = nil
+		msg.ExtendedTextMessage = &waE2E.ExtendedTextMessage{Text: &p.Text, ContextInfo: &waE2E.ContextInfo{StanzaID: &p.ReplyTo}}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	resp, err := s.client.SendMessage(ctx, jid, msg, whatsmeow.SendRequestExtra{ID: messageID})
