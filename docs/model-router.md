@@ -6,6 +6,17 @@ Follow [the pinned Linux installer, prerequisites and rollback procedure](omniro
 The installer is an explicit operator command, not part of daemon startup or
 normal updates. The macOS service installer is deferred.
 
+## Interactive CLI wrappers
+
+Install the optional interactive wrappers with
+`scripts/install-gateway-wrappers.sh`. This creates `claude-omniroute` and
+`codex-omniroute` in `~/.local/bin`; the local `augmentagent` binary must be on
+`PATH` when either wrapper runs. Each wrapper reads its connection settings at
+runtime through `augmentagent gateway env`, so it neither stores credentials
+nor changes router mode. The Claude wrapper normalizes bare `claude-…` models
+to `cc/claude-…` and disables gateway compression; the Codex wrapper uses the
+same provider overrides as daemon routing.
+
 ## Routing and credentials
 
 `$XDG_CONFIG_HOME/augmentagent/model-router.json` (normally

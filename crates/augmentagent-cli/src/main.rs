@@ -205,6 +205,7 @@ mod doctor;
 mod env_cfg;
 mod gmail_attach;
 mod google_cmd;
+mod gateway_cmd;
 mod gdrive_query;
 mod repo_docs;
 mod wiki_attach;
@@ -270,6 +271,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Gateway settings for interactive native CLI wrappers.
+    Gateway {
+        #[command(subcommand)]
+        op: gateway_cmd::Command,
+    },
     /// Research and draft newsletters through NewsletterBuddy.
     Newsletter {
         #[command(subcommand)]
@@ -3596,6 +3602,9 @@ async fn main() -> Result<()> {
     }
     if let Cmd::AutoPrWorker { dry_run } = cli.cmd {
         return autoship_worker::run(std::env::current_dir()?, dry_run).await;
+    }
+    if let Cmd::Gateway { ref op } = cli.cmd {
+        return gateway_cmd::run(op.clone());
     }
     if let Cmd::ComposioAuthTool = cli.cmd {
         return composio_auth_tool::serve().await;
