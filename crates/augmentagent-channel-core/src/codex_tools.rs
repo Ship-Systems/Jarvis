@@ -8,6 +8,8 @@ pub const BUILD_VM_CONFIG_ENV: &str = "AUGMENTAGENT_BUILD_VM_CONFIG";
 pub const BUILD_VM_MODE_ENV: &str = "AUGMENTAGENT_BUILD_VM";
 /// Default runtime configuration, relative to `$HOME`.
 pub const BUILD_VM_DEFAULT_CONFIG: &str = ".local/share/augmentagent/build-vm/runtime.json";
+pub const BUILD_VM_UNAVAILABLE_REASON: &str =
+    "the isolated build VM needs Linux KVM; no build backend exists on this host yet (#1253)";
 
 /// Which runner executes Codex `cargo`/`npm`/`npx` commands (#1041).
 ///
@@ -36,8 +38,11 @@ impl BuildRunner {
     }
 }
 
-fn configured_build_runner(override_path: Option<std::ffi::OsString>, mode: Option<std::ffi::OsString>,
+fn configured_build_runner(os: &str, override_path: Option<std::ffi::OsString>, mode: Option<std::ffi::OsString>,
                            home: Option<std::ffi::OsString>) -> BuildRunner {
+    if os != "linux" {
+        return BuildRunner::Unavailable { reason: BUILD_VM_UNAVAILABLE_REASON };
+    }
     if let Some(path) = override_path.filter(|p| !p.is_empty()) {
         // A broken explicit override must fail, never silently select another runtime.
         return BuildRunner::Vm(PathBuf::from(path));
@@ -56,6 +61,11 @@ fn configured_build_runner(override_path: Option<std::ffi::OsString>, mode: Opti
     }
 }
 
+/// Preset environment marker for the bridge's workspace-shell mode (#2217):
+/// sandboxed host commands may write inside the write roots and receive a
+/// fixed minimal environment. Set only by the yolo preset.
+pub const WORKSPACE_SHELL_ENV: &str = "JARVIS_WORKSPACE_SHELL";
+
 /// Whether an allowed-tools entry such as `Bash(cargo *)` can run a build.
 /// Used only to warn at launch; the bridge's own shlex parse gates commands.
 fn is_build_tool_pattern(tool: &str) -> bool {
@@ -69,8 +79,8 @@ fn is_build_tool_pattern(tool: &str) -> bool {
 /// The daemon's build runner, from the daemon's own environment. Task or
 /// profile environment (`ReasonerOpts::env`) can never select it.
 pub fn build_runner() -> BuildRunner {
-    configured_build_runner(std::env::var_os(BUILD_VM_CONFIG_ENV), std::env::var_os(BUILD_VM_MODE_ENV),
-                            std::env::var_os("HOME"))
+    configured_build_runner(std::env::consts::OS, std::env::var_os(BUILD_VM_CONFIG_ENV),
+                            std::env::var_os(BUILD_VM_MODE_ENV), std::env::var_os("HOME"))
 }
 
 /// Only the required native guest + VM-build route can release host build
@@ -286,6 +296,7 @@ impl BridgeLaunch {
             category: Option<String>,
             available_bytes: Option<u64>,
             required_bytes: Option<u64>,
+            detail: Option<String>,
         }
         let script = self
             .native_cwd
@@ -323,6 +334,7 @@ impl BridgeLaunch {
                     report.available_bytes,
                     report.required_bytes,
                 )
+                .map(|refusal| refusal.with_detail(report.detail.as_deref()))
             }) {
                 return refusal.fail(provider, logger);
             }
@@ -434,6 +446,10 @@ impl BridgeLaunch {
             if let Ok(value) = std::env::var(key) { environment.insert(key.into(), value); }
         }
         environment.extend(opts.env.iter().cloned());
+        // #2217 — a marker in the preset's environment, like the autoship
+        // scope marker above: it selects the bridge's workspace-shell mode
+        // and is not itself passed on to commands.
+        let workspace_shell = environment.remove(WORKSPACE_SHELL_ENV).as_deref() == Some("1");
         let runner = build_runner();
         let scratch = crate::build_scratch::policy_scratch_dir(crate::build_scratch::scratch_dir(), &write_roots);
         if let BuildRunner::Unavailable { reason } = &runner {
@@ -451,6 +467,7 @@ impl BridgeLaunch {
             "autoship_in_place_writes": in_place || scoped,
             "allowed_tools": bridge_tools,
             "environment": environment,
+            "workspace_shell": workspace_shell,
             "settings": settings,
             "session_id": opts.session_id,
             "handoff_path": opts.handoff_path,
@@ -484,6 +501,8 @@ impl BridgeLaunch {
         private_file(&server_path, include_bytes!("../../../scripts/codex-tool-bridge.py"))?;
         private_file(&directory.join("codex-command-sandbox.py"), include_bytes!("../../../scripts/codex-command-sandbox.py"))?;
         private_file(&directory.join("codex-build-vm.py"), include_bytes!("../../../scripts/codex-build-vm.py"))?;
+        private_file(&directory.join("sandbox_backend.py"), include_bytes!("../../../scripts/sandbox_backend.py"))?;
+        private_file(&directory.join("gvisor-wrapper.py"), include_bytes!("../../../scripts/gvisor-wrapper.py"))?;
         private_file(&directory.join("build-dependency-proxy.py"), include_bytes!("../../../scripts/build-dependency-proxy.py"))?;
         private_file(&directory.join("provider-supervisor.py"), include_bytes!("../../../scripts/provider-supervisor.py"))?;
         let native_cwd = directory.join("native-workspace");
@@ -506,8 +525,9 @@ impl BridgeLaunch {
             config_overrides.push(format!("features.{feature}=false"));
         }
         config_overrides.push(format!(
-            "mcp_servers.jarvis={{command=\"python3\",args=[\"-I\",{},{}],required=true,startup_timeout_sec=120,tool_timeout_sec=900,default_tools_approval_mode=\"approve\"}}",
-            serde_json::to_string(&server_path)?, serde_json::to_string(&policy_path)?
+            "mcp_servers.jarvis={{command=\"python3\",args=[\"-I\",{},{}],required=true,startup_timeout_sec=120,tool_timeout_sec={},default_tools_approval_mode=\"approve\"}}",
+            serde_json::to_string(&server_path)?, serde_json::to_string(&policy_path)?,
+            bridge_tool_timeout_secs(&settings)
         ));
         let voice_env = if let Some((command, env)) = voice_launch {
             config_overrides.push(format!(
@@ -525,6 +545,28 @@ impl BridgeLaunch {
         } else { Vec::new() };
         Ok(Self { native_cwd, config_overrides, voice_env, compute_env, policy_path, _policy_dir: policy_dir })
     }
+}
+
+/// Codex's default wait for one call into the tool bridge.
+pub const BRIDGE_TOOL_TIMEOUT_SECS: u64 = 900;
+/// The bridge's ceiling for a server's per-tool `toolTimeouts`
+/// (`MCP_TOOL_TIMEOUT_MAX` in scripts/codex-tool-bridge.py).
+pub const MCP_TOOL_TIMEOUT_MAX_SECS: u64 = 2400;
+
+/// Codex's wait for the bridge: the default, or longer when a configured MCP
+/// server declares a longer per-tool wait (nolanmak/tabagent#61: TabAgent's
+/// auth_handoff waits for the owner), so the bridge answers first.
+pub fn bridge_tool_timeout_secs(settings: &serde_json::Value) -> u64 {
+    let longest = settings.get("mcpServers").and_then(|servers| servers.as_object()).into_iter()
+        .flat_map(|servers| servers.values())
+        .filter_map(|server| server.get("toolTimeouts").and_then(|timeouts| timeouts.as_object()))
+        .flat_map(|timeouts| timeouts.values())
+        .filter_map(|secs| secs.as_f64())
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(|secs| (secs.ceil() as u64).min(MCP_TOOL_TIMEOUT_MAX_SECS))
+        .max()
+        .unwrap_or(0);
+    BRIDGE_TOOL_TIMEOUT_SECS.max(longest + 60)
 }
 
 /// Native Claude retains provider transport, but every model-visible tool is
@@ -644,6 +686,32 @@ mod tests {
     }
 
     #[test]
+    fn bridge_tool_timeout_outlasts_the_longest_declared_mcp_tool_wait() {
+        // nolanmak/tabagent#61: auth_handoff blocks while the owner finishes an
+        // ID check on their phone; Codex must not abandon the bridge first.
+        let jarvis = |launch: &BridgeLaunch| launch.config_overrides.iter()
+            .find(|line| line.starts_with("mcp_servers.jarvis=")).unwrap().clone();
+        let fixture = tempfile::tempdir().unwrap();
+        let mut opts = crate::reasoner::resume_opts(fixture.path().into());
+        let plain = BridgeLaunch::prepare(&opts, fixture.path()).unwrap();
+        assert!(jarvis(&plain).contains("tool_timeout_sec=900,"), "{}", jarvis(&plain));
+        let mut settings: serde_json::Value = serde_json::from_str(opts.settings_json.as_deref().unwrap_or("{}")).unwrap();
+        settings["mcpServers"]["tabagent"] = serde_json::json!({
+            "command": "/fixture/augmentagent", "args": ["tabagent-tool"], "timeout": 120,
+            "toolTimeouts": {"auth_handoff": 2010, "captcha_solve": 190}});
+        opts.settings_json = Some(settings.to_string());
+        let other = tempfile::tempdir().unwrap();
+        let long = BridgeLaunch::prepare(&opts, other.path()).unwrap();
+        assert!(jarvis(&long).contains("tool_timeout_sec=2070,"), "{}", jarvis(&long));
+        // The bridge caps any declared wait at 2400 s, so Codex never waits longer than that plus slack.
+        settings["mcpServers"]["tabagent"]["toolTimeouts"]["auth_handoff"] = serde_json::json!(1_000_000);
+        opts.settings_json = Some(settings.to_string());
+        let third = tempfile::tempdir().unwrap();
+        let capped = BridgeLaunch::prepare(&opts, third.path()).unwrap();
+        assert!(jarvis(&capped).contains("tool_timeout_sec=2460,"), "{}", jarvis(&capped));
+    }
+
+    #[test]
     fn native_web_cannot_expand_a_fetch_only_profile_or_bypass_matching_hooks() {
         let fixture = tempfile::tempdir().unwrap();
         for tools in [vec!["WebFetch"], vec!["WebSearch"]] {
@@ -673,9 +741,9 @@ mod tests {
         let default = home.path().join(".local/share/augmentagent/build-vm/runtime.json");
         std::fs::create_dir_all(default.parent().unwrap()).unwrap();
         std::fs::write(&default, "{}").unwrap();
-        assert_eq!(configured_build_runner(None, None, home_arg.clone()), BuildRunner::Vm(default));
+        assert_eq!(configured_build_runner("linux", None, None, home_arg.clone()), BuildRunner::Vm(default));
         let explicit = home.path().join("missing-explicit.json");
-        assert_eq!(configured_build_runner(Some(explicit.as_os_str().to_owned()), Some("host".into()), home_arg),
+        assert_eq!(configured_build_runner("linux", Some(explicit.as_os_str().to_owned()), Some("host".into()), home_arg),
                    BuildRunner::Vm(explicit), "an explicit configuration beats the opt-out");
     }
 
@@ -683,15 +751,45 @@ mod tests {
     fn missing_vm_configuration_is_unavailable_not_a_silent_host_runner() {
         let home = tempfile::tempdir().unwrap();
         let home_arg = Some(home.path().as_os_str().to_owned());
-        let runner = configured_build_runner(None, None, home_arg.clone());
+        let runner = configured_build_runner("linux", None, None, home_arg.clone());
         assert!(matches!(runner, BuildRunner::Unavailable { .. }), "{runner:?}");
         assert_eq!(runner.label(), "unavailable");
         assert!(runner.vm_config().is_none());
-        assert!(matches!(configured_build_runner(None, None, None), BuildRunner::Unavailable { .. }));
-        assert!(matches!(configured_build_runner(Some("".into()), Some("vm".into()), home_arg.clone()),
+        assert!(matches!(configured_build_runner("linux", None, None, None), BuildRunner::Unavailable { .. }));
+        assert!(matches!(configured_build_runner("linux", Some("".into()), Some("vm".into()), home_arg.clone()),
                          BuildRunner::Unavailable { .. }), "only `host` opts out");
-        assert_eq!(configured_build_runner(None, Some("host".into()), home_arg), BuildRunner::Host);
+        assert_eq!(configured_build_runner("linux", None, Some("host".into()), home_arg), BuildRunner::Host);
         assert_eq!(BuildRunner::Host.label(), "host");
+    }
+
+    #[test]
+    fn build_runner_is_unavailable_on_a_non_linux_host() {
+        let home = tempfile::tempdir().unwrap();
+        let home_arg = Some(home.path().as_os_str().to_owned());
+        let explicit = home.path().join("runtime.json");
+        let expected = BuildRunner::Unavailable {
+            reason: "the isolated build VM needs Linux KVM; no build backend exists on this host yet (#1253)",
+        };
+
+        for (override_path, mode) in [
+            (None, None),
+            (Some(explicit.as_os_str().to_owned()), None),
+            (None, Some("host".into())),
+        ] {
+            assert_eq!(
+                configured_build_runner("macos", override_path, mode, home_arg.clone()),
+                expected,
+            );
+        }
+
+        assert_eq!(
+            configured_build_runner("linux", Some(explicit.as_os_str().to_owned()), None, home_arg.clone()),
+            BuildRunner::Vm(explicit),
+        );
+        assert_eq!(
+            configured_build_runner("linux", None, Some("host".into()), home_arg),
+            BuildRunner::Host,
+        );
     }
 
     #[test]
@@ -735,7 +833,7 @@ mod tests {
             serde_json::json!(crate::build_scratch::BuildScratchLimits::from_env())
         );
         assert_ne!(policy["build_scratch_limits"]["headroom_bytes"], serde_json::json!(1024u64 * 1024 * 1024));
-        for helper in ["codex-build-vm.py", "build-dependency-proxy.py", "provider-supervisor.py"] {
+        for helper in ["codex-build-vm.py", "sandbox_backend.py", "gvisor-wrapper.py", "build-dependency-proxy.py", "provider-supervisor.py"] {
             assert_eq!(std::fs::metadata(launch_dir.join(helper)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert_eq!(policy["write_roots"], serde_json::json!([wiki]));
@@ -1307,6 +1405,43 @@ mod tests {
 #[cfg(test)]
 mod required_build_preflight_tests {
     use super::*;
+    /// #2532: every autoship build failed `mcp_start` with no reason. The
+    /// readiness refusal must carry the bridge's own denial.
+    #[tokio::test]
+    async fn build_preflight_mcp_start_reports_the_bridge_denial() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        for name in ["work", "launch", "logs"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        let mut opts = ReasonerOpts::pinned(crate::providers::ModelTier::Fast, "");
+        opts.cwd = Some(root.path().join("work"));
+        opts.allowed_tools = vec!["Bash(cargo *)".into()];
+        let bridge = BridgeLaunch::prepare(&opts, &root.path().join("launch")).unwrap();
+        let mut policy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&bridge.policy_path).unwrap()).unwrap();
+        let agents = root.path().join("work/AGENTS.md").canonicalize().unwrap_or_else(|_| {
+            std::fs::write(root.path().join("work/AGENTS.md"), "x").unwrap();
+            root.path().join("work/AGENTS.md").canonicalize().unwrap()
+        });
+        policy["write_files"] = serde_json::json!([agents]);
+        policy["autoship_in_place_writes"] = true.into();
+        std::fs::write(&bridge.policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        let logger = std::sync::Arc::new(
+            crate::tool_audit::AuditLogger::protected(
+                root.path().join("logs/audit.jsonl"),
+                root.path().join("anchors/anchor.json"),
+                &[],
+            )
+            .unwrap(),
+        );
+        logger.require_run_resources().unwrap();
+        let error = bridge.preflight_builds("codex", Some(&logger)).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("(mcp_start: Denied: credential and control files cannot be admitted)"),
+            "{error:#}"
+        );
+    }
+
     #[tokio::test]
     async fn required_build_preflight_refuses_before_model_admission_and_allocates_nothing() {
         use std::os::unix::fs::PermissionsExt;

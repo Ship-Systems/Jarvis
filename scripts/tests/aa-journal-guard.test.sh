@@ -53,6 +53,18 @@ expect_block "Write under journal/ is blocked" \
 expect_allow "Write an ordinary people page is allowed" \
   Write file_path "$WIKI/people/dana.md"
 
+# Owner profile and rules are only editable by the owner-facing workflow.
+expect_block "Edit about/me.md is blocked" \
+  Edit file_path "about/me.md"
+expect_block "Write absolute about/me.md is blocked" \
+  Write file_path "$WIKI/about/me.md"
+expect_block "Edit case-varied About/ME.md is blocked" \
+  Edit file_path "About/ME.md"
+expect_block "NotebookEdit about/me.md is blocked" \
+  NotebookEdit notebook_path "about/me.md"
+expect_allow "Write another about page is allowed" \
+  Write file_path "about/projects.md"
+
 # #1078 — instruction/config files are denied, case-insensitive, any component.
 expect_block "Write CLAUDE.md is blocked" \
   Write file_path "$WIKI/CLAUDE.md"

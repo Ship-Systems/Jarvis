@@ -5,11 +5,15 @@
 //! primitives (`Reasoner`, prompt builders, decision parsing, ingest) live in
 //! `augmentagent-channel-core`; this crate owns only Gmail-specific transport.
 
+// #2389 — the durable parking lot for a throttled compose.
+pub mod compose_dispatch;
 mod draft_body;
 pub mod gmail;
 pub mod google;
 pub mod inbound;
+pub mod outlook;
 pub mod outbound;
+pub mod outlook_outbound;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
 pub mod prefilter;
@@ -18,6 +22,7 @@ pub mod scheduled;
 pub mod sender_auth;
 pub mod sigextract;
 pub mod tone;
+pub mod verification_code;
 mod channel;
 #[cfg(all(test, target_os = "linux"))]
 mod argv_stub;
@@ -26,7 +31,9 @@ pub use channel::{
     DEFAULT_POLL_SECS,
     DispatchOutcome, GmailChannel, GmailChannelConfig, GmailWorkHandler, PollOutcome,
 };
+pub use compose_dispatch::{compose_idem_key, ComposeQueueConfig, ComposeReplay, QueuedCompose};
 pub use inbound::{email_to_work_item, GmailInbound};
+pub use outlook_outbound::{OutlookDraftError, OutlookDrafts};
 pub use outbound::{
     classify_outbound, parse_rfc2822_or_ms, Classification, OutboundEvent, OutboundObserver,
     ACTION_ID_HEADER,

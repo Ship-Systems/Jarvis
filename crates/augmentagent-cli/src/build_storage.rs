@@ -586,6 +586,8 @@ pub async fn watch_reserve_roots<T>(
     temp: Option<&Path>,
     future: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
+    // #2354: a deploy never stops a tick inside a build or verifier.
+    let _in_flight = crate::autoship_worker::in_flight();
     watch_with(future, || {
         let mut paths = target.map(monitored_paths).unwrap_or_default();
         if let Some(temp) = temp {
@@ -975,6 +977,28 @@ fn update_paths(target: &Path) -> Vec<PathBuf> {
     vec![target.to_path_buf(), target.join("release"), target.join(".augmentagent-update-tmp")]
 }
 
+/// A deployment build writes to the checkout's own `target`. An autoship pin
+/// build (#3207) runs in `<pin root>/src`, a `git archive` export with no
+/// `target`, and writes to `<pin root>/target`; that pair is accepted too.
+/// `target` must already be canonical.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn update_target_check(repo: &Path, target: &Path) -> Result<()> {
+    let own = repo.join("target");
+    if std::fs::symlink_metadata(&own).is_ok() {
+        anyhow::ensure!(std::fs::canonicalize(&own)? == target,
+            "deployment builds must use the checkout target directory");
+        return Ok(());
+    }
+    let repo = std::fs::canonicalize(repo)?;
+    let pin_target = repo.parent().filter(|_| repo.file_name() == Some(std::ffi::OsStr::new("src")))
+        .map(|root| root.join("target"));
+    match pin_target.map(std::fs::canonicalize) {
+        Some(Ok(pin_target)) if pin_target == target => Ok(()),
+        Some(_) => anyhow::bail!("deployment builds must use the checkout target directory"),
+        None => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+    }
+}
+
 /// Release output is separate from auto-ship's gate cache. Account for the
 /// active writer's growth instead of waiting on its whole model call.
 pub async fn admit_update(repo: &Path, target: &Path) -> Result<Lease> {
@@ -984,8 +1008,7 @@ pub async fn admit_update(repo: &Path, target: &Path) -> Result<Lease> {
     {
         std::fs::create_dir_all(target)?;
         let target = std::fs::canonicalize(target)?;
-        anyhow::ensure!(std::fs::canonicalize(repo.join("target"))? == target,
-            "deployment builds must use the checkout target directory");
+        update_target_check(repo, &target)?;
         let state = state_dir()?;
         let mut lease = Lease::try_kind_at(&state, true)?
             .ok_or_else(|| crate::storage_reservations::Busy("another deployment build is active".into()))?;
@@ -1331,6 +1354,39 @@ pub fn unmanaged_caches(state: &Path, known: &[PathBuf], measure: bool, now: Sys
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #3207: an autoship pin root holds src/ (a git archive, no target/)
+    // beside its own target/.
+    #[test]
+    fn admit_update_accepts_pin_root_target_for_pin_source() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, target) = (t.path().join("src"), t.path().join("target"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let target = std::fs::canonicalize(&target).unwrap();
+        update_target_check(&src, &target).unwrap();
+        // The deploy checkout keeps its own target check.
+        update_target_check(t.path(), &target).unwrap();
+    }
+
+    #[test]
+    fn admit_update_still_refuses_unrelated_target() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, other) = (t.path().join("root/src"), t.path().join("elsewhere/target"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let other = std::fs::canonicalize(&other).unwrap();
+        assert!(update_target_check(&src, &other).is_err(), "pin source with a foreign target");
+        let checkout = t.path().join("checkout");
+        std::fs::create_dir_all(checkout.join("target")).unwrap();
+        assert!(update_target_check(&checkout, &other).is_err(), "checkout with a foreign target");
+        // A checkout named src with its own target/ never falls back to the parent.
+        let nested = t.path().join("nest/src");
+        std::fs::create_dir_all(nested.join("target")).unwrap();
+        std::fs::create_dir_all(t.path().join("nest/target")).unwrap();
+        let parent_target = std::fs::canonicalize(t.path().join("nest/target")).unwrap();
+        assert!(update_target_check(&nested, &parent_target).is_err());
+    }
 
     // #1754 D1
     #[test]

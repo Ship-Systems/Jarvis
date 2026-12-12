@@ -29,6 +29,27 @@ fn scripts_dir() -> String {
     std::env::var("AUGMENTAGENT_SCRIPTS_DIR").unwrap_or_else(|_| "scripts".to_string())
 }
 
+pub(crate) fn valid_tenant_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 63
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(
+            "tenant name must be 1-63 lowercase letters, digits, or internal hyphens".into(),
+        );
+    }
+    Ok(())
+}
+
+fn parse_tenant_name(name: &str) -> Result<String, String> {
+    valid_tenant_name(name)?;
+    Ok(name.to_owned())
+}
+
 /// Where the systemd unit templates live (browser-sidecar uses these directly
 /// rather than via a shell installer). Override with `AUGMENTAGENT_SYSTEMD_DIR`.
 fn systemd_dir() -> String {
@@ -126,7 +147,7 @@ pub enum InstallComponent {
     /// must be lowercase `[a-z0-9-]`; the underlying script enforces this.
     Tenant {
         /// Tenant slug (lowercase `[a-z0-9-]`, no leading/trailing `-`).
-        #[arg(long)]
+        #[arg(long, value_parser = parse_tenant_name)]
         name: String,
         #[command(flatten)]
         flags: InstallFlags,
@@ -173,7 +194,7 @@ pub enum UninstallComponent {
     /// Multi-tenant daemon (`scripts/uninstall-tenant.sh <name>`).
     Tenant {
         /// Tenant slug (lowercase `[a-z0-9-]`, no leading/trailing `-`).
-        #[arg(long)]
+        #[arg(long, value_parser = parse_tenant_name)]
         name: String,
         #[command(flatten)]
         flags: UninstallFlags,
@@ -534,6 +555,259 @@ mod macos_browser {
     }
 }
 
+mod macos_tenant {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result};
+
+    use crate::platform::{self, gui_domain, launchd_job, service_target, AgentPlist};
+
+    pub struct TenantPlan {
+        pub creates: Vec<PathBuf>,
+        pub writes: Vec<PathBuf>,
+        pub removes: Vec<PathBuf>,
+        pub data_dir: PathBuf,
+        pub wiki_dir: PathBuf,
+        pub log_dir: PathBuf,
+        pub env_file: PathBuf,
+        pub plist: PathBuf,
+        label: String,
+        pub(super) plist_body: String,
+        pub(super) env_body: Option<String>,
+    }
+
+    fn label(name: &str) -> String {
+        format!("com.nolanmak.augmentagent.tenant-{name}")
+    }
+
+    fn validate_name(name: &str) -> Result<()> {
+        if name.is_empty()
+            || name.starts_with('-')
+            || name.ends_with('-')
+            || !name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            anyhow::bail!("tenant name must be lowercase [a-z0-9-], without leading or trailing '-'");
+        }
+        Ok(())
+    }
+
+    fn env_skeleton(name: &str, db: &Path) -> String {
+        format!(
+            "# Per-tenant configuration for {name}.\n\
+             # Fill in the blank credentials before starting this tenant.\n\n\
+             AUGMENTAGENT_DB={}\n\n\
+             DISCORD_BOT_TOKEN=\n\
+             DISCORD_CHANNEL_ID=\n\n\
+             COMPOSIO_API_KEY=\n",
+            db.display()
+        )
+    }
+
+    /// Produce a tenant-only lifecycle plan. `.env` is loaded by dotenv from
+    /// the plist's working directory.
+    pub fn plan(home: &Path, name: &str, env_exists: bool) -> TenantPlan {
+        let data_dir = home
+            .join(".local/share")
+            .join(format!("augmentagent-tenant-{name}"));
+        let wiki_dir = data_dir.join("wiki");
+        let log_dir = home
+            .join(".local/state")
+            .join(format!("augmentagent-tenant-{name}"));
+        let env_file = data_dir.join(".env");
+        let tenant_label = label(name);
+        let plist = home
+            .join("Library/LaunchAgents")
+            .join(format!("{tenant_label}.plist"));
+        let db = data_dir.join("data.db");
+        let plist_body = render(
+            home,
+            name,
+            &data_dir,
+            &wiki_dir,
+            &log_dir,
+            &db,
+            env_exists,
+        );
+        let mut writes = vec![plist.clone()];
+        if !env_exists {
+            writes.push(env_file.clone());
+        }
+        TenantPlan {
+            creates: vec![data_dir.clone(), wiki_dir.clone(), log_dir.clone()],
+            writes,
+            removes: Vec::new(),
+            data_dir,
+            wiki_dir,
+            log_dir,
+            env_file,
+            plist,
+            label: tenant_label,
+            plist_body,
+            env_body: (!env_exists).then(|| env_skeleton(name, &db)),
+        }
+    }
+
+    pub fn render(
+        home: &Path,
+        name: &str,
+        data_dir: &Path,
+        wiki_dir: &Path,
+        log_dir: &Path,
+        db: &Path,
+        start_at_load: bool,
+    ) -> String {
+        let binary = home.join(".local/bin/augmentagent").to_string_lossy().to_string();
+        let args = vec![
+            binary,
+            "--db".to_string(),
+            db.to_string_lossy().to_string(),
+            "--wiki-dir".to_string(),
+            wiki_dir.to_string_lossy().to_string(),
+            "serve".to_string(),
+            "--no-email".to_string(),
+            "true".to_string(),
+            "--dry-run".to_string(),
+            "false".to_string(),
+            "--interval-secs".to_string(),
+            "120".to_string(),
+        ];
+        let working_directory = data_dir.to_string_lossy().to_string();
+        let stdout = log_dir.join("stdout.log").to_string_lossy().to_string();
+        let stderr = log_dir.join("stderr.log").to_string_lossy().to_string();
+        let plist_body = AgentPlist {
+            label: &label(name),
+            program_arguments: &args,
+            working_directory: Some(&working_directory),
+            environment: &[],
+            stdout_path: &stdout,
+            stderr_path: &stderr,
+        }
+        .render();
+        if start_at_load {
+            plist_body
+        } else {
+            let plist_body = plist_body.replacen(
+                "<key>RunAtLoad</key>\n    <true/>",
+                "<key>RunAtLoad</key>\n    <false/>",
+                1,
+            );
+            plist_body.replacen(
+                "<key>KeepAlive</key>\n    <dict>\n        <key>SuccessfulExit</key>\n        <false/>\n        <key>Crashed</key>\n        <true/>\n    </dict>",
+                "<key>KeepAlive</key>\n    <false/>",
+                1,
+            )
+        }
+    }
+
+    pub fn uninstall_plan(home: &Path, name: &str) -> TenantPlan {
+        let mut plan = plan(home, name, true);
+        plan.creates.clear();
+        plan.writes.clear();
+        plan.removes.push(plan.plist.clone());
+        plan
+    }
+
+    fn owner_only(path: &Path) -> Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting owner-only permissions on {}", path.display()))
+    }
+
+    fn atomic_write(path: &Path, body: &str) -> Result<()> {
+        let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&temporary, body).with_context(|| format!("writing {}", temporary.display()))?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting permissions on {}", temporary.display()))?;
+        fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))
+    }
+
+    fn launchctl(args: &[&str]) -> Result<bool> {
+        let (ok, stderr) = platform::launchctl(args).context("spawning launchctl")?;
+        if !ok {
+            anyhow::bail!("launchctl {} failed: {stderr}", args.join(" "));
+        }
+        Ok(true)
+    }
+
+    fn execute_install(plan: &TenantPlan, notes: &mut Vec<String>) -> Result<bool> {
+        for directory in &plan.creates {
+            fs::create_dir_all(directory).with_context(|| format!("creating {}", directory.display()))?;
+            owner_only(directory)?;
+        }
+        if let Some(body) = &plan.env_body {
+            match OpenOptions::new().write(true).create_new(true).open(&plan.env_file) {
+                Ok(mut file) => {
+                    file.write_all(body.as_bytes())
+                        .with_context(|| format!("writing {}", plan.env_file.display()))?;
+                    file.set_permissions(fs::Permissions::from_mode(0o600))
+                        .with_context(|| format!("setting permissions on {}", plan.env_file.display()))?;
+                    notes.push(format!("wrote skeleton {}; not starting tenant", plan.env_file.display()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    notes.push(format!("keeping existing {}", plan.env_file.display()));
+                }
+                Err(e) => return Err(e).with_context(|| format!("creating {}", plan.env_file.display())),
+            }
+        }
+        let dir = platform::launch_agents_dir().context("HOME unset")?;
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        atomic_write(&plan.plist, &plan.plist_body)?;
+        notes.push(format!("wrote {}", plan.plist.display()));
+        if launchd_job(&plan.label).loaded {
+            launchctl(&["bootout", &service_target(&plan.label)])?;
+        }
+        let plist = plan.plist.to_string_lossy().to_string();
+        launchctl(&["bootstrap", &gui_domain(), &plist])
+    }
+
+    fn execute_uninstall(plan: &TenantPlan, notes: &mut Vec<String>) -> Result<bool> {
+        if launchd_job(&plan.label).loaded {
+            launchctl(&["bootout", &service_target(&plan.label)])?;
+        }
+        if plan.plist.exists() {
+            fs::remove_file(&plan.plist).with_context(|| format!("removing {}", plan.plist.display()))?;
+            notes.push(format!("removed {}", plan.plist.display()));
+        }
+        Ok(true)
+    }
+
+    pub fn install(name: &str, notes: &mut Vec<String>) -> Result<bool> {
+        validate_name(name)?;
+        let home = PathBuf::from(std::env::var("HOME").context("HOME unset")?);
+        let env_exists = home
+            .join(".local/share")
+            .join(format!("augmentagent-tenant-{name}/.env"))
+            .exists();
+        execute_install(&plan(&home, name, env_exists), notes)
+    }
+
+    pub fn uninstall(name: &str, notes: &mut Vec<String>) -> Result<bool> {
+        validate_name(name)?;
+        let home = PathBuf::from(std::env::var("HOME").context("HOME unset")?);
+        execute_uninstall(&uninstall_plan(&home, name), notes)
+    }
+}
+
+async fn install_macos_tenant(name: &str, json: bool, cap: &mut Captured) -> Result<bool> {
+    let mut notes = Vec::new();
+    let res = macos_tenant::install(name, &mut notes);
+    for note_text in notes {
+        note(json, cap, "install tenant", note_text);
+    }
+    res
+}
+
+async fn uninstall_macos_tenant(name: &str, json: bool, cap: &mut Captured) -> Result<bool> {
+    let mut notes = Vec::new();
+    let res = macos_tenant::uninstall(name, &mut notes);
+    for note_text in notes {
+        note(json, cap, "uninstall tenant", note_text);
+    }
+    res
+}
+
 async fn install_browser_sidecar(json: bool, cap: &mut Captured) -> Result<bool> {
     if crate::platform::ServiceManager::detect().is_launchd() {
         let mut notes = Vec::new();
@@ -696,7 +970,11 @@ pub async fn run_install(component: InstallComponent) -> Result<()> {
             run_script("install-calendar.sh", &[], flags.json, &mut cap).await?
         }
         InstallComponent::Tenant { name, .. } => {
-            run_script("install-tenant.sh", &[name.as_str()], flags.json, &mut cap).await?
+            if crate::platform::ServiceManager::detect().is_launchd() {
+                install_macos_tenant(name, flags.json, &mut cap).await?
+            } else {
+                run_script("install-tenant.sh", &[name.as_str()], flags.json, &mut cap).await?
+            }
         }
         InstallComponent::BrowserSidecar { .. } => {
             install_browser_sidecar(flags.json, &mut cap).await?
@@ -756,7 +1034,11 @@ pub async fn run_uninstall(component: UninstallComponent) -> Result<()> {
             run_script("uninstall-calendar.sh", &[], json, &mut cap).await?
         }
         UninstallComponent::Tenant { name, .. } => {
-            run_script("uninstall-tenant.sh", &[name.as_str()], json, &mut cap).await?
+            if crate::platform::ServiceManager::detect().is_launchd() {
+                uninstall_macos_tenant(name, json, &mut cap).await?
+            } else {
+                run_script("uninstall-tenant.sh", &[name.as_str()], json, &mut cap).await?
+            }
         }
         UninstallComponent::BrowserSidecar { .. } => {
             uninstall_browser_sidecar(json, &mut cap).await?
@@ -778,6 +1060,92 @@ pub async fn run_uninstall(component: UninstallComponent) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn tenant_name_parser_rejects_traversal_and_bad_slugs() {
+        for name in ["acme", "code-coffee"] {
+            assert!(
+                crate::Cli::try_parse_from(["augmentagent", "install", "tenant", "--name", name])
+                    .is_ok()
+            );
+            assert!(
+                crate::Cli::try_parse_from(["augmentagent", "uninstall", "tenant", "--name", name])
+                    .is_ok()
+            );
+        }
+
+        let too_long = "a".repeat(64);
+        for name in ["..", "../x", "a/b", "-x", "x-", "Acme", "a b", "", too_long.as_str()] {
+            assert!(
+                crate::Cli::try_parse_from(["augmentagent", "install", "tenant", "--name", name])
+                    .is_err()
+            );
+            assert!(
+                crate::Cli::try_parse_from(["augmentagent", "uninstall", "tenant", "--name", name])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn macos_tenant_plan_keeps_existing_env_and_never_removes_data() {
+        let home = PathBuf::from("/Users/tenant-owner");
+        let plan = macos_tenant::plan(&home, "alpha", true);
+        let uninstall = macos_tenant::uninstall_plan(&home, "alpha");
+
+        assert!(!plan.writes.contains(&plan.env_file));
+        assert!(plan.plist_body.contains("com.nolanmak.augmentagent.tenant-alpha"));
+        assert!(plan.plist_body.contains("<key>WorkingDirectory</key>"));
+        assert!(plan.plist_body.contains("augmentagent-tenant-alpha/data.db"));
+        assert!(plan.plist_body.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert_eq!(uninstall.removes, vec![plan.plist.clone()]);
+        assert!(!uninstall.removes.contains(&plan.data_dir));
+        assert!(!uninstall.removes.contains(&plan.wiki_dir));
+        assert!(!uninstall.removes.contains(&plan.log_dir));
+    }
+
+    #[test]
+    fn macos_tenant_skeleton_plan_does_not_run_at_load() {
+        let plan = macos_tenant::plan(
+            std::path::Path::new("/Users/tenant-owner"),
+            "alpha",
+            false,
+        );
+
+        assert!(plan.writes.contains(&plan.env_file));
+        assert!(plan
+            .env_body
+            .as_deref()
+            .is_some_and(|body| body.contains("AUGMENTAGENT_DB=/Users/tenant-owner/.local/share/augmentagent-tenant-alpha/data.db")));
+        assert!(plan.plist_body.contains("<key>RunAtLoad</key>\n    <false/>"));
+        assert!(plan.plist_body.contains("<key>KeepAlive</key>\n    <false/>"));
+    }
+
+    #[test]
+    fn macos_tenant_plans_for_two_tenants_touch_disjoint_paths() {
+        let home = PathBuf::from("/Users/tenant-owner");
+        let alpha = macos_tenant::plan(&home, "alpha", false);
+        let beta = macos_tenant::plan(&home, "beta", false);
+        let alpha_paths: std::collections::HashSet<_> = alpha
+            .creates
+            .iter()
+            .chain(&alpha.writes)
+            .chain(&alpha.removes)
+            .collect();
+        let beta_paths: std::collections::HashSet<_> = beta
+            .creates
+            .iter()
+            .chain(&beta.writes)
+            .chain(&beta.removes)
+            .collect();
+
+        assert!(alpha_paths.is_disjoint(&beta_paths));
+        for path in alpha_paths.iter().chain(beta_paths.iter()) {
+            assert_ne!(**path, home.join("Library/LaunchAgents/com.nolanmak.augmentagent.plist"));
+            assert_ne!(**path, home.join(".local/share/augmentagent"));
+        }
+    }
 
     #[test]
     fn tail_keeps_short_strings_intact() {

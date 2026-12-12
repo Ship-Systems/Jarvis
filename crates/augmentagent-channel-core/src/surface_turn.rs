@@ -175,7 +175,40 @@ where
     H: FnOnce() -> History,
     History: Future<Output = anyhow::Result<String>>,
 {
-    run_surface_turn_waiting(store, request, select, cancel, answer, load_history, None).await
+    run_surface_turn_inner(store, request, select, cancel, once(answer), load_history, None, None).await
+}
+
+/// [`run_surface_turn_with_history`] for a surface that falls back like a
+/// Discord owner turn (#2812). When the conversation has no explicit model
+/// selection, or is set to Claude, and its native provider (bound, else
+/// Claude) is not `ready`,
+/// the turn takes the legacy route: no native session, the fallback history
+/// in the prompt and the full provider chain. A provider other than the
+/// bound one never resumes its session; after such an answer the binding is
+/// dropped, so the next turn starts a new session with the fallback history.
+///
+/// #3276 — `ready` is a snapshot: a provider whose cooldown has just lapsed
+/// reads as ready and then fails. When the native turn fails provider-side
+/// (quota, lost login, outage) without leaving its session uncertain, the
+/// turn takes the same legacy route once, so `answer` may run twice.
+pub async fn run_surface_turn_with_fallback<S, R, F, Fut, H, History>(
+    store: &Store,
+    request: SurfaceTurnRequest<'_>,
+    select: S,
+    ready: R,
+    cancel: Option<&CancellationToken>,
+    answer: F,
+    load_history: H,
+) -> anyhow::Result<SurfaceTurnOutcome>
+where
+    S: FnOnce() -> anyhow::Result<Option<ProviderKind>>,
+    R: Fn(ProviderKind) -> bool + Sync,
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<String>>,
+    H: FnOnce() -> History,
+    History: Future<Output = anyhow::Result<String>>,
+{
+    run_surface_turn_inner(store, request, select, cancel, answer, load_history, None, Some(&ready)).await
 }
 
 /// How a caller hears about a long wait for the shared conversation queue
@@ -249,6 +282,37 @@ where
     H: FnOnce() -> History,
     History: Future<Output = anyhow::Result<String>>,
 {
+    run_surface_turn_inner(store, request, select, cancel, once(answer), load_history, wait, None).await
+}
+
+/// Adapt an answer that runs once to the inner turn's repeatable shape.
+/// Only a turn with a `ready` check answers twice (#3276).
+fn once<F, Fut>(answer: F) -> impl FnMut(String) -> Fut
+where
+    F: FnOnce(String) -> Fut,
+{
+    let mut answer = Some(answer);
+    move |prompt| (answer.take().expect("a turn without a fallback route answers once"))(prompt)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_surface_turn_inner<S, F, Fut, H, History>(
+    store: &Store,
+    request: SurfaceTurnRequest<'_>,
+    select: S,
+    cancel: Option<&CancellationToken>,
+    mut respond: F,
+    load_history: H,
+    wait: Option<QueueWait<'_>>,
+    ready: Option<&(dyn Fn(ProviderKind) -> bool + Sync)>,
+) -> anyhow::Result<SurfaceTurnOutcome>
+where
+    S: FnOnce() -> anyhow::Result<Option<ProviderKind>>,
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<String>>,
+    H: FnOnce() -> History,
+    History: Future<Output = anyhow::Result<String>>,
+{
     let turn = request.turn;
     let chat = turn.conversation();
     // Text and phone enter through different transport queues. Serialize at
@@ -264,19 +328,52 @@ where
         anyhow::bail!("Native conversation has an uncertain turn; inspect it before continuing");
     }
     let selection = select()?;
-    let history = if binding.is_none() {
+    let native = match &binding {
+        Some(item) => match item.provider.as_str() {
+            "claude" => Some(ProviderKind::Claude),
+            "codex" => Some(ProviderKind::Codex),
+            _ => None,
+        },
+        None => Some(ProviderKind::Claude),
+    };
+    // #2812 — no explicit selection and the native provider is down: fall
+    // back for this turn exactly as the legacy (Discord) route does. A
+    // conversation set to Claude falls back the same way; any other
+    // selection keeps the turn on that provider.
+    let fall_back = crate::model_selection::falls_back(selection)
+        && ready.zip(native).is_some_and(|(ready, native)| !ready(native));
+    let mut load_history = Some(load_history);
+    let history = if binding.is_none() || fall_back {
+        let load = load_history.take().expect("history is loaded once")();
         match cancel {
             Some(token) => tokio::select! {
                 biased;
                 _ = token.cancelled() => return Ok(SurfaceTurnOutcome::Cancelled),
-                history = load_history() => history?,
+                history = load => history?,
             },
-            None => load_history().await?,
+            None => load.await?,
         }
     } else {
         String::new()
     };
 
+    if fall_back {
+        tracing::warn!(turn_id = %turn.turn_id(), provider = ?native,
+            "native provider unavailable; turn falls back without its native session");
+        let run = respond(legacy_prompt(&history, request.current));
+        let answered = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Ok(SurfaceTurnOutcome::Cancelled),
+                result = run => result?,
+            },
+            None => run.await?,
+        };
+        if binding.is_some() && !discord {
+            store.reset_surface_conversation(chat)?;
+        }
+        return Ok(SurfaceTurnOutcome::Answered(answered));
+    }
     let provider = if let Some(item) = &binding {
         let bound = match item.provider.as_str() {
             "claude" => ProviderKind::Claude,
@@ -293,7 +390,7 @@ where
             // Profiles without a native session keep their existing text
             // route until the owner explicitly selects Claude or Codex.
             return Ok(SurfaceTurnOutcome::Answered(
-                answer(legacy_prompt(&history, request.current)).await?,
+                respond(legacy_prompt(&history, request.current)).await?,
             ));
         }
         selected
@@ -329,7 +426,7 @@ where
             account = %account, conversation = %conversation, thread = ?chat.thread_id(),
             handler_dispatched_at_ms, "surface native turn handler dispatched");
     }
-    let run = CURRENT.scope(Arc::clone(&session), answer(prompt));
+    let run = CURRENT.scope(Arc::clone(&session), respond(prompt));
     let answered = match cancel {
         Some(token) => tokio::select! {
             biased;
@@ -390,6 +487,59 @@ where
             store.resolve_surface_turn(turn, SurfaceTurnResolution::Interrupted)?;
             return answer.map(SurfaceTurnOutcome::Answered);
         }
+    }
+    // #3276 — the provider read as ready and then failed provider-side: a
+    // cooldown that had just lapsed, a login lost since the last call. The
+    // session is not uncertain, so nothing ran that a second answer could
+    // repeat. Take the legacy route this turn would have taken had the
+    // provider still been latched: the next provider in the chain answers
+    // with the fallback history and never resumes this session. A timeout
+    // is not retried: the call may have worked for as long as it ran.
+    let provider_down = answer.as_ref().err().is_some_and(|error| {
+        matches!(
+            crate::reasoner::ReasonerError::find_in(error),
+            Some(crate::reasoner::ReasonerError::Unavailable { .. } | crate::reasoner::ReasonerError::RateLimited { .. })
+        )
+    });
+    if provider_down && ready.is_some() && crate::model_selection::falls_back(selection) && !session.is_uncertain() {
+        tracing::warn!(turn_id = %turn_id, provider = %provider.name(),
+            "native provider failed before answering; turn falls back without its native session");
+        let history = match load_history.take() {
+            Some(load) => match cancel {
+                Some(token) => tokio::select! {
+                    biased;
+                    _ = token.cancelled() => None,
+                    history = load() => Some(history),
+                },
+                None => Some(load().await),
+            },
+            None => Some(Ok(history)),
+        };
+        let retried = match history {
+            Some(Ok(history)) => {
+                let run = respond(legacy_prompt(&history, request.current));
+                match cancel {
+                    Some(token) => tokio::select! {
+                        biased;
+                        _ = token.cancelled() => None,
+                        result = run => Some(result),
+                    },
+                    None => Some(run.await),
+                }
+            }
+            Some(Err(error)) => Some(Err(error)),
+            None => None,
+        };
+        let Some(retried) = retried else {
+            store.resolve_surface_turn(turn, SurfaceTurnResolution::Cancelled)?;
+            return Ok(SurfaceTurnOutcome::Cancelled);
+        };
+        // The turn id is consumed either way; a later turn may proceed.
+        store.finish_surface_turn(turn, true)?;
+        if retried.is_ok() && binding.is_some() && !discord {
+            store.reset_surface_conversation(chat)?;
+        }
+        return retried.map(SurfaceTurnOutcome::Answered);
     }
     if let Some(id) = session.id() {
         if binding.is_none() {

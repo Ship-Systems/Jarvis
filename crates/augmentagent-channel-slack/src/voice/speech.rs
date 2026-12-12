@@ -444,6 +444,11 @@ where
                         .to_string(),
                 ),
                 E::Io(io) => ("io", io.to_string()),
+                E::NotInstalled { .. } => (
+                    NOT_CONFIGURED,
+                    "the whisper.cpp binary or model is not installed (scripts/build-whisper.sh)"
+                        .to_string(),
+                ),
             };
             Err(SpeechError::new(
                 self.name.clone(),
@@ -452,5 +457,44 @@ where
                 message,
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use async_trait::async_trait;
+    use augmentagent_channel_voice::transcribe::TranscribeError;
+    use augmentagent_channel_voice::Transcriber;
+
+    use super::{SpeechToText, TranscriberStt, NOT_CONFIGURED};
+
+    struct MissingWhisper;
+
+    #[async_trait]
+    impl Transcriber for MissingWhisper {
+        async fn transcribe(&self, _audio_path: &Path) -> Result<String, TranscribeError> {
+            Err(TranscribeError::NotInstalled {
+                what: "binary",
+                path: PathBuf::from("vendor/whisper/main"),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_whisper_binary_is_reported_as_not_configured() {
+        let transcriber = TranscriberStt::new("whisper-cpp", MissingWhisper);
+
+        let error = transcriber
+            .transcribe(Path::new("voice-message.wav"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, NOT_CONFIGURED);
+        assert_eq!(
+            error.message,
+            "the whisper.cpp binary or model is not installed (scripts/build-whisper.sh)"
+        );
     }
 }

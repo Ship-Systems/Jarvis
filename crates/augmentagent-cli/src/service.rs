@@ -16,6 +16,8 @@
 //!   augmentagent-digest.timer                -- daily wiki digest schedule
 //!   augmentagent-tone-refresh.service        -- tone-mirror refresh oneshot
 //!   augmentagent-tone-refresh.timer          -- tone-mirror refresh schedule
+//!   augmentagent-crm-tags.service            -- CRM contact tags oneshot (#2793)
+//!   augmentagent-crm-tags.timer              -- CRM contact tags nightly schedule
 //!   augmentagent-browser-sidecar.service     -- headless-browser sidecar
 //!   augmentagent-tenant-<name>.service       -- per-tenant daemon (multi-tenant)
 //!
@@ -30,6 +32,7 @@ use clap::Subcommand;
 use serde_json::json;
 use tokio::process::Command;
 
+use crate::installers::valid_tenant_name;
 use crate::platform::ServiceManager;
 
 /// The verbs we forward to `systemctl --user`.
@@ -66,7 +69,7 @@ impl ServiceOp {
 ///
 /// `unit` is the user-facing alias. `all` expands to every installed
 /// `augmentagent*` unit; bare friendly names (`daemon`, `dashboard`, `updater`,
-/// `digest`, `wiki-sync`, `finance-sync`, `tone-refresh`, `browser-sidecar`, `tenant:<name>`) are mapped to
+/// `digest`, `wiki-sync`, `finance-sync`, `tone-refresh`, `crm-tags`, `browser-sidecar`, `tenant:<name>`) are mapped to
 /// the concrete service/timer pair. Anything containing a `.` is forwarded
 /// verbatim so power users can target a specific unit file.
 pub async fn run_service(op: ServiceOp, unit: &str, json: bool) -> Result<()> {
@@ -77,7 +80,7 @@ pub async fn run_service(op: ServiceOp, unit: &str, json: bool) -> Result<()> {
     if units.is_empty() {
         anyhow::bail!(
             "no augmentagent units matched `--unit {unit}` (try `--unit all` or \
-             one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, \
+             one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, crm-tags, \
              browser-sidecar, tenant:<name>)"
         );
     }
@@ -125,17 +128,16 @@ async fn resolve_units(unit: &str) -> Result<Vec<String>> {
 
 /// Pure alias → unit-name mapping. Tested below.
 fn resolve_alias(unit: &str) -> Vec<String> {
-    // Full unit name with extension (e.g. `augmentagent-digest.timer`).
-    if unit.contains('.') {
-        return vec![unit.to_string()];
-    }
     // tenant:<name> → augmentagent-tenant-<name>.service
     if let Some(name) = unit.strip_prefix("tenant:") {
-        let name = name.trim();
-        if name.is_empty() {
+        if valid_tenant_name(name).is_err() {
             return vec![];
         }
         return vec![format!("augmentagent-tenant-{name}.service")];
+    }
+    // Full unit name with extension (e.g. `augmentagent-digest.timer`).
+    if unit.contains('.') {
+        return vec![unit.to_string()];
     }
     match unit {
         // The main daemon. Accept a few obvious spellings.
@@ -163,6 +165,10 @@ fn resolve_alias(unit: &str) -> Vec<String> {
         "tone-refresh" | "tone" => vec![
             "augmentagent-tone-refresh.timer".into(),
             "augmentagent-tone-refresh.service".into(),
+        ],
+        "crm-tags" => vec![
+            "augmentagent-crm-tags.timer".into(),
+            "augmentagent-crm-tags.service".into(),
         ],
         "browser-sidecar" | "browser" => vec!["augmentagent-browser-sidecar.service".into()],
         // Bare `augmentagent-foo` → `augmentagent-foo.service` (best-effort).
@@ -285,7 +291,7 @@ mod launchd {
         if labels.is_empty() {
             anyhow::bail!(
                 "no augmentagent launchd agents matched `--unit {unit}` (try `--unit all` or \
-                 one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, \
+                 one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, crm-tags, \
                  browser-sidecar, tenant:<name>)"
             );
         }
@@ -536,6 +542,13 @@ mod tests {
             ]
         );
         assert_eq!(
+            resolve_alias("crm-tags"),
+            vec![
+                "augmentagent-crm-tags.timer",
+                "augmentagent-crm-tags.service",
+            ]
+        );
+        assert_eq!(
             resolve_alias("updater"),
             vec![
                 "augmentagent-update.timer",
@@ -566,6 +579,17 @@ mod tests {
         );
         // Empty tenant name → no expansion (caller will bail).
         assert!(resolve_alias("tenant:").is_empty());
+    }
+
+    #[test]
+    fn alias_tenant_rejects_invalid_names() {
+        assert!(resolve_alias("tenant:../x").is_empty());
+        assert!(resolve_alias("tenant:A").is_empty());
+        assert!(resolve_alias("tenant: acme").is_empty());
+        assert_eq!(
+            resolve_alias("tenant:acme"),
+            vec!["augmentagent-tenant-acme.service"]
+        );
     }
 
     #[test]

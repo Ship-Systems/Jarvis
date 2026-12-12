@@ -38,7 +38,7 @@ pub(super) fn source_references(row:&serde_json::Value,repository:&str)->Vec<u64
         .filter_map(|issue| {
             let number=issue.get("number")?.as_u64().filter(|n|*n>0)?;
             let url=issue.get("url")?.as_str()?;
-            url.eq_ignore_ascii_case(&format!("https://github.com/{repository}/issues/{number}")).then_some(number)
+            repository_identity::same_repository_url(url,repository,"issues",number).then_some(number)
         }).collect()
 }
 
@@ -201,10 +201,10 @@ pub(super) fn episode_retries(
             result.insert(candidate.pr);
             continue;
         }
-        let retry_requested=matches!((snapshot.checkpoint.stage,snapshot.checkpoint.next.reason.as_str(),snapshot.checkpoint.next.action.as_str()),
-            (crate::autoship_workflow::Stage::Verify,"verification_infrastructure_retry","retry_verification")
-            | (crate::autoship_workflow::Stage::Publish,"bound_push_recovered","resume_preserved_work")
-            | (crate::autoship_workflow::Stage::Held,"automatic_pr_routing_held","retry_automatic_pr_routing"));
+        let retry_requested=crate::autoship_workflow::retry_recovery::class(&snapshot.checkpoint).is_some()
+            || matches!((snapshot.checkpoint.stage,snapshot.checkpoint.next.reason.as_str(),snapshot.checkpoint.next.action.as_str()),
+                (crate::autoship_workflow::Stage::Publish,"bound_push_recovered","resume_preserved_work")
+                | (crate::autoship_workflow::Stage::Held,"automatic_pr_routing_held","retry_automatic_pr_routing"));
         let owned_candidate=(recovered.contains(&id) || retry_requested)
             && snapshot.pr==Some(candidate.pr)
             && snapshot.branch==candidate.branch && candidate.ready_for_review()
@@ -322,6 +322,187 @@ pub(super) async fn policy_reconciliation_retries(
     Ok(retries)
 }
 
+/// #2432 — open PRs whose workflow is already in flight and due. These pass
+/// the #851 daily ledger: it caps fresh starts, while resumed work is paced by
+/// its own lease and `eligible_at` backoff. A PR with no workflow record has
+/// no backoff of its own, so the ledger still paces it.
+pub(super) fn in_flight_retries(
+    path: &Path,
+    candidates: &[AdoptedPr],
+    now: i64,
+) -> Result<std::collections::BTreeSet<u64>> {
+    let Some(store) = WorkflowStore::open_read_only(path)? else {
+        return Ok(Default::default());
+    };
+    let mut result = std::collections::BTreeSet::new();
+    for candidate in candidates {
+        let Some(id) = store.resolve_pr(&candidate.repository, candidate.pr)? else {
+            continue;
+        };
+        let Some(snapshot) = store.snapshot(&id)? else {
+            continue;
+        };
+        if candidate_source_matches(&id, candidate)
+            && snapshot.pr == Some(candidate.pr)
+            && snapshot.lease_until_ms <= now
+            && snapshot.checkpoint.next.eligible_at_ms <= now
+            && crate::autoship_workflow::resumes_existing_work(&snapshot)
+        {
+            result.insert(candidate.pr);
+        }
+    }
+    Ok(result)
+}
+
+/// #2495 — how close a due own PR is to merging. Lower runs first: the PR
+/// lane finishes work before it starts work. Only a scheduling rank; review,
+/// CI and merge authority are still decided by the resumed workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FinishTier {
+    /// Every check on the bound head is green; only review or finalize remain.
+    GreenAwaitingReview,
+    /// At publish or waiting on hosted CI, and due.
+    PublishOrCiPending,
+    /// Any other due own-PR work (scope, build, ...): the #1532 rotation.
+    Other,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct FinishPlan {
+    /// Due candidates ranked above [`FinishTier::Other`].
+    pub tiers: std::collections::BTreeMap<u64, FinishTier>,
+    /// `(workflow, bound head)` whose CI poll the green checks already answered.
+    pub expedite: Vec<(String, String)>,
+}
+
+/// Every non-advisory check in the shared inventory row's `statusCheckRollup`
+/// finished green. Missing, empty or unknown rows are not green.
+pub(super) fn rollup_green(row: &serde_json::Value) -> bool {
+    let Some(checks) = row.get("statusCheckRollup").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    let text = |check: &serde_json::Value, key: &str| check.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+    let mut required = checks.iter().filter(|check| {
+        !text(check, "name").or_else(|| text(check, "context")).is_some_and(|name| name.eq_ignore_ascii_case("CodeRabbit"))
+    }).peekable();
+    required.peek().is_some() && required.all(|check| match text(check, "__typename").as_deref() {
+        Some("CheckRun") => text(check, "status").as_deref() == Some("COMPLETED")
+            && matches!(text(check, "conclusion").as_deref(), Some("SUCCESS" | "SKIPPED" | "NEUTRAL")),
+        Some("StatusContext") => text(check, "state").as_deref() == Some("SUCCESS"),
+        _ => false,
+    })
+}
+
+/// Rank due own PRs from the tick's one PR inventory (no extra GitHub calls).
+/// Applies the same ownership, lease and in-flight checks as
+/// [`in_flight_retries`]; a green bound head also ends a `hosted_ci_pending`
+/// poll early, since the poll exists only to wait for that answer.
+pub(super) fn finish_plan(
+    path: &Path,
+    candidates: &[AdoptedPr],
+    prs: &serde_json::Value,
+    now: i64,
+) -> Result<FinishPlan> {
+    use crate::autoship_workflow::{Stage, HOSTED_CI_PENDING_REASON};
+    let mut plan = FinishPlan::default();
+    let Some(store) = WorkflowStore::open_read_only(path)? else {
+        return Ok(plan);
+    };
+    let rows = prs.as_array().map(Vec::as_slice).unwrap_or_default();
+    for candidate in candidates.iter().filter(|c| c.ready_for_review()) {
+        let Some(id) = store.resolve_pr(&candidate.repository, candidate.pr)? else { continue };
+        let Some(snapshot) = store.snapshot(&id)? else { continue };
+        if !candidate_source_matches(&id, candidate)
+            || snapshot.pr != Some(candidate.pr)
+            || snapshot.lease_until_ms > now
+            || !crate::autoship_workflow::resumes_existing_work(&snapshot)
+        {
+            continue;
+        }
+        let checkpoint = &snapshot.checkpoint;
+        let row = rows.iter().find(|row| row.get("number").and_then(serde_json::Value::as_u64) == Some(candidate.pr));
+        let green = row.is_some_and(|row| {
+            row.get("headRefOid").and_then(serde_json::Value::as_str) == Some(checkpoint.binding.head.as_str())
+                && candidate.head == checkpoint.binding.head
+                && rollup_green(row)
+        });
+        let ci_pending = checkpoint.next.reason == HOSTED_CI_PENDING_REASON
+            && checkpoint.next.action == "retry_verification";
+        let expedite = green && ci_pending && checkpoint.next.eligible_at_ms > now;
+        if checkpoint.next.eligible_at_ms > now && !expedite {
+            continue;
+        }
+        let tier = if green && matches!(checkpoint.stage, Stage::Review | Stage::Reconcile | Stage::AwaitChecks) {
+            FinishTier::GreenAwaitingReview
+        } else if ci_pending || matches!(checkpoint.stage, Stage::Publish | Stage::AwaitChecks) {
+            FinishTier::PublishOrCiPending
+        } else {
+            continue;
+        };
+        if expedite {
+            plan.expedite.push((id, checkpoint.binding.head.clone()));
+        }
+        plan.tiers.insert(candidate.pr, tier);
+    }
+    Ok(plan)
+}
+
+/// #2512 — an own-PR rescope stop whose issue request or main moved since it
+/// stopped is due now, before the eligibility gates below skip it for a day.
+/// `request` and `main` come from data the tick already has (the open-issue
+/// listing and the local `origin/main` ref): no GitHub reads.
+pub(super) fn wake_changed_rescope_stops(
+    path: &Path,
+    candidates: &[AdoptedPr],
+    request: impl Fn(&AdoptedPr) -> Option<String>,
+    main: Option<&str>,
+    now: i64,
+) -> Result<Vec<String>> {
+    let mut stops = Vec::new();
+    {
+        let Some(store) = WorkflowStore::open_read_only(path)? else { return Ok(Vec::new()) };
+        for candidate in candidates {
+            let Some(id) = store.resolve_pr(&candidate.repository, candidate.pr)? else { continue };
+            let Some(snapshot) = store.snapshot(&id)? else { continue };
+            if candidate_source_matches(&id, candidate)
+                && snapshot.pr == Some(candidate.pr)
+                && snapshot.lease_until_ms <= now
+                && snapshot.checkpoint.next.eligible_at_ms > now
+                && super::acceptance::own_pr_rescope::exhausted(&snapshot.checkpoint)
+            {
+                stops.push((id, request(candidate)));
+            }
+        }
+    }
+    let mut woken = Vec::new();
+    if stops.is_empty() {
+        return Ok(woken);
+    }
+    let mut store = WorkflowStore::open(path)?;
+    for (id, request) in stops {
+        if store.expedite_changed_rescope_stop(&id, request.as_deref(), main, now)? {
+            woken.push(id);
+        }
+    }
+    Ok(woken)
+}
+
+/// The oldest due PR of the nearest-to-done tier, or `None` when nothing is
+/// near done. `tiers` members are due in-flight work and belong in `retries`.
+pub(super) fn select_finishing(
+    candidates: &[AdoptedPr],
+    ledger: &AttemptLedger,
+    today: u64,
+    only: Option<u64>,
+    retries: &std::collections::BTreeSet<u64>,
+    tiers: &std::collections::BTreeMap<u64, FinishTier>,
+) -> Option<(u64, u64, String)> {
+    [FinishTier::GreenAwaitingReview, FinishTier::PublishOrCiPending].into_iter().find_map(|tier| {
+        let pool: Vec<AdoptedPr> = candidates.iter().filter(|c| tiers.get(&c.pr) == Some(&tier)).cloned().collect();
+        select_linked_with_retries(&pool, ledger, today, &Default::default(), only, 0, retries)
+    })
+}
+
 pub(super) fn select_linked_with_retries(
     candidates: &[AdoptedPr],
     ledger: &AttemptLedger,
@@ -368,15 +549,27 @@ pub(super) fn imported_reviewer(
     }
 }
 
-pub(super) async fn preflight(repo_root: &Path, pr: u64, branch: &str) -> Result<bool> {
+/// #3205: the pre-resume ownership check. A change of ownership facts is a
+/// per-PR skip, never a failed tick: discovery rebinds the PR later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Preflight {
+    /// No adoption record; the loop's own provenance applies.
+    NotAdopted,
+    /// Still owned. `head` is the PR head the resume may build on.
+    Adopted { head: String },
+    /// Branch, base, author, fork status or head changed outside the worker.
+    Changed(String),
+}
+
+pub(super) async fn preflight(repo_root: &Path, pr: u64, branch: &str, dry_run: bool) -> Result<Preflight> {
     let repository = workflow::canonical_repository(repo_root).await?;
-    let Some(owned) = lookup(&workflow::path(), &repository, pr)? else {
-        return Ok(false);
+    let path = workflow::path();
+    let Some(owned) = lookup(&path, &repository, pr)? else {
+        return Ok(Preflight::NotAdopted);
     };
-    anyhow::ensure!(
-        owned.branch == branch && owned.ready_for_review(),
-        "adopted PR branch/base changed"
-    );
+    if owned.branch != branch || !owned.ready_for_review() {
+        return Ok(Preflight::Changed("adopted PR branch/base changed".into()));
+    }
     let (ok, raw, _) = run(
         &gh_bin(),
         &[
@@ -391,18 +584,99 @@ pub(super) async fn preflight(repo_root: &Path, pr: u64, branch: &str) -> Result
     .await?;
     anyhow::ensure!(ok, "cannot revalidate adopted PR");
     let row: serde_json::Value = serde_json::from_str(&raw)?;
-    anyhow::ensure!(
-        row.get("isCrossRepository").and_then(|v| v.as_bool()) == Some(false)
-            && row.get("headRefOid").and_then(|v| v.as_str()) == Some(owned.head.as_str())
-            && row
-                .pointer("/author/login")
-                .and_then(|v| v.as_str())
-                .is_some_and(|v| v.eq_ignore_ascii_case(&owned.author))
-            && row.get("baseRefName").and_then(|v| v.as_str()) == Some("main"),
-        "adopted ownership changed; rediscover before review"
-    );
-    Ok(true)
+    revalidate(repo_root, &path, &owned, &row, dry_run).await
 }
+
+/// Compare GitHub's live PR facts with the adoption record. A head the
+/// worker moved itself, by merging main through its own recorded update, is
+/// still owned and the record follows it; any other change is a skip.
+pub(super) async fn revalidate(
+    repo: &Path,
+    path: &Path,
+    owned: &AdoptedPr,
+    row: &serde_json::Value,
+    dry_run: bool,
+) -> Result<Preflight> {
+    let identity = row.get("isCrossRepository").and_then(|v| v.as_bool()) == Some(false)
+        && row
+            .pointer("/author/login")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.eq_ignore_ascii_case(&owned.author))
+        && row.get("baseRefName").and_then(|v| v.as_str()) == Some("main");
+    if !identity {
+        return Ok(Preflight::Changed("adopted ownership changed; rediscover before review".into()));
+    }
+    let live = row.get("headRefOid").and_then(|v| v.as_str()).unwrap_or_default();
+    if live == owned.head {
+        return Ok(Preflight::Adopted { head: live.into() });
+    }
+    if live.is_empty() || !worker_moved_head(repo, path, owned, live).await {
+        return Ok(Preflight::Changed("adopted PR head changed outside the worker; rediscover before review".into()));
+    }
+    info!(pr = owned.pr, from = %owned.head, to = %live, "adopted PR head moved by the worker's own main update");
+    if !dry_run {
+        follow_worker_head(path, &owned.repository, owned.pr, &owned.head, live)?;
+    }
+    Ok(Preflight::Adopted { head: live.into() })
+}
+
+/// Did the worker's own recorded main update move `owned.head` to `live`?
+/// A carried update was verified when it was carried; a pending one is
+/// verified here as exactly GitHub's clean merge of the recorded main.
+async fn worker_moved_head(repo: &Path, path: &Path, owned: &AdoptedPr, live: &str) -> bool {
+    let update = (|| -> Result<_> {
+        let Some(store) = WorkflowStore::open_read_only(path)? else { return Ok(None) };
+        let Some(id) = store.resolve_pr(&owned.repository, owned.pr)? else { return Ok(None) };
+        store.main_update(&id)
+    })();
+    let update = match update {
+        Ok(Some(update)) if update.reviewed_head.eq_ignore_ascii_case(&owned.head) => update,
+        Ok(_) => return false,
+        Err(error) => {
+            warn!(pr = owned.pr, "main update record unavailable: {error:#}");
+            return false;
+        }
+    };
+    if let Some(updated) = update.updated_head.as_deref() {
+        return updated.eq_ignore_ascii_case(live);
+    }
+    match workspace::preparation_git(repo, &["fetch", "--quiet", "--no-write-fetch-head", "origin", &owned.branch]).await {
+        Ok((true, _, _)) => {}
+        _ => {
+            warn!(pr = owned.pr, "cannot fetch the adopted PR head to verify the main update");
+            return false;
+        }
+    }
+    finalize::verify_main_merge(repo, &owned.head, live, &update.main).await.is_ok()
+}
+
+/// #3205: the worker moved an owned PR head itself; keep the adoption record
+/// on it. Only a record still at `from` moves, so a newer observation stays.
+pub(super) fn follow_worker_head(path: &Path, repository: &str, pr: u64, from: &str, to: &str) -> Result<bool> {
+    let mut store = WorkflowStore::open(path)?;
+    let Some(raw) = store.adopted_pr(repository, pr)? else { return Ok(false) };
+    let mut record: AdoptedPr = serde_json::from_str(&raw).context("parse PR ownership record")?;
+    if !record.head.eq_ignore_ascii_case(from) {
+        return Ok(false);
+    }
+    record.head = to.into();
+    store.observe_adoption(repository, pr, to, &serde_json::to_string(&record)?, chrono::Utc::now().timestamp_millis())
+}
+
+/// #2408: a candidate that does not descend from the PR head its workflow is
+/// bound to. Provenance, never infrastructure: it is re-based by resuming on
+/// the PR lane's checkout of that head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CandidateProvenanceDiverged {
+    pub adopted_head: String,
+    pub candidate_head: String,
+}
+impl std::fmt::Display for CandidateProvenanceDiverged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("candidate is not a descendant of trusted adopted head")
+    }
+}
+impl std::error::Error for CandidateProvenanceDiverged {}
 
 /// Authorize the actual local descendant, never invent historical providers.
 pub(super) async fn origin_for_candidate(
@@ -443,10 +717,13 @@ pub(super) async fn origin_for_candidate(
         worktree,
     )
     .await?;
-    anyhow::ensure!(
-        descendant,
-        "candidate is not a descendant of trusted adopted head"
-    );
+    if !descendant {
+        return Err(CandidateProvenanceDiverged {
+            adopted_head: owned.head.clone(),
+            candidate_head: head.into(),
+        }
+        .into());
+    }
     let receipt = WorkflowStore::open(&workflow::path())?.issue_imported_origin(
         &owned.repository,
         pr,
@@ -484,6 +761,35 @@ pub(super) async fn revise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_flight_prs_pass_the_daily_ledger_and_fresh_starts_do_not() {
+        use crate::autoship_workflow::{Binding,Checkpoint,NextAction,Stage,workflow_id};
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("workflow.db");
+        let mut store=WorkflowStore::open(&path).unwrap();
+        let candidate=|issue:u64,pr:u64|AdoptedPr {repository:"owner/repo".into(),pr,source_issue:Some(issue),branch:format!("agent-fix/issue-{issue}"),
+            head:"a".repeat(40),base:"main".into(),author:"owner".into(),title:"t".into(),body:"b".into(),dependency:Dependency::Main};
+        // (issue, pr, stage, eligible_at): #2360's exact shape, a not-yet-due
+        // reconcile, and a scope-stage workflow that never attached its PR.
+        for (issue,pr,stage,attach,eligible) in [(7,42,Stage::Verify,true,0),(8,43,Stage::Reconcile,true,5_000),(9,44,Stage::Scope,false,0)] {
+            let id=workflow_id("owner/repo",issue).unwrap();
+            let binding=Binding {head:"a".repeat(40),contract:"c".repeat(64),evidence_hash:"e".repeat(64)};
+            store.register(&id,&format!("agent-fix/issue-{issue}"),binding.clone(),0).unwrap();
+            let lease=store.claim(&id,"worker",0,1).unwrap().unwrap();
+            if attach {store.attach_pr_in_repo(&lease,"owner/repo",pr,0).unwrap();}
+            store.checkpoint(&lease,&Checkpoint {stage,binding,evidence:vec![],
+                next:NextAction {reason:"integration_checks_required".into(),action:"verify_integrated_head".into(),eligible_at_ms:eligible}},0).unwrap();
+            store.release(&lease,0).unwrap();
+        }
+        let candidates=vec![candidate(7,42),candidate(8,43),candidate(9,44),candidate(10,45)];
+        let ledger=AttemptLedger {day:100,issues:vec![7,8,9,10]};
+        let retries=in_flight_retries(&path,&candidates,1_000).unwrap();
+        assert_eq!(retries,[42].into_iter().collect(),"only the due in-flight PR is exempt");
+        assert_eq!(select_linked_with_retries(&candidates,&ledger,100,&Default::default(),None,0,&retries),
+            Some((42,7,"agent-fix/issue-7".into())),"a verify-stage PR sat behind the daily ledger (#2360, 2026-11-21)");
+        assert_eq!(in_flight_retries(&dir.path().join("missing.db"),&candidates,1_000).unwrap(),Default::default());
+    }
+
     #[test]
     fn due_owned_retries_survive_the_same_day_marker() {
         use crate::autoship_workflow::{Binding,NextAction,OperationKind,ResourceCharge,Stage};
@@ -706,5 +1012,161 @@ mod review_recovery_regression {
         let candidate=AdoptedPr {repository:"owner/repo".into(),pr:1604,source_issue:Some(1),branch:"agent-fix/issue-1".into(),head,base:"main".into(),author:"owner".into(),title:"review".into(),body:String::new(),dependency:Dependency::Main};
         assert!(episode_retries(&path,&[candidate],31).unwrap().contains(&1604),
             "review capacity hold disappeared behind the daily attempt filter instead of returning to guarded preflight");
+    }
+}
+
+#[cfg(test)]
+#[path="self_improve_retry_adoption_tests.rs"]
+mod retry_adoption_tests;
+
+#[cfg(test)]
+#[path="self_improve_finish_first_tests.rs"]
+mod finish_first_tests;
+
+/// #3205: the merge sweep merged main into owned PR #3204 (6cf996bc ->
+/// 0b22e50a) and the next resume failed the whole tick on the stale record.
+#[cfg(test)]
+mod worker_head_move_tests {
+    use super::*;
+    use crate::autoship_workflow::{Binding, NextAction, Review, Stage};
+
+    const BRANCH: &str = "agent-fix/issue-7";
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git").args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(args).current_dir(root).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        upstream: std::path::PathBuf,
+        worker: std::path::PathBuf,
+        path: std::path::PathBuf,
+        owned: AdoptedPr,
+        reviewed: String,
+        main: String,
+    }
+
+    /// An owned, approved PR awaiting checks at `reviewed`. The worker's
+    /// sweep recorded its request to merge `main` into it; GitHub has not
+    /// merged yet. The worker's checkout predates the merge.
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = dir.path().join("upstream");
+        std::fs::create_dir(&upstream).unwrap();
+        git(&upstream, &["init", "-q", "-b", "main"]);
+        std::fs::write(upstream.join("shared.txt"), "one\n").unwrap();
+        git(&upstream, &["add", "-A"]);
+        git(&upstream, &["commit", "-qm", "base"]);
+        let base = git(&upstream, &["rev-parse", "HEAD"]);
+        git(&upstream, &["checkout", "-qb", BRANCH]);
+        std::fs::write(upstream.join("candidate.txt"), "approved change\n").unwrap();
+        git(&upstream, &["add", "-A"]);
+        git(&upstream, &["commit", "-qm", "approved change"]);
+        let reviewed = git(&upstream, &["rev-parse", "HEAD"]);
+        git(&upstream, &["checkout", "-q", "main"]);
+        std::fs::write(upstream.join("main.txt"), "another PR merged\n").unwrap();
+        git(&upstream, &["add", "-A"]);
+        git(&upstream, &["commit", "-qm", "main moved"]);
+        let main = git(&upstream, &["rev-parse", "HEAD"]);
+        let worker = dir.path().join("worker");
+        git(dir.path(), &["clone", "-q", upstream.to_str().unwrap(), worker.to_str().unwrap()]);
+
+        let path = dir.path().join("workflow.db");
+        let mut store = WorkflowStore::open(&path).unwrap();
+        let id = "owner/repo#7";
+        let binding = Binding { head: reviewed.clone(), contract: "contract".into(), evidence_hash: "evidence".into() };
+        store.register(id, BRANCH, binding.clone(), 1).unwrap();
+        let lease = store.claim(id, "worker", 2, 1_000).unwrap().unwrap();
+        store.attach_pr_in_repo(&lease, "owner/repo", 3204, 3).unwrap();
+        store.record_review(&lease, &Review { reviewer: "publication-review".into(), binding: binding.clone(), approved: true,
+            evidence: serde_json::json!({"structured":{"binding":{"head":reviewed,"base":base}}}).to_string() }, 4).unwrap();
+        let mut cp = store.snapshot(id).unwrap().unwrap().checkpoint;
+        cp.stage = Stage::AwaitChecks;
+        cp.next = NextAction { reason: "ci_pending".into(), action: "reconcile_checks".into(), eligible_at_ms: 0 };
+        store.checkpoint(&lease, &cp, 5).unwrap();
+        store.release(&lease, 6).unwrap();
+        let sweep = store.claim_reconciliation(id, "sweep:finalize", 7, 1_000).unwrap().unwrap();
+        store.record_main_update_request(&sweep, &binding, &main, &base, 8).unwrap();
+        store.release(&sweep, 9).unwrap();
+
+        let owned = AdoptedPr { repository: "owner/repo".into(), pr: 3204, source_issue: Some(7), branch: BRANCH.into(),
+            head: reviewed.clone(), base: "main".into(), author: "ship-systems-autoship[bot]".into(), title: "fix".into(),
+            body: String::new(), dependency: Dependency::Main };
+        persist(&path, std::slice::from_ref(&owned)).unwrap();
+        Fixture { _dir: dir, upstream, worker, path, owned, reviewed, main }
+    }
+
+    fn live(head: &str) -> serde_json::Value {
+        serde_json::json!({"headRefOid": head, "isCrossRepository": false,
+            "author": {"login": "ship-systems-autoship[bot]"}, "baseRefName": "main"})
+    }
+
+    /// What GitHub's update-branch (merge method) does to the PR branch.
+    fn github_update(fx: &Fixture) -> String {
+        git(&fx.upstream, &["checkout", "-q", BRANCH]);
+        git(&fx.upstream, &["merge", "-q", "--no-ff", "--no-edit", &fx.main]);
+        git(&fx.upstream, &["rev-parse", "HEAD"])
+    }
+
+    #[tokio::test]
+    async fn merge_sweep_head_update_keeps_adoption_preflight_valid() {
+        let fx = fixture();
+        let updated = github_update(&fx);
+        let outcome = revalidate(&fx.worker, &fx.path, &fx.owned, &live(&updated), false).await
+            .expect("the worker's own main update must not fail the tick");
+        assert_eq!(outcome, Preflight::Adopted { head: updated.clone() });
+        let record = lookup(&fx.path, "owner/repo", 3204).unwrap().unwrap();
+        assert_eq!(record.head, updated, "the adoption record follows the worker's own head move");
+        // The next tick sees a current record and needs no git evidence.
+        assert_eq!(revalidate(&fx.worker, &fx.path, &record, &live(&updated), false).await.unwrap(),
+            Preflight::Adopted { head: updated });
+    }
+
+    #[tokio::test]
+    async fn merge_sweep_head_update_is_not_recorded_in_a_dry_run() {
+        let fx = fixture();
+        let updated = github_update(&fx);
+        assert_eq!(revalidate(&fx.worker, &fx.path, &fx.owned, &live(&updated), true).await.unwrap(),
+            Preflight::Adopted { head: updated });
+        assert_eq!(lookup(&fx.path, "owner/repo", 3204).unwrap().unwrap().head, fx.reviewed);
+    }
+
+    #[tokio::test]
+    async fn foreign_head_change_skips_resume_without_failing_tick() {
+        let fx = fixture();
+        // Someone else pushed a plain commit on top of the approved head.
+        git(&fx.upstream, &["checkout", "-q", BRANCH]);
+        std::fs::write(fx.upstream.join("candidate.txt"), "foreign change\n").unwrap();
+        git(&fx.upstream, &["commit", "-qam", "foreign change"]);
+        let foreign = git(&fx.upstream, &["rev-parse", "HEAD"]);
+        let outcome = revalidate(&fx.worker, &fx.path, &fx.owned, &live(&foreign), false).await
+            .expect("a foreign head change is a per-PR skip, not a failed tick");
+        assert!(matches!(outcome, Preflight::Changed(_)), "{outcome:?}");
+        assert_eq!(lookup(&fx.path, "owner/repo", 3204).unwrap().unwrap().head, fx.reviewed,
+            "a foreign head is left for discovery, never adopted here");
+
+        // A foreign commit on top of the worker's own merge is still foreign.
+        let updated = github_update(&fx);
+        git(&fx.upstream, &["checkout", "-q", "--detach", &updated]);
+        std::fs::write(fx.upstream.join("candidate.txt"), "smuggled\n").unwrap();
+        git(&fx.upstream, &["commit", "-qam", "smuggled"]);
+        let smuggled = git(&fx.upstream, &["rev-parse", "HEAD"]);
+        git(&fx.upstream, &["branch", "-qf", BRANCH, &smuggled]);
+        assert!(matches!(revalidate(&fx.worker, &fx.path, &fx.owned, &live(&smuggled), false).await.unwrap(),
+            Preflight::Changed(_)));
+
+        // Author, fork status and base still refuse, scoped to this PR.
+        for (field, value) in [("author", serde_json::json!({"login": "stranger"})),
+            ("isCrossRepository", serde_json::json!(true)), ("baseRefName", serde_json::json!("release"))] {
+            let mut row = live(&fx.reviewed);
+            row[field] = value;
+            assert!(matches!(revalidate(&fx.worker, &fx.path, &fx.owned, &row, false).await.unwrap(),
+                Preflight::Changed(_)), "{field}");
+        }
+        assert_eq!(revalidate(&fx.worker, &fx.path, &fx.owned, &live(&fx.reviewed), false).await.unwrap(),
+            Preflight::Adopted { head: fx.reviewed.clone() });
     }
 }

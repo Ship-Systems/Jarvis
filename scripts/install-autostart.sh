@@ -48,6 +48,17 @@ python3 "$REPO_ROOT/scripts/secure-release-executables.py" "$REPO_ROOT/target/re
 
 python3 "$REPO_ROOT/scripts/pdf-runtime.py" || die "PDF runtime provisioning failed"
 
+# Provision the auto-ship worker (the only auto-ship execution path, #2275)
+# when this build has it, with the same dry-run setting as the daemon.
+ensure_autopr_worker() {
+  local worker_help=""
+  worker_help=$("$REPO_ROOT/target/release/augmentagent" auto-pr-worker --help 2>/dev/null) || true
+  case "$worker_help" in
+    *'Usage: augmentagent auto-pr-worker'*)
+      AUGMENTAGENT_AUTOSTART_DRY_RUN="$DRY_RUN" bash "$REPO_ROOT/scripts/ensure-autopr-worker.sh" ;;
+  esac
+}
+
 install_macos() {
   source "$REPO_ROOT/scripts/lib/launchd-install.sh"
   local PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -123,13 +134,47 @@ install_macos() {
 </plist>
 PLIST_EOF
   launchd_install "$LABEL" "$PLIST" "$CANDIDATE" true
+  # #2275 — auto-ship runs only in the worker. Register it after the daemon
+  # restarted on this build, as the Linux path orders the worker unit.
+  ensure_autopr_worker
 
   log "Installed."
   log "  Label:     $LABEL"
+  log "  Worker:    com.nolanmak.augmentagent.autopr (auto-ship)"
   log "  Plist:     $PLIST"
   log "  Logs:      $LOG_DIR/"
   log "  Status:    launchctl print gui/$(id -u)/$LABEL | head -30"
   log "  Uninstall: ./scripts/uninstall-autostart.sh"
+}
+
+# A phone setting as serve sees it: the process environment, else the
+# checkout's .env (serve loads .env without overriding the environment).
+phone_setting() {
+  local key="$1"
+  if [ -n "${!key+x}" ]; then printf '%s' "${!key}"; return 0; fi
+  [ -r "$REPO_ROOT/.env" ] || return 0
+  awk -v k="$key" '
+    { sub(/^[ \t]*export[ \t]+/, "") }
+    index($0, k "=") == 1 { v = substr($0, length(k) + 2) }
+    END { sub(/[ \t\r]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v); printf "%s", v }
+  ' "$REPO_ROOT/.env"
+}
+
+# The loopback address serve's phone listener binds, or nothing when phone is
+# off or the bind is one serve refuses (it requires loopback, port != 0).
+phone_listen_address() {
+  [ "$(phone_setting AUGMENTAGENT_PHONE_ENABLED)" = 1 ] || return 0
+  local bind port
+  bind=$(phone_setting AUGMENTAGENT_PHONE_BIND)
+  bind="${bind:-127.0.0.1:8878}"
+  case "$bind" in
+    127.*:*|\[::1\]:*) ;;
+    *) log "NOTE: phone bind is not loopback; serve will refuse it, so no socket unit is installed"; return 0 ;;
+  esac
+  port="${bind##*:}"
+  case "$port" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 0
+  printf '%s' "$bind"
 }
 
 install_linux() {
@@ -152,17 +197,46 @@ install_linux() {
   local TASKS_MAX="${AUGMENTAGENT_UNIT_TASKS_MAX:-2048}"
   local NOFILE="${AUGMENTAGENT_UNIT_NOFILE:-4096}"
 
+  # Phone: a socket unit owns the listener so a restart never refuses a
+  # webhook (calls queue in the backlog; serve adopts the passed socket).
+  local SOCKET_NAME="augmentagent-phone.socket"
+  local SOCKET="$UNIT_DIR/$SOCKET_NAME"
+  local PHONE_LISTEN UNIT_DEPS="network-online.target" SOCKETS_LINE=""
+  PHONE_LISTEN=$(phone_listen_address)
+  if [ -n "$PHONE_LISTEN" ]; then
+    UNIT_DEPS="network-online.target $SOCKET_NAME"
+    SOCKETS_LINE="Sockets=$SOCKET_NAME"
+    log "Writing socket: $SOCKET"
+    cat > "$SOCKET" <<SOCKET_EOF
+[Unit]
+Description=AugmentAgent phone listener (held across daemon restarts)
+
+[Socket]
+ListenStream=$PHONE_LISTEN
+FileDescriptorName=phone
+Service=$UNIT_NAME
+
+[Install]
+WantedBy=sockets.target
+SOCKET_EOF
+  elif [ -e "$SOCKET" ]; then
+    log "Retiring $SOCKET_NAME (phone listener not enabled)"
+    systemctl --user disable --now "$SOCKET_NAME" >/dev/null 2>&1 || true
+    rm -f "$SOCKET"
+  fi
+
   log "Writing unit: $UNIT"
   cat > "$UNIT" <<UNIT_EOF
 [Unit]
 Description=AugmentAgent Rust daemon
-After=network-online.target
-Wants=network-online.target
+After=$UNIT_DEPS
+Wants=$UNIT_DEPS
 
 [Service]
 Type=simple
 WorkingDirectory=$REPO_ROOT
 ExecStart=$REPO_ROOT/scripts/run-rs.sh --wiki-dir ./wiki serve --dry-run $DRY_RUN
+$SOCKETS_LINE
 Environment=PATH=$SERVICE_PATH
 Environment=RUST_LOG=info
 # Deft channel still inert until a token is stored via 'augmentagent deft login'
@@ -196,15 +270,13 @@ UNIT_EOF
     log "Resource configuration failed; refusing to restart with an unverified policy."
     return 1
   fi
-  local worker_help=""
-  worker_help=$("$REPO_ROOT/target/release/augmentagent" auto-pr-worker --help 2>/dev/null) || true
-  case "$worker_help" in
-    *'Usage: augmentagent auto-pr-worker'*)
-      AUGMENTAGENT_AUTOSTART_DRY_RUN="$DRY_RUN" bash "$REPO_ROOT/scripts/ensure-autopr-worker.sh" ;;
-  esac
+  ensure_autopr_worker
 
   log "Enabling + (re)starting $UNIT_NAME"
   systemctl --user enable "$UNIT_NAME" >/dev/null
+  # Enable only: the running daemon still holds the port. The restart stops
+  # it first, then its start pulls the socket in (Wants/After) on a free port.
+  [ -z "$PHONE_LISTEN" ] || systemctl --user enable "$SOCKET_NAME" >/dev/null
   systemctl --user restart "$UNIT_NAME"
 
   if ! loginctl show-user "$USER" 2>/dev/null | grep -q "Linger=yes"; then

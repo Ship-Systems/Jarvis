@@ -15,13 +15,15 @@ use augmentagent_channel_slack::delivery::SlackOutboxDispatcher;
 use augmentagent_channel_slack::notify::{NotifyPacing, SlackNotifier, NOTIFY_KEY_PREFIX};
 use augmentagent_channel_slack::surface::SlackWorkspace;
 use augmentagent_channel_slack::transport::web::RecordingSlackWebApi;
-use augmentagent_store::Store;
+use augmentagent_store::{
+    owner::ControlConversationKind, Store, SurfaceAccountRef, SurfaceConversationRef,
+    SurfaceOwnerRef, SurfacePlatform,
+};
 
-use crate::approval_routing::Routing;
 use crate::notify::{
     registry_gaps, scan_producer_sites, Delivered, DiscordTarget, Notice, NotificationSink,
-    NotifyClass, NotifyRouter, Outcome, ResolvedNotice, Route, RoutedAlertSink,
-    RoutedAuditNotifier, Routes, SlackOwnerSink, Surface, PRODUCERS,
+    NotifyClass, NotifyRouter, NotifyRouting, Outcome, ResolvedNotice, Route, RoutedAlertSink,
+    RoutedAuditNotifier, Routes, SlackOwnerSink, Surface, WhatsappOwnerSink, PRODUCERS,
 };
 
 const T0: i64 = 1_700_000_000_000;
@@ -69,6 +71,23 @@ impl NotificationSink for RecordingDiscord {
         }
         self.got.lock().unwrap().push((n.class, n.body.clone()));
         Ok(Delivered::Posted)
+    }
+}
+
+#[derive(Default)]
+struct RecordingWhatsapp {
+    got: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl NotificationSink for RecordingWhatsapp {
+    fn surface(&self) -> Surface {
+        Surface::Whatsapp
+    }
+
+    async fn deliver(&self, n: &ResolvedNotice, _now_ms: i64) -> anyhow::Result<Delivered> {
+        self.got.lock().unwrap().push(n.body.clone());
+        Ok(Delivered::Queued)
     }
 }
 
@@ -238,7 +257,7 @@ fn a_new_discord_post_outside_the_registry_fails_the_check() {
 fn every_routed_class_defaults_to_every_configured_surface() {
     let r = routes(&[]);
     for class in NotifyClass::ALL {
-        assert_eq!(r.for_class(class), Routing::AUTO, "{class:?}");
+        assert_eq!(r.for_class(class), NotifyRouting::AUTO, "{class:?}");
     }
     let classes: Vec<NotifyClass> = PRODUCERS
         .iter()
@@ -494,23 +513,114 @@ async fn a_retry_after_a_partial_fan_out_does_not_post_twice_on_slack() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn whatsapp_is_a_notify_surface() {
+    let r = routes(&[("AUGMENTAGENT_NOTIFY_SURFACES", "whatsapp")]);
+    assert_eq!(
+        r.for_class(NotifyClass::Digest),
+        NotifyRouting {
+            discord: false,
+            slack: false,
+            whatsapp: true,
+        }
+    );
+}
+
+#[tokio::test]
+async fn whatsapp_routing_delivers_to_its_sink() {
+    let whatsapp = Arc::new(RecordingWhatsapp::default());
+    let outcome = NotifyRouter::new(routes(&[(
+        "AUGMENTAGENT_NOTIFY_SURFACES",
+        "whatsapp",
+    )]))
+    .with_whatsapp(Arc::clone(&whatsapp) as Arc<dyn NotificationSink>)
+    .with_clock(Arc::new(|| T0))
+    .deliver(Notice::new("email_digest", "digest"), None)
+    .await;
+
+    assert!(matches!(
+        outcome.outcome(Surface::Whatsapp),
+        Outcome::Delivered(Delivered::Queued)
+    ));
+    assert_eq!(*whatsapp.got.lock().unwrap(), vec!["digest"]);
+}
+
+#[tokio::test]
+async fn whatsapp_owner_sink_queues_a_bound_self_chat() {
+    let f = Fixture::new();
+    let account = SurfaceAccountRef::new(
+        SurfacePlatform::new("whatsapp").unwrap(),
+        "device:12025550111", // pii-ok synthetic
+    )
+    .unwrap();
+    let owner = SurfaceOwnerRef::new(
+        account.clone(),
+        "12025550111@s.whatsapp.net", // pii-ok synthetic
+    )
+    .unwrap();
+    let conversation = SurfaceConversationRef::new(
+        account.clone(),
+        "12025550111@s.whatsapp.net", // pii-ok synthetic
+        None,
+    )
+    .unwrap();
+    f.store.bind_surface_owner(&owner, T0).unwrap();
+    f.store
+        .set_surface_control_conversation(&conversation, ControlConversationKind::Direct, T0)
+        .unwrap();
+
+    let sink = WhatsappOwnerSink::new(Arc::clone(&f.store));
+    assert_eq!(
+        sink.deliver(
+            &ResolvedNotice {
+                producer: "email_digest",
+                class: NotifyClass::Digest,
+                dedupe_key: "digest-1".into(),
+                body: "digest".into(),
+                due_at_ms: T0,
+            },
+            T0,
+        )
+        .await
+        .unwrap(),
+        Delivered::Queued
+    );
+    assert_eq!(
+        f.store
+            .outbound_sends_with_key_prefix(&account, "phone-mirror:", &[])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn routing_is_configurable_per_class() {
     let r = routes(&[
         ("AUGMENTAGENT_NOTIFY_SURFACES", "discord"),
         ("AUGMENTAGENT_NOTIFY_SURFACES_AUDIT", "slack"),
         ("AUGMENTAGENT_NOTIFY_SURFACES_HEALTH", "discord,slack"),
     ]);
-    let discord_only = Routing {
+    let discord_only = NotifyRouting {
         discord: true,
         slack: false,
+        whatsapp: false,
     };
-    let slack_only = Routing {
+    let slack_only = NotifyRouting {
         discord: false,
         slack: true,
+        whatsapp: false,
     };
     assert_eq!(r.for_class(NotifyClass::Digest), discord_only);
     assert_eq!(r.for_class(NotifyClass::Audit), slack_only);
-    assert_eq!(r.for_class(NotifyClass::Health), Routing::AUTO);
+    assert_eq!(
+        r.for_class(NotifyClass::Health),
+        NotifyRouting {
+            discord: true,
+            slack: true,
+            whatsapp: false,
+        },
+        "an explicit discord,slack override excludes WhatsApp"
+    );
     assert_eq!(
         NotifyClass::Reminder.env_var(),
         "AUGMENTAGENT_NOTIFY_SURFACES_REMINDER"
@@ -527,7 +637,7 @@ fn routing_is_configurable_per_class() {
     assert!(errors[0].contains("teams"));
     assert_eq!(
         r.for_class(NotifyClass::Review),
-        Routing::AUTO,
+        NotifyRouting::AUTO,
         "bad default falls back to auto"
     );
     assert_eq!(r.for_class(NotifyClass::Digest), slack_only);

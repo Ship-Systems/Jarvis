@@ -61,6 +61,7 @@ fn fixture_cache(repo: &Path, state: &Path, path: &Path) {
 }
 #[test]
 fn build_volume_command_fixture_child() {
+    let _lock = crate::test_env::test_env_lock();
     let Some(mode) = std::env::var_os("RELOCATION_CASE") else {
         return;
     };

@@ -19,6 +19,19 @@ new model call or bypass the original verifier recovery path. Holds retain their
 suspended inactivity clock and bounded unpaid observation. No merge allowance or
 compute accounting changes.
 
+## Terminal evidence recovery
+
+With `AUGMENTAGENT_AUTOSHIP_TERMINAL_PARK_RECOVERY=1`, an unleased scope hold
+whose reason is in the terminal evidence/custody registry is discarded into a
+fresh rescope episode. The previous checkpoint, binding, and evidence are
+retained in an immutable `original_evidence_unrecoverable` audit event; the
+workflow's existing attempt and charge history remains unchanged. Archived scope
+responses and bounded attempts are not replayable.
+
+Owner pauses, active leases, target fences, pending remote operations,
+guarded-path stops, credential stops, and global-budget stops are not resumed.
+The flag is disabled by default, preserving legacy holds.
+
 Native controller regressions acquire a real workflow in a temporary Git
 repository, invoke `WorkflowGuard::hold_initial_acceptance`, finish, reopen the
 store read-only, and compare persisted activity with exported events. They cover

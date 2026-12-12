@@ -227,3 +227,74 @@ fn health_workflow_fixtures_accept_a_symlinked_temp_root() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// #2373 guard: a CapacityWait is a wait, not a stall, but never an unbounded
+/// one. Six acceptance-ladder rows sat at reviewer capacity for up to 10 h
+/// with no health signal. Past the bound the watchdog alerts (and so
+/// escalates to the owner); a fresh capacity wait stays quiet.
+#[test]
+fn capacity_wait_older_than_the_bound_alerts_and_a_fresh_one_does_not() {
+    let t0 = 1_800_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("workflow.db");
+    let mut store = WorkflowStore::open(&path).unwrap();
+    let binding = Binding { head: "a".repeat(40), contract: "contract-v1".into(), evidence_hash: "evidence-v1".into() };
+    let id = "owner/repo#2348";
+    store.register(id, "fixture", binding, t0).unwrap();
+    let lease = store.claim(id, "fixture", t0, HOUR_MS).unwrap().unwrap();
+    let mut cp = store.snapshot(id).unwrap().unwrap().checkpoint;
+    cp.stage = Stage::Scope;
+    cp.next = NextAction {
+        reason: "acceptance_strategy_reviewer_capacity".into(),
+        action: "escalate_acceptance".into(),
+        eligible_at_ms: t0 + 300_000,
+    };
+    store.checkpoint(&lease, &cp, t0 + 1).unwrap();
+    store.release(&lease, t0 + 2).unwrap();
+    drop(store);
+
+    let fresh = t0 + HOUR_MS;
+    let findings = analyze(&inputs(fresh, workflow_progress_at(&path, fresh)), &Thresholds::default());
+    assert!(!findings.iter().any(|f| f.code == "capacity-wait-stale"), "{findings:?}");
+
+    // A re-selected row that re-holds on the same wait does not reset the clock.
+    let mut store = WorkflowStore::open(&path).unwrap();
+    let lease = store.claim(id, "fixture", t0 + 5 * HOUR_MS, HOUR_MS).unwrap().unwrap();
+    cp.next.eligible_at_ms = t0 + 5 * HOUR_MS + 300_000;
+    store.checkpoint(&lease, &cp, t0 + 5 * HOUR_MS + 1).unwrap();
+    store.release(&lease, t0 + 5 * HOUR_MS + 2).unwrap();
+    drop(store);
+
+    let late = t0 + 7 * HOUR_MS;
+    let findings = analyze(&inputs(late, workflow_progress_at(&path, late)), &Thresholds::default());
+    let stale = findings.iter().find(|f| f.code == "capacity-wait-stale")
+        .unwrap_or_else(|| panic!("a capacity wait past the bound must alert: {findings:?}"));
+    assert_eq!(stale.severity, Severity::Alert);
+    assert!(stale.detail.contains(id) && stale.detail.contains("acceptance_strategy_reviewer_capacity"), "{}", stale.detail);
+}
+
+/// #3260 — on a worker-only host, queued work that nothing has built,
+/// repaired or published for six hours is a stalled worker, whatever each
+/// workflow is waiting on.
+#[test]
+fn worker_only_queued_work_without_progress_for_six_hours_alerts() {
+    let t0 = 1_800_000_000_000;
+    let mut f = verifying_workflow(t0);
+    f.store.record_verification_gate_passed(&f.lease, &f.binding, VerificationDomain::Ci, t0).unwrap();
+    let worker = |now: i64| HealthInputs { worker_only: true, worker_active: true, ..inputs(now, workflow_progress_at(&f.path, now)) };
+    let now = t0 + 7 * HOUR_MS;
+    let findings = analyze(&worker(now), &Thresholds::default());
+    let stalled = findings.iter().find(|f| f.code == "worker-stalled")
+        .unwrap_or_else(|| panic!("seven idle hours with a queued workflow must alert: {findings:?}"));
+    assert_eq!(stalled.severity, Severity::Alert);
+    assert!(stalled.detail.contains("1 queued") && stalled.detail.contains("420 min"), "{}", stalled.detail);
+    // Five hours is not yet a stall.
+    let findings = analyze(&worker(t0 + 5 * HOUR_MS), &Thresholds::default());
+    assert!(!findings.iter().any(|f| f.code == "worker-stalled"), "{findings:?}");
+    // The combined host keeps its existing rules only.
+    let combined = HealthInputs { worker_only: false, ..worker(now) };
+    assert!(!analyze(&combined, &Thresholds::default()).iter().any(|f| f.code == "worker-stalled"));
+    // Nothing queued: idle, not stalled.
+    let idle = HealthInputs { workflow_progress: Some(WorkflowProgress::default_complete()), ..worker(now) };
+    assert!(!analyze(&idle, &Thresholds::default()).iter().any(|f| f.code == "worker-stalled"));
+}

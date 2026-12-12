@@ -92,6 +92,72 @@ fn check_fails_until_reindex_then_passes_and_rerun_is_a_noop() {
     assert_eq!(again["drained"]["indexed"], 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn context_stdout_is_compact_when_prepared_evidence_is_large() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wiki = tmp.path().join("wiki");
+    std::fs::create_dir_all(wiki.join("about")).unwrap();
+    std::fs::create_dir_all(wiki.join("people")).unwrap();
+    std::fs::write(wiki.join("about/me.md"), "# Owner").unwrap();
+    std::fs::write(
+        wiki.join("people/synthetic.md"),
+        "---\nidentities:\n  imessage: [synthetic@example.invalid]\n---\n# Synthetic",
+    )
+    .unwrap();
+    let store = Store::open(tmp.path().join("agent.db")).unwrap();
+    store
+        .upsert_email_backfill(
+            &Email {
+                message_id: "source".into(),
+                thread_id: Some("imessage:synthetic@example.invalid".into()),
+                from: "synthetic@example.invalid".into(),
+                to: String::new(),
+                cc: String::new(),
+                attachments: vec![],
+                subject: "synthetic thread".into(),
+                body: "synthetic context ".repeat(4_000),
+                date: "2026-01-01T00:00:00Z".into(),
+                account_entity_id: Some("imessage".into()),
+                platform: "imessage".into(),
+                kind: "dm".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let provider = tmp.path().join("synthetic-provider.sh");
+    augmentagent_test_support::write_executable(
+        &provider,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"action\\\":\\\"ready\\\",\\\"facts\\\":[],\\\"gaps\\\":[\\\"Synthetic gap.\\\"]}\"}]}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_augmentagent"))
+        .current_dir(&wiki)
+        .env("AUGMENTAGENT_DB", tmp.path().join("agent.db"))
+        .env("WIKI_ROOT", &wiki)
+        .env("AUGMENTAGENT_REASONER_CHAIN", "claude")
+        .env("CLAUDE_CLI", provider)
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .args(["messages", "context", "--message-id", "source", "--request", "Reply"])
+        .output()
+        .unwrap();
+    let result = json(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+
+    assert!(result["receipt_id"].as_str().unwrap().len() > 0);
+    assert!(result.get("approval_context_notice").is_some());
+    assert!(result.get("enabled").is_some());
+    assert!(result.get("context").is_none());
+    assert!(result.get("evidence").is_none());
+    // JSON object member order is not part of this command's interface.
+    assert!(stdout.len() < 2_000, "context output must not include prepared evidence");
+}
+
 #[test]
 fn interrupted_backfill_resumes_from_the_persistent_queue() {
     let tmp = tempfile::tempdir().unwrap();

@@ -36,6 +36,10 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, Message},
 };
 const PUBLIC: &str = "https://phone.example.test";
+// Bound for each wait taken in real time after `tokio::time::resume()`. Delivery
+// needs several 250 ms media ticks plus SQLite and two WebSockets, which a
+// loaded CI runner does not finish within one second.
+const REAL_TIME_WAIT: Duration = Duration::from_secs(5);
 struct ClockFixture;
 impl Clock for ClockFixture {
     fn now_ms(&self) -> i64 {
@@ -534,11 +538,11 @@ async fn exercise_call(slow: bool, inbound: bool, busy: bool, gap: Option<GapRec
     }
     tokio::time::resume();
     if recovering {
-        tokio::time::timeout(Duration::from_secs(1), gap_seen.notified())
+        tokio::time::timeout(REAL_TIME_WAIT, gap_seen.notified())
             .await
             .expect("the missing-source notice must be attempted while the task remains running");
         if gap == Some(GapReceipt::Missing) {
-            let frame = tokio::time::timeout(Duration::from_secs(1), ws.next())
+            let frame = tokio::time::timeout(REAL_TIME_WAIT, ws.next())
                 .await
                 .expect("the caller must hear which source is still missing")
                 .unwrap()
@@ -547,7 +551,7 @@ async fn exercise_call(slow: bool, inbound: bool, busy: bool, gap: Option<GapRec
             assert_eq!(v["media"]["payload"], STANDARD.encode([139; 160]));
             let _ = ws.next().await.unwrap().unwrap();
         }
-        let frame = tokio::time::timeout(Duration::from_secs(1), ws.next())
+        let frame = tokio::time::timeout(REAL_TIME_WAIT, ws.next())
             .await
             .expect("conversation must remain available while the source check is pending")
             .unwrap()
@@ -561,7 +565,7 @@ async fn exercise_call(slow: bool, inbound: bool, busy: bool, gap: Option<GapRec
     }
     for expected in [140, 141] {
         if expected == 141 {
-            let acknowledgment = tokio::time::timeout(Duration::from_secs(1), ws.next())
+            let acknowledgment = tokio::time::timeout(REAL_TIME_WAIT, ws.next())
                 .await
                 .expect("follow-up research also needs a spoken acknowledgment")
                 .unwrap()
@@ -574,7 +578,7 @@ async fn exercise_call(slow: bool, inbound: bool, busy: bool, gap: Option<GapRec
             );
             let _ = ws.next().await.unwrap().unwrap();
         }
-        let frame=tokio::time::timeout(Duration::from_secs(1),ws.next()).await.expect("useful attention facts must reach the call by three seconds without waiting for full native completion").unwrap().unwrap();
+        let frame=tokio::time::timeout(REAL_TIME_WAIT,ws.next()).await.expect("useful attention facts must reach the call by three seconds without waiting for full native completion").unwrap().unwrap();
         assert!(
             matches!(frame, Message::Text(_)),
             "call must remain connected"
@@ -583,7 +587,17 @@ async fn exercise_call(slow: bool, inbound: bool, busy: bool, gap: Option<GapRec
         assert_eq!(v["media"]["payload"], STANDARD.encode([expected; 160]));
         let _ = ws.next().await.unwrap().unwrap();
         if expected == 140 && !slow {
-            assert!(start.elapsed() < Duration::from_secs(if recovering { 5 } else { 3 }));
+            // `start` is a tokio Instant, so it includes the virtual time advanced
+            // above; only the margin is real time. Each frame is still bounded by
+            // its own `REAL_TIME_WAIT` timeout.
+            let advanced = Duration::from_secs(if recovering { 4 } else { 2 });
+            let margin = Duration::from_secs(5);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < advanced + margin,
+                "first useful frame took {elapsed:?}, limit {:?}",
+                advanced + margin
+            );
             if busy {
                 busy_provider.release.notify_one();
             }

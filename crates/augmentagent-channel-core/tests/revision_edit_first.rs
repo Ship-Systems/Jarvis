@@ -377,6 +377,17 @@ async fn needs_context_lookup_respects_revision_budget_and_names_the_need() {
 }
 
 #[tokio::test]
+async fn unsourced_phone_number_from_edit_call_reaches_card_as_needs_input() {
+    let f = fixture();
+    let agent = Recorder::default().edit("Friday works. Call me at +1 555 0100.");
+    let draft = revise(&f, &agent, "add contact details", config()).await;
+    let (_, needs) = augmentagent_approval_discord::split_needs_input(&draft);
+    assert!(needs.iter().any(|gap| {
+        gap.kind == "unsourced" && gap.text.contains("+1 555 0100")
+    }), "{needs:?}");
+}
+
+#[tokio::test]
 async fn direct_edit_never_emits_a_context_gap() {
     let f = fixture();
     let agent = Recorder::default().edit("Friday works.");

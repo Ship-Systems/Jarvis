@@ -3,6 +3,8 @@
 //! No provider needs write tools or implicit access to the deployment directory.
 
 use crate::{draft_context::ContextSeed, Reasoner};
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use augmentagent_store::{rusqlite::params, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,6 +17,26 @@ const BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
 pub const BUDGET_DEFAULT: std::time::Duration = BUDGET;
 const MAX_CHARS: usize = 64_000;
 const PAGE_CHARS: usize = 8_000;
+const MAX_CALENDAR_EVENTS: usize = 20;
+const MAX_CALENDAR_WINDOW: ChronoDuration = ChronoDuration::days(14);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarFact {
+    pub event_id: String,
+    pub title: String,
+    pub start: DateTime<Utc>,
+    pub join_url: Option<String>,
+}
+
+#[async_trait]
+pub trait CalendarLookup: Send + Sync {
+    async fn events(
+        &self,
+        after: DateTime<Utc>,
+        before: DateTime<Utc>,
+        query: &str,
+    ) -> anyhow::Result<Vec<CalendarFact>>;
+}
 
 fn parse_decision(raw: &str) -> serde_json::Result<EvidenceDecision> {
     let candidate =
@@ -54,6 +76,12 @@ pub enum EvidenceDecision {
         path: String,
         #[serde(default)]
         offset: usize,
+        reason: String,
+    },
+    CalendarEvents {
+        after: String,
+        before: String,
+        query: String,
         reason: String,
     },
     Ready {
@@ -121,20 +149,25 @@ pub struct EvidenceOutcome {
 }
 
 impl EvidenceOutcome {
+    /// Measured time this check spent in one kind of step, so a receipt can
+    /// separate model latency from retrieval latency (#1730).
+    pub fn elapsed_ms_for(&self, kind: StepKind) -> u64 {
+        self.step_timings
+            .iter()
+            .filter(|step| step.kind == kind)
+            .map(|step| step.elapsed_ms)
+            .sum()
+    }
+
     pub fn budget_consumer(&self) -> BudgetConsumer {
-        let total = |kind| {
-            self.step_timings
-                .iter()
-                .filter(|step| step.kind == kind)
-                .map(|step| step.elapsed_ms)
-                .sum::<u64>()
-        };
-        let model = total(StepKind::ModelDecision);
+        let model = self.elapsed_ms_for(StepKind::ModelDecision);
         if self.step_timings.is_empty() {
             BudgetConsumer::None
-        } else if total(StepKind::GateWait) > model.max(total(StepKind::Retrieval)) {
+        } else if self.elapsed_ms_for(StepKind::GateWait)
+            > model.max(self.elapsed_ms_for(StepKind::Retrieval))
+        {
             BudgetConsumer::GateWait
-        } else if total(StepKind::Retrieval) > model {
+        } else if self.elapsed_ms_for(StepKind::Retrieval) > model {
             BudgetConsumer::Retrieval
         } else {
             BudgetConsumer::ModelDecision
@@ -174,6 +207,60 @@ Your final ready decision must preserve unresolved material gaps; complete evide
 When budget.final_decision is true there is no time left to read anything else: return ready now from the sources already read and list what remains unverified as gaps. Any other action is discarded.
 "#;
 
+const CALENDAR_CONTRACT: &str = r#"
+{"action":"calendar_events","after":"RFC3339 start","before":"RFC3339 end","query":"relevant words","reason":"find a requested event"}
+Calendar event results are read evidence. Cite returned events only as calendar:<event_id>. Calendar windows are limited to 14 days and results to 20 events.
+"#;
+
+fn contract(calendar_lookup: bool) -> String {
+    if calendar_lookup {
+        format!("{CONTRACT}{CALENDAR_CONTRACT}")
+    } else {
+        CONTRACT.to_string()
+    }
+}
+
+async fn calendar_events(
+    lookup: Option<&dyn CalendarLookup>,
+    after: &str,
+    before: &str,
+    query: &str,
+) -> (Value, Vec<String>) {
+    let Some(lookup) = lookup else {
+        return (json!({"error":"calendar not available"}), Vec::new());
+    };
+    let parsed = DateTime::parse_from_rfc3339(after)
+        .map(|time| time.with_timezone(&Utc))
+        .ok()
+        .zip(
+            DateTime::parse_from_rfc3339(before)
+                .map(|time| time.with_timezone(&Utc))
+                .ok(),
+        );
+    let Some((after, before)) = parsed.filter(|(after, before)| before > after) else {
+        return (json!({"error":"calendar request has invalid time bounds"}), Vec::new());
+    };
+    let before = before.min(after + MAX_CALENDAR_WINDOW);
+    match lookup.events(after, before, query).await {
+        Ok(events) => {
+            let mut ids = BTreeSet::new();
+            let events: Vec<_> = events
+                .into_iter()
+                .filter(|event| {
+                    !event.event_id.trim().is_empty() && ids.insert(event.event_id.clone())
+                })
+                .take(MAX_CALENDAR_EVENTS)
+                .collect();
+            let citations = events
+                .iter()
+                .map(|event| format!("calendar:{}", event.event_id))
+                .collect();
+            (json!({"events":events}), citations)
+        }
+        Err(_) => (json!({"error":"calendar not available"}), Vec::new()),
+    }
+}
+
 const STOP_GUIDANCE: &str = "If the material source is still unavailable after a focused search and one broadening, return ready with the missing-source gap now. Finish before the remaining budget; never claim that an empty search proves no communication.";
 const FINAL_GUIDANCE: &str = "This is your final decision: return ready now with facts from sources already read, and list what remains unverified as gaps. Never claim that an empty search proves no communication.";
 
@@ -187,6 +274,21 @@ pub async fn gather(
     gather_within(store, reasoner, seed, owner_request, wiki_root, BUDGET).await
 }
 
+/// [`gather`] with an optional calendar evidence source.
+pub async fn gather_with_calendar(
+    store: &Store,
+    reasoner: &dyn Reasoner,
+    seed: &ContextSeed,
+    owner_request: &str,
+    wiki_root: Option<&Path>,
+    calendar_lookup: Option<&dyn CalendarLookup>,
+) -> EvidenceOutcome {
+    gather_within_with_calendar(
+        store, reasoner, seed, owner_request, wiki_root, calendar_lookup, BUDGET,
+    )
+    .await
+}
+
 /// [`gather`] under a caller-chosen budget. A revision lookup (#2012) is a
 /// targeted question the owner is waiting on, so it gets far less than the
 /// initial draft's 90 s.
@@ -198,6 +300,22 @@ pub async fn gather_within(
     wiki_root: Option<&Path>,
     budget: std::time::Duration,
 ) -> EvidenceOutcome {
+    gather_within_with_calendar(
+        store, reasoner, seed, owner_request, wiki_root, None, budget,
+    )
+    .await
+}
+
+/// [`gather_within`] with an optional calendar evidence source.
+pub async fn gather_within_with_calendar(
+    store: &Store,
+    reasoner: &dyn Reasoner,
+    seed: &ContextSeed,
+    owner_request: &str,
+    wiki_root: Option<&Path>,
+    calendar_lookup: Option<&dyn CalendarLookup>,
+    budget: std::time::Duration,
+) -> EvidenceOutcome {
     let mut out = EvidenceOutcome {
         facts: Vec::new(),
         gaps: Vec::new(),
@@ -207,6 +325,7 @@ pub async fn gather_within(
         model_decisions: 0,
         step_timings: Vec::new(),
     };
+    let touch = |e: augmentagent_wiki::TouchEvent| augmentagent_wiki::touch::record(store, e);
     let mut readable: BTreeSet<String> =
         seed.messages.iter().map(|m| m.message_id.clone()).collect();
     let mut cited = readable.clone();
@@ -218,7 +337,7 @@ pub async fn gather_within(
         readable.insert(id.to_string());
     }
     cited.extend(seed.wiki.iter().map(|p| p.path.clone()));
-    let opts = crate::reasoner::draft_opts(CONTRACT.into(), None);
+    let opts = crate::reasoner::draft_opts(contract(calendar_lookup.is_some()), None);
     // Avoid auditing the whole message index for acknowledgements that need no search.
     let mut index_health = None;
     let started = tokio::time::Instant::now();
@@ -311,6 +430,20 @@ pub async fn gather_within(
         }
         let retrieved = tokio::time::Instant::now();
         let (operation, reason, result) = match decision {
+            EvidenceDecision::CalendarEvents {
+                after,
+                before,
+                query,
+                reason,
+            } => {
+                let (result, citations) =
+                    calendar_events(calendar_lookup, &after, &before, &query).await;
+                if result["error"] == "calendar not available" {
+                    out.gaps.push("calendar not available".into());
+                }
+                cited.extend(citations);
+                ("calendar_events".to_string(), reason, result)
+            }
             EvidenceDecision::Ready { facts, gaps } => {
                 if facts.iter().any(|f| {
                     f.source_ids.is_empty() || f.source_ids.iter().any(|id| !cited.contains(id))
@@ -381,7 +514,12 @@ pub async fn gather_within(
             }
             EvidenceDecision::SearchWiki { query, reason } => {
                 let result = match wiki_root {
-                    Some(root) => match augmentagent_wiki::search::search(root, &query) {
+                    Some(root) => match augmentagent_wiki::search::search_touching(
+                        root,
+                        &query,
+                        DRAFT_TOUCH_ACTOR,
+                        &touch,
+                    ) {
                         Ok(result) => {
                             json!({"paths":result.paths,"incomplete":result.incomplete,"interpreted_as":query})
                         }
@@ -396,7 +534,7 @@ pub async fn gather_within(
                 offset,
                 reason,
             } => {
-                let result = read_wiki(wiki_root, &path, offset);
+                let result = read_wiki(wiki_root, &path, offset, &touch);
                 if result.get("path").is_some() {
                     cited.insert(path);
                 }
@@ -445,7 +583,15 @@ pub(crate) fn read_message(store: &Store, id: &str, offset: usize) -> anyhow::Re
     })?)
 }
 
-pub(crate) fn read_wiki(root: Option<&Path>, relative: &str, offset: usize) -> Value {
+/// Actor code for wiki touches made while gathering draft evidence (#3094).
+pub(crate) const DRAFT_TOUCH_ACTOR: &str = "draft";
+
+pub(crate) fn read_wiki(
+    root: Option<&Path>,
+    relative: &str,
+    offset: usize,
+    touch: augmentagent_wiki::TouchSink,
+) -> Value {
     let Some(root) = root else {
         return json!({"error":"Wiki unavailable"});
     };
@@ -471,15 +617,17 @@ pub(crate) fn read_wiki(root: Option<&Path>, relative: &str, offset: usize) -> V
         return json!({"error":"Wiki source unavailable"});
     };
     let _ = root;
-    match std::fs::read_to_string(source) {
+    match augmentagent_wiki::reader::read_page(&source, relative, DRAFT_TOUCH_ACTOR, touch) {
         Ok(raw) => {
             use sha2::{Digest, Sha256};
-            if offset > 0 && offset >= raw.chars().count() {
+            let visible = raw.as_str();
+            let len = visible.chars().count();
+            if offset > 0 && offset >= len {
                 return json!({"error":"Read offset beyond source length"});
             }
-            let text: String = raw.chars().skip(offset).take(PAGE_CHARS).collect();
+            let text: String = visible.chars().skip(offset).take(PAGE_CHARS).collect();
             let next = offset.saturating_add(text.chars().count());
-            json!({"path":relative,"sha256":format!("{:x}",Sha256::digest(raw.as_bytes())),"text":text,"next_offset":(next<raw.chars().count()).then_some(next)})
+            json!({"path":relative,"sha256":format!("{:x}",Sha256::digest(raw.as_bytes())),"text":text,"next_offset":(next<len).then_some(next)})
         }
         Err(_) => json!({"error":"Wiki source unreadable"}),
     }
@@ -488,6 +636,91 @@ pub(crate) fn read_wiki(root: Option<&Path>, relative: &str, offset: usize) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct FakeCalendar {
+        events: Vec<CalendarFact>,
+        calls: std::sync::Mutex<Vec<(DateTime<Utc>, DateTime<Utc>)>>,
+    }
+
+    #[async_trait]
+    impl CalendarLookup for FakeCalendar {
+        async fn events(
+            &self,
+            after: DateTime<Utc>,
+            before: DateTime<Utc>,
+            _query: &str,
+        ) -> anyhow::Result<Vec<CalendarFact>> {
+            self.calls.lock().unwrap().push((after, before));
+            Ok(self.events.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn calendar_action_reads_events_from_lookup_and_cites_event_id() {
+        let lookup = FakeCalendar {
+            events: vec![CalendarFact {
+                event_id: "event-1".into(),
+                title: "Planning call".into(),
+                start: "2026-12-11T10:00:00Z".parse().unwrap(),
+                join_url: Some("https://meet.example.com/call".into()),
+            }],
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let (result, citations) = calendar_events(
+            Some(&lookup),
+            "2026-12-11T00:00:00Z",
+            "2026-12-12T00:00:00Z",
+            "planning",
+        )
+        .await;
+        assert_eq!(citations, vec!["calendar:event-1".to_string()]);
+        assert_eq!(result["events"][0]["join_url"], "https://meet.example.com/call");
+    }
+
+    #[tokio::test]
+    async fn calendar_action_without_lookup_reports_gap_not_fact() {
+        let (result, citations) = calendar_events(
+            None,
+            "2026-12-11T00:00:00Z",
+            "2026-12-12T00:00:00Z",
+            "planning",
+        )
+        .await;
+        assert_eq!(result["error"], "calendar not available");
+        assert!(citations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn calendar_action_clamps_window_and_events() {
+        let lookup = FakeCalendar {
+            events: (0..21)
+                .map(|n| CalendarFact {
+                    event_id: format!("event-{n}"),
+                    title: "Planning call".into(),
+                    start: "2026-12-11T10:00:00Z".parse().unwrap(),
+                    join_url: None,
+                })
+                .collect(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let (result, citations) = calendar_events(
+            Some(&lookup),
+            "2026-12-01T00:00:00Z",
+            "2027-01-01T00:00:00Z",
+            "planning",
+        )
+        .await;
+        let calls = lookup.calls.lock().unwrap();
+        assert_eq!(calls[0].1 - calls[0].0, MAX_CALENDAR_WINDOW);
+        assert_eq!(result["events"].as_array().unwrap().len(), MAX_CALENDAR_EVENTS);
+        assert_eq!(citations.len(), MAX_CALENDAR_EVENTS);
+    }
+
+    #[test]
+    fn contract_mentions_calendar_action_only_when_lookup_present() {
+        assert!(!contract(false).contains("calendar_events"));
+        assert!(contract(true).contains("calendar_events"));
+    }
+
     #[test]
     fn decision_accepts_one_fenced_json_after_reasoning_but_not_ambiguous_actions() {
         let ready = r#"{"action":"ready","facts":[],"gaps":[]}"#;

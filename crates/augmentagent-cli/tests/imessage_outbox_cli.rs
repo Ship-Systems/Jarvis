@@ -47,6 +47,7 @@ fn run(dir: &Path, enabled: bool, args: &[&str]) -> Output {
             "AUGMENTAGENT_IMESSAGE_SEND_ENABLED",
             if enabled { "1" } else { "0" },
         )
+        .env_remove("AUGMENTAGENT_ALERT_STARVED_MIN_TRIAGED")
         .arg("imessage")
         .args(args)
         .output()
@@ -518,4 +519,66 @@ fn owner_transport_is_durable_and_history_does_not_cross_enrollments() {
         history["found"], false,
         "a known old GUID must not expose an earlier enrollment"
     );
+}
+
+fn seed_triaged(store: &Store, count: i64) {
+    let now = chrono::Utc::now().timestamp_millis();
+    store.with_conn(|c| {
+        for i in 0..count {
+            c.execute(
+                "INSERT INTO emails(messageId, fromEmail, subject, firstSeenAt, triageResult)
+                 VALUES(?1, 'private-sender@example.invalid', 'private-subject-marker', ?2, 'reply')",
+                rusqlite::params![format!("triaged-{i}"), now],
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+}
+
+fn run_with_alert_starved_threshold(dir: &Path, threshold: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_augmentagent"))
+        .current_dir(dir)
+        .env("AUGMENTAGENT_DB", dir.join("agent.db"))
+        .env("AUGMENTAGENT_IMESSAGE_SEND_ENABLED", "1")
+        .env("AUGMENTAGENT_ALERT_STARVED_MIN_TRIAGED", threshold)
+        .args(["imessage", "outbox", "health"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn outbox_health_reports_alert_starved_without_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("agent.db")).unwrap();
+    seed_triaged(&store, 60);
+
+    let output = stdout(&run(dir.path(), true, &["outbox", "health"]));
+    let health: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(health["alert_starved"]["starved"], true);
+    assert_eq!(health["alert_starved"]["threshold"], 50);
+    assert!(health["alert_starved"]["recovery_hint"].is_string());
+    assert!(!output.contains("private-subject-marker"));
+    assert!(!output.contains("private-sender@example.invalid"));
+    assert!(store.list_imessage_outbox(1).unwrap().is_empty());
+}
+
+#[test]
+fn alert_starved_threshold_env_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("agent.db")).unwrap();
+    seed_triaged(&store, 60);
+
+    let overridden: serde_json::Value =
+        serde_json::from_str(&stdout(&run_with_alert_starved_threshold(dir.path(), "70"))).unwrap();
+    assert_eq!(overridden["alert_starved"]["threshold"], 70);
+    assert_eq!(overridden["alert_starved"]["starved"], false);
+
+    let fallback: serde_json::Value =
+        serde_json::from_str(&stdout(&run_with_alert_starved_threshold(dir.path(), "abc"))).unwrap();
+    assert_eq!(fallback["alert_starved"]["threshold"], 50);
+    assert_eq!(fallback["alert_starved"]["starved"], true);
+
+    let negative: serde_json::Value =
+        serde_json::from_str(&stdout(&run_with_alert_starved_threshold(dir.path(), "-1"))).unwrap();
+    assert_eq!(negative["alert_starved"]["threshold"], 50);
 }

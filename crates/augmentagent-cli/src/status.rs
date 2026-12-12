@@ -43,7 +43,8 @@
 //! document shape does not depend on the host.
 
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
+use std::io::{BufRead, IsTerminal};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,6 +97,7 @@ pub struct StatusDoc {
     pub core_keys: CoreKeys,
     pub channels: BTreeMap<String, ChannelStatus>,
     pub queue: QueueStatus,
+    pub reasoner: ReasonerStatus,
     pub delivery: BTreeMap<String, DeliveryStatus>,
     pub interactive: BTreeMap<String, InteractiveStatus>,
     /// #1299 — the credential backend this process uses.
@@ -149,6 +151,34 @@ pub struct ChannelStatus {
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueueStatus {
     pub pending: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReasonerStatus {
+    pub chain: Vec<String>,
+    pub latches: Vec<LatchStatus>,
+    pub calls_24h: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LatchStatus {
+    pub provider: String,
+    pub until_unix: i64,
+    pub reason: String,
+}
+
+impl ReasonerStatus {
+    fn to_json(&self) -> Value {
+        json!({
+            "chain": self.chain,
+            "latches": self.latches.iter().map(|latch| json!({
+                "provider": latch.provider,
+                "until_unix": latch.until_unix,
+                "reason": latch.reason,
+            })).collect::<Vec<_>>(),
+            "calls_24h": self.calls_24h,
+        })
+    }
 }
 
 /// #1285 — durable delivery state for one chat surface. Every count is of
@@ -747,6 +777,7 @@ impl StatusDoc {
             },
             "channels": Value::Object(channels),
             "queue": { "pending": self.queue.pending },
+            "reasoner": self.reasoner.to_json(),
             "delivery": Value::Object(
                 self.delivery
                     .iter()
@@ -838,6 +869,62 @@ fn delivery_map(
     out
 }
 
+fn collect_reasoner_status(
+    chain: &str,
+    latch: &augmentagent_channel_core::cooldown::CooldownLatch,
+    usage_path: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ReasonerStatus {
+    let chain = augmentagent_channel_core::providers::parse_chain(chain)
+        .providers
+        .into_iter()
+        .map(|provider| provider.name().to_string())
+        .collect();
+    let latches = latch
+        .active()
+        .into_iter()
+        .map(|(provider, entry)| LatchStatus {
+            provider,
+            until_unix: entry.until.timestamp(),
+            reason: entry.reason,
+        })
+        .collect();
+    let cutoff = now - chrono::Duration::hours(24);
+    let mut calls_24h = BTreeMap::new();
+    if let Ok(file) = std::fs::File::open(usage_path) {
+        for line in std::io::BufReader::new(file)
+            .lines()
+            .map_while(std::io::Result::ok)
+        {
+            let Ok(record) = serde_json::from_str::<augmentagent_channel_core::token_usage::UsageRecord>(&line) else {
+                continue;
+            };
+            let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(&record.ts) else {
+                continue;
+            };
+            let timestamp = timestamp.with_timezone(&chrono::Utc);
+            if timestamp > cutoff && timestamp <= now {
+                *calls_24h.entry(record.provider).or_insert(0) += 1;
+            }
+        }
+    }
+    ReasonerStatus {
+        chain,
+        latches,
+        calls_24h,
+    }
+}
+
+fn collect_system_reasoner_status(now: chrono::DateTime<chrono::Utc>) -> ReasonerStatus {
+    let chain = std::env::var("AUGMENTAGENT_REASONER_CHAIN").unwrap_or_default();
+    collect_reasoner_status(
+        &chain,
+        &augmentagent_channel_core::cooldown::CooldownLatch::system(),
+        &augmentagent_channel_core::token_usage::default_usage_log_path(),
+        now,
+    )
+}
+
 /// One-shot probe + assemble. Public so the CI snapshot test in #14 can
 /// import it directly without spawning the binary.
 pub async fn collect(store: &Store) -> Result<StatusDoc> {
@@ -861,6 +948,7 @@ pub async fn collect(store: &Store) -> Result<StatusDoc> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let reasoner = collect_system_reasoner_status(chrono::Utc::now());
     // The Slack app's install index, as this process's store sees it (#1299).
     let app_slot = (
         augmentagent_channel_slack::app::APP_CREDENTIAL_PLATFORM,
@@ -908,6 +996,7 @@ pub async fn collect(store: &Store) -> Result<StatusDoc> {
         core_keys,
         channels,
         queue,
+        reasoner,
         delivery,
         interactive,
         credentials: CredentialsStatus::from(&backend),
@@ -1438,6 +1527,7 @@ fn print_table(doc: &StatusDoc, channel_filter: Option<&str>) {
         if doc.updater.timer_active { "armed" } else { "off" }
     );
     println!("  queue      : {} pending", doc.queue.pending);
+    println!("  reasoner   : {}", reasoner_human(&doc.reasoner));
     println!("  core keys  :");
     println!("      composio    : {}", yn(doc.core_keys.composio));
     println!("      groq        : {}", yn(doc.core_keys.groq));
@@ -1557,6 +1647,38 @@ fn print_interactive(doc: &StatusDoc) {
     }
 }
 
+fn reasoner_human(status: &ReasonerStatus) -> String {
+    let latches = if status.latches.is_empty() {
+        "none".to_string()
+    } else {
+        status
+            .latches
+            .iter()
+            .map(|latch| {
+                let until = chrono::DateTime::<chrono::Utc>::from_timestamp(latch.until_unix, 0)
+                    .map(|time| time.format("%H:%M").to_string())
+                    .unwrap_or_else(|| latch.until_unix.to_string());
+                format!("{} until {until}", latch.provider)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let calls = if status.calls_24h.is_empty() {
+        "none".to_string()
+    } else {
+        status
+            .calls_24h
+            .iter()
+            .map(|(provider, count)| format!("{provider} {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "{}; latched: {latches}; 24h calls: {calls}",
+        status.chain.join(" -> ")
+    )
+}
+
 fn yn(b: bool) -> &'static str {
     if b {
         "yes"
@@ -1572,6 +1694,59 @@ fn yn(b: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoner_section_lists_chain_latches_and_24h_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("reasoner-cooldowns.json");
+        let usage_path = dir.path().join("token-usage.jsonl");
+        let now = chrono::Utc::now();
+        let latch = augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path);
+        latch.latch("claude", now + chrono::Duration::hours(1), "quota");
+        latch.latch("codex", now - chrono::Duration::hours(1), "expired");
+        std::fs::write(
+            &usage_path,
+            format!(
+                "{{\"ts\":\"{}\",\"provider\":\"claude\",\"model\":\"synthetic\"}}\n{{\"ts\":\"{}\",\"provider\":\"codex\",\"model\":\"synthetic\"}}\nnot json\n",
+                (now - chrono::Duration::hours(1)).to_rfc3339(),
+                (now - chrono::Duration::hours(30)).to_rfc3339(),
+            ),
+        )
+        .unwrap();
+
+        let status = collect_reasoner_status("claude,codex", &latch, &usage_path, now);
+        assert_eq!(status.chain, vec!["claude", "codex"]);
+        assert_eq!(status.latches.len(), 1);
+        assert_eq!(status.latches[0].provider, "claude");
+        assert_eq!(status.calls_24h.get("claude"), Some(&1));
+        assert!(!status.calls_24h.contains_key("codex"));
+        let json = status.to_json();
+        assert_eq!(json["chain"], json!(["claude", "codex"]));
+        assert_eq!(json["latches"][0]["reason"], "quota");
+        assert_eq!(json["calls_24h"]["claude"], 1);
+        let human = reasoner_human(&status);
+        assert!(human.contains("claude -> codex"));
+        assert!(human.contains("claude until"));
+        assert!(human.contains("24h calls: claude 1"));
+    }
+
+    #[test]
+    fn reasoner_section_tolerates_missing_usage_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let latch = augmentagent_channel_core::cooldown::CooldownLatch::at(
+            dir.path().join("missing-cooldowns.json"),
+        );
+        let status = collect_reasoner_status(
+            "",
+            &latch,
+            &dir.path().join("missing-token-usage.jsonl"),
+            now,
+        );
+        assert_eq!(status.chain, vec!["claude"]);
+        assert!(status.latches.is_empty());
+        assert!(status.calls_24h.is_empty());
+    }
 
     fn empty_channels() -> BTreeMap<String, ChannelStatus> {
         BTreeMap::new()
