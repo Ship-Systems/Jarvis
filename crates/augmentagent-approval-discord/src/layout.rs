@@ -1036,6 +1036,12 @@ pub(crate) fn discord_body(email_body: &str) -> String {
     if let Some(part) = mime_display_part(email_body) {
         return part;
     }
+    if split_mime_headers(email_body).is_some_and(|(headers, _)| {
+        mime_headers_indicate_attachment(headers)
+            || headers.to_ascii_lowercase().contains("multipart/")
+    }) {
+        return String::new();
+    }
     if looks_like_html(email_body) {
         return html_display_text(email_body);
     }
@@ -1047,6 +1053,9 @@ pub(crate) fn discord_body(email_body: &str) -> String {
 /// `None` for anything that is not a container, which is the passthrough.
 fn mime_display_part(body: &str) -> Option<String> {
     let (headers, _) = split_mime_headers(body)?;
+    if mime_headers_indicate_attachment(headers) {
+        return None;
+    }
     let lowered = headers.to_ascii_lowercase();
     if !lowered.contains("multipart/") {
         return None;
@@ -1057,6 +1066,9 @@ fn mime_display_part(body: &str) -> Option<String> {
         let Some((part_headers, part_body)) = split_mime_headers(part) else {
             continue;
         };
+        if mime_headers_indicate_attachment(part_headers) {
+            continue;
+        }
         let part_type = part_headers.to_ascii_lowercase();
         if part_type.contains("multipart/") {
             if let Some(nested) = mime_display_part(part) {
@@ -1069,6 +1081,52 @@ fn mime_display_part(body: &str) -> Option<String> {
         }
     }
     html
+}
+
+/// Whether MIME metadata identifies this entity as an attachment rather than
+/// message content.
+fn mime_headers_indicate_attachment(headers: &str) -> bool {
+    let mut unfolded = String::new();
+
+    for line in headers.lines() {
+        if line.starts_with([' ', '\t']) {
+            unfolded.push(' ');
+            unfolded.push_str(line.trim());
+            continue;
+        }
+        if mime_header_indicates_attachment(&unfolded) {
+            return true;
+        }
+        unfolded.clear();
+        unfolded.push_str(line);
+    }
+
+    mime_header_indicates_attachment(&unfolded)
+}
+
+fn mime_header_indicates_attachment(header: &str) -> bool {
+    let Some((header_name, value)) = header.split_once(':') else {
+        return false;
+    };
+    let header_name = header_name.trim();
+    let relevant = header_name.eq_ignore_ascii_case("content-disposition")
+        || header_name.eq_ignore_ascii_case("content-type");
+    if !relevant {
+        return false;
+    }
+
+    let mut values = value.split(';');
+    (header_name.eq_ignore_ascii_case("content-disposition")
+        && values
+            .next()
+            .is_some_and(|disposition| disposition.trim().eq_ignore_ascii_case("attachment")))
+        || values.any(|parameter| {
+            let Some((name, _)) = parameter.split_once('=') else {
+                return false;
+            };
+            let name = name.trim();
+            name.eq_ignore_ascii_case("filename") || name.eq_ignore_ascii_case("name")
+        })
 }
 
 /// Split a MIME entity into its header block and its body at the first blank
@@ -1092,17 +1150,53 @@ fn mime_boundary(headers: &str, lowered: &str) -> Option<String> {
     (!boundary.is_empty()).then(|| boundary.to_string())
 }
 
+/// Common elements that identify an HTML body when they appear as complete tags.
+const HTML_TAGS: &[&str] = &[
+    "html", "body", "head", "title", "script", "style", "div", "table", "tr", "td", "p",
+    "br", "span", "a", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "strong",
+    "em", "b", "i", "img", "hr", "font", "center", "blockquote",
+];
+
 /// Does this body look like an HTML document rather than plain text?
 fn looks_like_html(body: &str) -> bool {
-    let head = body.chars().take(4000).collect::<String>().to_ascii_lowercase();
-    ["<html", "<body", "<div", "<table", "<p>", "<p ", "<br", "<span", "</a>"]
-        .iter()
-        .any(|tag| head.contains(tag))
+    let head = body.chars().take(4000).collect::<String>();
+    head.match_indices('<')
+        .any(|(at, _)| is_html_tag(&head[at + 1..]))
+}
+
+fn is_html_tag(tag: &str) -> bool {
+    let (tag, closing) = match tag.strip_prefix('/') {
+        Some(tag) => (tag, true),
+        None => (tag, false),
+    };
+    HTML_TAGS.iter().any(|name| {
+        let Some(rest) = tag.get(name.len()..) else {
+            return false;
+        };
+        if !tag[..name.len()].eq_ignore_ascii_case(name) {
+            return false;
+        }
+        let Some(boundary) = rest.as_bytes().first() else {
+            return false;
+        };
+        if *boundary != b'>' && *boundary != b'/' && !boundary.is_ascii_whitespace() {
+            return false;
+        }
+        if *boundary == b'/' && !rest[1..].starts_with('>') {
+            return false;
+        }
+        let Some(end) = rest.find('>') else {
+            return false;
+        };
+        !rest[..end].contains('<')
+            && (!closing || rest[..end].bytes().all(|byte| byte.is_ascii_whitespace()))
+    })
 }
 
 /// Block-level tags whose boundary is a line break in the rendered text.
-const HTML_BLOCK_TAGS: [&str; 11] = [
-    "br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "table", "blockquote",
+const HTML_BLOCK_TAGS: [&str; 15] = [
+    "br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol",
+    "blockquote",
 ];
 
 /// Visible text of an HTML document: tags removed, `<head>`/`<title>`/
@@ -1478,6 +1572,66 @@ mod tests {
     }
 
     #[test]
+    fn discord_body_normalizes_list_heading_and_anchor_fragments() {
+        let list = discord_body("<ul><li>One</li><li>Two</li></ul>");
+        assert_eq!(list, "One\nTwo\n");
+        assert!(!list.contains('<'));
+
+        let heading = discord_body("<h5>Title</h5>");
+        assert_eq!(heading, "Title\n");
+        assert!(!heading.contains('<'));
+
+        let anchor = discord_body("<a href=\"https://x.test\">Link</a>");
+        assert_eq!(anchor, "Link (https://x.test)\n");
+        assert!(!anchor.contains('<'));
+    }
+
+    #[test]
+    fn discord_body_leaves_plain_text_with_angle_brackets() {
+        let plain = "a < b and <3 from <john@example.com>";
+        assert_eq!(discord_body(plain), plain);
+    }
+
+    #[test]
+    fn looks_like_html_requires_a_supported_tag_boundary() {
+        for tag in [
+            "<a href=\"https://x.test\">",
+            "</ul>",
+            "<ol>",
+            "<li>",
+            "<h1>",
+            "<h2>",
+            "<h3>",
+            "<h4>",
+            "<h5>",
+            "<H6>",
+            "<strong>",
+            "<em>",
+            "<b>",
+            "<i>",
+            "<img src=\"image.test\">",
+            "<hr>",
+            "<font>",
+            "<center>",
+            "<td>",
+        ] {
+            assert!(looks_like_html(tag), "did not recognize {tag}");
+        }
+
+        for text in [
+            "<article>",
+            "<stronger>",
+            "<a",
+            "<a/invalid>",
+            "<3>",
+            "<john@example.com>",
+            "a < b",
+        ] {
+            assert!(!looks_like_html(text), "mistook {text} for HTML");
+        }
+    }
+
+    #[test]
     fn truncate_respects_char_boundary() {
         let s = "aéb"; // é = 2 bytes, total 4 bytes
         let t = truncate(s, 3);
@@ -1515,6 +1669,80 @@ mod tests {
 
     fn json(m: &CreateMessage) -> String {
         serde_json::to_string(m).expect("CreateMessage serializes")
+    }
+
+    #[test]
+    fn discord_body_skips_a_text_plain_attachment() {
+        let body = concat!(
+            "Content-Type: multipart/mixed; boundary=\"boundary\"\r\n\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<p>Hello team</p>\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n",
+            "SECRET-ATTACHMENT\r\n",
+            "--boundary--\r\n",
+        );
+
+        let displayed = discord_body(body);
+
+        assert!(displayed.contains("Hello team"));
+        assert!(!displayed.contains("SECRET-ATTACHMENT"));
+    }
+
+    #[test]
+    fn discord_body_keeps_an_inline_text_plain_part() {
+        let body = concat!(
+            "Content-Type: multipart/alternative; boundary=\"boundary\"\r\n\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<p>HTML fallback</p>\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/plain\r\n",
+            "Content-Disposition: inline\r\n\r\n",
+            "Plain text preferred\r\n",
+            "--boundary--\r\n",
+        );
+
+        assert_eq!(discord_body(body), "Plain text preferred");
+    }
+
+    #[test]
+    fn discord_body_skips_an_attached_nested_multipart() {
+        let body = concat!(
+            "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n",
+            "--outer\r\n",
+            "Content-Type: multipart/alternative; boundary=\"inner\"; name=\"archive.eml\"\r\n",
+            "Content-Disposition: attachment; filename=\"archive.eml\"\r\n\r\n",
+            "--inner\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "SECRET-NESTED-ATTACHMENT\r\n",
+            "--inner--\r\n",
+            "--outer\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<p>Visible message</p>\r\n",
+            "--outer--\r\n",
+        );
+
+        let displayed = discord_body(body);
+
+        assert!(displayed.contains("Visible message"));
+        assert!(!displayed.contains("SECRET-NESTED-ATTACHMENT"));
+    }
+
+    #[test]
+    fn discord_body_hides_a_multipart_with_only_attachments() {
+        let body = concat!(
+            "Content-Type: multipart/mixed; boundary=\"boundary\"\r\n\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+            "Content-Disposition: inline\r\n\r\n",
+            "SECRET-NAMED-ATTACHMENT\r\n",
+            "--boundary--\r\n",
+        );
+
+        assert_eq!(discord_body(body), "");
     }
 
     #[test]

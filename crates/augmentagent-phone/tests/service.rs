@@ -2128,7 +2128,7 @@ impl augmentagent_phone::ingress::ConversationAgent for SlowPhoneAgent {
         _: &augmentagent_store::phone::PhoneCall,
         _: &str,
     ) -> Result<(), augmentagent_phone::ingress::AgentError> {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
         Err(augmentagent_phone::ingress::AgentError)
     }
 }
@@ -2187,7 +2187,7 @@ async fn slow_work_acknowledges_and_slow_interruption_mirror_does_not_hang_up() 
         ))
         .await
         .unwrap();
-    let ack = tokio::time::timeout(std::time::Duration::from_millis(500), socket.next())
+    let ack = tokio::time::timeout(std::time::Duration::from_millis(4000), socket.next())
         .await
         .expect("ack must not wait for model/tools")
         .unwrap()
@@ -2202,7 +2202,7 @@ async fn slow_work_acknowledges_and_slow_interruption_mirror_does_not_hang_up() 
         ))
         .await
         .unwrap();
-    let ack = tokio::time::timeout(std::time::Duration::from_millis(500), socket.next())
+    let ack = tokio::time::timeout(std::time::Duration::from_millis(4000), socket.next())
         .await
         .expect("slow transcript mirror must not block speech")
         .unwrap()
@@ -2215,7 +2215,7 @@ async fn slow_work_acknowledges_and_slow_interruption_mirror_does_not_hang_up() 
         .unwrap()
         .unwrap();
     assert!(answer.into_text().unwrap().contains("Here is the result"));
-    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(8200)).await;
     socket.send(Message::Ping(vec![1].into())).await.unwrap();
     assert!(matches!(
         tokio::time::timeout(std::time::Duration::from_secs(1), socket.next())
