@@ -18,6 +18,8 @@ mod loop_spec;
 mod test_env;
 #[cfg(test)]
 mod provider_migration_tests;
+#[cfg(test)]
+mod approve_owner_replied_tests;
 mod model_tool;
 mod yolo_command;
 mod yolo_turn;
@@ -15024,7 +15026,7 @@ trait WaContactSender: Send + Sync {
 
 struct ReplyApprover {
     store: Arc<Store>,
-    gmail: Arc<ComposioClient>,
+    gmail: Arc<dyn GmailApi>,
     /// Composio Google Calendar client. Executes calendar-event proposals
     /// on Approve (#398). Same API key as `gmail`.
     calendar: Arc<augmentagent_channel_calendar::ComposioCalendarClient>,
@@ -16417,6 +16419,60 @@ impl ReplyApprover {
                 at_ms,
                 "approve: --send-at proposal already due; sending immediately"
             );
+        }
+
+        // Check Gmail immediately before claiming the send: the outbound
+        // observer may have been unavailable while the owner replied elsewhere.
+        // A failed provider read is deliberately non-blocking so Approve keeps
+        // its established send behavior during transient provider failures.
+        let inbound_ms = augmentagent_channel_email::outbound::parse_rfc2822_or_ms(&action.email.date);
+        if let (Some(thread_id), true) = (action.email.thread_id.as_deref(), inbound_ms > 0) {
+            let owner_addresses: Vec<String> = self
+                .store
+                .get_active_gmail_accounts()
+                .unwrap_or_else(|error| {
+                    tracing::warn!(action_id, "approve: could not load Gmail owner addresses: {error}");
+                    Vec::new()
+                })
+                .into_iter()
+                .filter(|account| account.entity_id == entity_id)
+                .map(|account| account.email)
+                .filter(|address| !address.trim().is_empty())
+                .collect();
+            if !owner_addresses.is_empty() {
+                match self.gmail.fetch_thread_messages(entity_id, thread_id, 5).await {
+                    Ok(messages) => {
+                        if let Some(reply_at) = augmentagent_channel_email::outbound::owner_replied_on_thread(
+                            &messages,
+                            &owner_addresses,
+                            inbound_ms,
+                        ) {
+                            let reason = format!(
+                                "Owner already replied on this thread at {reply_at}; draft retired, not sent"
+                            );
+                            match self.store.mark_pending_superseded_by_ids(
+                                &[action_id.to_string()],
+                                &reason,
+                            ) {
+                                Ok(1) => {
+                                    self.trigger_next_nudge().await;
+                                    return ApprovalActionOutcome::Failed { message: reason };
+                                }
+                                Ok(_) => return Self::resolved_outcome(&self.store, action_id),
+                                Err(error) => {
+                                    return ApprovalActionOutcome::Failed {
+                                        message: format!("could not retire answered draft: {error}"),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        action_id,
+                        "approve: could not fetch Gmail thread before send; proceeding: {error}"
+                    ),
+                }
+            }
         }
 
         // #500 — claim the row (`pending → sending`) before the multi-second

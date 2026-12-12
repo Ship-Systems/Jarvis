@@ -171,6 +171,39 @@ pub fn classify_outbound(
 /// both turn a stored `receivedAt` into the "only replies after this" cutoff,
 /// and both map a `0` (unknown) result to `i64::MAX` so an unparseable date
 /// never over-retires. Do not add a second date parser.
+/// Returns the newest owner reply after the inbound message. Provider ordering
+/// is not trusted, and unparseable dates do not qualify.
+pub fn owner_replied_on_thread(
+    messages: &[Email],
+    owner_addresses: &[String],
+    inbound_ms: i64,
+) -> Option<i64> {
+    let mut newest_owner_reply = None;
+
+    for message in messages {
+        let timestamp = parse_rfc2822_or_ms(&message.date);
+        if timestamp <= inbound_ms {
+            continue;
+        }
+        let sender = bare_address(&message.from);
+        if owner_addresses.iter().any(|owner| {
+            !owner.trim().is_empty() && bare_address(owner).eq_ignore_ascii_case(sender)
+        }) {
+            newest_owner_reply = Some(newest_owner_reply.map_or(timestamp, |newest| newest.max(timestamp)));
+        }
+    }
+
+    newest_owner_reply
+}
+
+fn bare_address(value: &str) -> &str {
+    value
+        .rsplit_once('<')
+        .and_then(|(_, rest)| rest.strip_suffix('>'))
+        .unwrap_or(value)
+        .trim()
+}
+
 pub fn parse_rfc2822_or_ms(s: &str) -> i64 {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -546,6 +579,47 @@ mod tests {
             platform: "gmail".into(),
             kind: "dm".into(),
         }
+    }
+
+    #[test]
+    fn owner_replied_on_thread_detects_newer_owner_message() {
+        let mut older = mk_email("older", Some("thread"), "account");
+        older.from = "Owner Example <owner@example.com>".into();
+        older.date = "1714000000100".into();
+        let mut newest = mk_email("newest", Some("thread"), "account");
+        newest.from = "OWNER@example.com".into();
+        newest.date = "1714000000300".into();
+
+        assert_eq!(
+            owner_replied_on_thread(
+                &[newest, older],
+                &["owner@example.com".into()],
+                1_714_000_000_200,
+            ),
+            Some(1_714_000_000_300),
+        );
+    }
+
+    #[test]
+    fn owner_replied_on_thread_detects_an_owner_reply_before_a_later_message() {
+        let mut older_owner = mk_email("older", Some("thread"), "account");
+        older_owner.from = "owner@example.com".into();
+        older_owner.date = "1714000000100".into();
+        let mut newer_other = mk_email("other", Some("thread"), "account");
+        newer_other.from = "other@example.com".into();
+        newer_other.date = "1714000000300".into();
+        let mut invalid_owner = mk_email("invalid", Some("thread"), "account");
+        invalid_owner.from = "owner@example.com".into();
+        invalid_owner.date = "not a date".into();
+
+        assert_eq!(
+            owner_replied_on_thread(
+                &[older_owner, newer_other, invalid_owner],
+                &["owner@example.com".into()],
+                1_714_000_000_200,
+            ),
+            Some(1_714_000_000_100),
+        );
     }
 
     // --- classifier tests (the issue's required unit coverage) ---
