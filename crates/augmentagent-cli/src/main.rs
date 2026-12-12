@@ -131,6 +131,7 @@ use augmentagent_channel_linkedin::connections::{
 use augmentagent_channel_contacts::{
     CardDavSource, ContactsSource, ContactsSyncer, GooglePeopleSource,
 };
+use augmentagent_store::email_guards::EmailGuard;
 use augmentagent_store::{ActionStatus, GmailRateRefusal, Store, TriageResult};
 use async_trait::async_trait;
 
@@ -8196,7 +8197,22 @@ async fn run_gmail_compose(
     // #994 — the inbound is read here, ahead of the body gate, so a reply
     // is held to the recipient's own casing before any Gmail write.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
-    let body_str = body_for_gmail_write(body, &subject, inbound.as_deref())?;
+    let body_str = match body_for_gmail_write(body, &subject, inbound.as_deref()) {
+        Ok(body) => body,
+        Err(error) => {
+            if let Some(message_id) = reply_to_message_id.as_deref() {
+                let action = store
+                    .latest_action_for_message(message_id)?
+                    .map(|(action_id, _, _)| action_id);
+                store.record_email_guard(
+                    message_id,
+                    action.as_deref(),
+                    EmailGuard::GmailPiiRefusal,
+                )?;
+            }
+            return Err(error);
+        }
+    };
     // Validate the --post flag pairing BEFORE any Gmail write, so a usage
     // error can't strand an orphan draft in the mailbox (#412).
     if post
@@ -13665,6 +13681,76 @@ fn parse_loop_json(raw: &str) -> std::result::Result<augmentagent_approval_disco
         tz,
         nag_until_ack,
     })
+}
+
+#[cfg(test)]
+mod gmail_pii_guard_cli_tests {
+    use super::*;
+
+    #[test]
+    fn gmail_compose_uses_the_supported_subcommand_before_its_flags() {
+        let cli = Cli::try_parse_from([
+            "augmentagent",
+            "gmail",
+            "compose",
+            "--account",
+            "owner@example.test",
+            "--to",
+            "recipient@example.test",
+            "--subject",
+            "Synthetic subject",
+            "--body",
+            "Synthetic body",
+            "--post",
+        ])
+        .expect("supported gmail compose arguments must parse");
+        assert!(matches!(cli.cmd, Cmd::Gmail { op: GmailOp::Compose { post: true, .. } }));
+    }
+
+    #[tokio::test]
+    async fn gmail_compose_refusal_records_a_redacted_guard_before_provider_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("state.db")).unwrap());
+        let body = concat!(
+            "Subject: Other subject\n",
+            "Synthetic body containing 15555550123" // pii-ok: synthetic redaction assertion
+        );
+
+        let error = run_gmail_compose(
+            Arc::clone(&store),
+            None,
+            vec!["recipient@example.test".into()],
+            vec![],
+            vec![],
+            "Synthetic subject".into(),
+            Some(body.into()),
+            None,
+            None,
+            false,
+            true,
+            false,
+            vec![],
+            Some("message-synthetic".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("pass the intended subject"));
+        let observations = store.email_guards_since(0, 1).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].message_id, "message-synthetic");
+        assert_eq!(observations[0].guard, "gmail_pii_refusal");
+        assert_eq!(observations[0].disposition, "refuse");
+        assert!(store.latest_action_for_message("message-synthetic").unwrap().is_none());
+        assert!(!format!("{observations:?}").contains(
+            "Synthetic body containing 15555550123" // pii-ok: synthetic redaction assertion
+        ));
+    }
 }
 
 #[cfg(test)]
