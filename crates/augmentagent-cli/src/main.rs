@@ -18097,6 +18097,7 @@ async fn start_discord_broker(
         allowed_user_id,
         query_handler: query_handler.clone().map(|query| query as Arc<dyn QueryHandler>),
         action_handler: Some(handler),
+        heartbeat_action_handler: Some(Arc::new(heartbeat_cmd::DiscordHeartbeatActions::new(Arc::clone(&store)))),
         store: Some(store),
         loop_parser,
         wiki_root: cli.wiki_dir.clone(),

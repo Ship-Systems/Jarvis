@@ -434,6 +434,25 @@ fn label_for(kind: &str) -> &'static str {
 }
 
 /// Plain-text "heads up" card for triage-flagged emails. No buttons, no draft.
+/// Dedicated heartbeat card. Unlike a flag notice, each item carries controls
+/// targeted at the displayed short ref.
+pub fn heartbeat_notice_message(items: &[crate::HeartbeatNoticeItem]) -> CreateMessage {
+    let mut content = String::from("💓 **Heartbeat: slipped through the cracks**");
+    let mut rows = Vec::new();
+    for item in items.iter().take(5) {
+        content.push_str(&format!("\n• {} ({})", truncate(&item.note, 300), item.item_ref));
+        rows.push(CreateActionRow::Buttons(vec![
+            CreateButton::new(CustomId::new(&item.item_ref, Verb::HeartbeatDone).to_string())
+                .label("Done").style(ButtonStyle::Success),
+            CreateButton::new(CustomId::new(&item.item_ref, Verb::HeartbeatSnooze3d).to_string())
+                .label("Snooze 3d").style(ButtonStyle::Secondary),
+            CreateButton::new(CustomId::new(&item.item_ref, Verb::HeartbeatSnooze1w).to_string())
+                .label("Snooze 1w").style(ButtonStyle::Secondary),
+        ]));
+    }
+    CreateMessage::new().content(content).components(rows)
+}
+
 pub fn flag_notice_message(email: &Email, reason: &str) -> CreateMessage {
     let subject = truncate(&email.subject, 256);
     let from = truncate(&email.from, 200);

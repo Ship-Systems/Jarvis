@@ -76,6 +76,9 @@ impl std::fmt::Display for ActiveHours {
 #[derive(Debug, Clone)]
 pub struct HeartbeatConfig {
     pub enabled: bool,
+    /// Enable interactive Discord heartbeat cards. Disabled until a transport
+    /// is explicitly qualified and configured.
+    pub discord_controls: bool,
     /// Local time of the daily sweep, minutes since midnight.
     pub sweep_at_min: u32,
     /// Items surfaced per sweep at most.
@@ -97,6 +100,7 @@ impl Default for HeartbeatConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            discord_controls: false,
             sweep_at_min: DEFAULT_SWEEP_AT_MIN,
             max_items: DEFAULT_MAX_ITEMS,
             active_hours: None,
@@ -122,6 +126,9 @@ impl HeartbeatConfig {
         };
         let mut c = Self {
             enabled: get("AUGMENTAGENT_HEARTBEAT_ENABLED").is_some_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            }),
+            discord_controls: get("AUGMENTAGENT_HEARTBEAT_DISCORD_CONTROLS").is_some_and(|v| {
                 matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
             }),
             ..Self::default()
@@ -285,6 +292,12 @@ mod tests {
 
     fn min(h: u32, m: u32) -> u32 {
         h * 60 + m
+    }
+
+    #[test]
+    fn discord_controls_are_disabled_unless_explicitly_enabled() {
+        assert!(!cfg(&[]).discord_controls);
+        assert!(cfg(&[("AUGMENTAGENT_HEARTBEAT_DISCORD_CONTROLS", "true")]).discord_controls);
     }
 
     #[test]

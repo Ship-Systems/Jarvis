@@ -214,6 +214,27 @@ pub enum ApprovalError {
     Unsupported(String),
 }
 
+/// An item rendered on a heartbeat notice. `item_ref` is deliberately the
+/// short operator-facing reference, resolved only when clicked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartbeatNoticeItem {
+    pub item_ref: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatAction {
+    Done,
+    SnoozeDays(u8),
+}
+
+/// CLI-provided bridge to heartbeat storage. Keeping this seam here avoids a
+/// dependency from the Discord crate back to heartbeat.
+#[async_trait]
+pub trait HeartbeatActionHandler: Send + Sync {
+    async fn act(&self, item_ref: &str, action: HeartbeatAction) -> bool;
+}
+
 /// Post a fresh approval card to Discord. Non-blocking: returns once the
 /// Discord API round-trip finishes, not when the user clicks a button.
 #[async_trait]
@@ -250,6 +271,17 @@ pub trait ApprovalBroker: Send + Sync {
         email: &Email,
         reason: &str,
     ) -> Result<(), ApprovalError>;
+
+    /// Post a heartbeat card with owner controls. Brokers that do not expose
+    /// Discord controls retain the plain notice fallback.
+    async fn post_heartbeat_notice(
+        &self,
+        items: &[HeartbeatNoticeItem],
+    ) -> Result<(), ApprovalError> {
+        let body = items.iter().map(|item| format!("• {} ({})", item.note, item.item_ref)).collect::<Vec<_>>().join("\n");
+        let email = Email { attachments: Vec::new(), to: String::new(), cc: String::new(), message_id: "heartbeat".into(), thread_id: None, from: "heartbeat".into(), subject: "Heartbeat: slipped through the cracks".into(), body: body.clone(), date: String::new(), account_entity_id: None, platform: "heartbeat".into(), kind: "heartbeat_notice".into() };
+        self.post_flag_notice(&email, &body).await
+    }
 
     /// Post a daily digest summary to the approvals channel. `title` describes
     /// the source (e.g. "#general in Code & Coffee"), `body` is the
