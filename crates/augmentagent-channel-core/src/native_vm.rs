@@ -820,6 +820,7 @@ impl Drop for Launch {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     #[test]
     fn relayed_jarvis_server_keeps_the_host_wait_within_bounds() {
@@ -841,6 +842,7 @@ mod tests {
     /// preserving resumed and successfully prepared runtime ownership.
     #[test]
     fn failed_prepare_does_not_consume_native_session_capacity() {
+        let _env = test_env_lock();
         use std::os::unix::ffi::OsStringExt;
         const CHILD:&str="JARVIS_TEST_NATIVE_PREPARE_CAPACITY";
         let Some(root)=std::env::var_os(CHILD) else {
@@ -906,6 +908,7 @@ mod tests {
     /// preparation and must return the constructor's fresh reservation.
     #[tokio::test]
     async fn pre_model_resource_refusal_reclaims_only_fresh_native_session() {
+        let _env = test_env_lock();
         use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}};
         const CHILD:&str="JARVIS_TEST_NATIVE_UNRELEASED_CAPACITY";
         let Some(root)=std::env::var_os(CHILD) else {
@@ -1056,6 +1059,7 @@ mod tests {
     /// sandbox state is retained; with it the dir is released.
     #[tokio::test]
     async fn missing_sandbox_proof_maps_to_cleanup_unverified() {
+        let _env = test_env_lock();
         use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
         const CHILD:&str="JARVIS_TEST_NATIVE_GVISOR_PROOF";
         let Some(root)=std::env::var_os(CHILD) else {
@@ -1152,6 +1156,7 @@ mod tests {
     /// return a resource hold before executable preparation or model dispatch.
     #[test]
     fn native_state_capacity_admission_audits_exact_storage_blocker() {
+        let _env = test_env_lock();
         const CHILD:&str="JARVIS_TEST_NATIVE_STATE_OBSERVATION";
         let Some(root)=std::env::var_os(CHILD) else {
             let root=tempfile::tempdir().unwrap();

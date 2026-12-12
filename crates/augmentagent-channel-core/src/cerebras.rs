@@ -219,6 +219,7 @@ impl Reasoner for CerebrasHttpReasoner {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use crate::providers::ModelTier;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -273,6 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn parses_chat_completion_content() {
+        let _env = test_env_lock();
         std::env::set_var("CEREBRAS_API_KEY", "test-key");
         let (base, _seen) = one_shot_server(
             "200 OK",
@@ -288,6 +290,7 @@ mod tests {
     /// the model `model_for` resolved, on BOTH tiers.
     #[tokio::test]
     async fn request_body_pins_the_resolved_model_on_both_tiers() {
+        let _env = test_env_lock();
         std::env::set_var("CEREBRAS_API_KEY", "test-key");
         for (preset_model, tier) in [
             ("claude-opus-4-8", ModelTier::Quality),
@@ -309,6 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_429_maps_to_rate_limited_and_402_too() {
+        let _env = test_env_lock();
         std::env::set_var("CEREBRAS_API_KEY", "test-key");
         for (status, body) in [
             ("429 Too Many Requests", r#"{"message":"tokens per minute exceeded"}"#),
@@ -356,6 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_error_maps_to_unavailable() {
+        let _env = test_env_lock();
         std::env::set_var("CEREBRAS_API_KEY", "test-key");
         let (base, _seen) =
             one_shot_server("503 Service Unavailable", r#"{"message":"overloaded"}"#).await;

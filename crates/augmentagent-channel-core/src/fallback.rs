@@ -1135,6 +1135,7 @@ impl Reasoner for FallbackReasoner {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1809,7 +1810,7 @@ mod tests {
         // not the author. If codex cannot be built, the caller must be able
         // to SEE that — a silent fall back to claude would mean Claude
         // reviewing Claude while the PR claims an independent approval.
-        let _g = env_guard();
+        let _env = test_env_lock();
         let prev = std::env::var("CODEX_CLI").ok();
         std::env::set_var("CODEX_CLI", "/nonexistent/codex-binary-for-test");
         let got = build_pinned(ProviderKind::Codex);
@@ -1821,12 +1822,6 @@ mod tests {
             got.is_none(),
             "an uninstalled provider must yield None, never a substitute"
         );
-    }
-
-    /// Serialises the env-mutating tests in this module (#709).
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Scripted provider double: returns a canned result and counts calls.

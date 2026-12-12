@@ -656,6 +656,7 @@ impl Reasoner for CodexCliReasoner {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use crate::providers::ModelTier;
     use std::os::unix::fs::PermissionsExt;
@@ -1166,7 +1167,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn codex_tool_calls_reach_the_default_log_when_the_preset_passes_no_logger() {
-        let _env = crate::reasoner::audit_env_guard();
+        let _env = test_env_lock();
         let prev = std::env::var("AUGMENTAGENT_TOOL_AUDIT").ok();
         std::env::remove_var("AUGMENTAGENT_TOOL_AUDIT");
         // The unit-test binary's state dir is a private scratch dir (or the

@@ -301,6 +301,7 @@ impl RouterConfig {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use crate::providers::{ModelTier, ProviderKind};
     pub(crate) fn fixture() -> serde_json::Value {
@@ -554,6 +555,7 @@ pub(crate) mod tests {
 
     #[test]
     fn explicitly_allowed_remote_router_requires_https_and_exact_host() {
+        let _env = test_env_lock();
         const NAME: &str = "model_router::tests::explicitly_allowed_remote_router_requires_https_and_exact_host";
         if std::env::var_os("JARVIS_TAILNET_ROUTER_CHILD").is_some() {
             let mut value = fixture();
