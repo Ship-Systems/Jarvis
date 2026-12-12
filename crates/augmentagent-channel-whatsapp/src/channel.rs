@@ -23,7 +23,7 @@
 //!   is set (the global ban-risk kill-switch). The channel never sends
 //!   directly — sends happen from the CLI approver on user Approve, same as
 //!   every other channel.
-//! - Groups / broadcast lists are dropped unconditionally (v1 = 1:1 only).
+//! - Groups require an active WhatsApp subscription; broadcast lists are dropped.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,11 +48,11 @@ use augmentagent_channel_core::reasoner::{draft_opts, triage_opts};
 use augmentagent_channel_core::trigger::{InboundSource, Trigger, WorkItem};
 use augmentagent_channel_core::Reasoner;
 use augmentagent_store::{
-    ActionStatus, Email, Store, TriageResult, NUDGE_INTERVAL_MS,
+    ActionStatus, Email, Store, SubscriptionMode, TriageResult, NUDGE_INTERVAL_MS,
 };
 
 use crate::api::WaClient;
-use crate::types::{WaEvent, WaMessage};
+use crate::types::{Jid, WaEvent, WaMessage};
 use crate::PLATFORM;
 
 /// Drain cadence. The socket is long-lived so events arrive in real time;
@@ -305,8 +305,19 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
         msg: WaMessage,
         outcome: &mut PollOutcome,
     ) -> anyhow::Result<()> {
-        // 1:1 only — drop groups / broadcast.
-        if !msg.chat.is_personal() {
+        let is_group = msg.chat.is_group();
+        if !msg.chat.is_personal() && !is_group {
+            outcome.groups_dropped += 1;
+            return Ok(());
+        }
+        let chat_jid = msg.chat.bare();
+        let subscription_mode = self
+            .store
+            .list_active_subscriptions(PLATFORM)?
+            .into_iter()
+            .find(|subscription| Jid::new(&subscription.channel_id).bare() == chat_jid)
+            .map(|subscription| subscription.mode);
+        if is_group && subscription_mode.is_none() {
             outcome.groups_dropped += 1;
             return Ok(());
         }
@@ -314,22 +325,25 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
         if self.config.dry_run && (msg.is_outbound() || augmentagent_phone::commands::recognizes(&msg.text)) {
             return Ok(());
         }
-        let chat_jid = msg.chat.bare();
-        // Agent control surface (#102): if this is the designated control
-        // chat, the message is a command/query to the agent — route it there
-        // and do NOT run it through inbound triage.
-        if let Some(control) = &self.control {
-            if control.is_control_chat(&chat_jid) {
-                match control.handle_control_message(&msg).await {
-                    Ok(true) => {
-                        outcome.messages_dispatched += 1;
-                        return Ok(());
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!(%chat_jid, "control surface handling failed: {e}");
-                        outcome.errors += 1;
-                        return Ok(());
+        // Groups are never a control surface, even when their sender is the
+        // linked owner or their JID matches a configured control chat.
+        if !is_group {
+            // Agent control surface (#102): if this is the designated control
+            // chat, the message is a command/query to the agent — route it there
+            // and do NOT run it through inbound triage.
+            if let Some(control) = &self.control {
+                if control.is_control_chat(&chat_jid) {
+                    match control.handle_control_message(&msg).await {
+                        Ok(true) => {
+                            outcome.messages_dispatched += 1;
+                            return Ok(());
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            warn!(%chat_jid, "control surface handling failed: {e}");
+                            outcome.errors += 1;
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -342,8 +356,9 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
         if augmentagent_phone::commands::sensitive(&msg.text) {
             return Ok(());
         }
-        // Inbound allowlist gate — even reading requires explicit opt-in.
-        if !self.store.is_whatsapp_inbound_allowed(&chat_jid)? {
+        // Personal chats retain the existing inbound allowlist gate. Groups
+        // are admitted only by their active subscription above.
+        if !is_group && !self.store.is_whatsapp_inbound_allowed(&chat_jid)? {
             outcome.not_allowlisted_dropped += 1;
             debug!(%chat_jid, "whatsapp chat not in inbound allowlist; dropped");
             return Ok(());
@@ -389,6 +404,15 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
         // message. Gate re-triage so we don't stack duplicate cards.
         if self.store.is_message_processed(&email.message_id)? {
             return Ok(());
+        }
+        match subscription_mode {
+            Some(SubscriptionMode::Digest) => return Ok(()),
+            Some(SubscriptionMode::StoreOnly) => {
+                self.store
+                    .mark_email_processed(&email.message_id, TriageResult::DigestOnly)?;
+                return Ok(());
+            }
+            Some(SubscriptionMode::Priority) | None => {}
         }
 
         outcome.messages_dispatched += 1;
@@ -947,7 +971,6 @@ mod tests {
     use super::*;
     use augmentagent_approval_discord::ApprovalError;
     use augmentagent_channel_core::ReasonerOpts;
-    use crate::types::Jid;
 
     /// Disable `gh issue create` for the whole test binary. The I7
     /// code-mode-failure → classic fallback path lives downstream of the
@@ -1324,6 +1347,139 @@ mod tests {
         let out = ch.poll_once().await.unwrap();
         assert_eq!(out.groups_dropped, 1);
         assert_eq!(out.messages_dispatched, 0);
+    }
+
+    #[tokio::test]
+    async fn digest_subscribed_group_is_stored_without_triage() {
+        let (store, _f) = tmp_store();
+        let group = "120363001234567890@g.us";
+        store
+            .upsert_subscription(PLATFORM, group, "synthetic group", SubscriptionMode::Digest, None)
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        let mut message = msg("group-digest", "group update");
+        message.chat = Jid::new(group);
+        message.sender = Jid::new("15557654321@s.whatsapp.net");
+        message.push_name = "Synthetic Sender".into();
+        message.metadata.quoted_message_id = "quoted-message".into();
+        message.metadata.mentioned_jids = vec!["15550000000@s.whatsapp.net".into()];
+        let id = message.stable_id();
+        ch.inbox.lock().await.push(message);
+
+        let out = ch.poll_once().await.unwrap();
+        let (kind, from, body): (String, String, String) = store
+            .with_conn(|c| c.query_row(
+                "SELECT kind, fromEmail, body FROM emails WHERE messageId = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ))
+            .unwrap();
+        let (triage, processed): (Option<String>, Option<i64>) = store
+            .with_conn(|c| c.query_row(
+                "SELECT triageResult, agentProcessedAt FROM emails WHERE messageId = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ))
+            .unwrap();
+        assert_eq!(out.groups_dropped, 0);
+        assert_eq!(kind, "group");
+        assert_eq!(from, "Synthetic Sender <whatsapp:15557654321@s.whatsapp.net>");
+        assert!(body.contains("[reply to quoted-message]"));
+        assert!(body.contains("[mentions 15550000000@s.whatsapp.net]"));
+        assert_eq!(triage, None);
+        assert_eq!(processed, None);
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn priority_subscribed_group_uses_triage() {
+        let (store, _f) = tmp_store();
+        let group = "120363001234567891@g.us";
+        store
+            .upsert_subscription(PLATFORM, group, "synthetic priority group", SubscriptionMode::Priority, None)
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        let mut message = msg("group-priority", "please triage");
+        message.chat = Jid::new(group);
+        ch.inbox.lock().await.push(message);
+
+        let out = ch.poll_once().await.unwrap();
+        assert_eq!(out.skipped, 1);
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn store_only_subscribed_group_makes_no_reasoner_call() {
+        let (store, _f) = tmp_store();
+        let group = "120363001234567892@g.us";
+        store
+            .upsert_subscription(
+                PLATFORM,
+                group,
+                "synthetic store-only group",
+                SubscriptionMode::StoreOnly,
+                None,
+            )
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        let mut message = msg("store-only", "save this");
+        message.chat = Jid::new(group);
+        let id = message.stable_id();
+        ch.inbox.lock().await.push(message);
+
+        ch.poll_once().await.unwrap();
+        assert!(store.is_message_processed(&id).unwrap());
+        let triage: Option<String> = store
+            .with_conn(|c| c.query_row(
+                "SELECT triageResult FROM emails WHERE messageId = ?1",
+                [&id],
+                |r| r.get(0),
+            ))
+            .unwrap();
+        assert_eq!(triage.as_deref(), Some("digest_only"));
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unsubscribed_group_is_still_dropped_and_group_owner_text_is_not_a_command() {
+        let (store, _f) = tmp_store();
+        let reasoner = Arc::new(ScriptedReasoner::new([]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        let mut message = msg("owner-group", "approve");
+        message.chat = Jid::new("120363001234567890@g.us");
+        message.sender = Jid::new("15559998888@s.whatsapp.net");
+        message.from_me = true;
+        ch.inbox.lock().await.push(message);
+
+        let out = ch.poll_once().await.unwrap();
+        assert_eq!(out.groups_dropped, 1);
+        assert_eq!(out.messages_dispatched, 0);
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let rows: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM emails", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[tokio::test]
