@@ -23,6 +23,17 @@ struct Web {
     thread: String,
 }
 
+fn ready_yolo_facts() -> crate::yolo_command::Facts {
+    crate::yolo_command::Facts {
+        readiness: Ok(()),
+        model: "yolo-test".into(),
+        zdr_requested: true,
+        shell: false,
+        web: None,
+        web_caveat: None,
+    }
+}
+
 fn web(root: &Path) -> Web {
     std::env::set_var(
         "AUGMENTAGENT_WEB_PROVIDERS_CONFIG",
@@ -31,10 +42,30 @@ fn web(root: &Path) -> Web {
     let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
     let handler = querier(root, &provider);
     let store = handler.conversation_store.clone().unwrap();
-    let runner = WebTurnRunner::new(
+    let runner = WebTurnRunner::with_commands(
         Arc::clone(&store),
         Arc::new(handler),
         root.display().to_string(),
+        vec![Arc::new(crate::web_owner_commands::WebOwnerCommands::with_yolo_facts(
+            Arc::clone(&store),
+            ready_yolo_facts,
+        ))],
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+    Web { store, runner, discord: querier(root, &provider), provider, thread }
+}
+
+fn web_with_uploads(root: &Path, uploads: PathBuf) -> Web {
+    std::env::set_var("AUGMENTAGENT_WEB_PROVIDERS_CONFIG", root.join("web-providers.json"));
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let handler = querier(root, &provider);
+    let store = handler.conversation_store.clone().unwrap();
+    let runner = WebTurnRunner::with_commands_and_uploads(
+        Arc::clone(&store), Arc::new(handler), root.display().to_string(),
+        vec![Arc::new(crate::web_owner_commands::WebOwnerCommands::with_yolo_facts(
+            Arc::clone(&store), ready_yolo_facts,
+        ))],
+        Some(uploads),
     );
     let thread = store.web_create_thread(None).unwrap().id;
     Web { store, runner, discord: querier(root, &provider), provider, thread }
@@ -155,6 +186,126 @@ async fn web_loops_command_matches_discord_without_a_model_call() {
 }
 
 #[tokio::test]
+async fn web_yolo_opens_an_isolated_thread_without_a_model_call() {
+    let Some(root) = isolated(
+        "web_command_tests::web_yolo_opens_an_isolated_thread_without_a_model_call",
+        "WEB_COMMAND_YOLO_ROOT",
+    ) else {
+        return;
+    };
+    let web = web(&root);
+    let before = web.store.web_threads().unwrap();
+    let reply = web.say("yolo", "/yolo").await;
+    let after = web.store.web_threads().unwrap();
+    assert_eq!(after.len(), before.len() + 1, "{reply}");
+    assert!(reply.contains("unfiltered model"), "{reply}");
+    let yolo_thread = after
+        .iter()
+        .find(|thread| !before.iter().any(|before| before.id == thread.id))
+        .expect("yolo command did not create a thread");
+    web.no_model_call();
+    web.runner.submit(&yolo_thread.id, "yolo-prompt", "isolated prompt").unwrap();
+    for _ in 0..1000 {
+        if web.store.web_turn("yolo-prompt").unwrap().status == WebTurnStatus::Done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(web.provider.calls().len(), 1);
+    assert!(!web.store.web_fallback_history(&web.thread, "").unwrap().contains("isolated prompt"));
+}
+
+#[tokio::test]
+async fn web_journal_and_crm_are_dashboard_commands_without_a_model_call() {
+    let Some(root) = isolated(
+        "web_command_tests::web_journal_and_crm_are_dashboard_commands_without_a_model_call",
+        "WEB_COMMAND_JOURNAL_CRM_ROOT",
+    ) else {
+        return;
+    };
+    let web = web(&root);
+    assert_eq!(
+        web.say("journal", "!journal synthetic entry").await,
+        augmentagent_approval_discord::JOURNAL_NOT_CONFIGURED
+    );
+    let crm = web.say("crm", "/crm stats").await;
+    assert!(!crm.is_empty());
+    web.no_model_call();
+}
+
+#[tokio::test]
+async fn web_autoship_is_rejected_without_a_model_call() {
+    let Some(root) = isolated(
+        "web_command_tests::web_autoship_is_rejected_without_a_model_call",
+        "WEB_COMMAND_AUTOSHIP_ROOT",
+    ) else {
+        return;
+    };
+    let web = web(&root);
+    let reply = web.say("autoship", "!autoship").await;
+    assert_eq!(
+        reply,
+        "Autoship is unavailable in the dashboard because verified owner identity is unavailable."
+    );
+    web.no_model_call();
+}
+
+#[tokio::test]
+async fn web_autoship_with_an_attachment_is_rejected_without_a_model_call() {
+    let Some(root) = isolated(
+        "web_command_tests::web_autoship_with_an_attachment_is_rejected_without_a_model_call",
+        "WEB_COMMAND_AUTOSHIP_ATTACHMENT_ROOT",
+    ) else {
+        return;
+    };
+    let uploads = tempfile::tempdir().unwrap();
+    let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let file = uploads.path().join(id);
+    std::fs::write(&file, b"synthetic attachment").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(
+        uploads.path().join(format!("{id}.json")),
+        r#"{"name":"note.txt","mime":"text/plain","size":20}"#,
+    )
+    .unwrap();
+    let web = web_with_uploads(&root, uploads.path().to_path_buf());
+    web.runner
+        .submit_with(&web.thread, "autoship-attachment", "!autoship", &[id.to_string()])
+        .unwrap();
+    for _ in 0..1000 {
+        if web.store.web_turn("autoship-attachment").unwrap().status == WebTurnStatus::Done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        web.store.web_turn("autoship-attachment").unwrap().status,
+        WebTurnStatus::Done
+    );
+    let reply: String = web
+        .store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT text FROM web_chat_messages WHERE turn_id = ?1 AND role = 'jarvis'",
+                ["autoship-attachment"],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        reply,
+        "Autoship is unavailable in the dashboard because verified owner identity is unavailable."
+    );
+    assert!(!file.exists());
+    assert!(!uploads.path().join(format!("{id}.json")).exists());
+    web.no_model_call();
+}
+
+#[tokio::test]
 async fn web_help_lists_the_web_commands_without_a_model_call() {
     let Some(root) = isolated(
         "web_command_tests::web_help_lists_the_web_commands_without_a_model_call",
@@ -165,7 +316,9 @@ async fn web_help_lists_the_web_commands_without_a_model_call() {
     let web = web(&root);
     for (turn, text) in [("help", "help"), ("slash", "/help"), ("sigil", "!help")] {
         let help = web.say(turn, text).await;
-        for command in ["/model", "/search", "!loops", "!journal", "/crm", "help"] {
+        for command in [
+            "/model", "/search", "!loops", "!journal", "/crm", "/yolo", "!autoship", "help",
+        ] {
             assert!(help.contains(command), "{text}: {help}");
         }
     }

@@ -50,6 +50,22 @@ pub fn web_audit_ctx(thread_id: &str, turn_id: &str) -> AuditCtx {
     }
 }
 
+fn web_yolo_audit_ctx(thread_id: &str, turn_id: &str) -> AuditCtx {
+    let mut ctx = web_audit_ctx(thread_id, turn_id);
+    let id = thread_id.bytes().fold(14695981039346656037_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(1099511628211)
+    });
+    ctx.channel_id = Some(serenity::model::id::ChannelId::new(id.max(1)));
+    ctx
+}
+
+fn is_yolo_thread(store: &Store, thread_id: &str) -> bool {
+    store
+        .web_thread(thread_id)
+        .ok()
+        .is_some_and(|thread| thread.title == "Yolo")
+}
+
 tokio::task_local! {
     /// The web thread whose turn is running (#2777). Set only by the runner.
     static WEB_THREAD: String;
@@ -227,6 +243,17 @@ impl WebTurnRunner {
         None
     }
 
+    /// Commands do not consume attachments as model input. Consume staged
+    /// uploads anyway, so a command turn cannot leave them behind.
+    async fn discard_command_attachments(&self, attachments: &[web_attachments::WebAttachment]) {
+        if let (Some(dir), false) = (&self.uploads, attachments.is_empty()) {
+            for attachment in attachments {
+                let _ = tokio::fs::remove_file(dir.join(&attachment.id)).await;
+                let _ = tokio::fs::remove_file(dir.join(format!("{}.json", attachment.id))).await;
+            }
+        }
+    }
+
     async fn run(
         &self,
         thread_id: &str,
@@ -246,15 +273,13 @@ impl WebTurnRunner {
         }
         // #2874 — an owner command is answered without a model call, after
         // the same claim, so a cancelled turn runs no command.
-        if attachments.is_empty() && self.handler.is_web_owner_command(text) {
-            return self.run_command(thread_id, turn_id, text).await;
+        if let Some(reply) = self.command_reply(thread_id, text).await {
+            self.discard_command_attachments(&attachments).await;
+            return self.answer_command(turn_id, &reply);
         }
-        // #2817 — a registered command (`loop …`, "remind me …") is answered
-        // without a model call too.
-        if attachments.is_empty() {
-            if let Some(reply) = self.command_reply(thread_id, text).await {
-                return self.answer_command(turn_id, &reply);
-            }
+        if self.handler.is_web_owner_command(text) {
+            self.discard_command_attachments(&attachments).await;
+            return self.run_command(thread_id, turn_id, text).await;
         }
         // The turn's attachment files, deleted once the model call returns.
         let prepared = match (&self.uploads, attachments.is_empty()) {
@@ -303,14 +328,27 @@ impl WebTurnRunner {
                 if !started.swap(true, Ordering::SeqCst) && !store.web_start_turn(turn_id)? {
                     anyhow::bail!("web turn was cancelled before it started");
                 }
-                let ctx = web_audit_ctx(thread_id, turn_id);
-                let answer = in_web_turn(
-                    thread_id,
-                    augmentagent_approval_discord::interaction::owner_history(
-                        true,
-                        self.handler.answer(&ctx, &prompt),
-                    ),
-                )
+                let yolo = is_yolo_thread(store, thread_id);
+                let ctx = if yolo {
+                    web_yolo_audit_ctx(thread_id, turn_id)
+                } else {
+                    web_audit_ctx(thread_id, turn_id)
+                };
+                let answer = in_web_turn(thread_id, async {
+                    if yolo {
+                        augmentagent_approval_discord::interaction::yolo_turn(
+                            true,
+                            self.handler.answer(&ctx, &prompt),
+                        )
+                        .await
+                    } else {
+                        augmentagent_approval_discord::interaction::owner_history(
+                            true,
+                            self.handler.answer(&ctx, &prompt),
+                        )
+                        .await
+                    }
+                })
                 .await;
                 answer_failed.store(answer.is_err(), Ordering::SeqCst);
                 answer
