@@ -329,6 +329,45 @@ class WordSigningTests(unittest.TestCase):
         prose = docx(para(run("This agreement starts on signature by both parties.")))
         self.assertEqual(sign_docx.lines(dict(docx=b64(prose)))["lines"], [])
 
+    def test_headers_and_footers_are_candidates_and_only_selected_part_changes(self):
+        source = docx(para(run("Body Signature: _____")))
+        out = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(source)) as src, zipfile.ZipFile(out, "w") as dst:
+            for info in src.infolist():
+                dst.writestr(info, src.read(info))
+            dst.writestr("word/header1.xml", f'<w:hdr {NS}>{para(run("Header Signature: _____"))}</w:hdr>')
+            dst.writestr("word/footer1.xml", f'<w:ftr {NS}>{para(run("Footer Signature: _____"))}</w:ftr>')
+        raw = out.getvalue()
+        lines = sign_docx.lines(dict(docx=b64(raw)))["lines"]
+        self.assertEqual([line["part"] for line in lines], ["word/document.xml", "word/header1.xml", "word/footer1.xml"])
+        placement = sign_docx.resolve(dict(docx=b64(raw), target={"line": 2}, width=None))
+        self.assertEqual(sign_docx.resolve(dict(docx=b64(raw), target={"anchor_text": "Header Signature"}, width=None))["part"], "word/header1.xml")
+        signed = sign_docx.sign(dict(docx=b64(raw), png=b64(signature_png()), placement=placement))
+        self.assertEqual(part(raw, "word/document.xml"), part(signed, "word/document.xml"))
+        self.assertEqual(part(raw, "word/footer1.xml"), part(signed, "word/footer1.xml"))
+        self.assertEqual(part(raw, "word/_rels/document.xml.rels"), part(signed, "word/_rels/document.xml.rels"))
+        self.assertIn("<w:drawing>", part(signed, "word/header1.xml"))
+        self.assertIn("Relationship", part(signed, "word/_rels/header1.xml.rels"))
+
+    def test_table_style_exact_row_height_refuses_an_oversized_signature(self):
+        styles = ('<w:style w:type="table" w:styleId="SignatureTable"><w:trPr>'
+                  '<w:trHeight w:val="200" w:hRule="exact"/></w:trPr></w:style>')
+        body = ('<w:tbl><w:tblPr><w:tblStyle w:val="SignatureTable"/></w:tblPr><w:tr>'
+                '<w:tc><w:p><w:r><w:t>Signature:</w:t></w:r></w:p></w:tc>'
+                '<w:tc><w:p/></w:tc></w:tr></w:tbl>')
+        raw = docx(para(run("Terms.")) + body, styles=styles)
+        with self.assertRaisesRegex(ValueError, "row has a fixed height"):
+            sign_line(raw)
+
+    def test_table_style_inheritance_and_at_least_rows_are_not_clipped(self):
+        body = ('<w:tbl><w:tblPr><w:tblStyle w:val="Child"/></w:tblPr><w:tr>'
+                '<w:tc><w:p><w:r><w:t>Signature:</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>')
+        inherited = ('<w:style w:type="table" w:styleId="Parent"><w:trPr><w:trHeight w:val="1000" w:hRule="exact"/></w:trPr></w:style>'
+                     '<w:style w:type="table" w:styleId="Child"><w:basedOn w:val="Parent"/></w:style>')
+        self.assertIn("<w:drawing>", part(sign_line(docx(para(run("Terms.")) + body, styles=inherited)), "word/document.xml"))
+        at_least = '<w:style w:type="table" w:styleId="Child"><w:trPr><w:trHeight w:val="1" w:hRule="atLeast"/></w:trPr></w:style>'
+        self.assertIn("<w:drawing>", part(sign_line(docx(para(run("Terms.")) + body, styles=at_least)), "word/document.xml"))
+
 
 if __name__ == "__main__":
     unittest.main()
