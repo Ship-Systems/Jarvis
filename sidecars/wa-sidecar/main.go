@@ -146,7 +146,7 @@ type sidecar struct {
 	outbound      *outboundLedger
 	history       *historyLedger
 	media         *mediaCache
-	downloadMedia func(context.Context, *waE2E.ImageMessage) ([]byte, error)
+	downloadMedia func(context.Context, whatsmeow.DownloadableMessage) ([]byte, error)
 	// writeMu protects clients/lastQR and serializes writes to each socket.
 	writeMu sync.Mutex
 	clients map[net.Conn]struct{}
@@ -270,8 +270,8 @@ func (s *sidecar) handleWAEvent(rawEvt interface{}) {
 			agentOutbound = s.agentOutbound(s.client.Store.ID.ToNonAD().String(), evt.Info.Chat.ToNonAD().String(), string(evt.Info.ID))
 		}
 		chat := evt.Info.Chat.ToNonAD()
-		if image := evt.Message.GetImageMessage(); s.media != nil && image != nil && chat.Server == "s.whatsapp.net" {
-			s.media.insert(mediaKey(chat.String(), string(evt.Info.ID)), image, time.Now())
+		if entry, ok := retainedMedia(evt.Message); s.media != nil && chat.Server == "s.whatsapp.net" && ok {
+			s.media.insert(mediaKey(chat.String(), string(evt.Info.ID)), entry, time.Now())
 		}
 		historyID := string(evt.Info.ID)
 		if (evt.IsEdit || isRevoke) && quotedID != "" {

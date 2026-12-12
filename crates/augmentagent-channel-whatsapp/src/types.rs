@@ -130,6 +130,16 @@ pub struct WaMessageMetadata {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaDownloadedMedia {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub mime_type: String,
+    #[serde(default)]
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaMediaDescriptor {
     pub kind: String,
     #[serde(default)]

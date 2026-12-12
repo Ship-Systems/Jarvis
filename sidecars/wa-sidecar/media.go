@@ -5,21 +5,22 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 )
 
 const (
-	mediaCacheLimit = 500
-	mediaMaxAge     = 48 * time.Hour
-	mediaMaxSize    = 8 * 1024 * 1024
+	mediaCacheLimit = 256
+	mediaMaxAge     = 24 * time.Hour
 )
+
+const unavailableMediaMessage = "media is no longer available; ask the sender to resend"
 
 type mediaState int
 
@@ -30,7 +31,10 @@ const (
 )
 
 type mediaEntry struct {
-	image    *waE2E.ImageMessage
+	part     whatsmeow.DownloadableMessage
+	mimeType string
+	fileName string
+	size     uint64
 	received time.Time
 }
 
@@ -44,13 +48,14 @@ func newMediaCache() *mediaCache {
 	return &mediaCache{entries: make(map[string]mediaEntry)}
 }
 
-func (c *mediaCache) insert(key string, image *waE2E.ImageMessage, received time.Time) {
+func (c *mediaCache) insert(key string, entry mediaEntry, received time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.entries[key]; ok {
 		c.removeFromOrder(key)
 	}
-	c.entries[key] = mediaEntry{image: image, received: received}
+	entry.received = received
+	c.entries[key] = entry
 	c.order = append(c.order, key)
 	c.prune(time.Now())
 	for len(c.order) > mediaCacheLimit {
@@ -60,19 +65,19 @@ func (c *mediaCache) insert(key string, image *waE2E.ImageMessage, received time
 	}
 }
 
-func (c *mediaCache) get(key string, now time.Time) (*waE2E.ImageMessage, mediaState) {
+func (c *mediaCache) get(key string, now time.Time) (mediaEntry, mediaState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
 	if !ok {
-		return nil, mediaMissing
+		return mediaEntry{}, mediaMissing
 	}
 	if now.Sub(entry.received) > mediaMaxAge {
 		delete(c.entries, key)
 		c.removeFromOrder(key)
-		return nil, mediaExpired
+		return mediaEntry{}, mediaExpired
 	}
-	return entry.image, mediaAvailable
+	return entry, mediaAvailable
 }
 
 func (c *mediaCache) len() int {
@@ -99,61 +104,81 @@ func (c *mediaCache) removeFromOrder(key string) {
 	}
 }
 
-func mediaDirectory() string {
-	if dir := os.Getenv("AUGMENTAGENT_WA_MEDIA_DIR"); dir != "" {
-		return dir
+func retainedMedia(m *waE2E.Message) (mediaEntry, bool) {
+	if m == nil {
+		return mediaEntry{}, false
 	}
-	state := os.Getenv("XDG_STATE_HOME")
-	if state == "" {
-		home, _ := os.UserHomeDir()
-		state = filepath.Join(home, ".local", "state")
+	if v := m.GetImageMessage(); v != nil {
+		return mediaEntry{part: v, mimeType: v.GetMimetype(), size: v.GetFileLength()}, true
 	}
-	return filepath.Join(state, "augmentagent", "wa-media")
+	if v := m.GetDocumentMessage(); v != nil {
+		return mediaEntry{part: v, mimeType: v.GetMimetype(), fileName: v.GetFileName(), size: v.GetFileLength()}, true
+	}
+	if v := m.GetVideoMessage(); v != nil {
+		return mediaEntry{part: v, mimeType: v.GetMimetype(), size: v.GetFileLength()}, true
+	}
+	if v := m.GetAudioMessage(); v != nil {
+		return mediaEntry{part: v, mimeType: v.GetMimetype(), size: v.GetFileLength()}, true
+	}
+	if v := m.GetStickerMessage(); v != nil {
+		return mediaEntry{part: v, mimeType: v.GetMimetype(), size: v.GetFileLength()}, true
+	}
+	return mediaEntry{}, false
 }
 
-func imageExtension(mime string) (string, bool) {
+func mediaDirectory() string {
+	return filepath.Join(filepath.Dir(storePath()), "media")
+}
+
+func mediaExtension(mime string) string {
 	switch mime {
 	case "image/jpeg":
-		return "jpg", true
+		return "jpg"
 	case "image/png":
-		return "png", true
+		return "png"
 	case "image/webp":
-		return "webp", true
+		return "webp"
 	case "image/gif":
-		return "gif", true
+		return "gif"
+	case "video/mp4":
+		return "mp4"
+	case "audio/ogg":
+		return "ogg"
+	case "audio/mpeg":
+		return "mp3"
+	case "application/pdf":
+		return "pdf"
 	default:
-		return "", false
+		return "bin"
 	}
 }
 
 func (s *sidecar) opDownloadMedia(conn net.Conn, req rpcRequest) {
 	var params struct {
-		Key string `json:"key"`
+		ChatJID   string `json:"chat_jid"`
+		MessageID string `json:"message_id"`
+		MaxBytes  int64 `json:"max_bytes"`
 	}
-	if err := json.Unmarshal(req.Params, &params); err != nil || params.Key == "" {
-		s.fail(conn, req.RequestID, "NotCached", "media is not cached")
+	if err := json.Unmarshal(req.Params, &params); err != nil || params.ChatJID == "" || params.MessageID == "" || params.MaxBytes <= 0 {
+		s.fail(conn, req.RequestID, "BadRequest", "chat_jid, message_id, and positive max_bytes required")
+		return
+	}
+	chat, err := validChatJID(params.ChatJID)
+	if err != nil {
+		s.fail(conn, req.RequestID, "BadRequest", "bad jid")
 		return
 	}
 	if s.media == nil {
-		s.fail(conn, req.RequestID, "NotCached", "media is not cached")
+		s.fail(conn, req.RequestID, "Unavailable", unavailableMediaMessage)
 		return
 	}
-	image, state := s.media.get(params.Key, time.Now())
-	switch state {
-	case mediaMissing:
-		s.fail(conn, req.RequestID, "NotCached", "media is not cached")
-		return
-	case mediaExpired:
-		s.fail(conn, req.RequestID, "Expired", "cached media has expired")
+	entry, state := s.media.get(mediaKey(chat, params.MessageID), time.Now())
+	if state != mediaAvailable {
+		s.fail(conn, req.RequestID, "Unavailable", unavailableMediaMessage)
 		return
 	}
-	if image.GetFileLength() > mediaMaxSize {
+	if entry.size > uint64(params.MaxBytes) {
 		s.fail(conn, req.RequestID, "TooLarge", "media exceeds size limit")
-		return
-	}
-	extension, ok := imageExtension(image.GetMimetype())
-	if !ok {
-		s.fail(conn, req.RequestID, "DownloadFailed", "unsupported media type")
 		return
 	}
 	download := s.downloadMedia
@@ -162,16 +187,14 @@ func (s *sidecar) opDownloadMedia(conn net.Conn, req rpcRequest) {
 			s.fail(conn, req.RequestID, "DownloadFailed", "media download unavailable")
 			return
 		}
-		download = func(ctx context.Context, image *waE2E.ImageMessage) ([]byte, error) {
-			return s.client.Download(ctx, image)
-		}
+		download = s.client.Download
 	}
-	bytes, err := download(context.Background(), image)
+	bytes, err := download(context.Background(), entry.part)
 	if err != nil {
 		s.fail(conn, req.RequestID, "DownloadFailed", "media download failed")
 		return
 	}
-	if len(bytes) > mediaMaxSize {
+	if int64(len(bytes)) > params.MaxBytes {
 		s.fail(conn, req.RequestID, "TooLarge", "media exceeds size limit")
 		return
 	}
@@ -180,8 +203,9 @@ func (s *sidecar) opDownloadMedia(conn net.Conn, req rpcRequest) {
 		s.fail(conn, req.RequestID, "DownloadFailed", "media storage failed")
 		return
 	}
-	sum := sha256.Sum256([]byte(params.Key))
-	path := filepath.Join(dir, hex.EncodeToString(sum[:])+"."+extension)
+	sum := sha256.Sum256(bytes)
+	hash := hex.EncodeToString(sum[:])
+	path := filepath.Join(dir, hash+"."+mediaExtension(entry.mimeType))
 	if err := os.WriteFile(path, bytes, 0600); err != nil {
 		s.fail(conn, req.RequestID, "DownloadFailed", "media storage failed")
 		return
@@ -190,9 +214,12 @@ func (s *sidecar) opDownloadMedia(conn net.Conn, req rpcRequest) {
 		s.fail(conn, req.RequestID, "DownloadFailed", "media storage failed")
 		return
 	}
-	s.ok(conn, req.RequestID, map[string]string{"path": path, "mime": image.GetMimetype()})
+	s.ok(conn, req.RequestID, map[string]interface{}{
+		"path": path, "size": len(bytes), "sha256": hash,
+		"mime_type": entry.mimeType, "file_name": entry.fileName,
+	})
 }
 
 func mediaKey(chat string, id string) string {
-	return fmt.Sprintf("%s|%s", chat, id)
+	return chat + "|" + id
 }
