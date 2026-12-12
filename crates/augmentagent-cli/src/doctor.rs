@@ -25,7 +25,7 @@
 //! from an explicitly requested credential-access probe.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -145,6 +145,7 @@ pub async fn run(
     findings.push(check_sqlite_migrated().await);
     // 3. keyring_reachable — secret-tool present + libsecret reachable
     findings.push(check_keyring_reachable().await);
+    findings.push(check_provider_supervision());
     if keychain_probe {
         findings.push(if cfg!(target_os = "macos") {
             check_keychain_probe_with(std::path::Path::new("security"), Duration::from_secs(30))
@@ -220,12 +221,23 @@ pub async fn run(
     findings.push(check_env_file_present());
     // 11. socialapi — key present? accounts active? (#245)
     findings.push(check_socialapi(&store));
+    findings.push(web_providers_finding(
+        &crate::web::availability(&augmentagent_channel_core::secret_loader::load_provider_key).0,
+        |flag| std::env::var(flag).ok().as_deref() == Some("1"),
+    ));
+    findings.push(yolo_profile_finding(augmentagent_channel_core::yolo::readiness()));
+    findings.push(tabagent_finding(
+        crate::tabagent_tool::readiness(&|name| std::env::var(name).ok()).await,
+    ));
     findings.push(check_message_index(&store));
+    findings.extend(check_provider_logins(&augmentagent_channel_core::CooldownLatch::system()));
+    findings.push(check_linkedin_session(&store));
     findings.push(check_embeddings_provider());
     // 12. calendar — configured (Composio + gmail entities) but unscheduled? (#376)
     findings.push(check_calendar_scheduled(&store));
     // 13. reasoner chain — configured providers + the model each tier runs (#658)
     findings.push(check_reasoner_chain());
+    findings.push(check_gemini_cwd_env());
     findings.extend(check_reasoner_workloads());
     // 14. reasoner CLI gate — is the daemon's #898 gate wedged? (#954)
     findings.push(check_reasoner_gate());
@@ -305,6 +317,37 @@ pub async fn run(
 // ---------------------------------------------------------------------------
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn provider_supervision_finding(os: &str, children_readable: bool) -> Finding {
+    const NAME: &str = "provider_supervision";
+    if os != "linux" {
+        return Finding::error(
+            NAME,
+            "provider supervision needs Linux subreaper and /proc support; provider calls cannot run on this host yet (#1252)",
+            None,
+        );
+    }
+    if children_readable {
+        Finding::ok(NAME, "subreaper supervision available")
+    } else {
+        Finding::error(
+            NAME,
+            "provider calls fail: kernel lacks /proc/<pid>/task/<tid>/children",
+            None,
+        )
+    }
+}
+
+fn check_provider_supervision() -> Finding {
+    let os = std::env::consts::OS;
+    let children_readable = if os == "linux" {
+        let pid = std::process::id();
+        std::fs::read(format!("/proc/self/task/{pid}/children")).is_ok()
+    } else {
+        false
+    };
+    provider_supervision_finding(os, children_readable)
+}
 
 async fn check_sqlite_open() -> Finding {
     let db_path = std::env::var("AUGMENTAGENT_DB").unwrap_or_else(|_| "data.db".to_string());
@@ -833,31 +876,104 @@ fn check_env_file_present() -> Finding {
 ///   * warn  — key set but no active accounts (connect one), or
 ///   * warn  — no key at all (optional integration, so never error).
 /// The suggested_cmd points operators at the connect flow.
+/// #2209 — which web providers are usable for search and for fetch, from
+/// configured credentials only (never a live call). A model that cannot run
+/// native web tools is blind without at least one search provider, so that
+/// case is a warning when such a profile is enabled.
+fn web_providers_finding(
+    availability: &crate::web::Availability,
+    enabled: impl Fn(&str) -> bool,
+) -> Finding {
+    use crate::web::{Kind, ProviderId, Support};
+    let ids = |kind| {
+        let available = availability.available(kind);
+        if available.is_empty() {
+            "none".to_string()
+        } else {
+            available.iter().map(|id| id.id()).collect::<Vec<_>>().join(", ")
+        }
+    };
+    let mut missing = Vec::new();
+    for id in ProviderId::ALL {
+        for kind in [Kind::Search, Kind::Fetch] {
+            if let Support::Missing(names) = availability.support(id, kind) {
+                missing.push(format!("{} {} needs {}", id.id(), kind.name(), names.join(", ")));
+            }
+        }
+    }
+    let mut message = format!("search: {}; fetch: {}", ids(Kind::Search), ids(Kind::Fetch));
+    if !missing.is_empty() {
+        message.push_str(&format!(". Not configured: {}", missing.join("; ")));
+    }
+    let needs_web = [
+        "AUGMENTAGENT_MODEL_QWEN_ENABLED",
+        "AUGMENTAGENT_MODEL_GLM_ENABLED",
+        augmentagent_channel_core::yolo::ENABLED_ENV,
+    ]
+        .into_iter()
+        .any(enabled);
+    if needs_web && availability.available(Kind::Search).is_empty() {
+        Finding::warn(
+            "web_providers",
+            format!("a model without native web tools is enabled but no web search provider is configured. {message}"),
+            Some("see docs/WEB-PROVIDERS.md"),
+        )
+    } else {
+        Finding::ok("web_providers", message)
+    }
+}
+
+/// #2213 — the yolo profile is off unless the operator enables it; when it
+/// is enabled, name the one thing that keeps it from running. No live call.
+fn yolo_profile_finding(readiness: Result<(), augmentagent_channel_core::yolo::NotReady>) -> Finding {
+    use augmentagent_channel_core::yolo::NotReady;
+    match readiness {
+        Ok(()) => Finding::ok("yolo_profile", "ready".to_string()),
+        Err(NotReady::Disabled) => Finding::ok("yolo_profile", "disabled".to_string()),
+        Err(cause) => Finding::warn(
+            "yolo_profile",
+            format!("enabled but not ready: {}", cause.sentence()),
+            None::<&str>,
+        ),
+    }
+}
+
 fn check_socialapi(store: &Store) -> Finding {
-    let key_present = socialapi_key_present();
-    let accounts = store
-        .active_socialapi_account_ids()
-        .map(|v| v.len())
-        .unwrap_or(0);
+    let active = store.active_socialapi_account_ids().map(|v| v.len()).unwrap_or(0);
+    let handles = store.socialapi_account_handles().map(|v| v.len()).unwrap_or(0);
+    socialapi_finding(socialapi_key_present(), active, handles)
+}
 
+/// #3274 — a pushed DM is attributed against the registered account
+/// handles; with none, every push waits for the poll.
+fn socialapi_finding(key_present: bool, active: usize, handles: usize) -> Finding {
     let connect_hint = "augmentagent socialapi connect (or connect via the dashboard)";
-
-    match (key_present, accounts) {
-        (true, n) if n > 0 => Finding::ok(
-            "socialapi",
-            format!("SocialAPI.ai key set, {n} active account(s)"),
-        ),
-        (true, _) => Finding::warn(
-            "socialapi",
-            "SocialAPI.ai key set but no active accounts".to_string(),
-            Some(connect_hint),
-        ),
-        (false, _) => Finding::warn(
+    match (key_present, active, handles) {
+        (false, _, _) => Finding::warn(
             "socialapi",
             "no SocialAPI.ai key in env, keyring, or dashboard config \
              (SocialAPI.ai integration inactive)"
                 .to_string(),
             Some(connect_hint),
+        ),
+        (true, 0, _) => Finding::warn(
+            "socialapi",
+            "SocialAPI.ai key set but no active accounts: pushed DMs wait for the poll. \
+             The daemon registers the provider's accounts on its next DM poll"
+                .to_string(),
+            Some(connect_hint),
+        ),
+        (true, n, 0) => Finding::warn(
+            "socialapi",
+            format!(
+                "SocialAPI.ai key set, {n} active account(s), but no account handle is registered: \
+                 pushed DMs wait for the poll"
+            ),
+            Some(connect_hint),
+        ),
+        (true, n, _) => Finding::ok(
+            "socialapi",
+            format!("SocialAPI.ai key set, {n} active account(s), DM webhook path usable"),
         ),
     }
 }
@@ -901,6 +1017,38 @@ fn socialapi_key_present() -> bool {
     matches!(val, Ok(v) if !v.trim().is_empty())
 }
 
+/// TabAgent browser tools: token file and `/v1/health`. Optional, so never
+/// an error; an unreachable bridge is a warning (Chrome or TabAgent is down).
+fn tabagent_finding(readiness: crate::tabagent_tool::Readiness) -> Finding {
+    use crate::tabagent_tool::Readiness;
+    let hint = Some("see docs/TABAGENT.md");
+    match readiness {
+        Readiness::NotConfigured => Finding::ok("tabagent", "not configured (optional; no TabAgent token file)"),
+        Readiness::Unusable(why) => Finding::warn("tabagent", format!("TabAgent tools disabled: {why}"), hint),
+        Readiness::Offline(why) => Finding::warn("tabagent", format!("browser offline: {why}"), Some("tabagent serve (on the Legion)")),
+        Readiness::Ready(what) => Finding::ok("tabagent", what),
+    }
+}
+
+/// #3277 — a provider the fallback chain has latched on a refused login.
+/// The daemon keeps serving from the next provider, so this is the only
+/// place a lost login shows up before a turn with no fallback fails.
+fn check_provider_logins(latch: &augmentagent_channel_core::CooldownLatch) -> Vec<Finding> {
+    [("claude", "claude auth login"), ("codex", "codex login")]
+        .into_iter()
+        .filter_map(|(provider, fix)| {
+            let (_, reason) = latch.latched_entry(provider)?;
+            augmentagent_channel_core::fallback::is_auth_latch(&reason).then(|| {
+                Finding::warn(
+                    "provider_login",
+                    format!("{provider} login refused; its calls are served by fallback providers ({reason})"),
+                    Some(fix),
+                )
+            })
+        })
+        .collect()
+}
+
 /// #1102 — structured message index coverage. Warn-only: search still
 /// works from `emails` when the index lags.
 fn check_message_index(store: &Store) -> Finding {
@@ -920,6 +1068,33 @@ fn check_message_index(store: &Store) -> Finding {
             "message_index",
             format!("message index check failed: {e:#}"),
             Some("augmentagent messages reindex"),
+        ),
+    }
+}
+
+/// #2255 — a LinkedIn session that needs a new login. An error, not a warn:
+/// nothing on the channel is read until the owner logs in again.
+fn check_linkedin_session(store: &Store) -> Finding {
+    use augmentagent_channel_linkedin::session_guard;
+    match session_guard::dead_sessions(store) {
+        Ok(dead) if dead.is_empty() => Finding::ok("linkedin_session", "no rejected LinkedIn session"),
+        Ok(dead) => Finding::error(
+            "linkedin_session",
+            dead.iter()
+                .map(|d| {
+                    let since = chrono::DateTime::from_timestamp_millis(d.since_ms)
+                        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                        .unwrap_or_else(|| d.since_ms.to_string());
+                    format!("LinkedIn is not being read for {} since {since}: {}", d.account, d.error)
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            Some(session_guard::LOGIN_COMMAND),
+        ),
+        Err(e) => Finding::warn(
+            "linkedin_session",
+            format!("LinkedIn session check failed: {e:#}"),
+            None,
         ),
     }
 }
@@ -1094,6 +1269,64 @@ fn reasoner_chain_finding(raw: &str, ineligible: &[(ProviderKind, String)]) -> F
             "reasoner_chain",
             format!("{chain} [{models}] — {}", problems.join("; ")),
             Some("AUGMENTAGENT_REASONER_CHAIN=claude,codex,gemini,cerebras"),
+        )
+    }
+}
+
+/// Finds dotenv files that Gemini loads while walking its pinned cwd ancestors.
+fn stray_env_files(start: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut current = Some(start);
+
+    while let Some(dir) = current {
+        for path in [dir.join(".env"), dir.join(".gemini/.env")] {
+            if path.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                files.push(path);
+            }
+        }
+        current = dir.parent();
+    }
+
+    files
+}
+
+fn check_gemini_cwd_env() -> Finding {
+    let raw = std::env::var("AUGMENTAGENT_REASONER_CHAIN").unwrap_or_default();
+    if !parse_chain(&raw).providers.contains(&ProviderKind::Gemini) {
+        return Finding::ok(
+            "gemini_cwd_env",
+            "gemini is not in AUGMENTAGENT_REASONER_CHAIN — skipped",
+        );
+    }
+    let Some(wiki_root) = std::env::var_os("WIKI_ROOT").map(PathBuf::from) else {
+        return Finding::ok("gemini_cwd_env", "WIKI_ROOT is not set — skipped");
+    };
+    gemini_cwd_env_finding(&raw, &wiki_root)
+}
+
+fn gemini_cwd_env_finding(raw: &str, wiki_root: &Path) -> Finding {
+    if !parse_chain(raw).providers.contains(&ProviderKind::Gemini) {
+        return Finding::ok(
+            "gemini_cwd_env",
+            "gemini is not in AUGMENTAGENT_REASONER_CHAIN — skipped",
+        );
+    }
+
+    let files = stray_env_files(wiki_root);
+    if files.is_empty() {
+        Finding::ok("gemini_cwd_env", "no .env files in the Gemini cwd chain")
+    } else {
+        Finding::warn(
+            "gemini_cwd_env",
+            format!(
+                "Gemini loads .env files from its cwd chain: {}",
+                files
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some("move these files out of the Gemini cwd chain"),
         )
     }
 }
@@ -1320,19 +1553,81 @@ enum VmConfigProbe {
 const KVM_DEVICE: &str = "/dev/kvm";
 
 fn check_build_vm() -> Finding {
-    use augmentagent_channel_core::codex_tools::{build_runner, BuildRunner};
-    let runner = build_runner();
-    let config = match &runner {
+    use augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config;
+    let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
+    check_build_vm_with(
+        std::env::consts::OS,
+        &augmentagent_channel_core::codex_tools::build_runner(),
+        sandbox_for_config,
+        || probe_kvm(std::path::Path::new(KVM_DEVICE)),
+        &user,
+    )
+}
+
+/// D8: a v2 (gVisor) runtime config reports the preflight `sandbox:<status>`
+/// from the shared probe and cache, and `/dev/kvm` is never examined. A v1
+/// (QEMU) config keeps today's KVM finding until Stage 9b removes it.
+fn check_build_vm_with(
+    os: &str,
+    runner: &augmentagent_channel_core::codex_tools::BuildRunner,
+    sandbox: impl FnOnce(&std::path::Path) -> Option<String>,
+    kvm: impl FnOnce() -> KvmProbe,
+    user: &str,
+) -> Finding {
+    use augmentagent_channel_core::codex_tools::BuildRunner;
+    if os != "linux" {
+        return build_vm_finding(os, runner, &VmConfigProbe::Missing, &KvmProbe {
+            exists: false,
+            read_write: false,
+            durable: false,
+        }, user);
+    }
+    if let BuildRunner::Vm(path) = runner {
+        if let Some(status) = sandbox(path) {
+            return sandbox_finding(&status);
+        }
+        // The shared probe reads only an owner-private file. A config that
+        // still declares a non-v1 version is a gVisor config, so it must not
+        // fall back to the QEMU/KVM finding ("qemu or kernel missing").
+        if declares_non_v1(path) {
+            return Finding::error("build_vm",
+                "sandbox:config-invalid — runtime.json must be owner-private (0600); Codex builds are denied",
+                Some("chmod 600 <runtime.json>  # owned by this user, then rerun augmentagent doctor"));
+        }
+    }
+    let config = match runner {
         BuildRunner::Vm(path) => probe_vm_config(path),
         _ => VmConfigProbe::Missing,
     };
-    let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
-    build_vm_finding(
-        &runner,
-        &config,
-        &probe_kvm(std::path::Path::new(KVM_DEVICE)),
-        &user,
-    )
+    build_vm_finding(os, runner, &config, &kvm(), user)
+}
+
+/// True when the file parses as a JSON object whose `version` is present and
+/// not `1` (D9's migration switch). Missing, unreadable, unparsable or v1
+/// configs return false and keep today's finding.
+fn declares_non_v1(path: &std::path::Path) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|value| value.get("version").cloned())
+        .is_some_and(|version| version != 1)
+}
+
+fn sandbox_finding(status: &str) -> Finding {
+    const NAME: &str = "build_vm";
+    let message = format!("sandbox:{status}");
+    let (detail, fix) = match status {
+        "ready" => return Finding::ok(NAME, format!("{message} — gVisor runtime pinned, launcher permitted, smoke test passed")),
+        "unsupported-os" => ("the gVisor sandbox needs Linux; Codex builds are denied on this host", "see docs/BUILD-VM.md"),
+        "config-invalid" => ("runtime.json v2 failed its schema or pin checks (gvisor_dir, gvisor_manifest, launcher_sha256)",
+            "augmentagent autopr readiness --json  # runtime.build_status names the failing check"),
+        "launcher-unavailable" => ("the root runsc launcher is missing, not root-owned, or not permitted by sudo",
+            "sudo -n -l /usr/local/libexec/jarvis-runsc  # see docs/RUNSC-LAUNCHER.md"),
+        "smoke-failed" => ("the sandbox smoke test (P1, P4, loopback-only networking) did not pass",
+            "python3 -I scripts/sandbox_backend.py --smoke <runtime.json>"),
+        _ => ("unrecognised sandbox status", "see docs/BUILD-VM.md"),
+    };
+    Finding::error(NAME, format!("{message} — {detail}; Codex builds are denied"), Some(fix))
 }
 
 fn probe_vm_config(path: &std::path::Path) -> VmConfigProbe {
@@ -1503,6 +1798,7 @@ fn durable_kvm_access(
 }
 
 fn build_vm_finding(
+    os: &str,
     runner: &augmentagent_channel_core::codex_tools::BuildRunner,
     config: &VmConfigProbe,
     kvm: &KvmProbe,
@@ -1511,6 +1807,16 @@ fn build_vm_finding(
     use augmentagent_channel_core::codex_tools::BuildRunner;
     const NAME: &str = "build_vm";
     const DOCS: &str = "see docs/BUILD-VM.md";
+    if os != "linux" {
+        return Finding::error(
+            NAME,
+            format!(
+                "{}; Codex build commands fail closed (JARVIS_READINESS:build_vm_unavailable)",
+                augmentagent_channel_core::codex_tools::BUILD_VM_UNAVAILABLE_REASON,
+            ),
+            None,
+        );
+    }
     let group_cmd = format!("sudo usermod -aG kvm {user}  # then log out fully (or reboot) and restart augmentagent.service");
     match runner {
         BuildRunner::Host => return Finding::warn(NAME,
@@ -2248,7 +2554,118 @@ fn print_table(findings: &[Finding], ok: usize, warn: usize, error: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// #3274 — the finding says whether a pushed DM can be attributed.
+    #[test]
+    fn socialapi_finding_reports_whether_the_dm_webhook_path_is_usable() {
+        let usable = super::socialapi_finding(true, 2, 1);
+        assert_eq!(usable.severity, Severity::Ok);
+        assert!(usable.message.contains("DM webhook path usable"), "{}", usable.message);
+        let no_handle = super::socialapi_finding(true, 1, 0);
+        assert_eq!(no_handle.severity, Severity::Warn);
+        assert!(no_handle.message.contains("no account handle"), "{}", no_handle.message);
+        let empty = super::socialapi_finding(true, 0, 0);
+        assert_eq!(empty.severity, Severity::Warn);
+        assert!(empty.message.contains("wait for the poll"), "{}", empty.message);
+        assert_eq!(super::socialapi_finding(false, 0, 0).severity, Severity::Warn);
+    }
+
+    /// #3277 — only a refused login is reported, with the command that fixes it.
+    #[test]
+    fn provider_logins_reports_a_provider_latched_on_a_refused_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = augmentagent_channel_core::CooldownLatch::at(dir.path().join("cooldowns.json"));
+        assert!(super::check_provider_logins(&latch).is_empty());
+        let until = chrono::Utc::now() + chrono::Duration::minutes(5);
+        latch.latch("codex", until, "codex unavailable: connection reset by peer");
+        assert!(super::check_provider_logins(&latch).is_empty(), "an outage is not a lost login");
+        latch.latch("claude", until, "claude unavailable: Failed to authenticate: OAuth session expired and could not be refreshed");
+        let findings = super::check_provider_logins(&latch);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].name, "provider_login");
+        assert_eq!(findings[0].suggested_cmd.as_deref(), Some("claude auth login"));
+        assert!(findings[0].message.starts_with("claude login refused"), "{}", findings[0].message);
+    }
+
     use super::*;
+
+    #[test]
+    fn gemini_stray_env_finds_dotenv_files_in_wiki_root_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ancestor = dir.path().join("a");
+        let wiki = ancestor.join("b/wiki");
+        let gemini_dotenv = wiki.parent().unwrap().join(".gemini/.env");
+        std::fs::create_dir_all(&wiki).unwrap();
+        std::fs::create_dir_all(gemini_dotenv.parent().unwrap()).unwrap();
+        std::fs::write(ancestor.join(".env"), "synthetic=true\n").unwrap();
+        std::fs::write(&gemini_dotenv, "synthetic=true\n").unwrap();
+
+        let files = stray_env_files(&wiki);
+        assert_eq!(files, vec![gemini_dotenv, ancestor.join(".env")]);
+    }
+
+    #[test]
+    fn gemini_cwd_env_check_is_ok_when_gemini_not_in_chain() {
+        let finding =
+            gemini_cwd_env_finding("claude,codex", Path::new("/nonexistent-wiki-root"));
+        assert_eq!(finding.severity, Severity::Ok);
+        assert!(finding.message.contains("gemini is not in AUGMENTAGENT_REASONER_CHAIN"));
+    }
+
+    #[test]
+    fn gemini_cwd_env_check_is_ok_when_no_dotenv_files_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let finding = gemini_cwd_env_finding("gemini", dir.path());
+        assert_eq!(finding.severity, Severity::Ok);
+    }
+
+    #[test]
+    fn gemini_cwd_env_check_warns_with_paths_and_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path().join("wiki");
+        std::fs::create_dir_all(&wiki).unwrap();
+        let dotenv = wiki.join(".env");
+        std::fs::write(&dotenv, "synthetic-unread-content\n").unwrap();
+
+        let finding = gemini_cwd_env_finding("gemini", &wiki);
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(finding.message.contains(&dotenv.display().to_string()));
+        assert!(!finding.message.contains("synthetic-unread-content"));
+        assert_eq!(
+            finding.suggested_cmd.as_deref(),
+            Some("move these files out of the Gemini cwd chain")
+        );
+    }
+
+    #[test]
+    fn provider_supervision_finding_covers_linux_and_other_hosts() {
+        let available = provider_supervision_finding("linux", true);
+        assert_eq!(available.name, "provider_supervision");
+        assert_eq!(available.severity, Severity::Ok);
+        assert_eq!(available.message, "subreaper supervision available");
+
+        let unavailable = provider_supervision_finding("linux", false);
+        assert_eq!(unavailable.severity, Severity::Error);
+        assert!(unavailable.message.contains("provider calls fail"));
+        assert!(unavailable.message.contains("/proc/<pid>/task/<tid>/children"));
+
+        let macos = provider_supervision_finding("macos", true);
+        assert_eq!(macos.severity, Severity::Error);
+        assert!(macos.message.contains("#1252"));
+    }
+
+    #[test]
+    fn provider_supervision_finding_never_suggests_bypassing_the_supervisor() {
+        for finding in [
+            provider_supervision_finding("linux", false),
+            provider_supervision_finding("macos", true),
+        ] {
+            let text = format!("{} {}", finding.message, finding.suggested_cmd.unwrap_or_default())
+                .to_lowercase();
+            assert!(!text.contains("bypass"));
+            assert!(!text.contains("unsupervised"));
+            assert!(!text.contains("disable"));
+        }
+    }
 
     /// Write a fake `security` script without this test process holding a
     /// write descriptor on it: tests on other threads fork, a child forked
@@ -2440,6 +2857,25 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn linkedin_session_fails_while_dead_and_clears_on_a_successful_read() {
+        use augmentagent_channel_linkedin::session_guard;
+        let store = Store::open(":memory:").unwrap();
+        assert_eq!(check_linkedin_session(&store).severity, Severity::Ok);
+        let account = "urn:li:fsd_profile:OWNER";
+        session_guard::record_failure(&store, account, "LinkedIn redirected the API request", 1_700_000_000_000).unwrap();
+        let finding = check_linkedin_session(&store);
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(finding.message.contains(account), "{}", finding.message);
+        assert!(finding.message.contains("2023-11-14T22:13:20Z"), "{}", finding.message);
+        assert_eq!(finding.suggested_cmd.as_deref(), Some(session_guard::LOGIN_COMMAND));
+        // A login alone lifts the pause, not the finding.
+        session_guard::clear_pause_after_login(&store, account).unwrap();
+        assert_eq!(check_linkedin_session(&store).severity, Severity::Error);
+        session_guard::record_success(&store, account, 1_700_000_100_000).unwrap();
+        assert_eq!(check_linkedin_session(&store).severity, Severity::Ok);
+    }
+
+    #[test]
     fn severity_strings() {
         assert_eq!(Severity::Ok.as_str(), "ok");
         assert_eq!(Severity::Warn.as_str(), "warn");
@@ -2465,6 +2901,7 @@ mod tests {
 
     #[test]
     fn env_file_present_warns_in_empty_tempdir() {
+        let _lock = crate::test_env::test_env_lock();
         let tmp = tempfile::tempdir().unwrap();
         let prev = std::env::current_dir().unwrap();
         // Mask HOME so the ~/.config/augmentagent/.env candidate misses too.
@@ -2519,6 +2956,7 @@ mod tests {
     /// closed port: any attempt surfaces as the "could not list" warning.
     #[tokio::test]
     async fn cerebras_models_skips_the_call_when_cerebras_is_not_in_the_chain() {
+        let _lock = crate::test_env::test_env_lock();
         std::env::set_var("AUGMENTAGENT_REASONER_CHAIN", "claude,gemini");
         std::env::set_var("AUGMENTAGENT_CEREBRAS_BASE_URL", "http://127.0.0.1:1/v1");
         let f = check_cerebras_models().await;
@@ -2530,6 +2968,48 @@ mod tests {
             "{}",
             f.message
         );
+    }
+
+    #[test]
+    fn web_providers_finding_lists_availability_and_warns_only_when_a_web_less_model_is_enabled() {
+        let none = crate::web::availability(&|_| None).0;
+        let some = crate::web::availability(&|name| (name == "BRAVE_API_KEY").then(|| "k".to_string())).0;
+        let off = |_: &str| false;
+        let qwen = |flag: &str| flag == "AUGMENTAGENT_MODEL_QWEN_ENABLED";
+
+        // Nothing configured and nothing needs it: informational.
+        let finding = web_providers_finding(&none, off);
+        assert_eq!(finding.severity, Severity::Ok);
+        assert!(finding.message.starts_with("search: none; fetch: none"), "{}", finding.message);
+        assert!(finding.message.contains("brave search needs BRAVE_API_KEY"), "{}", finding.message);
+
+        // A model that cannot run native web tools is enabled: warn.
+        let finding = web_providers_finding(&none, qwen);
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(finding.suggested_cmd.as_deref().unwrap_or_default().contains("WEB-PROVIDERS"));
+
+        // One search provider is enough to clear the warning.
+        let finding = web_providers_finding(&some, qwen);
+        assert_eq!(finding.severity, Severity::Ok);
+        assert!(finding.message.starts_with("search: brave; fetch: none"), "{}", finding.message);
+        // Credential names are listed; values never are.
+        assert!(!finding.message.contains("BRAVE_API_KEY"), "configured names are not repeated: {}", finding.message);
+    }
+
+    #[test]
+    fn yolo_profile_finding_reports_disabled_ready_or_the_missing_item() {
+        use augmentagent_channel_core::yolo::NotReady;
+        let disabled = yolo_profile_finding(Err(NotReady::Disabled));
+        assert_eq!((disabled.severity, disabled.message.as_str()), (Severity::Ok, "disabled"));
+        let ready = yolo_profile_finding(Ok(()));
+        assert_eq!((ready.severity, ready.message.as_str()), (Severity::Ok, "ready"));
+        let missing = yolo_profile_finding(Err(NotReady::MissingKey));
+        assert_eq!(missing.severity, Severity::Warn);
+        assert!(missing.message.contains("EXPLABS_API_KEY"), "{}", missing.message);
+        // A chain naming yolo is reported like any token that names no chain provider.
+        let chained = reasoner_chain_finding("claude,yolo", &[]);
+        assert_eq!(chained.severity, Severity::Warn);
+        assert!(chained.message.contains("yolo"), "{}", chained.message);
     }
 
     #[test]
@@ -2732,6 +3212,101 @@ mod tests {
         }
     }
 
+    #[test]
+    fn build_vm_finding_on_macos_names_the_missing_backend_without_kvm_hints() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        let finding = build_vm_finding(
+            "macos",
+            &BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json")),
+            &VmConfigProbe::Missing,
+            &KvmProbe { exists: false, read_write: false, durable: false },
+            "synthetic-user",
+        );
+
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(finding.message.contains("JARVIS_READINESS:build_vm_unavailable"), "{}", finding.message);
+        assert!(finding.message.contains("#1253"), "{}", finding.message);
+        for forbidden in ["modprobe", "usermod", "kvm group", "BUILD_VM=host", "provision"] {
+            assert!(!finding.message.contains(forbidden), "{}", finding.message);
+            assert!(!finding.suggested_cmd.as_deref().unwrap_or_default().contains(forbidden));
+        }
+    }
+
+    /// D8 — a v2 (gVisor) config reports the preflight sandbox status.
+    #[test]
+    fn build_vm_finding_reports_sandbox_status_for_v2_config() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
+        let durable = KvmProbe { exists: true, read_write: true, durable: true };
+        for status in ["unsupported-os", "config-invalid", "launcher-unavailable", "smoke-failed", "ready"] {
+            let finding = check_build_vm_with("linux", &vm, |_| Some(status.to_owned()), || durable.clone(), "u");
+            assert!(finding.message.starts_with(&format!("sandbox:{status}")), "{}", finding.message);
+            assert!(!finding.message.contains("kvm"), "{}", finding.message);
+            assert_eq!(finding.severity, if status == "ready" { Severity::Ok } else { Severity::Error }, "{status}");
+        }
+        // Through the real shared probe: doctor's status is exactly preflight's.
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("runtime.json");
+        std::fs::write(&config, serde_json::json!({"version": 2, "gvisor_dir": "/opt/gvisor",
+            "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
+        std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let shared = augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config(&config).unwrap();
+        let finding = check_build_vm_with("linux", &BuildRunner::Vm(config.clone()),
+            augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config, || durable.clone(), "u");
+        assert!(finding.message.starts_with(&format!("sandbox:{shared} ")), "{}", finding.message);
+    }
+
+    /// D8 — `/dev/kvm` means nothing on a gVisor host; v1 keeps its KVM finding.
+    #[test]
+    fn v2_config_never_checks_dev_kvm() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
+        for status in ["config-invalid", "ready"] {
+            check_build_vm_with("linux", &vm, |_| Some(status.to_owned()), || panic!("v2 config probed /dev/kvm"), "u");
+        }
+        let probed = std::cell::Cell::new(false);
+        let missing = KvmProbe { exists: false, read_write: false, durable: false };
+        let finding = check_build_vm_with("linux", &vm, |_| None, || { probed.set(true); missing.clone() }, "u");
+        assert!(probed.get(), "v1 config skipped its KVM check");
+        assert_eq!(finding.message, build_vm_finding("linux", &vm, &VmConfigProbe::Missing, &missing, "u").message);
+    }
+
+    /// D8 — a config that declares v2 but is not owner-private is still a
+    /// gVisor config: doctor reports `config-invalid`, never the v1 KVM finding.
+    #[test]
+    fn v2_config_not_owner_private_reports_config_invalid_without_kvm() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        use augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("runtime.json");
+        std::fs::write(&config, serde_json::json!({"version": 2, "gvisor_dir": "/opt/gvisor",
+            "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let finding = check_build_vm_with("linux", &BuildRunner::Vm(config.clone()), sandbox_for_config,
+            || panic!("a v2 config probed /dev/kvm"), "u");
+        assert!(finding.message.starts_with("sandbox:config-invalid"), "{}", finding.message);
+        assert!(finding.message.contains("runtime.json must be owner-private (0600)"), "{}", finding.message);
+        assert_eq!(finding.severity, Severity::Error);
+        // A genuine v1 config, or one that does not parse, keeps the KVM finding.
+        let missing = KvmProbe { exists: false, read_write: false, durable: false };
+        for (name, body) in [("v1.json", serde_json::json!({"qemu": "/q", "kernel": "/k"}).to_string()),
+            ("v1-explicit.json", serde_json::json!({"version": 1}).to_string()), ("broken.json", "{not json".to_owned())] {
+            let path = root.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let probed = std::cell::Cell::new(false);
+            let runner = BuildRunner::Vm(path.clone());
+            let finding = check_build_vm_with("linux", &runner, sandbox_for_config, || { probed.set(true); missing.clone() }, "u");
+            assert!(probed.get(), "{name}: v1 config skipped its KVM check");
+            assert!(!finding.message.starts_with("sandbox:"), "{name}: {}", finding.message);
+            assert_eq!(finding.message, build_vm_finding("linux", &runner, &probe_vm_config(&path), &missing, "u").message, "{name}");
+        }
+        let absent = BuildRunner::Vm(root.path().join("absent.json"));
+        let finding = check_build_vm_with("linux", &absent, sandbox_for_config, || missing.clone(), "u");
+        assert!(finding.message.starts_with("config missing"), "{}", finding.message);
+    }
+
     /// #1041 — doctor names each build-VM readiness state, with injected probes.
     #[test]
     fn build_vm_finding_distinguishes_every_readiness_state() {
@@ -2743,7 +3318,7 @@ mod tests {
             read_write: true,
             durable: true,
         };
-        let ok = build_vm_finding(&vm, &loaded, &durable, "synthetic-user");
+        let ok = build_vm_finding("linux", &vm, &loaded, &durable, "synthetic-user");
         assert_eq!(ok.severity, Severity::Ok, "{}", ok.message);
         assert!(ok.message.starts_with("ok"), "{}", ok.message);
 
@@ -2751,8 +3326,8 @@ mod tests {
             reason: "build VM runtime configuration is missing",
         };
         for finding in [
-            build_vm_finding(&unavailable, &VmConfigProbe::Missing, &durable, "u"),
-            build_vm_finding(&vm, &VmConfigProbe::Missing, &durable, "u"),
+            build_vm_finding("linux", &unavailable, &VmConfigProbe::Missing, &durable, "u"),
+            build_vm_finding("linux", &vm, &VmConfigProbe::Missing, &durable, "u"),
         ] {
             assert_eq!(finding.severity, Severity::Error);
             assert!(
@@ -2761,7 +3336,7 @@ mod tests {
                 finding.message
             );
         }
-        let host = build_vm_finding(&BuildRunner::Host, &VmConfigProbe::Missing, &durable, "u");
+        let host = build_vm_finding("linux", &BuildRunner::Host, &VmConfigProbe::Missing, &durable, "u");
         assert_eq!(host.severity, Severity::Warn);
         assert!(
             host.message.contains("AUGMENTAGENT_BUILD_VM=host"),
@@ -2770,6 +3345,7 @@ mod tests {
         );
 
         let no_qemu = build_vm_finding(
+            "linux",
             &vm,
             &VmConfigProbe::Loaded {
                 missing: vec!["qemu"],
@@ -2783,6 +3359,7 @@ mod tests {
                 && no_qemu.message.contains("qemu")
         );
         let no_kernel = build_vm_finding(
+            "linux",
             &vm,
             &VmConfigProbe::Loaded {
                 missing: vec!["kernel"],
@@ -2807,7 +3384,7 @@ mod tests {
                 durable: false,
             },
         ] {
-            let finding = build_vm_finding(&vm, &loaded, &kvm, "u");
+            let finding = build_vm_finding("linux", &vm, &loaded, &kvm, "u");
             assert_eq!(finding.severity, Severity::Error, "{kvm:?}");
             assert!(
                 finding.message.starts_with("kvm not accessible"),
@@ -2827,6 +3404,7 @@ mod tests {
             durable: false,
         };
         let finding = build_vm_finding(
+            "linux",
             &vm,
             &VmConfigProbe::Loaded { missing: vec![] },
             &acl_only,
@@ -3113,6 +3691,11 @@ mod tests {
             },
             channels,
             queue: status::QueueStatus { pending: 0 },
+            reasoner: status::ReasonerStatus {
+                chain: Vec::new(),
+                latches: Vec::new(),
+                calls_24h: BTreeMap::new(),
+            },
             delivery: BTreeMap::new(),
             interactive: BTreeMap::new(),
             credentials: status::CredentialsStatus {

@@ -348,12 +348,39 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
             debug!(%chat_jid, "whatsapp chat not in inbound allowlist; dropped");
             return Ok(());
         }
-        // Pure-media (no decoded text) — nothing for the reasoner.
-        if msg.text.trim().is_empty() {
+        let original_id = msg.metadata.quoted_message_id.trim();
+        if msg.metadata.is_revoke {
+            if !original_id.is_empty() {
+                let mut email = msg.clone().into_email(&self.config.phone);
+                email.message_id = format!("wa:{}:{original_id}", msg.chat.bare());
+                if self.store.email_first_seen_at(&email.message_id)?.is_some() {
+                    email.body = "[message deleted by sender]".into();
+                    self.store.upsert_email(&email)?;
+                }
+            }
+            return Ok(());
+        }
+        if msg.metadata.is_edit && !original_id.is_empty() {
+            let mut email = msg.clone().into_email(&self.config.phone);
+            email.message_id = format!("wa:{}:{original_id}", msg.chat.bare());
+            if self.store.email_first_seen_at(&email.message_id)?.is_some() {
+                email.body.push_str("\n\n(edited)");
+                self.store.upsert_email(&email)?;
+                return Ok(());
+            }
+        }
+
+        let body = msg.body_with_media();
+        if body.trim().is_empty() {
             return Ok(());
         }
 
-        let email = msg.into_email(&self.config.phone);
+        // Shared DM-alert policy (#1643) — every admission guard above has
+        // already run, and nothing durable has happened to this message yet.
+        self.evaluate_dm_alert(&msg);
+
+        let mut email = msg.into_email(&self.config.phone);
+        email.body = body;
         self.store.upsert_email(&email)?;
         if self.store.is_email_complete(&email.message_id)? {
             return Ok(());
@@ -781,6 +808,44 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
         }
     }
 
+    /// Hand an admitted inbound 1:1 message to the shared DM-alert policy
+    /// (#2424). The bare chat JID is the dedupe key, the stored thread ID and
+    /// the handle the wiki's `whatsapp` identities are matched against. The
+    /// wiki index is built only once the policy names WhatsApp; a configured
+    /// wiki that cannot be read suppresses alerts rather than calling a known
+    /// person a stranger.
+    fn evaluate_dm_alert(&self, msg: &WaMessage) {
+        use augmentagent_channel_core::dm_alert::{self, DmAlertMode, DmAlertPolicy, DmEvent};
+        if DmAlertPolicy::from_env().mode(PLATFORM) == DmAlertMode::Off {
+            return;
+        }
+        let index = match &self.config.wiki_root {
+            None => None,
+            Some(root) => {
+                let layout = augmentagent_wiki::WikiLayout::new(root.clone());
+                match augmentagent_wiki::IdentityIndex::build(&layout) {
+                    Ok(index) => Some(index),
+                    Err(e) => {
+                        warn!(error = %e, "wiki index unavailable; skipping DM alert");
+                        return;
+                    }
+                }
+            }
+        };
+        let chat = msg.chat.bare();
+        let user = msg.chat.user();
+        let source = if !user.is_empty() && user.bytes().all(|b| b.is_ascii_digit()) {
+            format!("https://wa.me/{user}")
+        } else {
+            "https://web.whatsapp.com/".to_string()
+        };
+        let mut event = DmEvent::inbound_dm(PLATFORM, &chat, &chat, &source);
+        event.display_name = &msg.push_name;
+        event.direct_message = msg.chat.is_personal();
+        event.from_self = msg.is_outbound();
+        dm_alert::evaluate_inbound(&self.store, event, Some(&chat), index.as_ref());
+    }
+
     fn maybe_ingest(
         &self,
         email: &Email,
@@ -823,7 +888,11 @@ impl InboundSource for WhatsappInbound {
         };
         Ok(drained
             .into_iter()
-            .filter(|m| m.chat.is_personal() && !m.is_outbound() && !m.text.trim().is_empty())
+            .filter(|m| {
+                m.chat.is_personal()
+                    && !m.is_outbound()
+                    && (!m.text.trim().is_empty() || m.metadata.media.is_some())
+            })
             .map(|m| message_to_work_item(&m))
             .collect())
     }
@@ -898,17 +967,20 @@ mod tests {
 
     struct ScriptedReasoner {
         responses: std::sync::Mutex<std::collections::VecDeque<String>>,
+        calls: std::sync::atomic::AtomicUsize,
     }
     impl ScriptedReasoner {
         fn new<I: IntoIterator<Item = &'static str>>(r: I) -> Self {
             Self {
                 responses: std::sync::Mutex::new(r.into_iter().map(String::from).collect()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
     #[async_trait]
     impl Reasoner for ScriptedReasoner {
         async fn call(&self, _o: &ReasonerOpts, _u: &str) -> anyhow::Result<String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // Evidence selection is tested independently; keep the existing
             // triage/draft script focused on the adapter's transport behavior.
             if _o.system_prompt.starts_with("You select evidence for a messaging draft") {
@@ -1017,6 +1089,85 @@ mod tests {
         }
     }
 
+    fn owner_alerts(store: &Store) -> i64 {
+        store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM owner_alerts", [], |r| r.get(0)))
+            .unwrap()
+    }
+
+    /// #2424 — the shared DM-alert policy runs before any downstream work:
+    /// with persistence broken the alert still lands. Off until the policy
+    /// names WhatsApp; an established chat is not a first contact; group,
+    /// broadcast and outbound traffic never alert.
+    #[tokio::test]
+    async fn dm_alerts_precede_durable_work_and_skip_groups_broadcasts_and_outbound() {
+        use augmentagent_channel_core::dm_alert::POLICY_ENV;
+        use augmentagent_store::owner_alerts::Urgency;
+        const KNOWN: &str = "15551234567@s.whatsapp.net";
+        const FRESH: &str = "15557654321@s.whatsapp.net";
+        const PRIORITY: &str = "15550001111@s.whatsapp.net";
+        const QUIET: &str = "15559990000@s.whatsapp.net";
+        let (store, _f) = tmp_store();
+        for chat in [KNOWN, FRESH, PRIORITY, QUIET] {
+            store.allow_whatsapp_inbound(chat).unwrap();
+        }
+        store
+            .set_owner_alert_priority("person:priority-contact", Urgency::High)
+            .unwrap();
+        let wiki = tempfile::tempdir().unwrap();
+        std::fs::create_dir(wiki.path().join("people")).unwrap();
+        std::fs::write(
+            wiki.path().join("people/priority-contact.md"),
+            format!("---\nidentities:\n  whatsapp: [\"{PRIORITY}\"]\n---\n"),
+        )
+        .unwrap();
+        let mut ch = channel(
+            Arc::clone(&store),
+            Arc::new(ScriptedReasoner::new([])),
+            Arc::new(CountingBroker::default()),
+        );
+        // The sender's wiki identity resolves through the configured wiki.
+        ch.config.wiki_root = Some(wiki.path().to_path_buf());
+        let in_chat = |id: &str, chat: &str| {
+            let mut m = msg(id, "are we still on for tomorrow?");
+            m.chat = Jid::new(chat);
+            m.sender = Jid::new(chat);
+            m
+        };
+
+        // Disabled: triage is exactly what it was, and nothing alerts.
+        std::env::remove_var(POLICY_ENV);
+        ch.inbox.lock().await.push(in_chat("known-1", KNOWN));
+        let out = ch.poll_once().await.unwrap();
+        assert_eq!((out.errors, out.skipped), (0, 1), "triage is unchanged");
+        assert_eq!(owner_alerts(&store), 0, "no policy means no DM alert");
+
+        std::env::set_var(POLICY_ENV, "whatsapp=all");
+        let mut group = msg("group", "team chatter");
+        group.chat = Jid::new("120363001234567890@g.us");
+        let mut broadcast = msg("broadcast", "status update");
+        broadcast.chat = Jid::new("1234567890@broadcast");
+        let mut outbound = in_chat("outbound", QUIET);
+        outbound.from_me = true;
+        for m in [in_chat("known-2", KNOWN), in_chat("fresh-1", FRESH), group, broadcast, outbound] {
+            ch.inbox.lock().await.push(m);
+        }
+        let out = ch.poll_once().await.unwrap();
+        assert_eq!(out.errors, 0);
+        assert_eq!(out.skipped, 2, "only the two DMs are triaged");
+        assert_eq!(out.groups_dropped, 2, "group and broadcast stay dropped");
+        assert_eq!(owner_alerts(&store), 1, "only the fresh chat's first contact alerts");
+
+        store
+            .with_conn(|c| c.execute("DROP TABLE emails", []))
+            .unwrap();
+        ch.inbox.lock().await.push(in_chat("priority-1", PRIORITY));
+        let out = ch.poll_once().await.unwrap();
+        assert_eq!(out.errors, 1, "persistence is broken");
+        assert_eq!(owner_alerts(&store), 2, "the priority alert precedes persistence");
+        std::env::remove_var(POLICY_ENV);
+    }
+
     #[tokio::test]
     async fn private_phone_setup_is_not_stored_or_triaged_without_control_adapter() {
         let (store, _f) = tmp_store();
@@ -1032,6 +1183,118 @@ mod tests {
             assert!(store.email_first_seen_at(&id).unwrap().is_none());
         }
         assert_eq!(r.responses.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn edit_updates_stored_body_without_new_triage() {
+        let (store, _f) = tmp_store();
+        store
+            .allow_whatsapp_inbound("15551234567@s.whatsapp.net")
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        ch.inbox.lock().await.push(msg("original", "before edit"));
+        ch.poll_once().await.unwrap();
+
+        let mut edit = msg("edit-event", "after edit");
+        edit.metadata.is_edit = true;
+        edit.metadata.quoted_message_id = "original".into();
+        ch.inbox.lock().await.push(edit.clone());
+        ch.poll_once().await.unwrap();
+        ch.inbox.lock().await.push(edit);
+        ch.poll_once().await.unwrap();
+
+        let body: String = store
+            .with_conn(|c| c.query_row(
+                "SELECT body FROM emails WHERE messageId = ?1",
+                ["wa:15551234567@s.whatsapp.net:original"],
+                |r| r.get(0),
+            ))
+            .unwrap();
+        assert_eq!(body, "after edit\n\n(edited)");
+        let rows: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM emails", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_edit_is_triaged_as_new_message() {
+        let (store, _f) = tmp_store();
+        store
+            .allow_whatsapp_inbound("15551234567@s.whatsapp.net")
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        let mut edit = msg("edit-event", "edited before delivery");
+        edit.metadata.is_edit = true;
+        edit.metadata.quoted_message_id = "missing-original".into();
+        ch.inbox.lock().await.push(edit);
+        ch.poll_once().await.unwrap();
+
+        assert!(store
+            .email_first_seen_at("wa:15551234567@s.whatsapp.net:edit-event")
+            .unwrap()
+            .is_some());
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn revoke_marks_original_and_never_triages() {
+        let (store, _f) = tmp_store();
+        store
+            .allow_whatsapp_inbound("15551234567@s.whatsapp.net")
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        ch.inbox.lock().await.push(msg("original", "before revoke"));
+        ch.poll_once().await.unwrap();
+
+        let mut revoke = msg("revoke-event", "");
+        revoke.metadata.is_revoke = true;
+        revoke.metadata.quoted_message_id = "original".into();
+        ch.inbox.lock().await.push(revoke.clone());
+        ch.poll_once().await.unwrap();
+        ch.inbox.lock().await.push(revoke);
+        ch.poll_once().await.unwrap();
+        let mut unknown_revoke = msg("unknown-revoke-event", "");
+        unknown_revoke.metadata.is_revoke = true;
+        unknown_revoke.metadata.quoted_message_id = "missing-original".into();
+        ch.inbox.lock().await.push(unknown_revoke);
+        ch.poll_once().await.unwrap();
+
+        let body: String = store
+            .with_conn(|c| c.query_row(
+                "SELECT body FROM emails WHERE messageId = ?1",
+                ["wa:15551234567@s.whatsapp.net:original"],
+                |r| r.get(0),
+            ))
+            .unwrap();
+        assert_eq!(body, "[message deleted by sender]");
+        let rows: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM emails", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1116,6 +1379,44 @@ mod tests {
         let out = ch.poll_once().await.unwrap();
         assert_eq!(out.messages_dispatched, 0);
         assert!(r.responses.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn media_only_dm_is_triaged_with_an_attachment_line() {
+        let (store, _f) = tmp_store();
+        store
+            .allow_whatsapp_inbound("15551234567@s.whatsapp.net")
+            .unwrap();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        );
+        let mut media = msg("image-only", "");
+        media.metadata.media = Some(crate::types::WaMediaDescriptor {
+            kind: "image".into(),
+            mime_type: "image/jpeg".into(),
+            file_name: "photo.jpg".into(),
+            size: 1_258_291,
+            duration_secs: 0,
+            voice_note: false,
+        });
+        ch.inbox.lock().await.push(media);
+
+        let out = ch.poll_once().await.unwrap();
+        let body: String = store
+            .with_conn(|c| c.query_row(
+                "SELECT body FROM emails WHERE messageId = ?1",
+                ["wa:15551234567@s.whatsapp.net:image-only"],
+                |r| r.get(0),
+            ))
+            .unwrap();
+        assert_eq!(out.messages_dispatched, 1);
+        assert_eq!(body, "[image: photo.jpg, 1.2 MB]");
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

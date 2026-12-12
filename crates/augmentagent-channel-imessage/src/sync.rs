@@ -9,9 +9,11 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
+use augmentagent_channel_core::dm_alert::{self, DmAlertPolicy, DmEvent};
 use augmentagent_store::{PhoneIdentity, Store};
 use augmentagent_wiki::{
-    merge_person_page, slug_from_email, IdentityIndex, PersonPatch, WikiLayout,
+    get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, PersonPatch,
+    WikiLayout,
 };
 use chrono::DateTime;
 use serde::Serialize;
@@ -42,6 +44,9 @@ pub struct ImessageDiff {
     pub action: String,
     pub last_message: Option<String>,
     pub filled: Vec<String>,
+    /// Existing people pages that share one or more name tokens with an
+    /// unassociated iMessage contact. Suggestions never attach an identity.
+    pub suggested_pages: Vec<String>,
 }
 
 /// Person-page backfill. Dry-run by default (`apply: false`): full report,
@@ -55,7 +60,7 @@ pub struct ImessageSyncer<'a> {
 
 impl ImessageSyncer<'_> {
     pub fn run(&self) -> Result<ImessageReport> {
-        let index = IdentityIndex::build(self.layout)?;
+        let mut index = IdentityIndex::build(self.layout)?;
         let mut report = ImessageReport {
             applied: self.apply,
             ..Default::default()
@@ -85,8 +90,21 @@ impl ImessageSyncer<'_> {
                 .unwrap_or_else(|| conv.identifier.clone());
 
             let title = clean_title(&conv.title);
-            let (slug, existing_path) = match self.resolve(&index, &handle) {
-                Some(hit) => hit,
+            let mut patch = PersonPatch::new()
+                .with_display_name(title.clone())
+                .identity("imessage", &handle)
+                .source(format!(
+                    "iMessage history: {} messages through {} ({})",
+                    entries.len(),
+                    last_date.unwrap_or("unknown"),
+                    conv.service
+                ));
+            if handle.starts_with('+') {
+                patch = patch.identity("phone", &handle);
+            }
+            let resolution = self.resolve(&index, &handle);
+            let (slug, existing_path, suggested_pages) = match resolution {
+                Some((slug, path)) => (slug, path, Vec::new()),
                 None => {
                     // The bundle resolves contact names itself: a title equal
                     // to the raw identifier means "not in the operator's
@@ -103,6 +121,7 @@ impl ImessageSyncer<'_> {
                             action: "skip".into(),
                             last_message: last_date.map(str::to_string),
                             filled: Vec::new(),
+                            suggested_pages: Vec::new(),
                         });
                         continue;
                     }
@@ -112,30 +131,22 @@ impl ImessageSyncer<'_> {
                     // people pages carried a phone, so without this step
                     // every texter with an email-only page got a duplicate
                     // `<name>_at_contact.md` stub.
-                    if let Some(hit) = self.resolve_by_name(&title) {
+                    let suggested_pages = self.suggest_pages_by_name(&index, &title);
+                    let by_name = self.resolve_by_name(&title).map(|(slug, _)| slug);
+                    let new_slug = by_name
+                        .clone()
+                        .unwrap_or_else(|| slug_from_email(&format!("{title}@contact")));
+                    // #3183: the one creation point. It also remembers this
+                    // handle for the rest of the run.
+                    let target = get_or_create_person(self.layout, &mut index, &patch, &new_slug);
+                    if by_name.as_ref() == Some(&target.slug) {
                         report.resolved_by_name += 1;
-                        hit
-                    } else {
-                        let slug = slug_from_email(&format!("{title}@contact"));
-                        let path = self.layout.people_dir().join(format!("{slug}.md"));
-                        (slug, path)
                     }
+                    (target.slug, target.path, suggested_pages)
                 }
             };
 
             let existing = std::fs::read_to_string(&existing_path).ok();
-            let mut patch = PersonPatch::new()
-                .with_display_name(title.clone())
-                .identity("imessage", &handle)
-                .source(format!(
-                    "iMessage history: {} messages through {} ({})",
-                    entries.len(),
-                    last_date.unwrap_or("unknown"),
-                    conv.service
-                ));
-            if handle.starts_with('+') {
-                patch = patch.identity("phone", &handle);
-            }
             let merged = merge_person_page(existing.as_deref(), &patch);
 
             // Stamp `updated:` with the last message date on the merged
@@ -186,6 +197,7 @@ impl ImessageSyncer<'_> {
                 action: action.into(),
                 last_message: last_date.map(str::to_string),
                 filled: merged.filled,
+                suggested_pages,
             });
         }
         Ok(report)
@@ -224,6 +236,7 @@ impl ImessageSyncer<'_> {
                     action: "group-source".into(),
                     last_message: last_date.map(str::to_string),
                     filled: merged.filled,
+                    suggested_pages: Vec::new(),
                 });
             }
         }
@@ -262,6 +275,40 @@ impl ImessageSyncer<'_> {
         let path = self.layout.people_dir().join(format!("{slug}.md"));
         path.is_file().then_some((slug, path))
     }
+
+    /// Rank existing pages that may describe an unassociated contact without
+    /// attaching the contact's handle to any of them.
+    fn suggest_pages_by_name(&self, index: &IdentityIndex, title: &str) -> Vec<String> {
+        let contact_tokens = name_tokens(title);
+        if contact_tokens.len() < 2 {
+            return Vec::new();
+        }
+
+        let mut matches: Vec<(usize, String)> = index
+            .pages()
+            .iter()
+            .filter_map(|page| {
+                let mut page_tokens = name_tokens(page.name.as_deref().unwrap_or(&page.slug));
+                for alias in &page.aliases {
+                    page_tokens.extend(name_tokens(alias));
+                }
+                let overlap = contact_tokens.intersection(&page_tokens).count();
+                (overlap > 0).then(|| (overlap, page.slug.clone()))
+            })
+            .collect();
+        matches.sort_by(|(left_score, left_slug), (right_score, right_slug)| {
+            right_score.cmp(left_score).then_with(|| left_slug.cmp(right_slug))
+        });
+        matches.into_iter().map(|(_, slug)| slug).collect()
+    }
+}
+
+fn name_tokens(value: &str) -> std::collections::BTreeSet<String> {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_ascii_lowercase())
+        .collect()
 }
 
 /// Contact display names sometimes arrive with the surname doubled
@@ -308,6 +355,7 @@ pub(crate) fn name_slug(title: &str) -> Option<String> {
 pub struct PollStats {
     pub conversations_with_new: usize,
     pub emails_inserted: usize,
+    pub messages_reclassified: usize,
 }
 
 /// New entries of one conversation since the stored cursor. `first_run`
@@ -320,13 +368,105 @@ pub struct PollDelta {
     pub first_run: bool,
 }
 
+/// Wiki root the DM-alert evaluator resolves senders against. The poll loop
+/// never receives `--wiki-dir`, so the CLI exports it here instead (#2422).
+pub const WIKI_DIR_ENV: &str = "AUGMENTAGENT_WIKI_DIR";
+
+/// Everything one poll pass needs to evaluate new DMs, resolved once.
+struct DmAlertPass {
+    policy: DmAlertPolicy,
+    /// `None` when the configured wiki is unreadable. Identity-dependent
+    /// modes are suppressed rather than calling a known person a stranger;
+    /// first-contact mode can safely use an empty index.
+    index: Option<IdentityIndex>,
+    source_url: String,
+}
+
+impl DmAlertPass {
+    fn open() -> Self {
+        let index = match std::env::var_os(WIKI_DIR_ENV).filter(|root| !root.is_empty()) {
+            None => Some(IdentityIndex::default()),
+            Some(root) => {
+                let root = PathBuf::from(root);
+                if !root.is_dir() {
+                    warn!(path = %root.display(), "wiki index unavailable; skipping DM alerts");
+                    None
+                } else {
+                    IdentityIndex::build(&WikiLayout::new(root))
+                        .inspect_err(|e| warn!(error = %e, "wiki index unavailable; skipping DM alerts"))
+                        .ok()
+                }
+            },
+        };
+        Self {
+            policy: DmAlertPolicy::from_env(), index,
+            source_url: dm_alert::dashboard_history_url(),
+        }
+    }
+
+    /// Evaluate one newly observed entry against the shared policy, before
+    /// `poll_once` stores it. An evaluation failure is logged and swallowed:
+    /// a missed notification must never drop a message.
+    fn evaluate(&self, store: &Store, conv: &Conversation, entry: &MessageEntry, prior: bool) {
+        let empty_index;
+        let index = match self.index.as_ref() {
+            Some(index) => index,
+            None if self.policy.mode("imessage") == dm_alert::DmAlertMode::FirstContact => {
+                empty_index = IdentityIndex::default();
+                &empty_index
+            }
+            None => return,
+        };
+        let title = clean_title(&conv.title);
+        let mut event =
+            DmEvent::inbound_dm("imessage", &conv.identifier, &entry.sender, &self.source_url);
+        event.display_name = if title.is_empty() { &entry.sender } else { &title };
+        event.direct_message = !conv.is_group();
+        event.from_self = entry.sender == "me";
+        // A handle that is neither E.164 nor an Apple-ID address is a short
+        // code or service sender — the signal the page backfill refuses to page.
+        event.from_bot = !entry.sender.starts_with('+') && !entry.sender.contains('@');
+        event.prior_inbound = prior;
+        // Read the clock at the claim, not when the poll opened, so the
+        // rolling hour is measured from when the alert was actually made.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Err(e) = dm_alert::evaluate(store, &self.policy, &event, index, now_ms) {
+            warn!(conversation = %conv.identifier, error = %e, "new-DM alert evaluation failed");
+        }
+    }
+}
+
 /// Read every conversation's tail past the cursor, persist the messages as
 /// `emails` rows (historical `firstSeenAt`), advance the cursor.
 pub fn poll_once(bundle: &Bundle, store: &Store) -> Result<(PollStats, Vec<PollDelta>)> {
     let mut stats = PollStats::default();
     let mut deltas = Vec::new();
+    let dm_alerts = DmAlertPass::open();
 
+    // The newest iMessage already stored before this poll: a conversation
+    // seen for the first time whose entries are all at or before it is
+    // history being imported, not a new DM. An empty store imports only.
+    let backfill_cutoff_ms: Option<i64> = store.with_conn(|c| {
+        c.query_row("SELECT MAX(firstSeenAt) FROM emails WHERE platform='imessage'", [], |r| r.get(0))
+    })?;
     let conversations = bundle.conversations()?;
+    let group_threads: Vec<_> = conversations
+        .iter()
+        .filter(|conv| conv.is_group())
+        .map(|conv| format!("imessage:{}", conv.identifier))
+        .collect();
+    if !group_threads.is_empty() {
+        // The old writer marked every iMessage as a DM. Update the source
+        // rows even if the cursor is current. The kind update queues reindexing.
+        let threads = serde_json::to_string(&group_threads)?;
+        stats.messages_reclassified = store.with_conn(|c| {
+            c.execute(
+                "UPDATE emails SET kind = 'group' WHERE platform = 'imessage' AND kind = 'dm'
+                 AND threadId IN (SELECT value FROM json_each(?1))",
+                [&threads],
+            )
+        })?;
+    }
     store.set_archive_newest_entry(
         "imessage",
         crate::bundle::newest_entry_of(
@@ -353,15 +493,28 @@ pub fn poll_once(bundle: &Bundle, store: &Store) -> Result<(PollStats, Vec<PollD
             continue;
         }
 
+        let mut prior_inbound = entries[..seen].iter().any(|e| e.sender != "me");
         let mut new_entries = Vec::new();
         for (idx, entry) in entries.iter().enumerate().skip(seen) {
             let email = synthetic_imessage_email(&conv, idx, entry);
             let ts_ms = DateTime::parse_from_rfc3339(&entry.timestamp)
                 .map(|t| t.timestamp_millis())
                 .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis());
+            // A backfilled entry is still stored and still counts as prior
+            // history below; it just never alerts. Entries of a conversation
+            // already being followed are new by construction.
+            let live = seen > 0
+                || backfill_cutoff_ms.is_some_and(|cutoff| {
+                    DateTime::parse_from_rfc3339(&entry.timestamp)
+                        .is_ok_and(|ts| ts.timestamp_millis() > cutoff)
+                });
+            if live {
+                dm_alerts.evaluate(store, &conv, entry, prior_inbound);
+            }
             if store.upsert_email_backfill(&email, ts_ms)? {
                 stats.emails_inserted += 1;
             }
+            prior_inbound |= entry.sender != "me";
             new_entries.push((idx, entry.clone()));
         }
         store.set_imessage_entries_seen(&conv.identifier, entries.len() as i64)?;
@@ -421,14 +574,17 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
             .unwrap_or_default(),
         account_entity_id: Some("imessage".into()),
         platform: "imessage".into(),
-        kind: "dm".into(),
+        kind: if conv.is_group() { "group" } else { "dm" }.into(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tempfile::TempDir;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn fixture_bundle(dir: &std::path::Path, convs: &[(&str, &str, &str, &str)]) -> Bundle {
         // (identifier, dir, title, messages.md content)
@@ -604,6 +760,56 @@ mod tests {
     }
 
     #[test]
+    fn backfill_suggests_existing_pages_with_overlapping_name_tokens() {
+        let (dir, layout, store) = fresh_env();
+        std::fs::write(
+            layout.people_dir().join("jane-roe.md"),
+            "---\nkind: person\nname: Jane Roe\n---\n\n# Jane Roe\n",
+        )
+        .unwrap();
+        std::fs::write(
+            layout.people_dir().join("alex-doe.md"),
+            "---\nkind: person\nname: Alex Doe\n---\n\n# Alex Doe\n",
+        )
+        .unwrap();
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[("+14155550123", "Jane_Doe", "Jane Doe", DM_MD)],
+        );
+        let syncer = ImessageSyncer {
+            bundle: &bundle,
+            layout: &layout,
+            store: &store,
+            apply: false,
+        };
+
+        let report = syncer.run().unwrap();
+
+        assert_eq!(report.diffs[0].suggested_pages, vec!["alex-doe", "jane-roe"]);
+    }
+
+    /// #3183: the page holds the number in another format (as LLM ingest
+    /// wrote it); the iMessage handle must land there, not on a stub.
+    #[test]
+    fn backfill_resolves_a_differently_formatted_phone_instead_of_stubbing() {
+        let (dir, layout, store) = fresh_env();
+        std::fs::write(
+            layout.people_dir().join("14155550123.md"),
+            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n---\n\n# 14155550123\n",
+        )
+        .unwrap();
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[("+14155550123", "John_Smith", "John Smith", DM_MD)],
+        );
+        let syncer = ImessageSyncer { bundle: &bundle, layout: &layout, store: &store, apply: true };
+        let report = syncer.run().unwrap();
+        assert_eq!(report.pages_created, 0, "{:?}", report.diffs);
+        assert_eq!(report.diffs[0].slug.as_deref(), Some("14155550123"));
+        assert_eq!(std::fs::read_dir(layout.people_dir()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn single_token_title_never_claims_an_existing_page() {
         let (dir, layout, store) = fresh_env();
         std::fs::write(
@@ -761,6 +967,208 @@ mod tests {
         assert!(page.contains("iMessage group 'Ski Trip'"), "page:\n{page}");
     }
 
+    struct EnvGuard {
+        policy: Option<std::ffi::OsString>,
+        wiki_dir: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn capture() -> Self {
+            Self {
+                policy: std::env::var_os(dm_alert::POLICY_ENV),
+                wiki_dir: std::env::var_os(WIKI_DIR_ENV),
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.policy {
+                Some(value) => std::env::set_var(dm_alert::POLICY_ENV, value),
+                None => std::env::remove_var(dm_alert::POLICY_ENV),
+            }
+            match &self.wiki_dir {
+                Some(value) => std::env::set_var(WIKI_DIR_ENV, value),
+                None => std::env::remove_var(WIKI_DIR_ENV),
+            }
+        }
+    }
+
+    #[test]
+    fn poll_first_contact_alert_survives_unreadable_wiki() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::capture();
+        let (dir, _layout, store) = fresh_env();
+        let baseline = "---\n---\n\n### [2026-08-26T10:00:00-04:00] +14155550123\nold\n";
+        let incoming = "---\n---\n\n### [2026-08-26T11:00:00-04:00] +14155550456\nhello\n";
+        poll_once(
+            &fixture_bundle(
+                dir.path(),
+                &[("+14155550123", "Baseline", "Baseline", baseline)],
+            ),
+            &store,
+        )
+        .unwrap();
+
+        let unreadable_wiki = dir.path().join("unreadable-wiki");
+        std::fs::write(&unreadable_wiki, "not a directory").unwrap();
+        std::env::set_var(dm_alert::POLICY_ENV, "imessage=first-contact");
+        std::env::set_var(WIKI_DIR_ENV, &unreadable_wiki);
+        assert!(
+            DmAlertPass::open().index.is_none(),
+            "a non-directory wiki is unreadable"
+        );
+        poll_once(
+            &fixture_bundle(
+                dir.path(),
+                &[
+                    ("+14155550123", "Baseline", "Baseline", baseline),
+                    ("+14155550456", "New Contact", "New Contact", incoming),
+                ],
+            ),
+            &store,
+        )
+        .unwrap();
+
+        let high: i64 = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM owner_alerts WHERE urgency='high'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(high, 1);
+    }
+
+    #[test]
+    fn poll_all_mode_stays_suppressed_with_unreadable_wiki() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::capture();
+        let baseline = "---\n---\n\n### [2026-08-26T10:00:00-04:00] +14155550123\nold\n";
+        let incoming = "---\n---\n\n### [2026-08-26T11:00:00-04:00] +14155550456\nhello\n";
+
+        for mode in ["all", "priority"] {
+            let (dir, _layout, store) = fresh_env();
+            poll_once(
+                &fixture_bundle(
+                    dir.path(),
+                    &[("+14155550123", "Baseline", "Baseline", baseline)],
+                ),
+                &store,
+            )
+            .unwrap();
+
+            let unreadable_wiki = dir.path().join("unreadable-wiki");
+            std::fs::write(&unreadable_wiki, "not a directory").unwrap();
+            std::env::set_var(dm_alert::POLICY_ENV, format!("imessage={mode}"));
+            std::env::set_var(WIKI_DIR_ENV, &unreadable_wiki);
+            poll_once(
+                &fixture_bundle(
+                    dir.path(),
+                    &[
+                        ("+14155550123", "Baseline", "Baseline", baseline),
+                        ("+14155550456", "New Contact", "New Contact", incoming),
+                    ],
+                ),
+                &store,
+            )
+            .unwrap();
+
+            let high: i64 = store
+                .with_conn(|c| {
+                    c.query_row(
+                        "SELECT COUNT(*) FROM owner_alerts WHERE urgency='high'",
+                        [],
+                        |r| r.get(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(high, 0, "{mode} alerts are suppressed");
+        }
+    }
+
+    /// #2422 — every new DM is evaluated against the policy before it is
+    /// stored: nothing until the owner opts the platform in, then one alert
+    /// for a conversation's first inbound contact and nothing after it. A
+    /// conversation that first shows up with several live messages still
+    /// alerts; one whose messages predate the previous poll is a backfill.
+    #[test]
+    fn poll_alerts_once_on_a_new_dm_only_once_the_policy_opts_imessage_in() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::capture();
+        let (dir, _layout, store) = fresh_env();
+        let entry = |ts: &str, handle: &str| format!("\n### [{ts}] {handle}\nyo\n");
+        let page = |entries: &[String]| format!("---\n---\n{}", entries.concat());
+        let known_1 = entry("2026-08-26T11:00:00-04:00", "+14155550777");
+        let known_2 = entry("2026-08-26T11:05:00-04:00", "+14155550777");
+        let fresh_1 = entry("2026-08-26T12:00:00-04:00", "+14155550888");
+        let fresh_2 = entry("2026-08-26T12:01:00-04:00", "+14155550888");
+        let fresh_3 = entry("2026-08-26T12:30:00-04:00", "+14155550888");
+        let old = entry("2026-08-01T09:00:00-04:00", "+14155550999");
+        let poll = |convs: &[(&str, &str, String)]| {
+            let convs: Vec<(&str, &str, &str, &str)> =
+                convs.iter().map(|(h, name, md)| (*h, *name, *name, md.as_str())).collect();
+            poll_once(&fixture_bundle(dir.path(), &convs), &store).unwrap();
+        };
+        let sql = "SELECT COUNT(*) FROM owner_alerts WHERE urgency='high'";
+        let high = || store.with_conn(|c| c.query_row(sql, [], |r| r.get::<_, i64>(0))).unwrap();
+
+        std::env::remove_var(dm_alert::POLICY_ENV);
+        poll(&[("+14155550777", "Known", page(std::slice::from_ref(&known_1)))]);
+        assert_eq!(high(), 0, "no policy means no DM alert");
+        assert!(store.email_first_seen_at("imessage:+14155550777:0").unwrap().is_some());
+
+        // Opting in mid-conversation: the conversation already has stored
+        // inbound history, so its next message is not a first contact.
+        std::env::set_var(dm_alert::POLICY_ENV, "imessage=first-contact");
+        let known = page(&[known_1, known_2]);
+        poll(&[("+14155550777", "Known", known.clone())]);
+        assert_eq!(high(), 0, "an established conversation is not a new DM");
+
+        // Two live messages land in a brand-new conversation between polls.
+        let fresh = page(&[fresh_1.clone(), fresh_2.clone()]);
+        poll(&[("+14155550777", "Known", known.clone()), ("+14155550888", "Fresh", fresh)]);
+        assert_eq!(high(), 1, "a burst in a new conversation is still a first contact");
+        let fresh = page(&[fresh_1, fresh_2, fresh_3]);
+        poll(&[("+14155550777", "Known", known.clone()), ("+14155550888", "Fresh", fresh.clone())]);
+        assert_eq!(high(), 1, "at most one alert per conversation");
+
+        // A conversation surfacing with only messages older than the previous
+        // poll's newest entry is history being imported, not a new DM.
+        poll(&[("+14155550777", "Known", known.clone()), ("+14155550888", "Fresh", fresh.clone()),
+            ("+14155550999", "Old", page(std::slice::from_ref(&old)))]);
+        assert_eq!(high(), 1, "a backfilled conversation never alerts");
+
+        // #2424 — a group and the owner's own control transcript never alert,
+        // however new their inbound messages are.
+        let control_guid = "iMessage;-;+14155550555";
+        store.with_conn(|c| {
+            c.execute("INSERT INTO imessage_owner_control_chats VALUES(?1)", [control_guid])
+        }).unwrap();
+        let convs = [
+            ("+14155550777", "Known", "Known", known.as_str()),
+            ("+14155550888", "Fresh", "Fresh", fresh.as_str()),
+            ("+14155550999", "Old", "Old", &page(&[old])),
+            ("+14155550555", "Control", "Control",
+                &page(&[entry("2026-08-26T13:00:00-04:00", "+14155550555")])),
+            ("chat777", "Group", "Group",
+                &page(&[entry("2026-08-26T13:00:00-04:00", "+14155550666")])),
+        ];
+        let bundle = fixture_bundle(dir.path(), &convs);
+        let index_path = dir.path().join("conversations/index.json");
+        let mut index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+        index["+14155550555"]["chat_guid"] = serde_json::json!(control_guid);
+        std::fs::write(&index_path, index.to_string()).unwrap();
+        poll_once(&bundle, &store).unwrap();
+        assert_eq!(high(), 1, "groups and owner control chats never alert");
+        assert!(store.email_first_seen_at("imessage:chat777:0").unwrap().is_some(),
+            "the group itself is still stored");
+        std::env::remove_var(dm_alert::POLICY_ENV);
+    }
+
     #[test]
     fn poll_inserts_tail_and_advances_cursor() {
         let (dir, _layout, store) = fresh_env();
@@ -787,6 +1195,52 @@ mod tests {
         let (stats2, deltas2) = poll_once(&bundle, &store).unwrap();
         assert_eq!(stats2.emails_inserted, 0);
         assert!(deltas2.is_empty());
+    }
+
+    #[test]
+    fn poll_reclassifies_old_uuid_group_rows_without_new_messages() {
+        let (dir, _layout, store) = fresh_env();
+        let group_id = "00000000-0000-4000-8000-000000000001";
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[
+                (group_id, "group", "Synthetic group", DM_MD),
+                ("+14155550123", "direct", "Synthetic DM", DM_MD),
+            ],
+        );
+        let index_path = dir.path().join("conversations/index.json");
+        let mut index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+        index[group_id]["chat_guid"] = serde_json::json!(format!("iMessage;+;{group_id}"));
+        std::fs::write(&index_path, index.to_string()).unwrap();
+
+        let (stats, _) = poll_once(&bundle, &store).unwrap();
+        assert_eq!(stats.emails_inserted, 4);
+        let thread = format!("imessage:{group_id}");
+        let kind_count = |kind| {
+            store.with_conn(|c| c.query_row(
+                "SELECT COUNT(*) FROM emails WHERE platform = 'imessage' AND kind = ?1",
+                [kind],
+                |r| r.get::<_, usize>(0),
+            )).unwrap()
+        };
+        assert_eq!(kind_count("group"), 2, "new UUID-group rows use the source kind");
+        store.with_conn(|c| c.execute(
+            "UPDATE emails SET kind = 'dm' WHERE threadId = ?1", [&thread],
+        )).unwrap();
+        store.with_conn(|c| c.execute("DELETE FROM message_index_queue", [])).unwrap();
+
+        let (stats, deltas) = poll_once(&bundle, &store).unwrap();
+        assert_eq!(stats.messages_reclassified, 2);
+        assert_eq!(stats.emails_inserted, 0);
+        assert!(deltas.is_empty());
+        assert_eq!(kind_count("group"), 2);
+        assert_eq!(kind_count("dm"), 2);
+        let requeued = store.with_conn(|c| c.query_row(
+            "SELECT COUNT(*) FROM message_index_queue", [], |r| r.get::<_, usize>(0),
+        )).unwrap();
+        assert_eq!(requeued, 2);
+        assert_eq!(poll_once(&bundle, &store).unwrap().0.messages_reclassified, 0);
     }
 
     /// #1429 — every bundle reader leaves a freshness cursor behind, `None`

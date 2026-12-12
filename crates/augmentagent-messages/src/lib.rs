@@ -21,4 +21,4 @@ pub mod stats;
 pub mod team;
 
 pub use extract::{extract, EmailRowView, IndexFields, OwnerHandles, EXTRACTOR_VERSION};
-pub use index::{check, drain, enqueue_stale, DrainReport, IndexHealth, YIELD_PAUSE};
+pub use index::{check, drain, enqueue_stale, queue_incomplete, DrainReport, IndexHealth, YIELD_PAUSE};

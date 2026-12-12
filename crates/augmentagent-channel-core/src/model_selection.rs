@@ -65,6 +65,7 @@ pub fn runtime_profile_enabled(kind: ProviderKind) -> bool {
     let flag = match kind {
         ProviderKind::Qwen => "AUGMENTAGENT_MODEL_QWEN_ENABLED",
         ProviderKind::Glm => "AUGMENTAGENT_MODEL_GLM_ENABLED",
+        ProviderKind::Yolo => crate::yolo::ENABLED_ENV,
         _ => return true,
     };
     std::env::var(flag).ok().as_deref() == Some("1")
@@ -73,7 +74,9 @@ pub fn runtime_profile_enabled(kind: ProviderKind) -> bool {
 /// A Discord channel ID (digits), or (#1292) a transport-neutral
 /// conversation storage key (`v1|<len>:<platform>|…`, as
 /// `SurfaceConversationRef::storage_key` writes it): printable ASCII from a
-/// narrow set, bounded, never a path or free text.
+/// narrow set, bounded, never a path or free text. Or (#2858) a Jarvis
+/// Dashboard thread, `web:<thread uuid>` in lowercase hyphenated form, as
+/// the web turn runner scopes its channel tools.
 fn valid_conversation_key(id: &str) -> bool {
     let discord = !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_digit());
     let surface = id.starts_with("v1|")
@@ -82,7 +85,14 @@ fn valid_conversation_key(id: &str) -> bool {
             b.is_ascii_alphanumeric() || matches!(b, b'|' | b':' | b'.' | b'/' | b'_' | b'-')
         })
         && !id.contains("..");
-    discord || surface
+    let web = id.strip_prefix("web:").is_some_and(|thread| {
+        thread.len() == 36
+            && thread.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+            })
+    });
+    discord || surface || web
 }
 
 struct Lock(std::fs::File);
@@ -106,6 +116,36 @@ tokio::task_local! {
     /// not a Discord channel). The query handler uses it on the legacy
     /// (non-native) route in place of a Discord channel lookup.
     pub static CONVERSATION_SELECTION: Option<ProviderKind>;
+}
+
+tokio::task_local! {
+    /// Set while a call runs under a conversation's stored selection, which
+    /// is a preference rather than a pin. See [`scope_preference`].
+    static PREFERENCE: bool;
+}
+
+/// Run `call` under a conversation's stored model selection.
+///
+/// Unlike a bare [`SELECTED_PROFILE`] scope, which pins the call to exactly
+/// that provider, a conversation's Claude selection is a preference: with no
+/// model gateway in use, the call keeps the provider chain behind Claude, so
+/// an unavailable Claude is answered by the next ready provider just as it
+/// is in a conversation with no selection. Every other selection still runs
+/// on that provider alone.
+pub async fn scope_preference<F: std::future::Future>(selected: Option<ProviderKind>, call: F) -> F::Output {
+    PREFERENCE.scope(true, SELECTED_PROFILE.scope(selected, call)).await
+}
+
+/// Whether the current call runs under [`scope_preference`].
+pub fn is_preference() -> bool {
+    PREFERENCE.try_with(|preference| *preference).unwrap_or(false)
+}
+
+/// Whether a conversation with this stored selection falls back down the
+/// provider chain when its native provider is unavailable: no selection, or
+/// Claude, the chain's own primary.
+pub fn falls_back(selection: Option<ProviderKind>) -> bool {
+    matches!(selection, None | Some(ProviderKind::Claude))
 }
 
 /// `Some(selection)` inside a surface turn that resolved one (the inner
@@ -263,6 +303,7 @@ pub fn run_command(
         [name] | ["set", name] | ["set", name, "scope:default"] => {
             let scope = if args.len() == 3 { None } else { Some(channel_id) };
             match profile(name) {
+                None if name.eq_ignore_ascii_case("yolo") => "Use /yolo to start a yolo thread.".into(),
                 None => "Unknown model. Choose claude, codex, qwen, or glm.".into(),
                 Some(kind) => match available(kind) {
                     Err(reason) => format!("Model selection unchanged: {reason}"),
@@ -385,6 +426,34 @@ mod tests {
         assert_eq!(store.selected(Some(slack)).unwrap(), None);
     }
 
+    /// #2858 — a Jarvis Dashboard thread is keyed `web:<thread uuid>` (the
+    /// web turn runner's tool scope); the model-switch tool must be able to
+    /// persist a choice for it, beside Discord channel IDs.
+    #[test]
+    fn web_thread_keys_persist_beside_discord_channel_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SelectionStore::new(temp.path().join("selection.json"));
+        let web = "web:01a224cc-5b7e-4c1d-9f3a-2b8e6d4c0a11";
+        store.set(Some(web), Some(ProviderKind::Codex)).unwrap();
+        store.set(Some("123"), Some(ProviderKind::Claude)).unwrap();
+        assert_eq!(store.describe(web).unwrap(), (Some(ProviderKind::Codex), "conversation"));
+        assert_eq!(store.selected(Some("123")).unwrap(), Some(ProviderKind::Claude));
+        assert!(run_command(&store, web, "/model set claude", |_| Ok(())).unwrap().contains("set to claude"));
+        assert_eq!(store.selected(Some(web)).unwrap(), Some(ProviderKind::Claude));
+        for bad in [
+            "web:",
+            "web:not-a-uuid",
+            "web:../../etc/passwd",
+            "web:01a224cc-5b7e-4c1d-9f3a-2b8e6d4c0a11/x",
+            "web:01A224CC-5B7E-4C1D-9F3A-2B8E6D4C0A11 ",
+            "WEB:01a224cc-5b7e-4c1d-9f3a-2b8e6d4c0a11",
+        ] {
+            assert!(store.set(Some(bad), Some(ProviderKind::Codex)).is_err(), "{bad:?}");
+        }
+        store.set(Some(web), None).unwrap();
+        assert_eq!(store.selected(Some(web)).unwrap(), None);
+    }
+
     #[tokio::test]
     async fn a_surface_turn_carries_its_conversation_selection_to_the_legacy_route() {
         assert_eq!(conversation_selection(), None);
@@ -497,6 +566,20 @@ mod tests {
             );
         }
         assert_eq!(store.selected(Some("9999")).unwrap(), None);
+    }
+
+    #[test]
+    fn yolo_is_not_selectable_and_points_at_its_own_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("selection.json");
+        let store = SelectionStore::new(&path);
+        for command in ["/model yolo", "model set yolo", "/model set YOLO scope:default"] {
+            let reply = run_command(&store, "123", command, |_| Ok(())).unwrap();
+            assert_eq!(reply, "Use /yolo to start a yolo thread.", "{command}");
+        }
+        assert!(!path.exists(), "nothing is written");
+        assert!(store.set(Some("123"), Some(ProviderKind::Yolo)).is_err());
+        assert_eq!(store.selected(Some("123")).unwrap(), None);
     }
 
     #[test]

@@ -54,6 +54,23 @@ pub fn display_sender(conv: &Conversation, sender: &str) -> String {
     }
 }
 
+/// The caveat for a chat whose source store is missing messages it counted
+/// (#2608): WhatsApp Desktop drops disappearing-message replies, so silence in
+/// the archive is not evidence the contact never replied.
+pub fn incomplete_note(conv: &Conversation) -> Option<String> {
+    if !conv.incomplete {
+        return None;
+    }
+    let gap = match conv.missing_messages {
+        Some(1) => "1 message WhatsApp counted was never stored".to_string(),
+        Some(n) => format!("{n} messages WhatsApp counted were never stored"),
+        None => "WhatsApp stored only one side of this chat".to_string(),
+    };
+    Some(format!(
+        "Archive may be missing replies in this chat ({gap}); check WhatsApp on your phone."
+    ))
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub directory: PathBuf,
@@ -106,6 +123,7 @@ pub async fn refresh(config: &Config) -> Result<bool> {
 #[derive(Default, Serialize)]
 pub struct Report {
     pub inserted: usize,
+    pub linked: usize,
     pub skipped: usize,
     pub conversations_with_new: usize,
     #[serde(skip)]
@@ -153,6 +171,41 @@ pub fn conversation_delta(root: &Path, jid: &str, tail: usize) -> Result<Delta> 
     Ok(Delta { conversation, entries, first_run: false })
 }
 
+fn normalized_body(body: &str) -> String {
+    body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn has_one_matching_live_row(
+    store: &Store,
+    conversation: &str,
+    timestamp_ms: i64,
+    body: &str,
+) -> Result<bool> {
+    let candidates = store.with_conn(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT body, receivedAt FROM emails
+             WHERE threadId = ?1 AND messageId LIKE 'wa:%'",
+        )?;
+        let candidates = statement
+            .query_map([conversation], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(candidates)
+    })?;
+    let normalized = normalized_body(body);
+    let matching = candidates
+        .into_iter()
+        .filter(|(candidate, received_at)| {
+            DateTime::parse_from_rfc3339(received_at)
+                .is_ok_and(|timestamp| timestamp.timestamp() == timestamp_ms.div_euclid(1_000))
+                && normalized_body(candidate) == normalized
+        })
+        .take(2)
+        .count();
+    Ok(matching == 1)
+}
+
 pub fn email(conv: &Conversation, idx: usize, entry: &MessageEntry) -> Email {
     let mut email = augmentagent_channel_imessage::synthetic_imessage_email(conv, idx, entry);
     email.message_id = format!("{THREAD_PREFIX}{}:{idx}", conv.identifier);
@@ -194,6 +247,14 @@ pub fn poll_once(root: &Path, store: &Store) -> Result<Report> {
             index.values().filter_map(|c| c.newest_entry.as_deref()),
         )
         .as_deref(),
+    )?;
+    store.set_archive_incomplete_threads(
+        "whatsapp",
+        &index
+            .values()
+            .filter(|c| c.incomplete && c.service == "WhatsApp")
+            .map(|c| (format!("{THREAD_PREFIX}{}", c.identifier), c.missing_messages))
+            .collect::<Vec<_>>(),
     )?;
     let mut report = Report::default();
     for (key, conv) in index {
@@ -240,6 +301,10 @@ pub fn poll_once(root: &Path, store: &Store) -> Result<Report> {
                 Ok(ts) => ts.timestamp_millis(),
                 Err(_) => continue,
             };
+            if has_one_matching_live_row(store, &delta.conversation.identifier, ts, &entry.body)? {
+                report.linked += 1;
+                continue;
+            }
             let item = email(&delta.conversation, idx, entry);
             let inserted = store.upsert_email_backfill(&item, ts)?;
             // A reposted group card reloads this row; keep its members (#1764).

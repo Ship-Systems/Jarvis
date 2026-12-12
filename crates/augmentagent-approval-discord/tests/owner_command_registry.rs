@@ -8,12 +8,13 @@
 //! Discord has must carry a Slack mapping or a named parity blocker.
 
 use augmentagent_approval_discord::owner_commands::{
-    discord_triggers, slack_gaps, uncovered_discord_triggers, SlackMapping, OWNER_COMMANDS,
+    discord_triggers, slack_gaps, uncovered_discord_triggers, whatsapp_gaps, SlackMapping,
+    WhatsappMapping, OWNER_COMMANDS,
 };
 
 const EVENT_HANDLER: &str = include_str!("../src/event_handler.rs");
 
-const KNOWN_DISCORD_TRIGGERS: [&str; 8] = [
+const KNOWN_DISCORD_TRIGGERS: [&str; 10] = [
     "!autoship",
     "model",
     "loop",
@@ -22,6 +23,8 @@ const KNOWN_DISCORD_TRIGGERS: [&str; 8] = [
     "/voice",
     "button:loop_ack",
     "button:loop_dismiss",
+    "/search",
+    "/yolo",
 ];
 
 #[test]
@@ -82,6 +85,17 @@ fn every_discord_command_has_a_slack_mapping_or_a_named_blocker() {
                 "{} blocker gives no reason",
                 command.name
             );
+        }
+    }
+}
+
+#[test]
+fn every_discord_command_has_a_whatsapp_mapping_or_a_named_blocker() {
+    assert_eq!(whatsapp_gaps(OWNER_COMMANDS), Vec::<&str>::new());
+    for command in OWNER_COMMANDS {
+        if let WhatsappMapping::Blocked { issue, reason } = command.whatsapp {
+            assert!(issue > 0, "{} blocker names no issue", command.name);
+            assert!(!reason.trim().is_empty(), "{} blocker gives no reason", command.name);
         }
     }
 }

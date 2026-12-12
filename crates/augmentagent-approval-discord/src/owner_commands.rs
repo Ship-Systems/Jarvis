@@ -15,6 +15,14 @@
 
 use std::collections::BTreeSet;
 
+/// How a command is available on WhatsApp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhatsappMapping {
+    Command,
+    Blocked { issue: u32, reason: &'static str },
+    Missing,
+}
+
 /// How a command is available on Slack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlackMapping {
@@ -58,6 +66,7 @@ pub struct OwnerCommand {
     /// (`button:<verb>`). Empty for commands Discord does not have.
     pub discord: &'static [&'static str],
     pub slack: SlackMapping,
+    pub whatsapp: WhatsappMapping,
     pub plain: PlainText,
 }
 
@@ -73,6 +82,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Queue or join an Autoship workflow from the owner's private Discord DM. Inspect status, request pause/resume, cancel an idle workflow, or select a bound workflow. Acceptance does not confirm completion or teardown; PR coding follow-ups are not connected yet.",
         discord: &["!autoship"],
         slack: SlackMapping::Blocked { issue: 1713, reason: "Autoship admission currently requires the verified owner Discord DM; Slack workflow routing is not connected." },
+        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
         plain: PlainText::Sigil,
     },
     OwnerCommand {
@@ -82,6 +92,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "List the owner commands, or show one command's usage.",
         discord: &[],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Exact,
     },
     OwnerCommand {
@@ -92,6 +103,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              and your loops.",
         discord: &[],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Exact,
     },
     OwnerCommand {
@@ -102,7 +114,32 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              A thread without its own choice uses its channel's, then the daemon default.",
         discord: &["model"],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Prefix,
+    },
+    OwnerCommand {
+        name: "search",
+        aliases: &[],
+        usage: "search [status | list | provider <id|auto> [scope:default] | fetch <id|auto> [scope:default] | reset [scope:default]]",
+        description: "Show or choose the web search and page fetch provider for models \
+             without native web tools.",
+        discord: &["/search"],
+        slack: SlackMapping::Blocked { issue: 2198, reason: "Slack /search is not built yet." },
+        // Only `/search` is a command; a sentence starting with the word
+        // `search` is an ordinary question.
+        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
+        plain: PlainText::Sigil,
+    },
+    OwnerCommand {
+        name: "yolo",
+        aliases: &[],
+        usage: "yolo [status]",
+        description: "Open a separate thread answered by the unfiltered model. \
+             Its history stays apart from every other conversation.",
+        discord: &["/yolo"],
+        slack: SlackMapping::Blocked { issue: 2199, reason: "Slack /yolo is not built yet." },
+        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
+        plain: PlainText::Sigil,
     },
     OwnerCommand {
         name: "loop",
@@ -113,6 +150,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              loop was created in; ack/dismiss close an open reminder.",
         discord: &["loop", "button:loop_ack", "button:loop_dismiss"],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Prefix,
     },
     OwnerCommand {
@@ -123,6 +161,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              needs owner conversation history on Slack (#1296) and says so.",
         discord: &["!journal"],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Sigil,
     },
     OwnerCommand {
@@ -133,6 +172,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              process walker; Discord's `!loops`).",
         discord: &["!loops"],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Sigil,
     },
     OwnerCommand {
@@ -147,6 +187,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         // #1297 — Slack's `voice` is the spoken-reply switch; live voice
         // stays the #1298 blocker, which `voice status` names.
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
         plain: PlainText::Sigil,
     },
     OwnerCommand {
@@ -157,6 +198,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              a request stopped part-way). The model choice is kept.",
         discord: &[],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Exact,
     },
     OwnerCommand {
@@ -167,6 +209,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              drops the messages queued behind it.",
         discord: &[],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Command,
         plain: PlainText::Exact,
     },
     // #1296 — Slack subscription management (no Discord counterpart: Discord
@@ -179,6 +222,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              their modes.",
         discord: &[],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
         plain: PlainText::Exact,
     },
     OwnerCommand {
@@ -189,6 +233,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
              through the conversation list and the wiki; an ambiguous name asks.",
         discord: &[],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
         plain: PlainText::Sigil,
     },
     OwnerCommand {
@@ -198,6 +243,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Stop ingesting a Slack conversation; what was stored stays searchable.",
         discord: &[],
         slack: SlackMapping::Command,
+        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
         plain: PlainText::Sigil,
     },
     OwnerCommand {
@@ -209,6 +255,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         description: "Pending approvals and the text form of every card button.",
         discord: &[],
         slack: SlackMapping::Approvals,
+        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
         plain: PlainText::Prefix,
     },
 ];
@@ -224,7 +271,7 @@ pub fn find(word: &str) -> Option<&'static OwnerCommand> {
 /// Recognizer functions the Discord dispatcher calls, and the trigger each
 /// stands for. A new recognizer must be added here (see the pinned
 /// limitation test).
-const DISCORD_RECOGNIZERS: [(&str, &str); 7] = [
+const DISCORD_RECOGNIZERS: [(&str, &str); 9] = [
     ("autoship::dispatch(", "!autoship"),
     ("model_command_in_guild(", "model"),
     ("match_loop_prefix(", "loop"),
@@ -232,6 +279,8 @@ const DISCORD_RECOGNIZERS: [(&str, &str); 7] = [
     ("Verb::LoopAck", "button:loop_ack"),
     ("Verb::LoopDismiss", "button:loop_dismiss"),
     ("model_command(", "model"),
+    ("owner_text_command(", "/search"),
+    ("OwnerCommandOutcome::OpenYoloThread", "/yolo"),
 ];
 
 /// Every owner-command trigger in Discord's dispatcher source: `"!word"`
@@ -285,6 +334,15 @@ pub fn slack_gaps(registry: &[OwnerCommand]) -> Vec<&'static str> {
     registry
         .iter()
         .filter(|c| !c.discord.is_empty() && c.slack == SlackMapping::Missing)
+        .map(|c| c.name)
+        .collect()
+}
+
+/// Commands Discord has that have neither a WhatsApp mapping nor a blocker.
+pub fn whatsapp_gaps(registry: &[OwnerCommand]) -> Vec<&'static str> {
+    registry
+        .iter()
+        .filter(|c| !c.discord.is_empty() && c.whatsapp == WhatsappMapping::Missing)
         .map(|c| c.name)
         .collect()
 }
