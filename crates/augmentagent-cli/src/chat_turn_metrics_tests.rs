@@ -118,3 +118,122 @@ async fn text_turns_record_timing_rows_and_voice_turns_do_not() {
     assert_eq!(rows[1].metric.keys, None);
     assert_ne!(rows[0].metric.turn_uid, rows[1].metric.turn_uid);
 }
+
+
+/// Answers at once; the filing call (recognised by its prompt) waits on a
+/// release signal, then reports which tools it was given.
+struct SlowFiling {
+    prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    filing_tools: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    release: Arc<tokio::sync::Notify>,
+    fail_filing: bool,
+}
+#[async_trait::async_trait]
+impl Reasoner for SlowFiling {
+    async fn call(&self, opts: &ReasonerOpts, prompt: &str) -> anyhow::Result<String> {
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        if prompt.contains("durable-facts filing pass") {
+            self.release.notified().await;
+            *self.filing_tools.lock().unwrap() = Some(opts.allowed_tools.clone());
+            if self.fail_filing {
+                anyhow::bail!("filing provider down");
+            }
+            return Ok("nothing to file".into());
+        }
+        Native.call(opts, prompt).await?;
+        Ok("the answer".into())
+    }
+}
+
+async fn eventually(mut check: impl FnMut() -> bool) -> bool {
+    for _ in 0..200 {
+        if check() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// #404 — with deferred filing on, a chat turn is told to skip the
+/// durable-facts pass and its answer returns while the filing call is still
+/// running; that call then gets the exchange and only the wiki file tools.
+/// A failed filing call never touches the reply. Off, nothing changes.
+#[tokio::test]
+async fn deferred_filing_answers_first_and_files_after() {
+    use crate::QueryHandler;
+    let Ok(root) = std::env::var("DEFERRED_FILING_TEST_ROOT") else {
+        for (mode, fail, delivered) in [("on", "0", "1"), ("on", "1", "1"), ("on", "0", "0"), ("off", "0", "1")] {
+            let d = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "chat_turn_metrics_tests::deferred_filing_answers_first_and_files_after", "--nocapture"])
+                .env("DEFERRED_FILING_TEST_ROOT", d.path())
+                .env("AUGMENTAGENT_DEFERRED_FILING", mode)
+                .env("DEFERRED_FILING_FAIL", fail)
+                .env("DEFERRED_FILING_DELIVERED", delivered)
+                .env("DISCORD_QUERY_CHANNEL_ID", "2")
+                .env("AUGMENTAGENT_MODEL_SELECTION_CONFIG", d.path().join("selection.json"))
+                .env("AUGMENTAGENT_MODEL_ROUTER_CONFIG", d.path().join("router.json"))
+                .env("AUGMENTAGENT_STATE_DIR", d.path().join("state"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "mode={mode} fail={fail}\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
+        return;
+    };
+    let on = std::env::var("AUGMENTAGENT_DEFERRED_FILING").as_deref() == Ok("on");
+    let fail = std::env::var("DEFERRED_FILING_FAIL").as_deref() == Ok("1");
+    let delivered = std::env::var("DEFERRED_FILING_DELIVERED").as_deref() == Ok("1");
+    let root = std::path::PathBuf::from(root);
+    let wiki = root.join("wiki");
+    std::fs::create_dir_all(&wiki).unwrap();
+    let store = Arc::new(Store::open(root.join("db")).unwrap());
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let filing_tools = Arc::new(std::sync::Mutex::new(None));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let provider = SlowFiling {
+        prompts: Arc::clone(&prompts),
+        filing_tools: Arc::clone(&filing_tools),
+        release: Arc::clone(&release),
+        fail_filing: fail,
+    };
+    let reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![(ProviderKind::Claude, Arc::new(provider))],
+        CooldownLatch::at(root.join("cooldowns.json")),
+    ));
+    let q = crate::wiki_querier(reasoner, wiki, root.clone(), store.clone(), true);
+
+    use augmentagent_approval_discord::interaction::ReplyFollowup;
+    let followup = ReplyFollowup::default();
+    let audit = ctx("2:1", true);
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        followup.scope(q.answer_turn(&audit, "", "Ben moved to Denver last week")),
+    ).await.expect("the reply never waits on filing").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(prompts.lock().unwrap().len(), 1, "filing must wait for delivery");
+    followup.complete(delivered);
+    assert!(answer.contains("the answer"), "{answer}");
+    let first = prompts.lock().unwrap()[0].clone();
+    assert_eq!(first.contains("<turn_rules>"), on, "{first}");
+    if !on || !delivered {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(prompts.lock().unwrap().len(), 1, "filing requires the switch and a delivered reply");
+        return;
+    }
+    assert!(eventually(|| prompts.lock().unwrap().len() == 2).await, "filing call started");
+    let filing = prompts.lock().unwrap()[1].clone();
+    assert!(filing.contains("<owner_message>\nBen moved to Denver last week\n</owner_message>"), "{filing}");
+    assert!(filing.contains("the answer"), "{filing}");
+    release.notify_one();
+    assert!(eventually(|| filing_tools.lock().unwrap().is_some()).await);
+    assert_eq!(filing_tools.lock().unwrap().clone().unwrap(), vec!["Read", "Grep", "Glob", "Write", "Edit"]);
+    // A voice turn defers nothing even with the switch on.
+    augmentagent_approval_discord::interaction::voice_turn(
+        q.answer_turn(&ctx("2:2", true), "", "voice note")).await.unwrap();
+    let voice = prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(!voice.contains("<turn_rules>"), "{voice}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(prompts.lock().unwrap().len(), 3, "voice starts no filing call");
+}

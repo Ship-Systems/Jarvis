@@ -587,6 +587,18 @@
       "provider_conformance": "verified"
     },
     {
+      "callsite": "crates/augmentagent-cli/src/deferred_filing.rs::opts",
+      "permission_profile": "wiki-write",
+      "output_contract": "Single-line filing receipt for logs; no user-facing reply",
+      "model_tier": "preserved",
+      "tier_rationale": "Keeps the pinned ask_opts model and reduces its tool list to guarded wiki file operations.",
+      "conformance": [
+        "deferred_filing::tests::the_filing_call_gets_only_the_wiki_file_tools_and_keeps_the_scope_guard",
+        "deferred_filing::tests::live_filing_call_writes_the_fact_into_the_wiki"
+      ],
+      "provider_conformance": "verified"
+    },
+    {
       "callsite": "crates/augmentagent-cli/src/main.rs::answer",
       "permission_profile": "wiki-agentic",
       "output_contract": "Complete assistant transcript with original ATTACH markers and image context",
