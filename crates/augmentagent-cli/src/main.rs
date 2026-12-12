@@ -1672,6 +1672,8 @@ enum WhatsappOp {
 
 #[derive(Subcommand)]
 enum CalendarOp {
+    /// Print query-mode Calendar command guidance. Read-only.
+    Guide,
     /// One-shot historical event ingest into the wiki Meeting log.
     /// Phase 2 — Phase 1 ships PollOnce only.
     Backfill {
@@ -2238,6 +2240,8 @@ enum MeetupOp {
 
 #[derive(Subcommand)]
 enum GdriveOp {
+    /// Print query-mode Google Drive command guidance. Read-only.
+    Guide,
     /// Upload a local file (up to 5 MB) as a new Drive file.
     Upload {
         #[arg(long)]
@@ -2649,6 +2653,8 @@ enum DocOp {
 
 #[derive(Subcommand)]
 enum GmailOp {
+    /// Print query-mode Gmail command guidance. Read-only.
+    Guide,
     /// Search all connected Gmail accounts with a Gmail query string
     /// (e.g. `from:jeremy@acme.example.com`, `subject:deadline after:2026/04/01`).
     /// Prints a short listing (from / subject / date / messageId / threadId)
@@ -5305,6 +5311,10 @@ async fn main() -> Result<()> {
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
         Cmd::Google { ref op } => google_cmd::run(store, op.clone()).await,
         Cmd::Gmail { ref op } => match op {
+            GmailOp::Guide => {
+                print!("Gmail query guide\n\nStart with `augmentagent gmail accounts --json true` when account selection is unclear, and use search to locate the source message and its thread ID. Draft with `compose --post`; include the source thread and inbound message IDs for replies. `update-draft` replaces fields you do not repeat, so re-pass recipients and attachments. Use `get-attachment --deliver` for an original attachment. Do not use send unless the owner explicitly directs it after reviewing the draft. Search for an existing draft after a timeout before retrying, and keep recipient-facing content free of private tool metadata.\n");
+                Ok(())
+            }
             GmailOp::Search { query, limit, full, account } => {
                 run_gmail_search(store, query.clone(), *limit, *full, account.clone()).await
             }
@@ -5874,6 +5884,10 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Calendar { op } => match op {
+            CalendarOp::Guide => {
+                print!("Calendar query guide\n\nUse `list-events` for schedule lookup and trust its `now:` header when resolving relative dates; use the returned event IDs. Pass RFC3339 timestamps with an offset to create-event and reschedule. Create-event and reschedule only propose approval cards, so check availability before proposing a time. Use rsvp only after identifying the invite; a decline needs `--post true`.\n");
+                Ok(())
+            }
             CalendarOp::Backfill { .. } => {
                 anyhow::bail!(
                     "calendar backfill is Phase 2 — see issue #400 (scope ported from archived AugmentAgent#82 §12)"
@@ -6198,6 +6212,10 @@ async fn main() -> Result<()> {
             } => run_meetup_events(urlname.clone(), *limit, *json).await,
         },
         Cmd::Gdrive { ref op } => match op {
+            GdriveOp::Guide => {
+                print!("Google Drive query guide\n\nUse `accounts --json true` before selecting among multiple accounts. Search with Drive v3 query syntax and actual file IDs; preserve `incompleteSearch`, pagination tokens, and source links. Use get for metadata and read only supported text formats. Upload only owner-requested wiki files with an explicit account and existing folder ID; search after a timeout before retrying.\n");
+                Ok(())
+            }
             GdriveOp::Accounts { json } => run_gdrive_accounts(store, *json),
             GdriveOp::Upload { file, account, folder_id, name, mime_type } =>
                 gdrive_query::upload(&store, account, file, folder_id.as_deref(), name.as_deref(), mime_type.as_deref()).await,
