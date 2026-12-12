@@ -29,6 +29,9 @@ pub mod owner;
 // #2284 — cross-channel "has the owner replied?" signal.
 pub mod owner_reply;
 pub mod phone;
+// #3406 — per-call timing for chat turns.
+pub mod chat_metrics;
+pub use chat_metrics::{ChatTurnKeys, ChatTurnMetric, ChatTurnMetricRow};
 mod local_chat;
 pub mod owner_alerts;
 pub mod owner_alert_gate;

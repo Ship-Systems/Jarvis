@@ -34,6 +34,7 @@ mod voice_tool;
 mod phone_runtime;
 mod phone_attention;
 mod phone_metrics;
+mod chat_metrics;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
@@ -63,6 +64,8 @@ mod discord_voice_session_tests;
 mod discord_phone_session_tests;
 #[cfg(test)]
 mod whatsapp_phone_session_tests;
+#[cfg(test)]
+mod chat_turn_metrics_tests;
 #[cfg(test)]
 mod surface_conformance_tests;
 #[cfg(test)]
@@ -912,6 +915,11 @@ enum Cmd {
         #[command(subcommand)]
         op: PhoneOp,
     },
+    /// Chat turn diagnostics (#3406 per-phase timing).
+    Chat {
+        #[command(subcommand)]
+        op: ChatOp,
+    },
     /// Reconcile one known phone call from provider evidence; never dials.
     PhoneReconcile {
         #[arg(long)]
@@ -1240,6 +1248,34 @@ enum DiskOp {
         /// of `{path, bytes, idle_days}`.
         #[arg(long, default_value_t = false)]
         unmanaged: bool,
+    },
+}
+#[derive(Subcommand)]
+enum ChatOp {
+    /// Print p50/p90 per phase for recorded chat turns. Reads stored
+    /// `chat_turn_metrics` only; no provider requests. Exits non-zero when
+    /// fewer than 10 turns match.
+    Metrics {
+        /// Turns received at or after this RFC 3339 time or YYYY-MM-DD date
+        /// (UTC). Default: the last 7 days.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only claimed turns on this platform (discord, web, slack, ...).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Report turns with the wiki primer injected and without, apart.
+        #[arg(long, value_parser = ["primer"])]
+        split: Option<String>,
+        #[command(subcommand)]
+        action: Option<ChatMetricsAction>,
+    },
+}
+#[derive(Subcommand)]
+enum ChatMetricsAction {
+    /// Delete rows older than `--days` days.
+    Prune {
+        #[arg(long, default_value_t = 90)]
+        days: u32,
     },
 }
 #[derive(Subcommand)]
@@ -6473,6 +6509,10 @@ async fn main() -> Result<()> {
         Cmd::VoiceTool => voice_tool::serve(),
         Cmd::PhoneTool => Ok(augmentagent_phone::mcp::serve()?),
         Cmd::Phone { op: PhoneOp::Metrics { last } } => phone_metrics::run(&store, last),
+        Cmd::Chat { op: ChatOp::Metrics { action: Some(ChatMetricsAction::Prune { days }), .. } } =>
+            chat_metrics::prune(&store, days),
+        Cmd::Chat { op: ChatOp::Metrics { since, platform, split, action: None } } =>
+            chat_metrics::run(&store, since.as_deref(), platform.as_deref(), split.is_some()),
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
@@ -13064,6 +13104,14 @@ impl QueryHandler for WikiQuerier {
         history: &str,
         current: &str,
     ) -> anyhow::Result<String> {
+        // #3406 — every owner text turn (Discord, WhatsApp, iMessage owner)
+        // runs as a chat turn so its calls are timed; voice turns never do.
+        // The nested call finds the turn already running and goes on below.
+        if let Some(turn) = augmentagent_channel_core::chat_turn::begin_text_turn(
+            current, self.conversation_store.clone())
+        {
+            return turn.scope(self.answer_turn(ctx, history, current)).await;
+        }
         if let Some(refusal) = yolo_thread_refusal(ctx) { return Ok(refusal); }
         // #2219 — a yolo turn: its own thread's history plus the message, no
         // native session, no iMessage owner history, no other route.

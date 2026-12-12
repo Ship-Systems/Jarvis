@@ -783,3 +783,62 @@ async fn a_failure_that_may_have_done_work_is_not_retried() {
     assert!(outcome.is_err());
     assert_eq!(calls, 1);
 }
+
+
+/// #3406 — a claimed turn hands its five surface keys to the running chat
+/// turn before the agent runs; the legacy route, which never claims, leaves
+/// them unset.
+#[tokio::test]
+async fn a_claimed_turn_gives_the_chat_turn_its_surface_keys() {
+    use augmentagent_channel_core::chat_turn::{current, ChatTurn};
+    let (_dir, store) = store();
+    let provider = RecordingNativeProvider::new(ProviderKind::Claude);
+    let turn = SurfaceTurnRef::new(slack("C00000001", Some("1700000000.000100")), "slack:keys").unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let chat = ChatTurn::new("hi", None);
+    let outcome = chat
+        .scope(run_surface_turn(
+            &store,
+            SurfaceTurnRequest { turn: &turn, history: "", current: "hi", cwd: "/wiki" },
+            || Ok(None),
+            None,
+            |prompt| {
+                let seen = Arc::clone(&seen);
+                let provider = &provider;
+                let turn = &turn;
+                async move {
+                    *seen.lock().unwrap() = current().and_then(|t| t.keys());
+                    provider.call(&opts(turn), &prompt).await
+                }
+            },
+        ))
+        .await
+        .unwrap();
+    answered(outcome);
+    let keys = seen.lock().unwrap().clone().expect("claimed turn sets keys");
+    assert_eq!(keys.platform, "slack");
+    assert_eq!(keys.account_id, "team:T00000001");
+    assert_eq!(keys.conversation_id, "C00000001");
+    assert_eq!(keys.thread_id, "1700000000.000100");
+    assert_eq!(keys.turn_id, "slack:keys");
+
+    let legacy = SurfaceTurnRef::new(slack("D00000009", None), "slack:legacy").unwrap();
+    let unclaimed = Arc::new(Mutex::new(Some(Default::default())));
+    let chat = ChatTurn::new("now", None);
+    chat.scope(run_surface_turn(
+        &store,
+        SurfaceTurnRequest { turn: &legacy, history: "", current: "now", cwd: "/wiki" },
+        || Ok(Some(ProviderKind::Qwen)),
+        None,
+        |_prompt| {
+            let unclaimed = Arc::clone(&unclaimed);
+            async move {
+                *unclaimed.lock().unwrap() = current().and_then(|t| t.keys());
+                Ok("legacy".to_string())
+            }
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(*unclaimed.lock().unwrap(), None);
+}

@@ -18,6 +18,9 @@ ExecStart=%h/AugmentAgent/target/release/augmentagent log-rotate
 ExecStart=-%h/AugmentAgent/target/release/augmentagent ops-archive sync
 # #1410 — the same pass expires old deploy snapshots and rollback binaries.
 ExecStart=%h/AugmentAgent/target/release/augmentagent deploy prune
+# #3406 — drop chat-turn timing rows older than 90 days. `-`: a locked or
+# missing database must not fail the rest of the housekeeping.
+ExecStart=-%h/AugmentAgent/target/release/augmentagent chat metrics prune --days 90
 # Housekeeping must not compete with a build for the disk or the CPU.
 Nice=19
 IOSchedulingClass=idle
