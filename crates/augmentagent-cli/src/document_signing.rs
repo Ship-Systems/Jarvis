@@ -84,6 +84,9 @@ fn card_text(p: &Proposal) -> String {
             line.map(|a| a.line).unwrap_or(0),
             line.and_then(|a| a.text.as_deref()).unwrap_or(""),
             pl.width, pl.date.as_deref().unwrap_or("none"), p.output, p.document_sha256, p.signature_sha256);
+        if let Some(part) = &pl.part {
+            text.push_str(&format!("\nWord part: {part}"));
+        }
         if let (Some(preview), Some(out)) = (&p.preview_sha256, &p.expected_output_sha256) {
             text.push_str(&format!("\nPreview SHA-256: {preview}\nSigned output SHA-256: {out}"));
         }
