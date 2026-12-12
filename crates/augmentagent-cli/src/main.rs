@@ -5012,7 +5012,7 @@ async fn main() -> Result<()> {
                 let nudge = Arc::new(augmentagent_approval_discord::NudgeScheduler::new(
                     Arc::clone(&store),
                     Arc::clone(&broker),
-                ));
+                ).with_time_check(augmentagent_channel_core::stale_time::card_time_warnings));
                 if let Some(ref approver) = approver {
                     approver
                         .nudge

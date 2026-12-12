@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use augmentagent_store::{PendingNudge, Store, NUDGE_INTERVAL_MS};
+use augmentagent_store::{ActionRecord, PendingNudge, Store, NUDGE_INTERVAL_MS};
 
 use crate::ApprovalBroker;
 
@@ -51,6 +51,7 @@ pub struct NudgeScheduler {
     /// matters at startup; the resolve path triggers immediate posts.
     tick_interval: Duration,
     session: Mutex<Option<Session>>,
+    time_check: Option<fn(&Store, &ActionRecord, i64) -> Vec<String>>,
 }
 
 impl NudgeScheduler {
@@ -60,7 +61,13 @@ impl NudgeScheduler {
             approvals,
             tick_interval: Duration::from_secs(60),
             session: Mutex::new(None),
+            time_check: None,
         }
+    }
+
+    pub fn with_time_check(mut self, time_check: fn(&Store, &ActionRecord, i64) -> Vec<String>) -> Self {
+        self.time_check = Some(time_check);
+        self
     }
 
     pub async fn run(self: Arc<Self>, shutdown: CancellationToken) -> anyhow::Result<()> {
@@ -133,8 +140,12 @@ impl NudgeScheduler {
         // envelope is re-rendered as `[to: …]`/`[cc: …]`/`[bcc: …]` so a
         // re-posted compose card names its recipient exactly like the
         // original card (and the Revise / Back-to-queue reposts) did.
+        let clean_draft = card.action.action.draft_body.clone().unwrap_or_default();
+        let warned_draft = self.time_check.map(|check| {
+            crate::append_time_warning(&clean_draft, &check(self.store.as_ref(), &card.action.action, now))
+        }).unwrap_or(clean_draft);
         let draft = crate::append_envelope_markers(
-            card.action.action.draft_body.clone().unwrap_or_default(),
+            warned_draft,
             Some(self.store.as_ref()),
             &action_id,
             &card.action.email.from,

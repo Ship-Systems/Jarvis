@@ -77,7 +77,8 @@ impl ApprovalActionHandler for Contextual {
 
 pub fn draft_revision(draft: &str) -> String {
     use sha2::{Digest, Sha256};
-    let (human, needs) = crate::split_needs_input(draft);
+    let (human, _) = crate::split_time_warning(draft);
+    let (human, needs) = crate::split_needs_input(&human);
     let (prose, _) = crate::layout::split_trailing_envelope_markers(&human);
     let canonical = serde_json::to_vec(&(
         prose.trim_end(),
