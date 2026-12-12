@@ -39,5 +39,10 @@ Options:
           
           [default: 3]
 
+      --effort <EFFORT>
+          Claude CLI effort level for this ask (#3408 effort eval). Omitted: the CLI's default, as every daemon turn uses. Ignored with --daemon
+          
+          [possible values: low, medium, high, xhigh, max]
+
   -h, --help
           Print help (see a summary with '-h')

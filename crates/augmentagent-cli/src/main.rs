@@ -3328,6 +3328,10 @@ enum WikiOp {
         /// expansion off. Ignored with --daemon.
         #[arg(long, default_value_t = augmentagent_wiki::ask_context::DEFAULT_NEIGHBORS)]
         neighbors: usize,
+        /// Claude CLI effort level for this ask (#3408 effort eval). Omitted:
+        /// the CLI's default, as every daemon turn uses. Ignored with --daemon.
+        #[arg(long, value_parser = ["low", "medium", "high", "xhigh", "max"])]
+        effort: Option<String>,
     },
     /// Backfill v2 schema fields onto cold person pages via Haiku. See #78.
     ///
@@ -5235,13 +5239,16 @@ async fn main() -> Result<()> {
         },
         Cmd::Wiki { ref op } => match op {
             WikiOp::Lint { out } => run_wiki_lint(&cli, Arc::clone(&store), out.clone()).await,
-            WikiOp::Ask { question, stdin, post, daemon, neighbors } => {
+            WikiOp::Ask { question, stdin, post, daemon, neighbors, effort } => {
                 let question = if *stdin { read_wiki_question(std::io::stdin().lock())? }
                     else { question.clone().context("question or --stdin is required")? };
                 if *daemon {
                     println!("{}", local_phone::ask(question).await?);
                     Ok(())
-                } else { run_wiki_ask(&cli, &store, question, *post, *neighbors).await }
+                } else {
+                    augmentagent_channel_core::reasoner::effort_scope(effort.clone(),
+                        run_wiki_ask(&cli, &store, question, *post, *neighbors)).await
+                }
             },
             WikiOp::Migrate {
                 to,
@@ -10764,6 +10771,12 @@ mod wiki_question_stdin_tests {
     fn wiki_ask_accepts_exactly_one_question_source() {
         let cli = Cli::try_parse_from(["augmentagent", "wiki", "ask", "--stdin"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Wiki { op: WikiOp::Ask { question: None, stdin: true, .. } }));
+        // #3408 — `--effort` takes the CLI's levels only; omitted means none.
+        let with = Cli::try_parse_from(["augmentagent", "wiki", "ask", "--effort", "medium", "q"]).unwrap();
+        assert!(matches!(&with.cmd, Cmd::Wiki { op: WikiOp::Ask { effort: Some(level), .. } } if level == "medium"));
+        let without = Cli::try_parse_from(["augmentagent", "wiki", "ask", "q"]).unwrap();
+        assert!(matches!(&without.cmd, Cmd::Wiki { op: WikiOp::Ask { effort: None, .. } }));
+        assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask", "--effort", "extreme", "q"]).is_err());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask"]).is_err());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask", "private", "--stdin"]).is_err());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask", "--stdin", "--daemon"]).is_ok());

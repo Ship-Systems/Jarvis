@@ -325,6 +325,22 @@ tokio::task_local! {
     static TEST_REASONER_TIMEOUT: std::time::Duration;
 }
 
+tokio::task_local! {
+    static EFFORT: Option<String>;
+}
+
+/// #3408 — run `future` with every Claude CLI call inside it passed
+/// `--effort <level>`. Only the `wiki ask --effort` eval path sets this; no
+/// preset does, so the daemon keeps the CLI's default effort.
+pub async fn effort_scope<F: std::future::Future>(level: Option<String>, future: F) -> F::Output {
+    EFFORT.scope(level, future).await
+}
+
+/// The effort level in scope, if any.
+pub fn current_effort() -> Option<String> {
+    EFFORT.try_with(Clone::clone).ok().flatten()
+}
+
 /// Watchdog timeout for one spawned reasoner CLI call (#656). Env-tunable
 /// without a rebuild; the default is deliberately generous because agentic
 /// presets (wiki-ask, auto-PR build) legitimately run many minutes. The
@@ -1429,6 +1445,10 @@ impl ClaudeCliReasoner {
         if let Some(m) = routed_model.as_ref().or(opts.model.as_ref()) {
             args.push("--model".into());
             args.push(m.clone());
+        }
+        if let Some(level) = current_effort() {
+            args.push("--effort".into());
+            args.push(level);
         }
 
         if claude_bridge.is_none() && !fresh_review {
@@ -6013,6 +6033,28 @@ echo '{"type":"result","result":"visible answer"}'
             m.first_event_at_ms, m.first_text_at_ms, m.result_at_ms];
         assert!(phases.iter().all(Option::is_some), "{phases:?}");
         assert!(phases.windows(2).all(|w| w[0] <= w[1]), "{phases:?}");
+    }
+
+    /// #3408 — an effort scope reaches the Claude CLI as `--effort`; with no
+    /// scope no flag is passed, so every preset keeps the CLI's default.
+    #[tokio::test]
+    async fn an_effort_scope_reaches_the_claude_cli_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.txt");
+        let bin = stub_cli(&dir, "fake-claude-effort", &format!(r#"
+printf '%s\n' "$@" > '{}'
+cat >/dev/null
+echo '{{"type":"result","result":"ok"}}'
+"#, log.display()));
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        reasoner.call(&dummy_opts(), "plain").await.unwrap();
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(!args.lines().any(|a| a == "--effort"), "{args}");
+        assert_eq!(current_effort(), None);
+        effort_scope(Some("medium".into()), reasoner.call(&dummy_opts(), "scoped")).await.unwrap();
+        let args: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+        let at = args.iter().position(|a| a == "--effort").expect("--effort passed");
+        assert_eq!(args[at + 1], "medium");
     }
 
     /// 40 concurrent calls through a stub that sleeps must never have more
