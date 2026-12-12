@@ -44,10 +44,7 @@ impl augmentagent_approval_discord::QueryHandler for TextHandler {
             origin.owner.sender_id(),
             origin.conversation.conversation_id()
         );
-        assert!(
-            !ctx.owner_authorized,
-            "must not inherit Discord-specific authority"
-        );
+        assert!(ctx.owner_authorized, "admitted owner must retain authority");
         assert!(history.is_empty());
         assert_eq!(current, "can you call me?");
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
