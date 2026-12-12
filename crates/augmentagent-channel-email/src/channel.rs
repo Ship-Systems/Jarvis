@@ -31,10 +31,12 @@ use augmentagent_channel_core::prompt::{
 use augmentagent_channel_core::trigger::{WorkItem, WorkItemHandler};
 use augmentagent_channel_core::Reasoner;
 use augmentagent_store::{
-    ActionStatus, Email, RetryableReply, Store, TriageResult, NUDGE_INTERVAL_MS,
+    ActionStatus, ComposeQueueStatus, Email, RetryableReply, Store, TriageResult, NUDGE_INTERVAL_MS,
 };
 
-use crate::gmail::{extract_bare_email, split_recipients, GmailApi};
+use crate::gmail::{
+    extract_bare_email, split_recipients, ComposeIdentity, DraftReconciliation, GmailApi,
+};
 use crate::outbound::parse_rfc2822_or_ms;
 use crate::sigextract::{is_cc_only_bystander, is_event_blast, is_human_sender, is_meeting_invite};
 use crate::verification_code::is_verification_code_email;
@@ -378,12 +380,120 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         Ok(attempted)
     }
 
+    async fn sweep_due_composes(&self) -> anyhow::Result<()> {
+        const SWEEP_LIMIT: usize = 100;
+        const CLAIM_LEASE_MS: i64 = 60_000;
+
+        let now = now_millis();
+        for row in self.store.due_gmail_composes(now)?.into_iter().take(SWEEP_LIMIT) {
+            if !self.store.claim_gmail_compose(
+                &row.idem_key,
+                ComposeQueueStatus::Queued,
+                row.attempt,
+                now,
+                CLAIM_LEASE_MS,
+            )? {
+                continue;
+            }
+            let attempt = row.attempt + 1;
+            let replay = match serde_json::from_str::<crate::compose_dispatch::ComposeReplay>(&row.payload) {
+                Ok(replay)
+                    if replay.version == crate::compose_dispatch::REPLAY_VERSION
+                        && crate::compose_dispatch::compose_idem_key(&replay) == row.idem_key => replay,
+                _ => {
+                    self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::Unknown, None, "invalid compose replay").await?;
+                    continue;
+                }
+            };
+            let identity = ComposeIdentity {
+                entity_id: &replay.entity_id,
+                thread_id: replay.thread_id.as_deref(),
+                to: &replay.to,
+                subject: &replay.subject,
+                body: &replay.body,
+            };
+            let reconciliation = self.gmail.reconcile_compose_draft(&replay.entity_id, &identity).await;
+            if now >= replay.deadline_ms {
+                self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::GaveUp, None, "compose retry deadline reached").await?;
+                continue;
+            }
+            let draft_id = match reconciliation {
+                DraftReconciliation::Adopted(candidate) => candidate.draft_id,
+                DraftReconciliation::LookupFailed(_) | DraftReconciliation::Ambiguous(_) => {
+                    self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::Unknown, None, "compose draft reconciliation was inconclusive").await?;
+                    continue;
+                }
+                DraftReconciliation::Absent => {
+                    match self.gmail.create_keyed_draft(
+                        &replay.entity_id, &replay.to, &replay.subject, &replay.body,
+                        replay.thread_id.as_deref(), &row.idem_key,
+                    ).await {
+                        Ok(id) => id,
+                        Err(crate::gmail::GmailError::RateLimited { retry_after_ms, .. }) => {
+                            if attempt >= replay.max_attempts || now >= replay.deadline_ms {
+                                self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::GaveUp, None, "compose retry attempts exhausted").await?;
+                            } else {
+                                self.store.transition_gmail_compose(
+                                    &row.idem_key, ComposeQueueStatus::Retrying, attempt,
+                                    ComposeQueueStatus::Queued, Some(retry_after_ms), now,
+                                )?;
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::Unknown, None, "compose draft creation failed").await?;
+                            continue;
+                        }
+                    }
+                }
+            };
+            if self.store.transition_gmail_compose(
+                &row.idem_key, ComposeQueueStatus::Retrying, attempt,
+                ComposeQueueStatus::Landed, None, now,
+            )? && self.store.claim_approval_card_post(&row.idem_key, now)? {
+                let email = compose_notice_email(&replay);
+                if let Err(error) = self.approvals.post_approval(&replay.action_id, &email, &replay.draft_body).await {
+                    warn!(idem_key = %row.idem_key, draft_id = %draft_id, "could not post approval for landed compose: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_compose_terminal(
+        &self,
+        row: &augmentagent_store::ComposeQueueRow,
+        attempt: i64,
+        status: ComposeQueueStatus,
+        retry_after_ms: Option<i64>,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let now = now_millis();
+        if self.store.transition_gmail_compose(
+            &row.idem_key, ComposeQueueStatus::Retrying, attempt, status, retry_after_ms, now,
+        )? && self.store.claim_approval_card_post(&row.idem_key, now)? {
+            let replay = serde_json::from_str::<crate::compose_dispatch::ComposeReplay>(&row.payload).ok();
+            let email = replay.as_ref().map(compose_notice_email).unwrap_or_else(|| Email {
+                message_id: row.idem_key.clone(), thread_id: None, from: String::new(), to: String::new(),
+                cc: String::new(), attachments: Vec::new(), subject: "queued compose".into(), body: String::new(),
+                date: String::new(), account_entity_id: Some(row.entity.clone()), platform: "gmail".into(), kind: "dm".into(),
+            });
+            if let Err(error) = self.approvals.post_flag_notice(&email, reason).await {
+                warn!(idem_key = %row.idem_key, "could not post compose terminal flag: {error}");
+            }
+        }
+        Ok(())
+    }
+
     pub async fn poll_once(&self) -> anyhow::Result<PollOutcome> {
         let mut outcome = PollOutcome::default();
         let accounts = self.store.get_active_gmail_accounts()?;
         outcome.accounts_polled = accounts.len();
         if accounts.is_empty() {
             warn!("no active gmail accounts; nothing to poll");
+            if self.config.compose_queue.enabled {
+                self.sweep_due_composes().await?;
+            }
             return Ok(outcome);
         }
 
@@ -430,6 +540,10 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                     error!(account = %account.entity_id, "fetch_unread failed: {e}");
                 }
             }
+        }
+
+        if self.config.compose_queue.enabled {
+            self.sweep_due_composes().await?;
         }
 
         outcome.new_emails = outcome.skipped
@@ -2069,6 +2183,23 @@ fn with_notes_hint(store: &Store, email: &Email, wiki_hint: &str) -> String {
         (_, true) => wiki_hint.to_string(),
         (true, false) => hint,
         _ => format!("{wiki_hint}\n{hint}"),
+    }
+}
+
+fn compose_notice_email(replay: &crate::compose_dispatch::ComposeReplay) -> Email {
+    Email {
+        message_id: replay.message_id.clone(),
+        thread_id: replay.thread_id.clone(),
+        from: replay.to.clone(),
+        to: String::new(),
+        cc: String::new(),
+        attachments: Vec::new(),
+        subject: replay.subject.clone(),
+        body: String::new(),
+        date: String::new(),
+        account_entity_id: Some(replay.entity_id.clone()),
+        platform: "gmail".into(),
+        kind: "dm".into(),
     }
 }
 
@@ -5581,6 +5712,28 @@ Where: Microsoft Teams
             }
         }
 
+        #[derive(Default)]
+        struct LandingGmail {
+            reconciliations: std::sync::Mutex<usize>,
+            drafts: std::sync::Mutex<usize>,
+        }
+        #[async_trait]
+        impl GmailApi for LandingGmail {
+            async fn fetch_unread(&self, _e: &str, _l: u32) -> Result<Vec<Email>, GmailError> { Ok(Vec::new()) }
+            async fn fetch_with_query(&self, _e: &str, _q: &str, _l: u32) -> Result<Vec<Email>, GmailError> { Ok(Vec::new()) }
+            async fn create_draft(&self, _e: &str, _t: &str, _s: &str, _b: &str, _th: Option<&str>) -> Result<String, GmailError> { Ok("unused".into()) }
+            async fn create_keyed_draft(&self, _e: &str, _t: &str, _s: &str, _b: &str, _th: Option<&str>, _key: &str) -> Result<String, GmailError> {
+                *self.drafts.lock().unwrap() += 1;
+                Ok("draft-queued".into())
+            }
+            async fn reconcile_compose_draft(&self, _e: &str, _i: &crate::gmail::ComposeIdentity<'_>) -> crate::gmail::DraftReconciliation {
+                *self.reconciliations.lock().unwrap() += 1;
+                crate::gmail::DraftReconciliation::Absent
+            }
+            async fn send_draft(&self, _e: &str, _d: &str) -> Result<Option<String>, GmailError> { Ok(None) }
+            async fn delete_draft(&self, _e: &str, _d: &str) -> Result<(), GmailError> { Ok(()) }
+        }
+
         fn throttled_email() -> Email {
             Email {
                 message_id: "m-throttled".into(),
@@ -5687,6 +5840,66 @@ Where: Microsoft Teams
             assert!(matches!(second, Some(DispatchOutcome::Queued)), "{second:?}");
             assert_eq!(store.due_gmail_composes(i64::MAX).unwrap(), vec![row], "the original row wins");
             assert!(broker.posts.lock().unwrap().is_empty(), "a parked compose is not approval-ready");
+        }
+
+        #[tokio::test]
+        async fn poller_ignores_future_compose_lands_due_compose_and_posts_one_card() {
+            let (store, _f) = tmp_store();
+            let now = now_millis();
+            let due = ComposeReplay {
+                version: crate::compose_dispatch::REPLAY_VERSION, entity_id: "acc1".into(),
+                action_id: "a-due".into(), message_id: "m-due".into(), to: "person@example.com".into(),
+                cc: Vec::new(), subject: "Re: due".into(), body: "draft body".into(),
+                draft_body: "draft body".into(), thread_id: None, max_attempts: 2, deadline_ms: now + 60_000,
+            };
+            let future = ComposeReplay { action_id: "a-future".into(), message_id: "m-future".into(), ..due.clone() };
+            for (replay, retry_after_ms) in [(&due, now - 1), (&future, now + 60_000)] {
+                store.enqueue_gmail_compose(&augmentagent_store::NewComposeQueueEntry {
+                    entity: replay.entity_id.clone(), payload: serde_json::to_string(replay).unwrap(),
+                    retry_after_ms, idem_key: compose_idem_key(replay),
+                }, now).unwrap();
+            }
+            let gmail = Arc::new(LandingGmail::default());
+            let broker = Arc::new(RecordingBroker::default());
+            let ch = GmailChannel::new(
+                Arc::clone(&store), Arc::clone(&gmail), Arc::new(ScriptedReasoner::new([])), Arc::clone(&broker),
+                GmailChannelConfig { compose_queue: ComposeQueueConfig { enabled: true, ..Default::default() }, ..Default::default() },
+            );
+
+            ch.poll_once().await.unwrap();
+            assert_eq!(store.gmail_compose(&compose_idem_key(&due)).unwrap().unwrap().status, augmentagent_store::ComposeQueueStatus::Landed);
+            assert_eq!(store.gmail_compose(&compose_idem_key(&future)).unwrap().unwrap().status, augmentagent_store::ComposeQueueStatus::Queued);
+            assert_eq!(*gmail.reconciliations.lock().unwrap(), 1);
+            assert_eq!(*gmail.drafts.lock().unwrap(), 1);
+            assert_eq!(broker.posts.lock().unwrap().len(), 1);
+            ch.poll_once().await.unwrap();
+            assert_eq!(*gmail.drafts.lock().unwrap(), 1);
+            assert_eq!(broker.posts.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn poller_sweeps_a_due_compose_once_and_requeues_at_the_provider_boundary() {
+            let (store, _f) = tmp_store();
+            let replay = ComposeReplay {
+                version: crate::compose_dispatch::REPLAY_VERSION,
+                entity_id: "acc1".into(), action_id: "a-queued".into(), message_id: "m-queued".into(),
+                to: "person@example.com".into(), cc: Vec::new(), subject: "Re: queued".into(),
+                body: "queued body".into(), draft_body: "queued body".into(), thread_id: None,
+                max_attempts: 2, deadline_ms: now_millis() + 60_000,
+            };
+            let key = compose_idem_key(&replay);
+            store.enqueue_gmail_compose(&augmentagent_store::NewComposeQueueEntry {
+                entity: replay.entity_id.clone(), payload: serde_json::to_string(&replay).unwrap(),
+                retry_after_ms: now_millis() - 1, idem_key: key.clone(),
+            }, now_millis()).unwrap();
+            let broker = Arc::new(RecordingBroker::default());
+            let ch = channel(Arc::clone(&store), broker, ComposeQueueConfig { enabled: true, ..Default::default() });
+
+            ch.poll_once().await.unwrap();
+            let row = store.gmail_compose(&key).unwrap().unwrap();
+            assert_eq!(row.status, augmentagent_store::ComposeQueueStatus::Queued);
+            assert_eq!(row.attempt, 1);
+            assert_eq!(row.retry_after_ms, RETRY_AFTER_MS);
         }
     }
 
