@@ -958,7 +958,7 @@ impl<R: Reasoner + 'static> SocialApiDmChannel<R> {
         // #858: let the drafter SEE a shared image. Best-effort — a failed fetch
         // leaves the #573 URL note as the fallback; the guard drops the tempfile.
         let image = match dm.attachment_url.as_deref() {
-            Some(url) => crate::media::fetch_image_to_tmp(url).await,
+            Some(url) => augmentagent_channel_core::safe_image_fetch(url).await.ok(),
             None => None,
         };
         if let Some(img) = &image {
