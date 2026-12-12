@@ -647,9 +647,11 @@ mod inbox_mirror_tests {
     #[tokio::test]
     async fn post_owner_dm_opens_a_private_channel_and_sends_there() {
         let mut server = Server::new_async().await;
+        // Serenity serializes its Snowflake newtype as a JSON number when
+        // opening a DM; Discord accepts that representation for recipient_id.
         let open_dm = server
             .mock("POST", "/api/v10/users/@me/channels")
-            .match_body(Matcher::PartialJson(serde_json::json!({"recipient_id": "42"})))
+            .match_body(Matcher::PartialJson(serde_json::json!({"recipient_id": 42})))
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(r#"{"id":"77","type":1,"last_message_id":null,"last_pin_timestamp":null,"recipients":[{"id":"42","username":"owner","discriminator":"0001","avatar":null,"bot":false,"system":false,"mfa_enabled":false,"banner":null,"accent_color":null,"locale":null,"verified":false,"flags":0,"premium_type":0,"public_flags":0}]}"#)
