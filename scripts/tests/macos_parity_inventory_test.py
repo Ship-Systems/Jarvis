@@ -66,7 +66,7 @@ class ParityInventoryTests(unittest.TestCase):
             "architecture": "arm64",
             "test_command": "cargo test -p augmentagent-channel-apple-notes",
             "result": "pass",
-            "artifact": "https://github.com/nolanmak/Jarvis/actions/runs/123",
+            "artifact": "https://example.test/actions/runs/123",
         }}
         self.assertEqual(validate(rows, discover()), [])
 

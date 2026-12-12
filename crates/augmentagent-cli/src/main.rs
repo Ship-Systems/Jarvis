@@ -365,6 +365,11 @@ enum Cmd {
         #[command(subcommand)]
         op: WikiOp,
     },
+    /// Read-only guides for conversation recall.
+    Recall {
+        #[command(subcommand)]
+        op: RecallOp,
+    },
     /// FlyOnTheWall meeting transcripts (#915).
     Transcripts {
         #[command(subcommand)]
@@ -3398,6 +3403,21 @@ enum WikiOp {
 }
 
 #[derive(Subcommand)]
+enum RecallOp {
+    /// Print the recall-tool selection and usage guide.
+    Guide,
+}
+
+fn recall_guide() -> &'static str {
+    include_str!("../../../schema/recall-guide.md")
+}
+
+fn print_recall_guide(mut writer: impl std::io::Write) -> Result<()> {
+    std::io::Write::write_all(&mut writer, recall_guide().as_bytes())?;
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum RatelimitOp {
     /// Dump rate_events for one account in `[since, until]`. The artifact
     /// you'd attach to a LinkedIn / X appeal. Defaults to the last 7 days
@@ -3490,6 +3510,9 @@ async fn drain_then_stop_phone(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Recall { op: RecallOp::Guide } = cli.cmd {
+        return print_recall_guide(std::io::stdout().lock());
+    }
     if let Cmd::Imessage { op: ImessageOp::Alerts { op: owner_alerts::Op::Calibrate { ref input } } } = cli.cmd {
         return owner_alerts::calibrate(input);
     }
@@ -5242,6 +5265,7 @@ async fn main() -> Result<()> {
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
+        Cmd::Recall { .. } => unreachable!("handled before database initialization"),
         Cmd::Digest {
             since,
             post_discord,
@@ -10741,6 +10765,21 @@ fn read_wiki_question(mut reader: impl std::io::Read) -> Result<String> {
     anyhow::ensure!(question.len() as u64 <= MAX_QUESTION_BYTES, "wiki question exceeds size limit");
     anyhow::ensure!(!question.trim().is_empty(), "wiki question is required");
     Ok(question)
+}
+
+#[cfg(test)]
+mod recall_guide_tests {
+    use super::*;
+
+    #[test]
+    fn recall_guide_parses_and_uses_compiled_schema() {
+        let cli = Cli::try_parse_from(["augmentagent", "recall", "guide"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Recall { op: RecallOp::Guide }));
+
+        let mut output = Vec::new();
+        print_recall_guide(&mut output).unwrap();
+        assert_eq!(output, include_str!("../../../schema/recall-guide.md").as_bytes());
+    }
 }
 
 #[cfg(test)]
