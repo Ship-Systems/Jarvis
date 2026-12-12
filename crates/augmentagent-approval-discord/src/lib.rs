@@ -55,6 +55,7 @@ pub mod sync;
 // this crate, so the shared implementation must live on this side.
 pub mod timeparse;
 
+pub use attachments::{prepare_answer_delivery, prepare_answer_files, PreparedFile};
 pub use broker::{DiscordApprovalBroker, DiscordConfig};
 pub use conversation_card::{dashboard_public_base, ConversationReader, ConversationSnapshot};
 // #501 — `append_envelope_markers` is shared with the CLI's Back-to-queue
