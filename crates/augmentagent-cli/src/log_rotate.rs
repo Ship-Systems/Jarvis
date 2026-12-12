@@ -317,6 +317,18 @@ pub struct Outcome {
 /// Rotate what is due in `dir` and expire rotated files past retention.
 /// `keep_expired` leaves expiry to the caller (the ops archive takes them).
 pub fn run(dir: &Path, policy: &Policy, today: NaiveDate, dry_run: bool, keep_expired: bool) -> Vec<Outcome> {
+    run_with_sync_policy(dir, policy, policy, today, dry_run, keep_expired)
+}
+
+/// Rotate a state directory, applying the sync policy only to sync log names.
+fn run_with_sync_policy(
+    dir: &Path,
+    policy: &Policy,
+    sync_policy: &Policy,
+    today: NaiveDate,
+    dry_run: bool,
+    keep_expired: bool,
+) -> Vec<Outcome> {
     let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let open = open_files_in(&canon);
     let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -332,7 +344,8 @@ pub fn run(dir: &Path, policy: &Policy, today: NaiveDate, dry_run: bool, keep_ex
             continue;
         }
         let since = last_rotation(dir, name).or_else(|| created_on(&path));
-        if !is_due(meta.len(), since, today, policy) {
+        let effective_policy = if is_sync_log(name) { sync_policy } else { policy };
+        if !is_due(meta.len(), since, today, effective_policy) {
             continue;
         }
         let held = open.as_ref().map(|paths| paths.contains(&canon.join(name)));
@@ -354,8 +367,9 @@ pub fn run(dir: &Path, policy: &Policy, today: NaiveDate, dry_run: bool, keep_ex
 
     if !keep_expired {
         for name in &names {
-            let Some((_, date)) = parse_rotated(name) else { continue };
-            if !is_expired(date, today, policy.keep_months) {
+            let Some((base, date)) = parse_rotated(name) else { continue };
+            let effective_policy = if is_sync_log(base) { sync_policy } else { policy };
+            if !is_expired(date, today, effective_policy.keep_months) {
                 continue;
             }
             let path = dir.join(name);
@@ -379,7 +393,7 @@ pub fn run(dir: &Path, policy: &Policy, today: NaiveDate, dry_run: bool, keep_ex
         sync_logs.sort();
         sync_logs.dedup();
         for name in sync_logs {
-            out.extend(prune_archives(dir, name, policy.keep_months, dry_run));
+            out.extend(prune_archives(dir, name, sync_policy.keep_months, dry_run));
         }
     }
     out
@@ -387,7 +401,9 @@ pub fn run(dir: &Path, policy: &Policy, today: NaiveDate, dry_run: bool, keep_ex
 
 pub fn run_cli(dir: &Path, dry_run: bool, json: bool, keep_expired: bool, out: &mut dyn Write) -> Result<()> {
     let today = chrono::Utc::now().date_naive();
-    let mut outcomes = run(dir, &Policy::from_env(), today, dry_run, keep_expired);
+    let state_policy = Policy::from_env();
+    let sync_policy = Policy::sync_from_env();
+    let mut outcomes = run_with_sync_policy(dir, &state_policy, &sync_policy, today, dry_run, keep_expired);
     // The macOS sync jobs log outside the state dir, and nothing rotated them
     // at all until #1431; this pass covers them on their own tighter policy.
     if let Some(sync_dir) = sync_log_dir().filter(|d| d.as_path() != dir && d.is_dir()) {
@@ -680,6 +696,114 @@ mod tests {
                 kept.iter().any(|body| body.starts_with(&format!("pass {pass}\n"))),
                 "the five newest rotations are the ones kept, missing pass {pass}"
             );
+        }
+    }
+
+    #[test]
+    fn a_sync_log_in_the_state_dir_rotates_on_the_sync_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let sync = dir.join("wiki-sync.log");
+        let stderr = dir.join("stderr.log");
+        let size = 11 * 1024 * 1024;
+        std::fs::File::create(&sync).unwrap().set_len(size).unwrap();
+        std::fs::File::create(&stderr).unwrap().set_len(size).unwrap();
+
+        let _lock = crate::test_env::test_env_lock();
+        let keys = [
+            "AUGMENTAGENT_LOG_ROTATE_MB",
+            "AUGMENTAGENT_LOG_KEEP_MONTHS",
+            "AUGMENTAGENT_SYNC_LOG_ROTATE_MB",
+            "AUGMENTAGENT_SYNC_LOG_KEEP",
+        ];
+        let saved: Vec<(&str, Option<String>)> = keys.iter().map(|key| (*key, std::env::var(key).ok())).collect();
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        run_cli(dir, false, false, false, &mut Vec::new()).unwrap();
+
+        assert_eq!(sync.metadata().unwrap().len(), 0, "the sync log uses its 10 MB cap");
+        assert_eq!(rotated_files(dir, "wiki-sync.log").len(), 1);
+        assert_eq!(stderr.metadata().unwrap().len(), size, "other state-dir logs keep the 50 MB cap");
+        assert!(rotated_files(dir, "stderr.log").is_empty());
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    #[test]
+    fn state_dir_sync_log_archives_are_capped_at_the_sync_keep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for generation in 1..=7 {
+            let suffix = if generation == 1 { String::new() } else { format!("-{generation}") };
+            std::fs::write(dir.join(format!("wiki-sync.log.20261120{suffix}.gz")), b"archive").unwrap();
+        }
+
+        let _lock = crate::test_env::test_env_lock();
+        let keys = [
+            "AUGMENTAGENT_LOG_ROTATE_MB",
+            "AUGMENTAGENT_LOG_KEEP_MONTHS",
+            "AUGMENTAGENT_SYNC_LOG_ROTATE_MB",
+            "AUGMENTAGENT_SYNC_LOG_KEEP",
+        ];
+        let saved: Vec<(&str, Option<String>)> = keys.iter().map(|key| (*key, std::env::var(key).ok())).collect();
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        run_cli(dir, false, false, false, &mut Vec::new()).unwrap();
+
+        assert_eq!(rotated_files(dir, "wiki-sync.log").len(), SYNC_DEFAULT_KEEP as usize);
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    #[test]
+    fn sync_environment_overrides_apply_to_state_dir_sync_logs() {
+        let _lock = crate::test_env::test_env_lock();
+        let keys = [
+            "AUGMENTAGENT_LOG_ROTATE_MB",
+            "AUGMENTAGENT_LOG_KEEP_MONTHS",
+            "AUGMENTAGENT_SYNC_LOG_ROTATE_MB",
+            "AUGMENTAGENT_SYNC_LOG_KEEP",
+        ];
+        let saved: Vec<(&str, Option<String>)> = keys.iter().map(|key| (*key, std::env::var(key).ok())).collect();
+        std::env::set_var("AUGMENTAGENT_LOG_ROTATE_MB", "50");
+        std::env::set_var("AUGMENTAGENT_LOG_KEEP_MONTHS", "3");
+        std::env::set_var("AUGMENTAGENT_SYNC_LOG_ROTATE_MB", "2");
+        std::env::set_var("AUGMENTAGENT_SYNC_LOG_KEEP", "4");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::File::create(dir.join("wiki-sync.log")).unwrap().set_len(3 * 1024 * 1024).unwrap();
+        std::fs::File::create(dir.join("stderr.log")).unwrap().set_len(3 * 1024 * 1024).unwrap();
+        run_with_sync_policy(dir, &Policy::from_env(), &Policy::sync_from_env(), d(2026, 11, 20), false, false);
+        assert_eq!(dir.join("wiki-sync.log").metadata().unwrap().len(), 0);
+        assert_eq!(dir.join("stderr.log").metadata().unwrap().len(), 3 * 1024 * 1024);
+        for generation in 2..=6 {
+            std::fs::write(dir.join(format!("wiki-sync.log.20261120-{generation}.gz")), b"archive").unwrap();
+        }
+        run_with_sync_policy(dir, &Policy::from_env(), &Policy::sync_from_env(), d(2026, 11, 20), false, false);
+        assert_eq!(rotated_files(dir, "wiki-sync.log").len(), 4);
+
+        let mac_sync_dir = tempfile::tempdir().unwrap();
+        let mac_sync_log = mac_sync_dir.path().join("wiki-sync.log");
+        std::fs::File::create(&mac_sync_log).unwrap().set_len(3 * 1024 * 1024).unwrap();
+        run(mac_sync_dir.path(), &Policy::sync_from_env(), d(2026, 11, 20), false, false);
+        assert_eq!(mac_sync_log.metadata().unwrap().len(), 0);
+
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
         }
     }
 
