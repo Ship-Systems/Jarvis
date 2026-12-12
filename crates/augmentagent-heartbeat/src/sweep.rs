@@ -478,8 +478,7 @@ mod tests {
         let store = Store::open(dir.path().join("test.db")).unwrap();
         store.with_conn(|c| {
             c.execute_batch(
-                "CREATE TABLE heartbeat_promises (message_id TEXT PRIMARY KEY, message_at_ms INTEGER NOT NULL, promise_text TEXT NOT NULL, due_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER);\
-                 INSERT INTO heartbeat_promises VALUES ('due', 1, 'I will send it', 100, NULL);\
+                "INSERT INTO heartbeat_promises VALUES ('due', 1, 'I will send it', 100, NULL);\
                  INSERT INTO heartbeat_promises VALUES ('recent', 1, 'I will send it', 801, NULL);\
                  INSERT INTO heartbeat_promises VALUES ('resolved', 1, 'I will send it', 100, 200);\
                  INSERT INTO heartbeat_promises VALUES ('offered', 1, 'I will send it', 100, NULL);\

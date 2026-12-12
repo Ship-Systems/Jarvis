@@ -434,8 +434,7 @@ mod tests {
     fn marking_a_promise_item_done_resolves_the_promise() {
         let (_dir, store) = store();
         store.with_conn(|c| c.execute_batch(
-            "CREATE TABLE heartbeat_promises (message_id TEXT PRIMARY KEY, message_at_ms INTEGER NOT NULL, promise_text TEXT NOT NULL, due_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER);\
-             INSERT INTO heartbeat_promises VALUES ('m1', 1, 'I will send it', 2, NULL);\
+            "INSERT INTO heartbeat_promises VALUES ('m1', 1, 'I will send it', 2, NULL);\
              INSERT INTO heartbeat_items (item_key, ref, source, state, first_seen_ms, updated_ms) VALUES ('promise:m1', 'r', 'promise', 'surfaced', 1, 1);",
         )).unwrap();
 
