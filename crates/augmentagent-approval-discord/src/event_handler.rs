@@ -1244,6 +1244,20 @@ impl EventHandler for Handler {
                     return;
                 }
                 match cid.verb {
+                    Verb::HeartbeatDone | Verb::HeartbeatSnooze3d | Verb::HeartbeatSnooze1w => {
+                        let action = match cid.verb {
+                            Verb::HeartbeatDone => crate::HeartbeatAction::Done,
+                            Verb::HeartbeatSnooze3d => crate::HeartbeatAction::SnoozeDays(3),
+                            Verb::HeartbeatSnooze1w => crate::HeartbeatAction::SnoozeDays(7),
+                            _ => unreachable!(),
+                        };
+                        let confirmed = match &self.state.heartbeat_action_handler {
+                            Some(handler) => handler.act(&cid.action_id, action).await,
+                            None => false,
+                        };
+                        let text = if confirmed { "Heartbeat item updated." } else { "Heartbeat item was not updated; you can retry." };
+                        ack_ephemeral(&ctx, &comp, text).await;
+                    }
                     Verb::Approve => {
                         // Discord gives us 3 seconds to acknowledge an
                         // interaction. Defer immediately so the user doesn't

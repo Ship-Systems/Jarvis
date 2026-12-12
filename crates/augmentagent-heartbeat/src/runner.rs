@@ -664,8 +664,16 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
             }
             .with_reason("duplicate"));
         }
-        let email = notice_email("Heartbeat: slipped through the cracks", &message, now_ms);
-        if let Err(e) = self.broker.post_flag_notice(&email, &message).await {
+        let delivery = if self.config.discord_controls {
+            let card_items = surfaced.iter().map(|item| augmentagent_approval_discord::HeartbeatNoticeItem {
+                item_ref: item.item_ref.clone(), note: item.note.clone(),
+            }).collect::<Vec<_>>();
+            self.broker.post_heartbeat_notice(&card_items).await
+        } else {
+            let email = notice_email("Heartbeat: slipped through the cracks", &message, now_ms);
+            self.broker.post_flag_notice(&email, &message).await
+        };
+        if let Err(e) = delivery {
             let mut r = self.fail(Some(id), "delivery", &e.to_string()).await?;
             r.items = Vec::new();
             return Ok(r);
@@ -863,6 +871,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingBroker {
         notices: Mutex<Vec<(Email, String)>>,
+        cards: Mutex<Vec<Vec<augmentagent_approval_discord::HeartbeatNoticeItem>>>,
         fail: std::sync::atomic::AtomicBool,
     }
 
@@ -890,6 +899,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((email.clone(), reason.to_string()));
+            Ok(())
+        }
+        async fn post_heartbeat_notice(&self, items: &[augmentagent_approval_discord::HeartbeatNoticeItem]) -> Result<(), ApprovalError> {
+            self.cards.lock().unwrap().push(items.to_vec());
             Ok(())
         }
     }

@@ -14,11 +14,11 @@ use augmentagent_store::{Email, Store};
 use crate::event_handler::Handler;
 use crate::layout::{
     approval_edit_message, approval_message, approval_message_noted, flag_notice_message,
-    scheduled_notice_message,
+    heartbeat_notice_message, scheduled_notice_message,
 };
 use crate::loops::LoopCommandParser;
 use crate::voice_bridge::VoiceBridge;
-use crate::{ApprovalActionHandler, ApprovalBroker, ApprovalError, JournalOps, QueryHandler};
+use crate::{ApprovalActionHandler, ApprovalBroker, ApprovalError, HeartbeatActionHandler, HeartbeatNoticeItem, JournalOps, QueryHandler};
 
 #[derive(Clone)]
 pub struct DiscordConfig {
@@ -39,6 +39,8 @@ pub struct DiscordConfig {
     pub query_handler: Option<Arc<dyn QueryHandler>>,
     /// Handles Approve / Revise / Skip clicks. `None` silently ignores.
     pub action_handler: Option<Arc<dyn ApprovalActionHandler>>,
+    /// Handles Done and Snooze clicks on heartbeat cards.
+    pub heartbeat_action_handler: Option<Arc<dyn HeartbeatActionHandler>>,
     /// Store handle so the event handler can persist (draft, feedback, revised)
     /// triples to `draft_revisions` after a Revise (#37). `None` disables
     /// persistence — the broker still works, the data just isn't captured.
@@ -74,6 +76,7 @@ pub(crate) struct BrokerState {
     pub(crate) allowed_user_id: Option<UserId>,
     pub(crate) query_handler: Option<Arc<dyn QueryHandler>>,
     pub(crate) action_handler: Option<Arc<dyn ApprovalActionHandler>>,
+    pub(crate) heartbeat_action_handler: Option<Arc<dyn HeartbeatActionHandler>>,
     pub(crate) approval_channel_id: ChannelId,
     /// Store handle for persisting Revise triples to `draft_revisions` (#37).
     pub(crate) store: Option<Arc<Store>>,
@@ -109,6 +112,7 @@ impl BrokerState {
         allowed_user_id: Option<UserId>,
         query_handler: Option<Arc<dyn QueryHandler>>,
         action_handler: Option<Arc<dyn ApprovalActionHandler>>,
+        heartbeat_action_handler: Option<Arc<dyn HeartbeatActionHandler>>,
         store: Option<Arc<Store>>,
         loop_parser: Option<Arc<dyn LoopCommandParser>>,
         wiki_root: Option<std::path::PathBuf>,
@@ -124,6 +128,7 @@ impl BrokerState {
             allowed_user_id,
             query_handler,
             action_handler,
+            heartbeat_action_handler,
             approval_channel_id,
             store,
             loop_parser,
@@ -193,6 +198,7 @@ impl DiscordApprovalBroker {
             config.allowed_user_id.map(UserId::new),
             config.query_handler.clone(),
             config.action_handler.clone(),
+            config.heartbeat_action_handler.clone(),
             config.store.clone(),
             config.loop_parser.clone(),
             config.wiki_root.clone(),
@@ -411,6 +417,12 @@ impl ApprovalBroker for DiscordApprovalBroker {
         self.channel_id
             .send_message(&*self.http, message)
             .await
+            .map_err(|e| ApprovalError::Discord(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn post_heartbeat_notice(&self, items: &[HeartbeatNoticeItem]) -> Result<(), ApprovalError> {
+        self.channel_id.send_message(&*self.http, heartbeat_notice_message(items)).await
             .map_err(|e| ApprovalError::Discord(e.to_string()))?;
         Ok(())
     }
