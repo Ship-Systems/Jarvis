@@ -39,8 +39,9 @@ impl std::fmt::Display for IdentityKey {
 ///   `whatsapp_lid`; a group (`@g.us`) is not a person.
 /// - `twitter`, `instagram`, `telegram`: a leading `@` is dropped and the
 ///   handle lowercased.
-/// - `linkedin`, `discord`, `slack`: opaque account ids, trimmed only (their
-///   APIs treat them as case-sensitive).
+/// - `linkedin`, `slack`: opaque account ids, trimmed only (their APIs treat
+///   them as case-sensitive).
+/// - `discord`: a single 17- to 20-digit snowflake id.
 ///
 /// Any other kind (`address`, unknown platforms) gives `None`: it is not an
 /// identity two pages can be matched on.
@@ -57,7 +58,7 @@ pub fn normalize_identity(kind: &str, raw: &str) -> Option<IdentityKey> {
         "instagram" => key("instagram", normalize_handle(raw)?),
         "telegram" => key("telegram", normalize_handle(raw)?),
         "linkedin" => key("linkedin", opaque_id(raw)?),
-        "discord" => key("discord", opaque_id(raw)?),
+        "discord" => key("discord", normalize_discord(raw)?),
         "slack" => key("slack", opaque_id(raw)?),
         _ => None,
     }
@@ -126,6 +127,11 @@ fn normalize_handle(raw: &str) -> Option<String> {
 
 fn opaque_id(raw: &str) -> Option<String> {
     (!raw.is_empty()).then(|| raw.to_string())
+}
+
+fn normalize_discord(raw: &str) -> Option<String> {
+    let valid = (17..=20).contains(&raw.len()) && raw.chars().all(|c| c.is_ascii_digit());
+    valid.then(|| raw.to_string())
 }
 
 #[cfg(test)]
@@ -260,6 +266,16 @@ mod tests {
         assert_eq!(norm("slack", "U01ABC"), some("slack", "U01ABC"));
         assert_eq!(norm("discord", "4242"), some("discord", "4242"));
         assert_eq!(norm("discord", "  "), None);
+    }
+
+    #[test]
+    fn discord_requires_a_single_snowflake_id() {
+        assert_eq!(
+            norm("discord", "123456789012345678"),
+            some("discord", "123456789012345678")
+        );
+        assert_eq!(norm("discord", "joined the user's server"), None);
+        assert_eq!(norm("discord", "joined,user,s,server"), None);
     }
 
     #[test]
