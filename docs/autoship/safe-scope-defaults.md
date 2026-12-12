@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Conservative scope defaults and validator repair
 
 Scope readiness assumes conservative, reversible implementation choices without

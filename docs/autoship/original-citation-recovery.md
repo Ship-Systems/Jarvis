@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Original witness citation recovery (#2080)
 
 Status: implementation branch; final joined validation, independent review and

@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Retry throughput and publish readiness
 
 Autoship keeps one native workflow turn at a time. A paid turn that ends in a

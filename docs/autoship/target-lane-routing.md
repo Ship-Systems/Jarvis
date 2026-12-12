@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Resolved command target routing (#1706)
 
 After authorization, lifecycle checks, durable PR binding and target resolution,

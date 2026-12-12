@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Complete owner evidence for verifier amendment (#2048)
 
 The [production-source extension](amendment-production-source.md) adds a separate

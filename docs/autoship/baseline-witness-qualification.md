@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Original baseline witness qualification
 
 > **Off by default since #2464.** This gate runs only with
