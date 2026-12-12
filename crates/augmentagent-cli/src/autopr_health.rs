@@ -167,6 +167,8 @@ pub struct HealthInputs {
     /// #2468 — the controller release the worker runs. `None` when no pin is
     /// recorded (not yet bootstrapped, or a host that does not pin).
     pub autoship_pin: Option<AutoshipPin>,
+    /// Persisted routed-gateway degradation state. Unknown state stays quiet.
+    pub gateway_degradation: Option<augmentagent_channel_core::gateway_breaker::HealthSnapshot>,
 }
 
 /// #2468 — the pinned auto-ship controller against `origin/main`.
@@ -289,6 +291,8 @@ pub struct Thresholds {
     /// acceptance ladder falls back from a latched reviewer after 2 h, so a
     /// wait past this has no automatic exit left and must reach the owner.
     pub capacity_wait_stale_mins: i64,
+    /// Sustained routed gateway failure before it becomes an owner alert.
+    pub gateway_degraded_mins: i64,
 }
 
 impl Default for Thresholds {
@@ -313,6 +317,7 @@ impl Default for Thresholds {
             // recorded gate or guarded step is not slow work.
             workflow_progress_stale_mins: 360,
             capacity_wait_stale_mins: 360,
+            gateway_degraded_mins: 15,
         }
     }
 }
@@ -328,6 +333,18 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     let Some(now) = i.now_or_epoch else {
         return out;
     };
+
+    if let Some(episode) = i.gateway_degradation {
+        let age = mins_since(now, episode.started_at);
+        if !episode.alerted && age >= t.gateway_degraded_mins && age >= 0 {
+            out.push(Finding {
+                severity: Severity::Alert,
+                code: "gateway-degraded",
+                detail: format!("routed model gateway has remained degraded for {age} minutes"),
+                fix: "Check the model gateway and its credentials; a successful routed probe clears this episode.".into(),
+            });
+        }
+    }
 
     // #1030 C5 — a fresh hold EXPLAINS the quiet, so the findings it accounts
     // for must not also fire. Reporting "the loop is silent" next to "the loop
@@ -1605,6 +1622,7 @@ pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) 
         workflow_progress,
         workflow_progress_error,
         autoship_pin: autoship_pin_state(repo_root, &config_dir(), &dir),
+        gateway_degradation: augmentagent_channel_core::gateway_breaker::GatewayBreaker::system().health_snapshot(),
     }
 }
 
@@ -1664,15 +1682,37 @@ async fn run_for_role(role: anyhow::Result<crate::autopr_host_role::HostRole>, r
         println!("{}", render_text(&findings, &inputs));
     }
 
-    if notify {
-        if let Some(text) = report(&findings) {
-            notify_owner_of(&text).await;
-        }
-    }
+    notify_findings(&findings, &inputs, notify, |text| async move {
+        notify_owner_of(&text).await;
+    }).await;
 
     Ok(i32::from(
         findings.iter().any(|f| f.severity == Severity::Alert),
     ))
+}
+
+async fn notify_findings<F, Fut>(
+    findings: &[Finding],
+    inputs: &HealthInputs,
+    notify: bool,
+    notifier: F,
+)
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if !notify {
+        return;
+    }
+    if let Some(text) = report(findings) {
+        notifier(text).await;
+        if findings.iter().any(|finding| finding.code == "gateway-degraded") {
+            if let Some(episode) = inputs.gateway_degradation {
+                augmentagent_channel_core::gateway_breaker::GatewayBreaker::system()
+                    .acknowledge_health(episode.started_at);
+            }
+        }
+    }
 }
 
 /// #1295 — routed like every health alert: the Discord webhook
@@ -2013,6 +2053,72 @@ mod tests {
             .with_timezone(&Utc)
     }
 
+    #[test]
+    fn gateway_degraded_fires_at_fifteen_minutes_not_before() {
+        let now = t0();
+        let early = HealthInputs { gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(14), alerted: false,
+        }), ..healthy() };
+        assert!(!codes(&analyze(&early, &Thresholds::default())).contains(&"gateway-degraded"));
+        let at_threshold = HealthInputs { gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(15), alerted: false,
+        }), ..healthy() };
+        assert!(codes(&analyze(&at_threshold, &Thresholds::default())).contains(&"gateway-degraded"));
+    }
+
+    #[tokio::test]
+    async fn gateway_degraded_notifies_once_and_default_delivery_is_off() {
+        let now = t0();
+        let episode = augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(15),
+            alerted: false,
+        };
+        let inputs = HealthInputs { gateway_degradation: Some(episode), ..healthy() };
+        let findings = analyze(&inputs, &Thresholds::default());
+        let calls = std::cell::Cell::new(0);
+        notify_findings(&findings, &inputs, true, |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(())
+        }).await;
+        assert_eq!(calls.get(), 1);
+
+        notify_findings(&findings, &inputs, false, |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(())
+        }).await;
+        assert_eq!(calls.get(), 1, "default delivery remains disabled");
+
+        let acknowledged = HealthInputs {
+            gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+                alerted: true,
+                ..episode
+            }),
+            ..healthy()
+        };
+        let deduplicated = analyze(&acknowledged, &Thresholds::default());
+        notify_findings(&deduplicated, &acknowledged, true, |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(())
+        }).await;
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn gateway_degraded_acknowledgement_deduplicates_and_recovery_allows_new_episode() {
+        let now = t0();
+        let episode = augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(15), alerted: false,
+        };
+        let input = HealthInputs { gateway_degradation: Some(episode), ..healthy() };
+        assert_eq!(codes(&analyze(&input, &Thresholds::default())), vec!["gateway-degraded"]);
+        let acknowledged = HealthInputs { gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot { alerted: true, ..episode }), ..healthy() };
+        assert!(!codes(&analyze(&acknowledged, &Thresholds::default())).contains(&"gateway-degraded"));
+        let recovered_then_degraded = HealthInputs { gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(15), alerted: false,
+        }), ..healthy() };
+        assert!(codes(&analyze(&recovered_then_degraded, &Thresholds::default())).contains(&"gateway-degraded"));
+    }
+
     /// A healthy box: recent poll, recent tick, recent merge, plenty of disk.
     fn healthy() -> HealthInputs {
         HealthInputs {
@@ -2053,6 +2159,7 @@ mod tests {
             workflow_progress: Some(WorkflowProgress::default_complete()),
             workflow_progress_error: None,
             autoship_pin: None,
+            gateway_degradation: None,
         }
     }
 
