@@ -69,6 +69,25 @@ fn fields(code: &str) -> Option<&'static [&'static str]> {
         ],
         "invalid_policy" => &["memory_bytes", "pids", "cpu_percent", "minimum", "maximum"],
         "admission_setup_failed" => &[],
+        // A logical build image has its own allocation boundary. Host free space
+        // is retained only as a diagnostic and never substitutes for this value.
+        "logical_image_headroom" => &[
+            "requested_bytes",
+            "required_bytes",
+            "available_bytes",
+            "reserved_bytes",
+            "reclaimable_bytes",
+            "host_available_bytes",
+        ],
+        "logical_image_protected_space" => &[
+            "required_bytes",
+            "available_bytes",
+            "protected_bytes",
+            "unmanaged_bytes",
+        ],
+        "logical_image_busy" => &["reserved_bytes"],
+        "logical_image_evidence_unavailable" | "logical_image_cleanup_failed" | "build_failed" => &[],
+        "memory_headroom" => &["requested_bytes", "required_bytes", "available_bytes", "reserved_bytes"],
         _ => return None,
     })
 }
@@ -208,6 +227,7 @@ impl Observation {
                         | "current_bytes"
                         | "reclaimable_bytes"
                         | "reservation_slack_bytes"
+                        | "host_available_bytes"
                 )
             });
         }
@@ -712,5 +732,48 @@ mod tests {
             !status.to_string().contains("PRIVATE"),
             "invalid stored receipt leaked its rejected field: {status}"
         );
+    }
+
+    #[test]
+    fn logical_image_capacity_refusal_is_preserved_when_host_has_headroom() {
+        let mut report = readiness();
+        report.observation.as_mut().unwrap()["refusal"] = json!({
+            "phase":"admission_failed", "exhausted":true,
+            "refusal_code":"logical_image_headroom",
+            "facts":{"required_bytes":6710886400_u64, "available_bytes":38899712_u64,
+                "reserved_bytes":1048576_u64, "host_available_bytes":37100000000_u64}
+        });
+        let observation = Observation::capture(&report)
+            .expect("a full logical image must not be hidden by host headroom");
+        let facts = serde_json::to_value(&observation).unwrap();
+        assert_eq!(facts["refusal"]["refusal_code"], "logical_image_headroom");
+        assert_eq!(facts["refusal"]["facts"]["available_bytes"], 38899712_u64);
+        assert_eq!(facts["refusal"]["facts"]["host_available_bytes"], 37100000000_u64);
+
+        report.observation.as_mut().unwrap()["refusal"]["facts"]["host_available_bytes"] =
+            74100000000_u64.into();
+        let changed_host = Observation::capture(&report).unwrap();
+        assert_eq!(observation.identity(), changed_host.identity(),
+            "host backing capacity must not wake a full logical image");
+    }
+
+    #[test]
+    fn logical_image_refusals_preserve_protected_content_and_missing_evidence() {
+        for (code, facts) in [
+            ("logical_image_protected_space", json!({"required_bytes":100_u64,
+                "available_bytes":10_u64, "protected_bytes":40_u64, "unmanaged_bytes":50_u64})),
+            ("logical_image_busy", json!({"reserved_bytes":90_u64})),
+            ("logical_image_evidence_unavailable", json!({})),
+            ("logical_image_cleanup_failed", json!({})),
+        ] {
+            let mut report = readiness();
+            report.observation.as_mut().unwrap()["refusal"] = json!({
+                "phase":"admission_failed", "exhausted":true,
+                "refusal_code":code, "facts":facts
+            });
+            let observation = Observation::capture(&report)
+                .expect("protected or unverifiable image capacity must defer work");
+            assert_eq!(serde_json::to_value(observation).unwrap()["refusal"]["refusal_code"], code);
+        }
     }
 }
