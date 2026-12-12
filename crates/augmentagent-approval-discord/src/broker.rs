@@ -648,16 +648,16 @@ mod inbox_mirror_tests {
     async fn post_owner_dm_opens_a_private_channel_and_sends_there() {
         let mut server = Server::new_async().await;
         let open_dm = server
-            .mock("POST", "/users/@me/channels")
+            .mock("POST", "/api/v10/users/@me/channels")
             .match_body(Matcher::PartialJson(serde_json::json!({"recipient_id": "42"})))
             .with_status(200)
             .with_header("content-type", "application/json")
-            .with_body(r#"{"id":"77","type":1,"last_message_id":null,"recipients":[{"id":"42","username":"owner","discriminator":"0001","avatar":null,"bot":false,"system":false,"mfa_enabled":false,"banner":null,"accent_color":null,"locale":null,"verified":false,"flags":0,"premium_type":0,"public_flags":0}]}"#)
+            .with_body(r#"{"id":"77","type":1,"last_message_id":null,"last_pin_timestamp":null,"recipients":[{"id":"42","username":"owner","discriminator":"0001","avatar":null,"bot":false,"system":false,"mfa_enabled":false,"banner":null,"accent_color":null,"locale":null,"verified":false,"flags":0,"premium_type":0,"public_flags":0}]}"#)
             .expect(1)
             .create_async()
             .await;
         let send_dm = server
-            .mock("POST", "/channels/77/messages")
+            .mock("POST", "/api/v10/channels/77/messages")
             .match_body(Matcher::PartialJson(serde_json::json!({
                 "content": "A private link is ready to open.",
                 "components": [{"components": [{"url": "https://portal.example/open"}]}]
