@@ -94,8 +94,17 @@ pub(crate) struct ClaudeHooks {
 
 impl ClaudeHooks {
     pub fn prepare(opts: &ReasonerOpts) -> anyhow::Result<Option<Self>> {
+        Self::prepare_with_path(opts, std::env::var_os("PATH").as_deref())
+    }
+
+    fn prepare_with_path(
+        opts: &ReasonerOpts,
+        path_env: Option<&std::ffi::OsStr>,
+    ) -> anyhow::Result<Option<Self>> {
         let Some(journal) = &opts.handoff_path else { return Ok(None) };
         anyhow::ensure!(journal.is_absolute(), "handoff path must be absolute");
+        // Refuse before staging the hook: a missing wrapper must never leave an unbounded command.
+        let deadline_wrapper = deadline_wrapper(path_env)?;
         let directory = tempfile::tempdir()?;
         let script = directory.path().join("handoff-hook.py");
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
@@ -109,7 +118,7 @@ impl ClaudeHooks {
             .ok_or_else(|| anyhow::anyhow!("invalid primary settings"))?;
         let hooks = object.entry("hooks").or_insert_with(|| json!({})).as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("invalid primary hooks"))?;
-        let command = journal_hook_command(&script, journal, HOOK_CHECKPOINT_SECS, HOOK_KILL_GRACE_SECS);
+        let command = journal_hook_command(&deadline_wrapper, &script, journal, HOOK_CHECKPOINT_SECS, HOOK_KILL_GRACE_SECS);
         // PermissionRequest marks a call refused by --allowedTools (non-interactive
         // runs cannot grant it), so its PreToolUse row does not block later calls.
         for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"] {
@@ -165,18 +174,42 @@ const fn hook_answer_secs(checkpoint_secs: u64, kill_grace_secs: u64) -> u64 {
 
 const _: () = assert!(hook_answer_secs(HOOK_CHECKPOINT_SECS, HOOK_KILL_GRACE_SECS) + 20 <= HOOK_CLAUDE_TIMEOUT_SECS);
 
+fn deadline_wrapper(path_env: Option<&std::ffi::OsStr>) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path_env = path_env.ok_or_else(|| anyhow::anyhow!(
+        "neither timeout nor gtimeout found; install coreutils to provide gtimeout"
+    ))?;
+    for name in ["timeout", "gtimeout"] {
+        for directory in std::env::split_paths(path_env) {
+            let candidate = directory.join(name);
+            let Ok(metadata) = std::fs::metadata(&candidate) else { continue };
+            if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                return if candidate.is_absolute() {
+                    Ok(candidate)
+                } else {
+                    Ok(std::env::current_dir()?.join(candidate))
+                };
+            }
+        }
+    }
+    anyhow::bail!("neither timeout nor gtimeout found; install coreutils to provide gtimeout")
+}
+
 /// One command for every journal hook event.
-fn journal_hook_command(script: &Path, journal: &Path, checkpoint_secs: u64, kill_grace_secs: u64) -> String {
+fn journal_hook_command(deadline_wrapper: &Path, script: &Path, journal: &Path,
+    checkpoint_secs: u64, kill_grace_secs: u64) -> String {
     fn shell_quote(path: &Path) -> String {
         format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
     }
-    let (script, journal) = (shell_quote(script), shell_quote(journal));
+    let (deadline_wrapper, script, journal) =
+        (shell_quote(deadline_wrapper), shell_quote(script), shell_quote(journal));
     let answer_secs = hook_answer_secs(checkpoint_secs, kill_grace_secs);
     // fd 3: the relay pipe (checkpoint stderr). fd 4: the status pipe, read
     // by `$( )`. Neither the checkpoint nor the relay keeps fd 4, so a stuck
     // checkpoint cannot hold the status read open either.
-    format!("st=$( {{ {{ timeout -k {kill_grace_secs} {checkpoint_secs} python3 -I {script} --handoff-hook {journal} \
-        2>&3 3>&- 4>&- >/dev/null; echo \"$?\" >&4; }} 3>&1 | timeout {answer_secs} head -c 65536 >&2 4>&-; }} 4>&1 ); \
+    format!("st=$( {{ {{ {deadline_wrapper} -k {kill_grace_secs} {checkpoint_secs} python3 -I {script} --handoff-hook {journal} \
+        2>&3 3>&- 4>&- >/dev/null; echo \"$?\" >&4; }} 3>&1 | {deadline_wrapper} {answer_secs} head -c 65536 >&2 4>&-; }} 4>&1 ); \
         case $st in 0) exit 0;; 2) exit 2;; esac; \
         echo 'Handoff checkpoint failed or did not finish in time; reconciliation required.' >&2; exit 2")
 }
@@ -1046,6 +1079,10 @@ for line in sys.stdin:
         format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
     }
 
+    fn host_timeout() -> PathBuf {
+        deadline_wrapper(std::env::var_os("PATH").as_deref()).unwrap()
+    }
+
     /// Runs a hook command the way Claude Code 2.1.273 does (`/bin/sh -c`,
     /// event on stdin) and, like it, waits for stdout and stderr to close.
     fn run_hook(command: &str, event: &Value, path_env: Option<&std::ffi::OsStr>)
@@ -1078,6 +1115,73 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn deadline_wrapper_prefers_timeout_then_gtimeout_and_fails_without_either() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let only_timeout = temp.path().join("only-timeout");
+        let only_gtimeout = temp.path().join("only-gtimeout");
+        let both = temp.path().join("both");
+        let neither = temp.path().join("neither");
+        for directory in [&only_timeout, &only_gtimeout, &both, &neither] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        for (directory, name) in [(&only_timeout, "timeout"), (&only_gtimeout, "gtimeout"),
+            (&both, "timeout"), (&both, "gtimeout")] {
+            let program = directory.join(name);
+            std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(deadline_wrapper(Some(only_timeout.as_os_str())).unwrap(), only_timeout.join("timeout"));
+        assert_eq!(deadline_wrapper(Some(only_gtimeout.as_os_str())).unwrap(), only_gtimeout.join("gtimeout"));
+        assert_eq!(deadline_wrapper(Some(both.as_os_str())).unwrap(), both.join("timeout"));
+        assert!(deadline_wrapper(Some(neither.as_os_str())).unwrap_err().to_string().contains("coreutils"));
+        assert!(deadline_wrapper(None).unwrap_err().to_string().contains("coreutils"));
+    }
+
+    #[test]
+    fn claude_hooks_refuse_without_timeout_or_gtimeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let mut opts = crate::reasoner::loop_parse_opts();
+        opts.handoff_path = Some(temp.path().join("operations.json"));
+
+        let result = ClaudeHooks::prepare_with_path(&opts, Some(bin.as_os_str()));
+        assert!(result.is_err());
+        assert!(result.err().unwrap().to_string().contains("coreutils"));
+    }
+
+    #[test]
+    fn journal_hook_runs_under_gtimeout_when_timeout_is_absent() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        symlink(host_timeout(), bin.join("gtimeout")).unwrap();
+        for program in ["head", "python3"] {
+            let path = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|directory| directory.join(program)).find(|path| path.is_file()).unwrap();
+            symlink(path, bin.join(program)).unwrap();
+        }
+        let wrapper = deadline_wrapper(Some(bin.as_os_str())).unwrap();
+        assert_eq!(wrapper, bin.join("gtimeout"));
+        let journal = temp.path().join("operations.json");
+        let bridge = temp.path().join("bridge.py");
+        std::fs::write(&bridge, include_str!("../../../scripts/codex-tool-bridge.py")).unwrap();
+        let event = primary_event("PreToolUse", "synthetic-gtimeout");
+        let command = journal_hook_command(&wrapper, &bridge, &journal, 1, 1);
+        assert_eq!(run_hook(&command, &event, Some(bin.as_os_str())).0, Some(0));
+
+        let stalled = temp.path().join("stalled.py");
+        write_stalled_checkpoint(&stalled, 6);
+        let started = std::time::Instant::now();
+        assert_eq!(run_hook(&journal_hook_command(&wrapper, &stalled, &journal, 1, 1),
+            &event, Some(bin.as_os_str())).0, Some(2));
+        assert!(started.elapsed() < Duration::from_secs(hook_answer_secs(1, 1)) + Duration::from_millis(1500));
+    }
+
+    #[test]
     fn journal_hook_is_one_pinned_fail_closed_command_for_every_event() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -1087,11 +1191,12 @@ for line in sys.stdin:
         opts.handoff_path = Some(journal.clone());
         let launch = ClaudeHooks::prepare(&opts).unwrap().unwrap();
         let script = launch._directory.path().join("handoff-hook.py");
-        let expected = format!("st=$( {{ {{ timeout -k 2 30 python3 -I {} --handoff-hook {} \
-            2>&3 3>&- 4>&- >/dev/null; echo \"$?\" >&4; }} 3>&1 | timeout 33 head -c 65536 >&2 4>&-; }} 4>&1 ); \
+        let wrapper = host_timeout();
+        let expected = format!("st=$( {{ {{ {} -k 2 30 python3 -I {} --handoff-hook {} \
+            2>&3 3>&- 4>&- >/dev/null; echo \"$?\" >&4; }} 3>&1 | {} 33 head -c 65536 >&2 4>&-; }} 4>&1 ); \
             case $st in 0) exit 0;; 2) exit 2;; esac; \
             echo 'Handoff checkpoint failed or did not finish in time; reconciliation required.' >&2; exit 2",
-            shell_quoted(&script), shell_quoted(&journal));
+            shell_quoted(&wrapper), shell_quoted(&script), shell_quoted(&journal), shell_quoted(&wrapper));
         let settings: Value = serde_json::from_str(&launch.settings_json).unwrap();
         for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"] {
             assert_eq!(settings["hooks"][event], json!([{"matcher": ".*", "hooks": [{
@@ -1121,7 +1226,7 @@ for line in sys.stdin:
         let unkillable = temp.path().join("unkillable.py");
         write_stalled_checkpoint(&unkillable, 6);
         for script in [&killable, &ignores_term, &unkillable] {
-            let (code, elapsed, stderr) = run_hook(&journal_hook_command(script, &journal, 1, 1), &event, None);
+            let (code, elapsed, stderr) = run_hook(&journal_hook_command(&host_timeout(), script, &journal, 1, 1), &event, None);
             assert_eq!(code, Some(2), "{script:?}: {stderr}");
             assert!(elapsed < bound, "{script:?} answered after {elapsed:?}");
             assert!(stderr.contains("did not finish in time"), "{script:?}: {stderr}");
@@ -1135,30 +1240,30 @@ for line in sys.stdin:
             sys.stderr.write('x' * (65536 - len(mark)) + mark + 'y' * 1000)\nsys.stderr.flush()\n\
             for fd in range(3, 10):\n    try:\n        os.write(fd, b'0')\n    except OSError:\n        pass\n\
             sys.exit(1)\n");
-        let (code, elapsed, _) = run_hook(&journal_hook_command(&forged, &journal, 1, 1), &event, None);
+        let (code, elapsed, _) = run_hook(&journal_hook_command(&host_timeout(), &forged, &journal, 1, 1), &event, None);
         assert_eq!(code, Some(2), "a forged success marker must not pass");
         assert!(elapsed < bound, "answered after {elapsed:?}");
 
         // The checkpoint cannot start: missing script, interpreter or wrapper.
         let missing = temp.path().join("missing.py");
-        let (code, _, _) = run_hook(&journal_hook_command(&missing, &journal, 1, 1), &event, None);
+        let (code, _, _) = run_hook(&journal_hook_command(&host_timeout(), &missing, &journal, 1, 1), &event, None);
         assert_eq!(code, Some(2));
         let bin = temp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        let (code, _, _) = run_hook(&journal_hook_command(&killable, &journal, 1, 1), &event, Some(bin.as_os_str()));
-        assert_eq!(code, Some(2), "no timeout, head or python3");
-        for tool in ["timeout", "head"] {
+        let (code, _, _) = run_hook(&journal_hook_command(&host_timeout(), &killable, &journal, 1, 1), &event, Some(bin.as_os_str()));
+        assert_eq!(code, Some(2), "no head or python3");
+        for tool in ["head"] {
             let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
                 .map(|dir| dir.join(tool)).find(|path| path.is_file()).unwrap();
             std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
         }
-        let (code, _, stderr) = run_hook(&journal_hook_command(&killable, &journal, 1, 1), &event, Some(bin.as_os_str()));
+        let (code, _, stderr) = run_hook(&journal_hook_command(&host_timeout(), &killable, &journal, 1, 1), &event, Some(bin.as_os_str()));
         assert_eq!(code, Some(2), "no python3");
         assert!(stderr.contains("reconciliation required"), "{stderr}");
 
         // A real checkpoint answers promptly, and a bridge refusal keeps its message.
         let bridge = stub("bridge.py", include_str!("../../../scripts/codex-tool-bridge.py"));
-        let command = journal_hook_command(&bridge, &journal, 1, 1);
+        let command = journal_hook_command(&host_timeout(), &bridge, &journal, 1, 1);
         let (code, _, stderr) = run_hook(&command, &event, None);
         assert_eq!((code, stderr.as_str()), (Some(0), ""));
         let (code, _, stderr) = run_hook(&command, &primary_event("PreToolUse", "synthetic-retry"), None);
