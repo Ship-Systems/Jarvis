@@ -33,6 +33,9 @@ Can:
 - run a fixed list of read-only lookups: Gmail search and attachment lists,
   finance status, transactions and summary, calendar events, Meetup events,
   recent LinkedIn DMs, repository documents, and issue list and view;
+  the list lives in `crates/augmentagent-channel-core/src/yolo_readonly_commands.json`
+  and is shared with reply drafting (#3491), which gets every entry except
+  the ones marked `yolo_only` (finance);
 - read and write files in its own workspace,
   `<state dir>/yolo-workspaces/<thread id>/`, which persists across turns;
 - on Linux, run a short list of programs there (`python3`, `node`, `jq`,
