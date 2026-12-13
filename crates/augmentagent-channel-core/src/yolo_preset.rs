@@ -50,7 +50,7 @@ pub const SHELL_PROGRAMS: [&str; 25] = [
 /// elsewhere the commands are not offered at all.
 pub const SHELL_AVAILABLE: bool = cfg!(target_os = "linux");
 
-fn shell_tools() -> Vec<String> {
+pub(crate) fn shell_tools() -> Vec<String> {
     SHELL_PROGRAMS
         .iter()
         .flat_map(|program| [format!("Bash({program})"), format!("Bash({program} *)")])

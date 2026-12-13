@@ -1395,7 +1395,10 @@ impl ClaudeCliReasoner {
         let launch_audit=opts.audit_logger.clone().or_else(default_audit_logger);
         let vm_required = crate::native_vm::required(launch_audit.as_ref());
         let native_scope = crate::autoship_scope::NativeScope::from_opts(opts)?;
-        let claude_bridge = if native_scope.is_some() {
+        // #3491 — reply drafting also runs bridged (spec D5).
+        let drafting_bridge = opts.env.iter()
+            .any(|(key, value)| key == crate::codex_tools::CLAUDE_BRIDGE_ENV && value == "1");
+        let claude_bridge = if native_scope.is_some() || drafting_bridge {
             Some(crate::codex_tools::ClaudeBridgeLaunch::prepare(opts)?)
         } else { None };
         if let Some(bridge) = &claude_bridge {
@@ -1420,7 +1423,8 @@ impl ClaudeCliReasoner {
         };
         args.push("--system-prompt".into());
         let effective_system = if claude_bridge.is_some() {
-            format!("{effective_system}\n\nAll file and command tools are guarded jarvis MCP tools. Relative paths resolve in {}. Use mcp__jarvis__Read/Write/Edit/Glob/Grep/Bash as available. Commands accept one executable and arguments; split compound shell operations. Build with cargo/npm through the bridge; it owns build isolation and storage. Native shell/file/web tools are disabled.", opts.cwd.as_ref().map(|p|p.display().to_string()).unwrap_or_default())
+            format!("{effective_system}\n\nAll file and command tools are guarded jarvis MCP tools. Relative paths resolve in {}. Use mcp__jarvis__Read/Write/Edit/Glob/Grep/Bash as available. Commands accept one executable and arguments; split compound shell operations. Build with cargo/npm through the bridge; it owns build isolation and storage. {}", opts.cwd.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),
+                if claude_bridge.as_ref().is_some_and(|b| !b.native_tools.is_empty()) { "Native shell and file tools are disabled; WebSearch and WebFetch are available natively." } else { "Native shell/file/web tools are disabled." })
         } else { effective_system.to_owned() };
         args.push(effective_system);
 

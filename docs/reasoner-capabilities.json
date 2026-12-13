@@ -186,6 +186,21 @@
         "Write",
         "Edit"
       ]
+    },
+    "draft-research": {
+      "scope": "Reply drafting with research (#3491, spec D5): bridged Claude. Wiki reads, the common read-only lookups (no finance), and sandboxed programs run through the tool bridge; Write and Edit reach only a per-call workspace; native WebSearch and WebFetch and the read-only memory server sit beside it. No host shell, no send or write verb.",
+      "operations": [
+        "Read",
+        "Grep",
+        "Glob",
+        "Write (workspace only)",
+        "Edit (workspace only)",
+        "Bash allowlist (read-only lookups, bridged)",
+        "sandboxed workspace programs",
+        "WebSearch",
+        "WebFetch",
+        "memory MCP (read-only)"
+      ]
     }
   },
   "presets": [
@@ -265,6 +280,22 @@
         "provider_output_contracts::claude_classic_draft_contract"
       ],
       "provider_conformance": "verified"
+    },
+    {
+      "callsite": "crates/augmentagent-channel-core/src/draft_research.rs::draft_research_opts",
+      "permission_profile": "draft-research",
+      "output_contract": "Draft response; sending remains approval-gated",
+      "model_tier": "preserved",
+      "tier_rationale": "Starts from draft_opts and keeps its pinned model; adds only the bridged research tools.",
+      "conformance": [
+        "draft_research::tests::the_tool_set_is_exactly_reads_lookups_workspace_and_web",
+        "draft_research::tests::the_bridge_confines_writes_to_the_workspace_and_keeps_the_wiki_read_only",
+        "draft_research::tests::claude_runs_every_file_and_command_tool_through_the_bridge_with_native_web",
+        "draft_research::tests::a_workspace_is_private_and_removed_when_dropped_and_swept_after_a_crash",
+        "draft_research::tests::research_drafting_falls_back_to_the_classic_draft_when_it_cannot_run",
+        "workspace_shell_test::WorkspaceShellTests"
+      ],
+      "provider_conformance": "Claude only: research_draft pins SELECTED_PROFILE to Claude and falls back to draft_opts on any failure. Live check pending (#3491 stage 4)."
     },
     {
       "callsite": "crates/augmentagent-channel-core/src/reasoner.rs::ingest_opts",
