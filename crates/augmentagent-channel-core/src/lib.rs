@@ -124,6 +124,7 @@ pub use trigger::{
 pub mod model_router;
 pub mod model_selection;
 pub mod yolo;
+pub mod readonly_lookups;
 pub mod yolo_preset;
 pub mod native_session;
 pub mod native_vm;
