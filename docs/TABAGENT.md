@@ -4,7 +4,9 @@ Jarvis can browse and act in the owner's real, signed-in Chrome through
 [TabAgent](https://github.com/nolanmak/tabagent). TabAgent runs on the Legion,
 next to Jarvis, and listens on `127.0.0.1` only. There is no tunnel.
 
-The tools are attached only to owner-authorized turns: a Discord turn from the
+Owner full-mode turns ([OWNER-FULL-MODE.md](OWNER-FULL-MODE.md)) do not get this
+guarded set: they use the owner's own TabAgent MCP server with its full tool set.
+Otherwise the tools are attached only to owner-authorized turns: a Discord turn from the
 owner or a relayed owner query (`WikiQuerier::answer`), and a local
 `augmentagent wiki ask`.
 

@@ -1011,3 +1011,25 @@ fn imessage_compose_matches_social_card_scope_and_forbids_send_controls() {
     assert!(manifest.to_string().contains("imessage compose"));
     assert!(manifest.to_string().contains("whatsapp compose"));
 }
+
+/// #3491 — the owner full-mode preset: full-agentic (so no text-only
+/// provider can take it), pinned to the quality tier, and documented. It has
+/// no allowlist to bridge, so it is not part of the bridge contract check.
+#[test]
+fn owner_full_preset_is_full_agentic_claude_only_and_documented() {
+    use augmentagent_channel_core::{providers::{classify, tier_of, CapabilityClass, ModelTier}, reasoner::owner_full_opts};
+    let fixture = tempfile::tempdir().unwrap();
+    let wiki = fixture.path().join("wiki");
+    std::fs::create_dir(&wiki).unwrap();
+    let opts = owner_full_opts(wiki, fixture.path().into());
+    assert!(opts.full_mode);
+    assert_eq!(classify(&opts), CapabilityClass::FullAgentic);
+    assert_eq!(tier_of(&opts), ModelTier::Quality);
+    let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../docs/reasoner-capabilities.json")).unwrap();
+    let entry = manifest["presets"].as_array().unwrap().iter()
+        .find(|entry| entry["callsite"] == "crates/augmentagent-channel-core/src/reasoner.rs::owner_full_opts")
+        .expect("owner_full_opts is documented");
+    assert_eq!(entry["permission_profile"], "owner-full");
+    assert_eq!(entry["model_tier"], "quality");
+    assert!(manifest["profiles"]["owner-full"]["scope"].as_str().unwrap().contains("skip-permissions"));
+}

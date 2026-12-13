@@ -48,7 +48,9 @@ therefore a question and nothing more:
 
 The answering turn has the same tools as one of your own questions in the
 query channel (it can read your data and write to the wiki). If that is more
-than you want a webhook token to reach, leave the setting unset.
+than you want a webhook token to reach, leave the setting unset. A relayed
+question never runs in owner full mode ([OWNER-FULL-MODE.md](OWNER-FULL-MODE.md)), and
+replies to relayed questions are left out of a full-mode turn's history.
 
 ## Limits
 

@@ -74,5 +74,51 @@ class DirtyDeployment(unittest.TestCase):
                 self.assertIn('DEPLOY CHECKOUT DIRTY', (state / 'update.log').read_text())
 
 
+    def test_a_dirty_checkout_tells_the_owner_once_per_episode(self):
+        # #3491 (spec R3) — a dirty deployed checkout freezes every deploy.
+        # Silence there hid the freeze; the owner hears about it once, and
+        # again only after the checkout has been clean in between.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary); work = base / 'work'; work.mkdir()
+            git(work, 'init', '-q', '-b', 'main')
+            scripts = work / 'scripts'; (scripts / 'lib').mkdir(parents=True)
+            for name in ('check-for-updates.sh', 'secure-release-executables.py',
+                         'lib/service-restart.sh', 'lib/update-build.sh'):
+                shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
+            (work / 'source.rs').write_text('trusted source\n')
+            git(work, 'add', '-A')
+            git(work, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'trusted main')
+            fake_bin = base / 'bin'; fake_bin.mkdir()
+            calls = base / 'curl-calls'
+            curl = fake_bin / 'curl'
+            curl.write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done >> "$CURL_CALLS"\nexit 0\n')
+            curl.chmod(0o700)
+            state = base / 'state/augmentagent'; state.mkdir(parents=True)
+            env = {'PATH': str(fake_bin) + os.pathsep + os.defpath, 'HOME': str(base),
+                   'XDG_STATE_HOME': str(base / 'state'), 'XDG_CONFIG_HOME': str(base / 'config'),
+                   'DISCORD_WEBHOOK_URL': 'https://discord.invalid/webhook', 'CURL_CALLS': str(calls)}
+
+            def run():
+                result = subprocess.run(['bash', str(scripts / 'check-for-updates.sh')], cwd=work,
+                                        env=env, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+            def notices():
+                return calls.read_text().count('DEPLOY CHECKOUT DIRTY') if calls.exists() else 0
+
+            (work / 'owner-note').write_text('left by a full-mode turn\n')
+            run()
+            self.assertEqual(notices(), 1, 'the first dirty tick tells the owner')
+            run()
+            self.assertEqual(notices(), 1, 'later dirty ticks stay quiet')
+            (work / 'owner-note').unlink()
+            # A clean checkout goes on into the rest of the updater, which this
+            # fixture does not stub; only the reset of the notice matters here.
+            subprocess.run(['bash', str(scripts / 'check-for-updates.sh')], cwd=work, env=env,
+                           capture_output=True, timeout=60)
+            (work / 'owner-note').write_text('dirty again\n')
+            run()
+            self.assertEqual(notices(), 2, 'a new dirty episode is reported again')
+
 if __name__ == '__main__':
     unittest.main()

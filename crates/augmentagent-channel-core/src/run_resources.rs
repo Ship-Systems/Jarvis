@@ -30,7 +30,9 @@ pub fn declared_policy_for(kind: RunKind) -> Result<Option<serde_json::Value>> {
 /// A run is a builder only when the autoship scope asked for one. Everything
 /// else (triage, ingest, wiki, Discord/Slack/phone turns) is a text run.
 pub fn run_kind_for(opts: &crate::ReasonerOpts) -> RunKind {
-    if opts.env.iter().any(|(key, _)| key == crate::autoship_scope::SCOPE_ENV) {
+    // #3491 — a full-mode turn is an interactive Claude Code session that
+    // may build; it gets the builder tier, not the 1 GiB text tier.
+    if opts.full_mode || opts.env.iter().any(|(key, _)| key == crate::autoship_scope::SCOPE_ENV) {
         RunKind::Builder
     } else {
         RunKind::Text

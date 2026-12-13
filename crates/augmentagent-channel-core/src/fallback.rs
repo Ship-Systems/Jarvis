@@ -1888,6 +1888,7 @@ mod tests {
             audit_notifier: None,
             session_id: None,
             handoff_path: None,
+            full_mode: false,
         }
     }
 

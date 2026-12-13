@@ -307,7 +307,10 @@ function requireAccessJwt(req: Request, res: Response, next: NextFunction, cfg: 
     .keysFor(kid)
     .then((keys) => {
       const result = verifyAccessJwt(token, { ...cfg, now: Date.now(), keys });
-      if (result.ok) next();
+      if (result.ok) {
+        markAuth(req, "access");
+        next();
+      }
       else rejectAccess(req, res, cfg, { reason: result.reason, email: result.email });
     })
     .catch((err) => {
@@ -320,12 +323,25 @@ function requireAccessJwt(req: Request, res: Response, next: NextFunction, cfg: 
     });
 }
 
+/** #3491 — how `requireAuth` admitted a request. Only an Access login
+ *  identifies the owner by name; the API key is a shared secret and local
+ *  admission trusts headers any local process can send (spec D3). */
+export type AuthKind = "local" | "api_key" | "access" | "session";
+const admittedBy = new WeakMap<object, AuthKind>();
+export function markAuth(req: object, kind: AuthKind): void {
+  admittedBy.set(req, kind);
+}
+export function authKindOf(req: object): AuthKind | undefined {
+  return admittedBy.get(req);
+}
+
 /** Auth middleware applied to BOTH routers. Accepts a Bearer/x-api-key header
  *  (machine clients) OR a valid signed session cookie (browser), or in Access
  *  mode a valid Access JWT instead of the cookie. Fail-closed: remote and
  *  machine requests always need credentials; local browsers do not. */
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   if (isLocalBrowser(req)) {
+    markAuth(req, "local");
     next();
     return;
   }
@@ -333,6 +349,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
 
   const token = bearerToken(req);
   if (token && constantTimeEqual(token, key)) {
+    markAuth(req, "api_key");
     next();
     return;
   }
@@ -346,6 +363,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   const cookies = parseCookies(req.header("cookie"));
   const session = cookies[SESSION_COOKIE];
   if (session && verifySession(session)) {
+    markAuth(req, "session");
     next();
     return;
   }

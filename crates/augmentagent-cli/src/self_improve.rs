@@ -1418,6 +1418,7 @@ pub(crate) fn scope_opts(worktree: PathBuf) -> augmentagent_channel_core::Reason
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -3697,6 +3698,7 @@ fn review_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -3902,6 +3904,7 @@ fn codex_review_opts(worktree: PathBuf, system_prompt: &str) -> augmentagent_cha
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -5378,6 +5381,7 @@ fn fix_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 

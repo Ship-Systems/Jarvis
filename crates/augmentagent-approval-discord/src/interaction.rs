@@ -2,7 +2,7 @@
 use crate::{ApprovalActionHandler, ApprovalActionOutcome};
 pub use augmentagent_store::approval_history::DecisionContext;
 use std::{future::Future, sync::Arc};
-tokio::task_local! { static CURRENT: DecisionContext; static HISTORY: bool; static YOLO: bool; }
+tokio::task_local! { static CURRENT: DecisionContext; static HISTORY: bool; static YOLO: bool; static FULL_MODE: bool; }
 pub fn current() -> Option<DecisionContext> {
     CURRENT.try_with(Clone::clone).ok()
 }
@@ -25,6 +25,93 @@ pub async fn yolo_turn<F: Future>(yolo: bool, f: F) -> F::Output {
 pub fn is_yolo_turn() -> bool {
     YOLO.try_with(|v| *v).unwrap_or(false)
 }
+/// #3491 — facts about one Discord message that decide whether it may be a
+/// full-mode turn (spec D3). The message handler fills these in.
+#[derive(Debug, Clone, Copy)]
+pub struct FullModeFacts {
+    /// Came through a trusted webhook relay rather than from a person.
+    pub relayed: bool,
+    /// The author passed `is_authorized` (owner allowlist set and matched).
+    pub owner_author: bool,
+    /// The message is in a yolo thread.
+    pub yolo_thread: bool,
+    /// A DM, a query channel or extra query channel, or a thread under one.
+    pub owner_conversation: bool,
+}
+
+/// Whether a Discord message may run as a full-mode turn.
+pub fn full_mode_eligible(facts: FullModeFacts) -> bool {
+    !facts.relayed && facts.owner_author && !facts.yolo_thread && facts.owner_conversation
+}
+
+/// The `AUGMENTAGENT_FULL_MODE` kill switch (spec D12). Off unless exactly `on`.
+pub fn full_mode_enabled() -> bool {
+    std::env::var("AUGMENTAGENT_FULL_MODE").is_ok_and(|value| value == "on")
+}
+
+/// #3491 — run `f` as a full-mode turn when `on` (spec D3). Only the Discord
+/// message handler and the dashboard turn runner set this; every other entry
+/// point leaves it false.
+pub async fn full_mode_turn<F: Future>(on: bool, f: F) -> F::Output {
+    FULL_MODE.scope(on, f).await
+}
+
+/// True inside [`full_mode_turn`]`(true, ..)` while the kill switch is on.
+pub fn is_full_mode_turn() -> bool {
+    FULL_MODE.try_with(|v| *v).unwrap_or(false) && full_mode_enabled()
+}
+
+#[cfg(test)]
+mod full_mode_tests {
+    use super::*;
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_switch<T>(value: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        match value {
+            Some(v) => std::env::set_var("AUGMENTAGENT_FULL_MODE", v),
+            None => std::env::remove_var("AUGMENTAGENT_FULL_MODE"),
+        }
+        let out = f();
+        std::env::remove_var("AUGMENTAGENT_FULL_MODE");
+        out
+    }
+
+    fn owner_message() -> FullModeFacts {
+        FullModeFacts { relayed: false, owner_author: true, yolo_thread: false, owner_conversation: true }
+    }
+
+    #[test]
+    fn only_an_owner_message_in_an_owner_conversation_is_eligible() {
+        assert!(full_mode_eligible(owner_message()));
+        assert!(!full_mode_eligible(FullModeFacts { relayed: true, ..owner_message() }), "relay");
+        assert!(!full_mode_eligible(FullModeFacts { owner_author: false, ..owner_message() }), "non-owner or allowlist unset");
+        assert!(!full_mode_eligible(FullModeFacts { yolo_thread: true, ..owner_message() }), "yolo thread");
+        assert!(!full_mode_eligible(FullModeFacts { owner_conversation: false, ..owner_message() }), "other channel");
+    }
+
+    #[test]
+    fn the_kill_switch_is_off_unless_exactly_on() {
+        assert!(!with_switch(None, full_mode_enabled));
+        assert!(!with_switch(Some("off"), full_mode_enabled));
+        assert!(!with_switch(Some("1"), full_mode_enabled));
+        assert!(with_switch(Some("on"), full_mode_enabled));
+    }
+
+    #[tokio::test]
+    async fn the_marker_is_false_outside_its_scope_and_follows_the_switch() {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("AUGMENTAGENT_FULL_MODE", "on");
+        assert!(!is_full_mode_turn(), "default is false");
+        assert!(full_mode_turn(true, async { is_full_mode_turn() }).await);
+        assert!(!full_mode_turn(false, async { is_full_mode_turn() }).await);
+        std::env::set_var("AUGMENTAGENT_FULL_MODE", "off");
+        assert!(!full_mode_turn(true, async { is_full_mode_turn() }).await, "switch off wins");
+        std::env::remove_var("AUGMENTAGENT_FULL_MODE");
+        assert!(!full_mode_turn(true, async { is_full_mode_turn() }).await, "default is off");
+    }
+}
+
 struct Contextual {
     inner: Arc<dyn ApprovalActionHandler>,
     ctx: DecisionContext,

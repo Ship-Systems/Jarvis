@@ -186,6 +186,14 @@
         "Write",
         "Edit"
       ]
+    },
+    "owner-full": {
+      "scope": "Owner full mode (#3491): host shell with --dangerously-skip-permissions, the owner's own Claude settings, skills, plugins and MCP servers, and Jarvis's memory MCP. Only owner-authorized Discord turns and dashboard turns from a Cloudflare Access login, behind the AUGMENTAGENT_FULL_MODE switch. No allowlist: the host is the boundary (spec D1).",
+      "operations": [
+        "host shell (skip-permissions)",
+        "owner Claude settings, skills, plugins and MCP",
+        "Jarvis memory MCP"
+      ]
     }
   },
   "presets": [
@@ -237,6 +245,22 @@
       "imessage_compose": "imessage compose --to --body --post creates an approval card only; imessage allowlist is read-only. No approve, allow-outbound, alerts, or outbox mutation permission.",
       "whatsapp_compose": "whatsapp compose --to --body --post creates an approval card only; Approve hands the owner the text and a WhatsApp link (no automated send). No whatsapp or whatsapp-history policy, login, or allow-outbound permission.",
       "draft_context": "messages context --message-id --request invokes shared read-only evidence recovery and stores a private receipt; never sends or changes contact policy. Request and evidence output are omitted from ordinary tool audit notices."
+    },
+    {
+      "callsite": "crates/augmentagent-channel-core/src/reasoner.rs::owner_full_opts",
+      "permission_profile": "owner-full",
+      "output_contract": "Complete assistant transcript with original ATTACH markers and image context",
+      "model_tier": "quality",
+      "tier_rationale": "Pins Opus like ask_opts: interactive owner turns where quality matters; never inherits the owner's interactive model (#448).",
+      "conformance": [
+        "capability_inventory::owner_full_preset_is_full_agentic_claude_only_and_documented",
+        "reasoner::failover_error_tests::owner_full_spawn_args_are_exactly_the_full_mode_set",
+        "reasoner::failover_error_tests::the_full_mode_flag_alone_makes_a_call_full_agentic",
+        "reasoner::failover_error_tests::owner_full_spawn_drops_the_api_key_and_bank_credentials",
+        "web_turn_runner_tests::the_full_mode_marker_selects_owner_full_opts_only_with_the_switch_on",
+        "web_turn_runner_tests::a_dashboard_turn_runs_in_full_mode_only_when_submitted_as_full_mode"
+      ],
+      "provider_conformance": "Claude only: answer_full pins SELECTED_PROFILE to Claude, so no fallback provider serves it, and it is never bridged. Live check pending (#3491 stage 2)."
     },
     {
       "callsite": "crates/augmentagent-channel-core/src/reasoner.rs::digest_opts",
@@ -591,7 +615,7 @@
       "permission_profile": "wiki-agentic",
       "output_contract": "Complete assistant transcript with original ATTACH markers and image context",
       "model_tier": "preserved",
-      "tier_rationale": "Delegates to ask_opts and keeps its pinned model; adds only owner-gated conversation context and the AUGMENTAGENT_DB env when history is authorized.",
+      "tier_rationale": "Delegates to ask_opts and keeps its pinned model; adds only owner-gated conversation context and the AUGMENTAGENT_DB env when history is authorized. A full-mode turn (#3491) returns early through answer_full and owner_full_opts instead.",
       "conformance": [
         "approval_context::tests::real_query_harness_refreshes_approval_context_in_resumed_session",
         "approval_context::tests::simultaneous_surfaces_only_execute_once_and_context_is_fresh_each_turn"
