@@ -12704,7 +12704,7 @@ fn wiki_querier(
 fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
     // #389 — prepend the owner's standing rules as a highest-priority
     // block so they apply on the first attempt, every turn.
-    let prompt = match owner_rules_block(wiki_root) {
+    let prompt = match owner_rules_block(&wiki_root) {
         Some(rules) => format!(
             "<owner_rules>\nStanding rules from the owner (wiki/about/me.md). These are \
              HIGHEST PRIORITY: when they conflict with any default behavior in your \
@@ -12929,8 +12929,19 @@ impl QueryHandler for WikiQuerier {
         }
         // #3491 (spec D3, D7) — an owner full-mode turn. A conversation that
         // selected a non-Claude provider keeps the normal preset.
-        if augmentagent_approval_discord::interaction::is_full_mode_turn() && self.full_mode_provider_ok(ctx)? {
-            return self.answer_full(ctx, question).await;
+        if augmentagent_approval_discord::interaction::is_full_mode_turn() {
+            match self.full_mode_route(ctx)? {
+                full_mode_turn::Route::Full => return self.answer_full(ctx, question).await,
+                full_mode_turn::Route::Degraded(cause) => {
+                    let tag = full_mode_turn::limited_tag(&cause, chrono::Utc::now());
+                    let answer = augmentagent_approval_discord::interaction::full_mode_turn(
+                        false,
+                        self.answer(ctx, question),
+                    )
+                    .await?;
+                    return Ok(format!("{tag}\n{answer}"));
+                }
+            }
         }
         let discord_history = ctx.owner_authorized && ctx.channel_id.is_some_and(|channel| {
             std::env::var("DISCORD_QUERY_CHANNEL_ID").or_else(|_|std::env::var("DISCORD_CHANNEL_ID"))
@@ -13200,6 +13211,13 @@ impl QueryHandler for WikiQuerier {
         cx: augmentagent_approval_discord::owner_text::OwnerCommandCtx,
         text: &str,
     ) -> Option<augmentagent_approval_discord::owner_text::OwnerCommandOutcome> {
+        // #3491 — `/stop` and `/reset` for this conversation (spec D8, D10).
+        // Not in a yolo thread: it keeps its own command rules.
+        if augmentagent_store::yolo_threads::mark(cx.channel_id) == augmentagent_store::yolo_threads::ThreadMark::No {
+            if let Some(reply) = self.conversation_control(cx.guild_id, cx.channel_id, text) {
+                return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply));
+            }
+        }
         // #2208 — `/search`: configuration only, never a vendor call.
         let (availability, _) = web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
         if let Some(reply) = web::command::run(
