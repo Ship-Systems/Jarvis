@@ -3229,6 +3229,20 @@
     "evidence": null
   },
   {
+    "id": "route:modelRouterRoutes:POST:/model-accounts/accounts/:id/test",
+    "source": "src/modelRouterRoutes.ts",
+    "linux_baseline": "Linux dashboard serves POST /model-accounts/accounts/:id/test with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /model-accounts/accounts/:id/test with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /model-accounts/accounts/:id/test in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:modelRouterRoutes:POST:/model-accounts/complete",
     "source": "src/modelRouterRoutes.ts",
     "linux_baseline": "Linux dashboard serves POST /model-accounts/complete with its current auth and response contract.",
@@ -3239,6 +3253,20 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise POST /model-accounts/complete in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:modelRouterRoutes:POST:/model-accounts/claude/setup-token",
+    "source": "src/modelRouterRoutes.ts",
+    "linux_baseline": "Linux dashboard serves POST /model-accounts/claude/setup-token with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /model-accounts/claude/setup-token with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /model-accounts/claude/setup-token in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },
