@@ -171,6 +171,7 @@ mod db_compact;
 mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
+mod mirrors;
 mod build_storage;
 mod build_relocation;
 // #1930 — the storage admission authority, its growth ledger and its
@@ -853,6 +854,12 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
+    /// Channel git mirrors (#3494): keep them shallow and packed. See
+    /// docs/resource-protection.md (D4).
+    Mirrors {
+        #[command(subcommand)]
+        op: MirrorsOp,
+    },
     Doctor {
         /// Force JSON (`--json`) or human table. Default: auto — JSON when
         /// stdout is piped, table on a tty.
@@ -1171,6 +1178,21 @@ enum DeployOp {
         /// Replace an existing file.
         #[arg(long, default_value_t = false)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MirrorsOp {
+    /// Re-assert the pack config, gc, and re-shallow a mirror over
+    /// AUGMENTAGENT_MIRROR_CAP_GIB (default 1). Never rewrites a mirror
+    /// with local commits or changes, and never touches ops-archive.
+    Maintain {
+        /// Tell the owner about new trouble (once per mirror).
+        #[arg(long, default_value_t = false)]
+        notify: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -3728,6 +3750,11 @@ async fn main() -> Result<()> {
             }
         };
     }
+    // Mirror upkeep needs no database.
+    if let Cmd::Mirrors { op: MirrorsOp::Maintain { notify, json } } = cli.cmd {
+        let code = mirrors::run(notify, json).await?;
+        std::process::exit(code);
+    }
     // Build-output housekeeping needs no database either.
     if let Cmd::Disk { ref op } = cli.cmd {
         let repo_root = std::env::current_dir().context("current_dir")?;
@@ -5270,6 +5297,7 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
+        Cmd::Mirrors { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
