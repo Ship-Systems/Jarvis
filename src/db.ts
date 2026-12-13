@@ -218,6 +218,15 @@ export function initDb(dbPath?: string): Database.Database {
       idem_key  TEXT PRIMARY KEY,
       posted_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS heartbeat_promises (
+      message_id     TEXT PRIMARY KEY,
+      message_at_ms  INTEGER NOT NULL,
+      promise_text   TEXT NOT NULL,
+      due_at_ms      INTEGER NOT NULL,
+      resolved_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_heartbeat_promises_due
+      ON heartbeat_promises(due_at_ms) WHERE resolved_at_ms IS NULL;
   `);
 
   // Additive migrations for existing DBs created before the platform/kind columns landed.
