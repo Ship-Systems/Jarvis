@@ -47,6 +47,14 @@ class YoloReadonlyCommands(unittest.TestCase):
                      'reschedule', 'sign', 'upload'):
             self.assertNotIn(verb, verbs)
 
+    def test_yolo_only_names_listed_finance_commands(self):
+        # Reply drafting (#3491) gets every entry except these.
+        only = FIXTURE['yolo_only']
+        self.assertTrue(only)
+        for pattern in only:
+            self.assertIn(pattern, FIXTURE['augmentagent'])
+            self.assertTrue(pattern.startswith('finance '), pattern)
+
     def test_a_mutating_neighbour_is_not_read_only(self):
         # The contract is about verbs, not programs: the same program's
         # sending verbs must stay outside it.
