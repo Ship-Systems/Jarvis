@@ -12704,7 +12704,7 @@ fn wiki_querier(
 fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
     // #389 — prepend the owner's standing rules as a highest-priority
     // block so they apply on the first attempt, every turn.
-    let prompt = match owner_rules_block(wiki_root) {
+    let prompt = match owner_rules_block(&wiki_root) {
         Some(rules) => format!(
             "<owner_rules>\nStanding rules from the owner (wiki/about/me.md). These are \
              HIGHEST PRIORITY: when they conflict with any default behavior in your \
