@@ -768,7 +768,11 @@ pub fn merge_by_device(probes: &[(String, u64, f64)]) -> Vec<FsReading> {
     let mut out: Vec<FsReading> = Vec::new();
     for (label, dev, free_gb) in probes {
         match out.iter_mut().find(|r| r.dev == *dev) {
-            Some(r) => r.labels.push(label.clone()),
+            Some(r) => {
+                if !r.labels.contains(label) {
+                    r.labels.push(label.clone());
+                }
+            }
             None => out.push(FsReading { labels: vec![label.clone()], dev: *dev, free_gb: *free_gb }),
         }
     }
@@ -1639,6 +1643,17 @@ mod tests {
         assert_eq!(merged[0].label(), "/ and the state dir and the release target");
         assert_eq!(merged[2].label(), "the debug target");
         assert_eq!(merged[2].free_gb, 4.0);
+    }
+
+    #[test]
+    fn repeated_labels_on_one_filesystem_render_once() {
+        // #3492 — 27 registered targets on /mnt/build rendered as
+        // "registered build output and registered build output and …".
+        let probes: Vec<_> = (0..27)
+            .map(|_| ("registered build output".to_string(), 5u64, 90.0))
+            .chain([("the gate target".to_string(), 5, 90.0)])
+            .collect();
+        assert_eq!(merge_by_device(&probes)[0].label(), "registered build output and the gate target");
     }
 
     #[test]
