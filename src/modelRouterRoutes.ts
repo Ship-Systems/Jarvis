@@ -41,16 +41,20 @@ export function createModelRouterRoutes(
   });
   router.get("/model-accounts", async (_req, res) => {
     let config = null,
+      c: RouterConfig | null = null,
       accounts: Awaited<ReturnType<RouterClient["accounts"]>> = [],
       error = null;
     try {
-      const c = store.read();
+      c = store.read();
       config = publicConfig(c);
-      if (c) accounts = await clientFor(c).accounts();
+      const client = c && clientFor(c);
+      if (client && (typeof client.available !== "function" || client.available())) accounts = await client.accounts();
+      else if (c) error = "Gateway account management is read-only until its write access token is installed";
     } catch (e) {
       error = e instanceof Error ? e.message : "OmniRoute is unavailable";
     }
-    res.render("model-accounts", { config, accounts, error, page: "settings" });
+    const client = c && clientFor(c);
+    res.render("model-accounts", { config, accounts, writable: !!(client && (typeof client.available !== "function" || client.available())), error, page: "settings" });
   });
   router.post("/model-accounts/settings", async (req, res) => {
     try {
@@ -118,7 +122,7 @@ export function createModelRouterRoutes(
             );
           }
         }
-        await client.updateAccount(id, active, Number(req.body.priority));
+        await client.updateAccount(id, active);
       });
       res.redirect(303, "/model-accounts");
     } catch (e) {
@@ -126,6 +130,22 @@ export function createModelRouterRoutes(
         error: e instanceof Error ? e.message : "Unable to update account",
         page: "settings",
       });
+    }
+  });
+  router.post("/model-accounts/accounts/:id/test", async (req, res) => {
+    try {
+      await mutate(async () => clientFor(configured()).testAccount(String(req.params.id)));
+      res.redirect(303, "/model-accounts");
+    } catch (e) {
+      res.status(400).render("model-account-error", { error: e instanceof Error ? e.message : "Unable to test account", page: "settings" });
+    }
+  });
+  router.post("/model-accounts/claude/setup-token", async (req, res) => {
+    try {
+      await mutate(async () => auth.importClaude(String(req.body.token || "").trim()));
+      res.redirect(303, "/model-accounts");
+    } catch (e) {
+      res.status(400).render("model-account-error", { error: e instanceof Error ? e.message : "Unable to import Claude setup token", page: "settings" });
     }
   });
   router.post("/model-accounts/connect", async (req, res) => {
