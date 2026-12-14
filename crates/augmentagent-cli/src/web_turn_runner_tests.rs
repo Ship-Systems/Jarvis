@@ -1155,3 +1155,77 @@ fn discord_reset_waits_for_the_running_turn() {
     let reply = handler.conversation_control(None, 9, "/reset").unwrap();
     assert!(reply.starts_with("Nothing to reset"), "a DM carries its history in each message: {reply}");
 }
+
+
+// ---- #3491 stage 5: Rework in full mode (spec D6) ----
+
+/// A full-mode turn in a card's rework thread is told which card it is
+/// reworking, where the context file is, and to post back with set-text;
+/// a turn anywhere else is not.
+#[tokio::test]
+async fn a_full_mode_turn_in_a_rework_thread_carries_its_card() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::a_full_mode_turn_in_a_rework_thread_carries_its_card",
+        "WEB_TURN_REWORK_ROOT",
+    ) else {
+        return;
+    };
+    std::env::set_var("AUGMENTAGENT_FULL_MODE", "on");
+    let (handler, captured) = capturing_querier(&root);
+    handler.conversation_store.as_ref().unwrap().record_rework_thread("act-7", 77).unwrap();
+    use augmentagent_approval_discord::interaction::full_mode_turn;
+    full_mode_turn(true, handler.answer(&discord_ctx(77), "make it warmer")).await.unwrap();
+    full_mode_turn(true, handler.answer(&discord_ctx(78), "hi")).await.unwrap();
+    let calls = captured.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let rework = &calls[0].system_prompt;
+    assert!(rework.contains("augmentagent approvals set-text act-7 --text-file"), "{rework}");
+    assert!(rework.contains("rework/act-7.md"), "names the context file");
+    assert!(rework.contains("Never send"), "says not to send directly");
+    assert!(!calls[1].system_prompt.contains("approvals set-text"), "only in a rework thread");
+}
+
+#[test]
+fn approvals_set_text_parses_an_action_and_a_text_file() {
+    use clap::Parser;
+    let cli = crate::Cli::try_parse_from([
+        "augmentagent", "approvals", "set-text", "act-7", "--text-file", "/tmp/draft.md",
+    ])
+    .unwrap();
+    match cli.cmd {
+        crate::Cmd::Approvals { op: crate::ApprovalsOp::SetText { action_id, text_file } } => {
+            assert_eq!(action_id, "act-7");
+            assert_eq!(text_file, std::path::PathBuf::from("/tmp/draft.md"));
+        }
+        _ => panic!("wrong command"),
+    }
+    assert!(crate::Cli::try_parse_from(["augmentagent", "approvals", "set-text", "act-7"]).is_err(),
+        "the text file is required");
+}
+
+
+/// `approvals set-text` sends one `action.set_text` frame to the daemon
+/// socket and reports a refusal as an error.
+#[test]
+fn set_text_request_speaks_the_daemon_socket_protocol() {
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("web.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for reply in [r#"{"ok":true,"outcome":{"kind":"revised"}}"#, r#"{"ok":false,"code":"already_resolved","error":"sent"}"#] {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&stream).read_line(&mut line).unwrap();
+            seen.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+            (&stream).write_all(format!("{reply}\n").as_bytes()).unwrap();
+        }
+        seen
+    });
+    crate::set_text_request(&socket, "act-7", "Warmer draft").unwrap();
+    let refused = crate::set_text_request(&socket, "act-8", "late").unwrap_err().to_string();
+    assert!(refused.contains("already_resolved"), "{refused}");
+    let seen = server.join().unwrap();
+    assert_eq!(seen[0], serde_json::json!({"v": 1, "op": "action.set_text", "action_id": "act-7", "text": "Warmer draft"}));
+}
