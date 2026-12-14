@@ -8848,6 +8848,16 @@ fn finish_selected_command_attempt(
 
 /// Drive one self-improvement attempt. `dry_run` stops before opening the PR
 /// (prints what it would do) so the loop can be exercised safely.
+/// #3493 (D5): `resource watch` keeps `autoship-intake-paused` in the state
+/// dir while any governed volume is critical. Runs in flight finish; no new
+/// one starts, and the held tick is not billed.
+fn intake_hold(state_dir: &Path) -> Option<RunReport> {
+    state_dir.join(crate::resource_watch::INTAKE_MARKER).exists().then(|| {
+        RunReport::held("auto-PR held: intake paused by resource watch (a disk is critical); \
+            resumes when every governed volume has room".into())
+    })
+}
+
 pub async fn run_once(repo_root: &Path, dry_run: bool) -> Result<RunReport> {
     run_once_with_dispatch(repo_root,dry_run,dispatch_selected).await
 }
@@ -8861,6 +8871,10 @@ fn dispatch_selected(repo:&Path,dry_run:bool,selected:Option<targeted::Resolved>
 // tests can observe the exact handoff without admitting a native execution.
 async fn run_once_with_dispatch<F>(repo_root:&Path,dry_run:bool,dispatch:F)->Result<RunReport>
 where F:for<'a> FnOnce(&'a Path,bool,Option<targeted::Resolved>)->futures::future::BoxFuture<'a,Result<RunReport>> {
+    // #3493 (D5): a governed volume is critical; start nothing new.
+    if let Some(held) = augmentagent_channel_core::state_dir::state_dir().and_then(|d| intake_hold(&d)) {
+        return Ok(held);
+    }
     if !dry_run {
         // An empty/legacy store preserves the existing read-only readiness path.
         let queued = crate::autoship_workflow::WorkflowStore::open_read_only(&workflow::path())?
@@ -21136,6 +21150,28 @@ with (pathlib.Path(os.environ['AUTOSHIP_COMPLETE_INVENTORY_CHILD'])/'calls').ope
         assert!(body.contains("result = self.run_builds(shutdown, tick) =>"));
         assert!(body.contains("result = &mut reconciliation => result"));
         assert!(!body.contains("timeout(max_tick"));
+    }
+
+    /// #3493 (D5): `resource watch` writes the intake marker while a governed
+    /// volume is critical. No new run starts; nothing is billed.
+    #[test]
+    fn a_critical_disk_holds_intake_without_billing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(intake_hold(dir.path()).is_none());
+        std::fs::write(dir.path().join(crate::resource_watch::INTAKE_MARKER), "2026-12-13T00:00:00Z").unwrap();
+        let held = intake_hold(dir.path()).expect("held while the marker exists");
+        assert!(held.held && !held.billed, "held, never billed");
+        assert!(held.message.contains("disk"), "{}", held.message);
+    }
+
+    #[test]
+    fn the_intake_hold_is_checked_before_any_work() {
+        let src = include_str!("self_improve.rs");
+        let start = src.find("async fn run_once_with_dispatch<F>").expect("run_once_with_dispatch");
+        let body = &src[start..start + 600];
+        let hold = body.find("intake_hold(").expect("intake hold in run_once_with_dispatch");
+        let store = body.find("WorkflowStore::open_read_only").expect("first real work");
+        assert!(hold < store, "the hold comes first");
     }
 
     // Structural (codex on #859): a revision-round failure is recorded with
