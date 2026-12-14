@@ -153,6 +153,7 @@ mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
+mod session_reap;
 mod autopr_host_role;
 mod autoship_commands;
 mod autoship_cache_recovery;
@@ -1026,6 +1027,12 @@ enum Cmd {
     Loop {
         #[command(subcommand)]
         op: loop_cmd::LoopOp,
+    },
+    /// Interactive Claude/Codex sessions (#3497). See
+    /// docs/resource-protection.md (D10).
+    Session {
+        #[command(subcommand)]
+        op: SessionOp,
     },
     /// #1317/#2285 — the heartbeat: a daily safety net that surfaces things
     /// that slipped through the cracks days ago, judged against
@@ -3564,6 +3571,21 @@ async fn drain_then_stop_phone(
     result
 }
 
+#[derive(Subcommand, Debug)]
+enum SessionOp {
+    /// End terminal Claude/Codex sessions idle over 72 h whose process tree
+    /// holds over 2 GiB (at most 3 per pass), journal each and tell the
+    /// owner how to resume. AUGMENTAGENT_SESSION_REAP=0 makes it a dry run.
+    Reap {
+        /// Tell the owner about each reap.
+        #[arg(long, default_value_t = false)]
+        notify: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -3721,6 +3743,11 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Newsletter { ref op } = cli.cmd {
         return newsletter::run(op).await;
+    }
+    // Session reaping needs no database.
+    if let Cmd::Session { op: SessionOp::Reap { notify, json } } = cli.cmd {
+        let code = session_reap::run(notify, json).await?;
+        std::process::exit(code);
     }
     // Log rotation needs no database.
     if let Cmd::LogRotate { dry_run, json, ref dir } = cli.cmd {
@@ -5370,6 +5397,7 @@ async fn main() -> Result<()> {
         Cmd::Worktrees { .. } => unreachable!("handled before database initialization"),
         Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
+        Cmd::Session { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
         Cmd::Google { ref op } => google_cmd::run(store, op.clone()).await,
