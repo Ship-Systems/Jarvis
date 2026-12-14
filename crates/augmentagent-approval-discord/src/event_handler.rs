@@ -999,14 +999,15 @@ impl EventHandler for Handler {
                 channel_id: Some(channel_id),
                 owner_authorized: allowed_user_id.is_some(),
             };
-            let result = run_with_typing_progress(
+            let followup = crate::interaction::ReplyFollowup::default();
+            let result = followup.scope(run_with_typing_progress(
                 &http,
                 channel_id,
                 full_mode && crate::interaction::full_mode_enabled(),
                 crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, crate::interaction::owner_history(
                     allowed_user_id.is_some() && (is_dm || in_query_channel),
                     crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current))))),
-            ).await;
+            )).await;
             // Every message posted for a yolo turn starts with this line.
             // A reply to a relayed query says so on its first line.
             let yolo_tag = if yolo_thread {
@@ -1061,7 +1062,7 @@ impl EventHandler for Handler {
                         Some(tag) => crate::owner_text::tag_chunks(tag, chunks, DISCORD_MSG_LIMIT),
                         None => chunks,
                     };
-                    send_chunks_reply_chain(
+                    let delivered = send_chunks_reply_chain(
                         &http,
                         channel_id,
                         msg_id,
@@ -1070,6 +1071,7 @@ impl EventHandler for Handler {
                         "wiki answer chunk",
                     )
                     .await;
+                    followup.complete(delivered);
                     let final_spoken = handler.take_final_spoken(&audit_ctx.session_id);
                     // #2218 — an answer in a yolo thread is never spoken.
                     let yolo_thread = augmentagent_store::yolo_threads::closed_to_normal_turns(
@@ -3728,7 +3730,7 @@ async fn send_chunks_reply_chain(
     chunks: Vec<String>,
     attachments: Vec<CreateAttachment>,
     label: &str,
-) {
+) -> bool {
     let total = chunks.len();
     let mut prev_msg_id: Option<MessageId> = None;
     let mut failed_count: usize = 0;
@@ -3772,6 +3774,8 @@ async fn send_chunks_reply_chain(
             warn!("failed to post {label} truncation notice: {e}");
         }
     }
+
+    total > 0 && failed_count == 0
 }
 
 /// Send a single chunk with one retry. Returns the sent message id on
