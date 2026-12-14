@@ -37,6 +37,8 @@ mod voice_tool;
 mod phone_runtime;
 mod phone_attention;
 mod phone_metrics;
+mod chat_metrics;
+mod chat_primer;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
@@ -66,6 +68,8 @@ mod discord_voice_session_tests;
 mod discord_phone_session_tests;
 #[cfg(test)]
 mod whatsapp_phone_session_tests;
+#[cfg(test)]
+mod chat_turn_metrics_tests;
 #[cfg(test)]
 mod surface_conformance_tests;
 #[cfg(test)]
@@ -938,6 +942,11 @@ enum Cmd {
         #[command(subcommand)]
         op: PhoneOp,
     },
+    /// Chat turn diagnostics (#3406 per-phase timing).
+    Chat {
+        #[command(subcommand)]
+        op: ChatOp,
+    },
     /// Reconcile one known phone call from provider evidence; never dials.
     PhoneReconcile {
         #[arg(long)]
@@ -1325,6 +1334,34 @@ enum DiskOp {
         /// of `{path, bytes, idle_days}`.
         #[arg(long, default_value_t = false)]
         unmanaged: bool,
+    },
+}
+#[derive(Subcommand)]
+enum ChatOp {
+    /// Print p50/p90 per phase for recorded chat turns. Reads stored
+    /// `chat_turn_metrics` only; no provider requests. Exits non-zero when
+    /// fewer than 10 turns match.
+    Metrics {
+        /// Turns received at or after this RFC 3339 time or YYYY-MM-DD date
+        /// (UTC). Default: the last 7 days.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only claimed turns on this platform (discord, web, slack, ...).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Report turns with the wiki primer injected and without, apart.
+        #[arg(long, value_parser = ["primer"])]
+        split: Option<String>,
+        #[command(subcommand)]
+        action: Option<ChatMetricsAction>,
+    },
+}
+#[derive(Subcommand)]
+enum ChatMetricsAction {
+    /// Delete rows older than `--days` days.
+    Prune {
+        #[arg(long, default_value_t = 90)]
+        days: u32,
     },
 }
 #[derive(Subcommand)]
@@ -6625,6 +6662,10 @@ async fn main() -> Result<()> {
         Cmd::VoiceTool => voice_tool::serve(),
         Cmd::PhoneTool => Ok(augmentagent_phone::mcp::serve()?),
         Cmd::Phone { op: PhoneOp::Metrics { last } } => phone_metrics::run(&store, last),
+        Cmd::Chat { op: ChatOp::Metrics { action: Some(ChatMetricsAction::Prune { days }), .. } } =>
+            chat_metrics::prune(&store, days),
+        Cmd::Chat { op: ChatOp::Metrics { since, platform, split, action: None } } =>
+            chat_metrics::run(&store, since.as_deref(), platform.as_deref(), split.is_some()),
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
@@ -11194,19 +11235,36 @@ fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool, include_memory: bool
 /// #3099 — search hits plus graph neighbours as a bounded `<wiki_context>`
 /// block, touching each page as `wiki_ask`. Empty on any graph failure.
 fn wiki_ask_context(wiki_root: &std::path::Path, store: &Store, question: &str, neighbors: usize) -> String {
+    let (context, touches) = wiki_ask_context_collect(wiki_root, store, question, neighbors);
+    for event in touches {
+        augmentagent_wiki::touch::record(store, event);
+    }
+    context
+}
+
+/// #3407 — [`wiki_ask_context`] without recording its touches: the chat
+/// primer records them only when it actually injects the block.
+pub(crate) fn wiki_ask_context_collect(
+    wiki_root: &std::path::Path,
+    store: &Store,
+    question: &str,
+    neighbors: usize,
+) -> (String, Vec<augmentagent_wiki::touch::TouchEvent>) {
     use augmentagent_wiki::ask_context::{build_ask_context, AskContextOpts};
     let resolve = |id: &str| store.evidence_first_seen_at(id).ok().flatten();
     let graph = match augmentagent_wiki::build_graph(wiki_root, &resolve) {
         Ok(graph) => graph,
         Err(error) => {
             warn!(%error, "wiki ask: graph context skipped");
-            return String::new();
+            return (String::new(), Vec::new());
         }
     };
-    let touch = |event| augmentagent_wiki::touch::record(store, event);
+    let touches = std::cell::RefCell::new(Vec::new());
+    let touch = |event| touches.borrow_mut().push(event);
     let opts = AskContextOpts { neighbors, ..Default::default() };
     let context = build_ask_context(wiki_root, &graph, question, opts, &touch).render();
-    if context.is_empty() { context } else { format!("{context}\n") }
+    let context = if context.is_empty() { context } else { format!("{context}\n") };
+    (context, touches.into_inner())
 }
 
 fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<()> {
@@ -13211,6 +13269,17 @@ impl QueryHandler for WikiQuerier {
             notify::router(),
             origin,
         )));
+        // #3407 — the #3099 wiki primer, built from the owner's current
+        // message (never the history above it), right before the question:
+        // time line, owner rules, primer, question, as `wiki ask` does.
+        let primed;
+        let question = match chat_primer::prime(&self.wiki_root, chat_primer::Mode::from_env()).await {
+            Some(primer) => {
+                primed = format!("{primer}{question}");
+                primed.as_str()
+            }
+            None => question,
+        };
         let prompt = owner_prompt(&self.wiki_root, question);
         // #446 — see `wiki ask`: the Discord reply must carry every text block
         // the model emitted, not just the trailing wiki-filing receipt.
@@ -13267,6 +13336,14 @@ impl QueryHandler for WikiQuerier {
         history: &str,
         current: &str,
     ) -> anyhow::Result<String> {
+        // #3406 — every owner text turn (Discord, WhatsApp, iMessage owner)
+        // runs as a chat turn so its calls are timed; voice turns never do.
+        // The nested call finds the turn already running and goes on below.
+        if let Some(turn) = augmentagent_channel_core::chat_turn::begin_text_turn(
+            current, self.conversation_store.clone())
+        {
+            return turn.scope(self.answer_turn(ctx, history, current)).await;
+        }
         if let Some(refusal) = yolo_thread_refusal(ctx) { return Ok(refusal); }
         // #2219 — a yolo turn: its own thread's history plus the message, no
         // native session, no iMessage owner history, no other route.
