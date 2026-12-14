@@ -172,6 +172,7 @@ mod db_compact;
 mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
+mod worktree_retention;
 mod resource_watch;
 mod build_storage;
 mod build_relocation;
@@ -855,6 +856,11 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
+    /// Autoship worktree retention (#3496). See docs/resource-protection.md (D7).
+    Worktrees {
+        #[command(subcommand)]
+        op: WorktreesOp,
+    },
     /// Live free-space watch with owner alerts (#3493): levels per volume,
     /// Discord on a change, `resource-status.json` for the dashboard. See
     /// docs/resource-protection.md.
@@ -1194,6 +1200,21 @@ enum ResourceOp {
         /// nothing is recorded as delivered.
         #[arg(long, default_value_t = false)]
         notify: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WorktreesOp {
+    /// Remove `.self-improve-worktrees/*` whose PR is merged or closed,
+    /// with nothing unpushed, a clean tree, 14 days idle and nothing
+    /// running in it. Any doubt keeps the worktree.
+    Prune {
+        /// Report what would be removed; change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
         /// Machine-readable output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -3759,6 +3780,11 @@ async fn main() -> Result<()> {
         let code = resource_watch::run(notify, json).await?;
         std::process::exit(code);
     }
+    // Worktree retention needs no database.
+    if let Cmd::Worktrees { op: WorktreesOp::Prune { dry_run, json } } = cli.cmd {
+        let code = worktree_retention::run(dry_run, json).await?;
+        std::process::exit(code);
+    }
     // Build-output housekeeping needs no database either.
     if let Cmd::Disk { ref op } = cli.cmd {
         let repo_root = std::env::current_dir().context("current_dir")?;
@@ -5305,6 +5331,7 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
+        Cmd::Worktrees { .. } => unreachable!("handled before database initialization"),
         Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
