@@ -172,6 +172,7 @@ mod compute_tool;
 mod doc_cmd;
 mod db_compact;
 mod deploy_snapshot;
+mod registry;
 mod snapshot_refs;
 mod disk;
 mod mirrors;
@@ -1043,6 +1044,12 @@ enum Cmd {
     Heartbeat {
         #[command(subcommand)]
         op: heartbeat_cmd::HeartbeatOp,
+    },
+    /// Retention for paths nothing else owns (#3495). See
+    /// docs/resource-protection.md (D2, D3, D8, D9).
+    Registry {
+        #[command(subcommand)]
+        op: RegistryOp,
     },
     /// #175 — list + signal `claude` CLI processes on this host. Addresses
     /// orphan Claude Code sessions whose `/loop` skill kept firing after the
@@ -3768,6 +3775,11 @@ async fn main() -> Result<()> {
     if let Cmd::OpsArchive { op: OpsArchiveOp::Sync { dry_run, json } } = cli.cmd {
         return ops_archive::run_cli(dry_run, json, &mut std::io::stdout().lock());
     }
+    // Retention apply needs no database.
+    if let Cmd::Registry { op: RegistryOp::Apply { dry_run, json } } = cli.cmd {
+        let code = registry::run(dry_run, json).await?;
+        std::process::exit(code);
+    }
     // Snapshots read the database file directly; they must not open (and
     // migrate) it through the store.
     if let Cmd::Deploy { ref op } = cli.cmd {
@@ -5401,6 +5413,7 @@ async fn main() -> Result<()> {
         Cmd::Session { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
+        Cmd::Registry { .. } => unreachable!("handled before database initialization"),
         Cmd::Google { ref op } => google_cmd::run(store, op.clone()).await,
         Cmd::Gmail { ref op } => match op {
             GmailOp::Guide => {
@@ -26571,6 +26584,21 @@ async fn dispatch_linkedin_read(op: &LinkedinOp, reader: &augmentagent_channel_l
 #[cfg(test)]
 mod linkedin_read_dispatch_tests;
 
+
+#[derive(Subcommand, Debug)]
+enum RegistryOp {
+    /// Archive idle Claude transcripts (symlinks left behind), trim tool
+    /// caches to 6 GiB and move safety copies to the archive volume,
+    /// never writing to an archive path that is not a mounted volume.
+    Apply {
+        /// Report what would happen; change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
 
 #[cfg(test)]
 #[path = "build_volume_cli_tests.rs"]
