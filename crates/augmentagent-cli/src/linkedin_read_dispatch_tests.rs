@@ -10,7 +10,15 @@ async fn run(
     reader: &augmentagent_channel_linkedin::archive::ArchiveReader,
     args: Vec<String>,
 ) -> Value {
-    let cli = Cli::try_parse_from(args).unwrap();
+    // Parse on a thread with the binary's own stack size, as
+    // imessage_fetch_attachment_tests does: clap builds the whole command
+    // tree, which no longer fits beside this async test on a 2 MiB thread.
+    let cli = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || Cli::try_parse_from(args).unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
     let Cmd::Linkedin { op } = cli.cmd else {
         panic!("wrong CLI route");
     };
