@@ -211,6 +211,9 @@ struct FrontMatter {
     /// ingest never writes this.
     #[serde(default)]
     close: bool,
+    /// Owner-set contact prohibition. USER-SET ONLY — ingest never writes this.
+    #[serde(default)]
+    do_not_contact: bool,
     /// Extra names this person answers to (#1539) — a nickname, a mononym,
     /// a maiden name. Fed to the message-search person resolver as exact
     /// names, so a name claimed by two pages still stays ambiguous.
@@ -232,6 +235,9 @@ pub struct PersonPage {
     /// `close: true` front-matter marker (#13). Drives LinkedIn feed-
     /// engagement opt-in.
     pub close: bool,
+    /// `do_not_contact: true` front-matter marker. USER-SET ONLY — ingest
+    /// never writes this.
+    pub do_not_contact: bool,
     /// `aliases:` front-matter (#1539), verbatim.
     pub aliases: Vec<String>,
     /// `household:` front-matter (#1539), as bare slugs: `[[sam-doe]]` and
@@ -286,7 +292,7 @@ impl IdentityIndex {
                     let keys = fm.identities.keys();
                     people.push(PersonPage {
                         slug, path, identities: fm.identities, close: fm.close,
-                        aliases: fm.aliases, household, name, keys,
+                        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, keys,
                     })
                 }
                 Ok(_) => {}
@@ -308,6 +314,17 @@ impl IdentityIndex {
         })
     }
 
+    /// A matching page whose owner has prohibited contact. Scans all matching
+    /// pages because another page may own the same identity without the flag.
+    pub fn do_not_contact(&self, platform: &str, id: &str) -> Option<&PersonPage> {
+        let key = normalize_identity(platform, id);
+        self.people.iter().find(|p| {
+            p.do_not_contact
+                && (key.as_ref().is_some_and(|k| p.keys.contains(k))
+                    || p.identities.matches(platform, id))
+        })
+    }
+
     /// Record that `slug` (at `path`) holds `identities`, so later lookups in
     /// the same run find it before the page is written or re-read. Used by
     /// [`crate::resolve::get_or_create_person`].
@@ -326,6 +343,7 @@ impl IdentityIndex {
                     path: path.to_path_buf(),
                     identities: Identities::default(),
                     close: false,
+                    do_not_contact: false,
                     aliases: Vec::new(),
                     household: Vec::new(),
                     name: name.map(str::to_string),
@@ -584,6 +602,34 @@ mod tests {
         assert_eq!(watch.len(), 1);
         assert_eq!(watch[0].0, "jane");
         assert_eq!(watch[0].1, "urn:li:fsd_profile:JANE");
+    }
+
+    #[test]
+    fn do_not_contact_front_matter_is_parsed_and_matched() {
+        let (_d, layout) = layout_with_pages(&[
+            (
+                "jane",
+                "kind: person\ndo_not_contact: true\nidentities:\n  email: [jane@corp.example]",
+            ),
+            (
+                "sam",
+                "kind: person\nidentities:\n  email: [sam@corp.example]",
+            ),
+            (
+                "alex",
+                "kind: person\ndo_not_contact: false\nidentities:\n  email: [alex@corp.example]",
+            ),
+        ]);
+        let index = IdentityIndex::build(&layout).unwrap();
+
+        assert!(index.pages().iter().find(|p| p.slug == "jane").unwrap().do_not_contact);
+        assert!(!index.pages().iter().find(|p| p.slug == "sam").unwrap().do_not_contact);
+        assert!(!index.pages().iter().find(|p| p.slug == "alex").unwrap().do_not_contact);
+        assert_eq!(
+            index.do_not_contact("email", "JANE@corp.example").map(|p| p.slug.as_str()),
+            Some("jane")
+        );
+        assert!(index.do_not_contact("email", "sam@corp.example").is_none());
     }
 
     #[test]

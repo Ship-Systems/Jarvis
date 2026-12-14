@@ -80,6 +80,11 @@ pub struct HealthInputs {
     /// #3199 — this host's role is `worker-only`: no local daemon, and the
     /// worker unit is the liveness signal.
     pub worker_only: bool,
+    /// #3493 — `resource watch` published a fresh status here, so disk
+    /// alerts are its job; the disk rules stay quiet to avoid a double ping.
+    pub disk_owned_elsewhere: bool,
+    /// #3493 — the resource watch is installed here but stopped reporting.
+    pub resource_watch_stale: bool,
     /// #3199 — `augmentagent-autopr.service` is active. Read on worker-only.
     pub worker_active: bool,
     /// #3260 — `(first, last)` of the current run of `controller rollout
@@ -167,6 +172,13 @@ pub struct HealthInputs {
     /// #2468 — the controller release the worker runs. `None` when no pin is
     /// recorded (not yet bootstrapped, or a host that does not pin).
     pub autoship_pin: Option<AutoshipPin>,
+    /// #1658 — the optional model gateway's own health. `None` while routing
+    /// is `direct`, and whenever the router configuration is absent or
+    /// unreadable: a gateway that is not in the request path is not this
+    /// box's health, and must not be reported as an outage.
+    pub gateway_health: Option<GatewayHealth>,
+    /// Persisted routed-gateway degradation state. Unknown state stays quiet.
+    pub gateway_degradation: Option<augmentagent_channel_core::gateway_breaker::HealthSnapshot>,
 }
 
 /// #2468 — the pinned auto-ship controller against `origin/main`.
@@ -201,6 +213,155 @@ impl AutoshipPin {
         }
         line
     }
+}
+
+/// #1658 — what the monitoring probe found at a gateway that routing has
+/// put in the request path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayHealth {
+    /// The routing mode that put it there; never `direct`, by construction.
+    pub mode: String,
+    pub probe: GatewayProbe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayProbe {
+    /// The endpoint could not be reached, or answered something that is not
+    /// a monitoring payload. A classified reason, never a raw error or URL.
+    Unreachable(String),
+    /// An answer that was not a success status.
+    Status(u16),
+    Monitoring(GatewayMonitoring),
+}
+
+/// The fields of `GET /api/monitoring/health` the rule judges. The gateway
+/// also knows which account owns each connection; only the configured name
+/// or the provider is ever read, so no identity reaches a finding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GatewayMonitoring {
+    pub open_breakers: Vec<String>,
+    pub unavailable: Vec<String>,
+    pub healthy: u64,
+    pub error: u64,
+    pub exhausted: u64,
+}
+
+impl GatewayMonitoring {
+    /// Every reason this payload is not a working gateway, in report order.
+    fn faults(&self) -> Vec<String> {
+        let shown = |names: &[String]| names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let mut out = Vec::new();
+        if !self.open_breakers.is_empty() {
+            out.push(format!(
+                "{} connection(s) have an open circuit breaker: {}",
+                self.open_breakers.len(),
+                shown(&self.open_breakers)
+            ));
+        }
+        if !self.unavailable.is_empty() {
+            out.push(format!(
+                "{} connection(s) are reported unavailable: {}",
+                self.unavailable.len(),
+                shown(&self.unavailable)
+            ));
+        }
+        // All-zero counts say nothing; a gateway with no healthy connection
+        // left, or as many broken as working, has no routed capacity.
+        let failing = self.error + self.exhausted;
+        if failing > 0 && failing >= self.healthy {
+            out.push(format!(
+                "{} failing and {} exhausted connection(s) against {} healthy",
+                self.error, self.exhausted, self.healthy
+            ));
+        }
+        out
+    }
+}
+
+/// A connection label that is safe to publish. The gateway names connections
+/// freely and an owner's are often named after the account that owns them, so
+/// anything shaped like an address falls back to the provider.
+fn connection_label(entry: &serde_json::Value, key: Option<&str>) -> String {
+    let field = |name: &str| entry.get(name).and_then(serde_json::Value::as_str);
+    [field("name"), key, field("provider")]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|label| !label.is_empty() && !label.contains('@'))
+        .unwrap_or("an unnamed connection")
+        .to_string()
+}
+
+/// #1658 — classify one monitoring payload. A body that reports no connection
+/// status at all is not a healthy gateway: it is an answer we cannot read, and
+/// reading it as green is how #1652 stayed invisible for a day.
+fn classify_monitoring(body: &serde_json::Value) -> GatewayProbe {
+    if !body["statusCounts"].is_object() {
+        return GatewayProbe::Unreachable(
+            "the monitoring response did not report connection status".into(),
+        );
+    }
+    let open = |entry: &serde_json::Value| match entry.as_str() {
+        Some(state) => state.eq_ignore_ascii_case("open"),
+        None => {
+            entry.get("state").and_then(|v| v.as_str())
+                .is_some_and(|state| state.eq_ignore_ascii_case("open"))
+                || entry.get("open").and_then(|v| v.as_bool()) == Some(true)
+        }
+    };
+    let mut monitoring = GatewayMonitoring::default();
+    match &body["circuitBreakers"] {
+        serde_json::Value::Object(map) => {
+            for (key, entry) in map.iter().filter(|(_, entry)| open(entry)) {
+                monitoring.open_breakers.push(connection_label(entry, Some(key)));
+            }
+        }
+        serde_json::Value::Array(entries) => {
+            for entry in entries.iter().filter(|entry| open(entry)) {
+                monitoring.open_breakers.push(connection_label(entry, None));
+            }
+        }
+        _ => {}
+    }
+    for entry in body["connections"].as_array().into_iter().flatten() {
+        let unavailable = entry.get("available").and_then(|v| v.as_bool()) == Some(false)
+            || entry.get("status").and_then(|v| v.as_str())
+                .is_some_and(|status| status.eq_ignore_ascii_case("unavailable"));
+        if unavailable {
+            monitoring.unavailable.push(connection_label(entry, None));
+        }
+    }
+    let count = |name: &str| body["statusCounts"][name].as_u64().unwrap_or(0);
+    monitoring.healthy = count("healthy");
+    monitoring.error = count("error");
+    monitoring.exhausted = count("exhausted");
+    GatewayProbe::Monitoring(monitoring)
+}
+
+/// #1658 — the gateway is in the request path and not serving. The daemon's
+/// own breaker falls back to the direct CLI, so this says what it is: routed
+/// capacity is gone until the gateway's connections are fixed.
+fn gateway_finding(health: &GatewayHealth) -> Option<Finding> {
+    let reason = match &health.probe {
+        GatewayProbe::Unreachable(why) => why.clone(),
+        GatewayProbe::Status(code) => format!("the monitoring endpoint answered HTTP {code}"),
+        GatewayProbe::Monitoring(monitoring) => match monitoring.faults() {
+            faults if faults.is_empty() => return None,
+            faults => faults.join("; "),
+        },
+    };
+    Some(Finding {
+        severity: Severity::Alert,
+        code: "gateway-unhealthy",
+        detail: format!(
+            "routing is `{}`, so model calls go through the gateway, but {reason}",
+            health.mode
+        ),
+        fix: "Reconnect or re-authorize the connections the gateway reports down \
+              (`GET /api/providers` names them). Setting `mode` to `direct` in \
+              model-router.json takes the gateway out of the request path meanwhile."
+            .into(),
+    })
 }
 
 /// #1708 — S runtime events as the watchdog reads them.
@@ -289,6 +450,8 @@ pub struct Thresholds {
     /// acceptance ladder falls back from a latched reviewer after 2 h, so a
     /// wait past this has no automatic exit left and must reach the owner.
     pub capacity_wait_stale_mins: i64,
+    /// Sustained routed gateway failure before it becomes an owner alert.
+    pub gateway_degraded_mins: i64,
 }
 
 impl Default for Thresholds {
@@ -313,6 +476,7 @@ impl Default for Thresholds {
             // recorded gate or guarded step is not slow work.
             workflow_progress_stale_mins: 360,
             capacity_wait_stale_mins: 360,
+            gateway_degraded_mins: 15,
         }
     }
 }
@@ -323,11 +487,81 @@ fn mins_since(now: DateTime<Utc>, then: DateTime<Utc>) -> i64 {
 
 /// The rules. Order is severity-then-cause, so the first line of a Discord
 /// message is the thing to act on.
+/// #3492 — the disk rules alone. They judge *this* box whatever its auto-ship
+/// role, so a daemon-only host still hears that its own disks are filling.
+pub fn disk_findings(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if i.disk_owned_elsewhere {
+        return out;
+    }
+    if i.resource_watch_stale {
+        out.push(Finding {
+            severity: Severity::Warn,
+            code: "resource-watch-stale",
+            detail: "the resource watch has stopped reporting; disk alerts fall back to this check".into(),
+            fix: "`systemctl --user status augmentagent-resource-watch.timer` and its log, \
+                  `resource-watch.log` in the state dir.".into(),
+        });
+    }
+    let disks = [("/", i.free_gb_root), ("the gate target", i.free_gb_gate)]
+        .into_iter()
+        .chain(i.free_gb_elsewhere.iter().map(|(l, gb)| (l.as_str(), Some(*gb))));
+    for (label, free) in disks {
+        if let Some(gb) = free {
+            if gb < t.free_gb_floor {
+                out.push(Finding {
+                    severity: Severity::Alert,
+                    code: "disk-low",
+                    detail: format!(
+                        "{label} has {gb:.1} GB free, below the {:.0} GB a workspace \
+                         test build needs",
+                        t.free_gb_floor
+                    ),
+                    fix: "Automatic cleanup could not restore build headroom. Inspect \
+                          `augmentagent disk prune --dry-run` for busy or unmanaged targets."
+                        .into(),
+                });
+            }
+        }
+    }
+
+    // #1409 — a runaway writer, caught before the floor: a build cache that
+    // adds tens of GB between two checks fills the volume within the day.
+    for d in &i.disk_drops {
+        if d.lost_gb >= t.disk_drop_gb {
+            out.push(Finding {
+                severity: Severity::Warn,
+                code: "disk-shrinking",
+                detail: format!(
+                    "{} lost {:.0} GB in {:.1} h ({:.1} GB left)",
+                    d.label, d.lost_gb, d.hours, d.free_gb
+                ),
+                fix: "`augmentagent disk prune --dry-run` shows what is cold; \
+                      `augmentagent disk status` shows what lives on each filesystem."
+                    .into(),
+            });
+        }
+    }
+    out
+}
+
 pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     let Some(now) = i.now_or_epoch else {
         return out;
     };
+
+    if let Some(episode) = i.gateway_degradation {
+        let age = mins_since(now, episode.started_at);
+        if !episode.alerted && age >= t.gateway_degraded_mins && age >= 0 {
+            out.push(Finding {
+                severity: Severity::Alert,
+                code: "gateway-degraded",
+                detail: format!("routed model gateway has remained degraded for {age} minutes"),
+                fix: "Check the model gateway and its credentials; a successful routed probe clears this episode.".into(),
+            });
+        }
+    }
 
     // #1030 C5 — a fresh hold EXPLAINS the quiet, so the findings it accounts
     // for must not also fire. Reporting "the loop is silent" next to "the loop
@@ -382,6 +616,10 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     }
 
     if let Some(finding)=capacity_finding(i) {out.push(finding);}
+
+    if let Some(finding) = i.gateway_health.as_ref().and_then(gateway_finding) {
+        out.push(finding);
+    }
 
     // #3199 — the reasoner-backed poll is the daemon's; a worker-only host
     // never logs it.
@@ -478,45 +716,7 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
         });
     }
 
-    let disks = [("/", i.free_gb_root), ("the gate target", i.free_gb_gate)]
-        .into_iter()
-        .chain(i.free_gb_elsewhere.iter().map(|(l, gb)| (l.as_str(), Some(*gb))));
-    for (label, free) in disks {
-        if let Some(gb) = free {
-            if gb < t.free_gb_floor {
-                out.push(Finding {
-                    severity: Severity::Alert,
-                    code: "disk-low",
-                    detail: format!(
-                        "{label} has {gb:.1} GB free, below the {:.0} GB a workspace \
-                         test build needs",
-                        t.free_gb_floor
-                    ),
-                    fix: "Automatic cleanup could not restore build headroom. Inspect \
-                          `augmentagent disk prune --dry-run` for busy or unmanaged targets."
-                        .into(),
-                });
-            }
-        }
-    }
-
-    // #1409 — a runaway writer, caught before the floor: a build cache that
-    // adds tens of GB between two checks fills the volume within the day.
-    for d in &i.disk_drops {
-        if d.lost_gb >= t.disk_drop_gb {
-            out.push(Finding {
-                severity: Severity::Warn,
-                code: "disk-shrinking",
-                detail: format!(
-                    "{} lost {:.0} GB in {:.1} h ({:.1} GB left)",
-                    d.label, d.lost_gb, d.hours, d.free_gb
-                ),
-                fix: "`augmentagent disk prune --dry-run` shows what is cold; \
-                      `augmentagent disk status` shows what lives on each filesystem."
-                    .into(),
-            });
-        }
-    }
+    out.extend(disk_findings(i, t));
 
     // #1815 — only pinned, referenced, newest-per-database or evidence
     // material is left, so `deploy snapshot` refuses new rollback points.
@@ -1483,6 +1683,47 @@ fn capacity_finding(i:&HealthInputs)->Option<Finding> {
     }
 }
 
+/// #1658 — the monitoring probe is a loopback GET; a gateway that cannot
+/// answer it in seconds is already the finding.
+const GATEWAY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// #1658 — probe `GET /api/monitoring/health` while routing is not direct.
+/// The access token travels in the header and nothing from the response or
+/// the transport error is echoed verbatim: a finding carries no secret.
+async fn probe_gateway_health(
+    config: &augmentagent_channel_core::model_router::RouterConfig,
+) -> Option<GatewayHealth> {
+    if !config.enabled() {
+        return None;
+    }
+    let url = format!("{}/api/monitoring/health", config.base_url.trim_end_matches("/v1"));
+    let probe = match reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(&config.api_key)
+        .timeout(GATEWAY_PROBE_TIMEOUT)
+        .send()
+        .await
+    {
+        Err(e) if e.is_timeout() => {
+            GatewayProbe::Unreachable("the monitoring endpoint did not answer in time".into())
+        }
+        Err(e) if e.is_connect() => {
+            GatewayProbe::Unreachable("the gateway refused the monitoring connection".into())
+        }
+        Err(_) => GatewayProbe::Unreachable("the monitoring endpoint could not be reached".into()),
+        Ok(response) if response.status() != reqwest::StatusCode::OK => {
+            GatewayProbe::Status(response.status().as_u16())
+        }
+        Ok(response) => match response.json::<serde_json::Value>().await {
+            Ok(body) => classify_monitoring(&body),
+            Err(_) => {
+                GatewayProbe::Unreachable("the monitoring response was not readable JSON".into())
+            }
+        },
+    };
+    Some(GatewayHealth { mode: config.mode.clone(), probe })
+}
+
 /// Both metrics come from one verified worker-selected store; no initialization.
 struct WorkflowMetrics {
     allowance:Option<crate::autoship_workflow::MergeAllowance>,
@@ -1507,23 +1748,12 @@ fn workflow_metrics(config:&crate::autoship_deployment::WorkerWorkflowConfigurat
     Ok(WorkflowMetrics{allowance,allowance_error,unresolved_holds,capacity_waits,capacity_wait_error,global_model_budget})
 }
 
-/// Gather everything the rules need from this box.
-pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) -> HealthInputs {
-    let worker_only = role == crate::autopr_host_role::HostRole::WorkerOnly;
-    let now = Utc::now();
-    let dir = state_dir();
-    // #1413 — right after a rotation the live log is nearly empty; the tail
-    // of the rotated one keeps the last hours in view.
-    let log = crate::log_rotate::tail_with_rotated(&dir.join("stderr.log"), 4 * 1024 * 1024)
-        .unwrap_or_default();
-    let gate_dir = crate::disk::gate_target_dir();
-
-    let deploy = deploy_state(repo_root, &dir);
-    let (running_binary, unit_dropins) = running_binary(repo_root);
-    // #1409 — everything beyond `/` and the gate cache, de-duplicated by
-    // mount, plus how fast each is shrinking since the last check.
+/// #1409/#3492 — free space on `/`, the gate cache and every other watched
+/// filesystem (one reading per mount), plus how fast each is shrinking since
+/// the last check. Only the disk fields of the result are set.
+fn disk_inputs(repo_root: &Path, gate_dir: &Path, now: DateTime<Utc>) -> HealthInputs {
     let filesystems = crate::disk::read_filesystems(repo_root);
-    let already = [Path::new("/"), gate_dir.as_path()].map(crate::disk::device_id);
+    let already = [Path::new("/"), gate_dir].map(crate::disk::device_id);
     let free_gb_elsewhere = filesystems
         .iter()
         .filter(|r| !already.contains(&Some(r.dev)))
@@ -1537,6 +1767,38 @@ pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) 
         DISK_DROP_WINDOW_HOURS,
     );
     crate::disk::save_readings(&filesystems, now);
+    HealthInputs {
+        now_or_epoch: Some(now),
+        free_gb_root: free_gb(Path::new("/")),
+        free_gb_gate: gate_dir.exists().then(|| free_gb(gate_dir)).flatten(),
+        free_gb_elsewhere,
+        disk_drops,
+        disk_owned_elsewhere: crate::resource_watch::watch_state(now) == crate::resource_watch::WatchState::Reporting,
+        resource_watch_stale: crate::resource_watch::watch_state(now) == crate::resource_watch::WatchState::Stale,
+        ..Default::default()
+    }
+}
+
+/// Gather everything the rules need from this box.
+pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) -> HealthInputs {
+    let worker_only = role == crate::autopr_host_role::HostRole::WorkerOnly;
+    let now = Utc::now();
+    let dir = state_dir();
+    // #1413 — right after a rotation the live log is nearly empty; the tail
+    // of the rotated one keeps the last hours in view.
+    let log = crate::log_rotate::tail_with_rotated(&dir.join("stderr.log"), 4 * 1024 * 1024)
+        .unwrap_or_default();
+    let gate_dir = crate::disk::gate_target_dir();
+
+    let deploy = deploy_state(repo_root, &dir);
+    let (running_binary, unit_dropins) = running_binary(repo_root);
+    let disk = disk_inputs(repo_root, &gate_dir, now);
+    // #1658 — a missing or unreadable router configuration is direct routing
+    // as far as this rule is concerned: quiet, never an outage.
+    let gateway_health = match augmentagent_channel_core::model_router::load() {
+        Ok(Some(config)) => probe_gateway_health(&config).await,
+        _ => None,
+    };
     let mut merge_store_path=None;
     let mut workflow_progress=None;
     let mut workflow_progress_error=None;
@@ -1575,15 +1837,14 @@ pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) 
         deploy_lag_mins: deploy.1,
         running_binary,
         unit_dropins,
-        free_gb_root: free_gb(Path::new("/")),
-        free_gb_elsewhere,
-        disk_drops,
+        free_gb_root: disk.free_gb_root,
+        free_gb_elsewhere: disk.free_gb_elsewhere,
+        disk_drops: disk.disk_drops,
+        disk_owned_elsewhere: disk.disk_owned_elsewhere,
+        resource_watch_stale: disk.resource_watch_stale,
         snapshot_budget: crate::deploy_snapshot::snapshot_root()
             .and_then(|root| crate::deploy_snapshot::budget_status(&root)),
-        free_gb_gate: gate_dir
-            .exists()
-            .then(|| free_gb(&gate_dir))
-            .flatten(),
+        free_gb_gate: disk.free_gb_gate,
         red_main_since: resolve_red_since(
             read_baseline_red(&dir),
             current_origin_main(repo_root).as_deref(),
@@ -1605,6 +1866,8 @@ pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) 
         workflow_progress,
         workflow_progress_error,
         autoship_pin: autoship_pin_state(repo_root, &config_dir(), &dir),
+        gateway_health,
+        gateway_degradation: augmentagent_channel_core::gateway_breaker::GatewayBreaker::system().health_snapshot(),
     }
 }
 
@@ -1614,19 +1877,46 @@ pub async fn run(repo_root: &Path, notify: bool, json: bool) -> anyhow::Result<i
     run_for_role(crate::autopr_host_role::current(), repo_root, notify, json).await
 }
 
-/// #3037 — on a daemon-only host the worker (and everything this checks
-/// about it) lives on another machine: say so, report nothing, exit 0. An
-/// invalid role refuses with `autopr-host-role-invalid`.
+/// #3037 — on a daemon-only host the worker lives on another machine, so only
+/// this box's disk rules run (#3492; see `daemon_only_report`). An invalid
+/// role refuses with `autopr-host-role-invalid`.
 async fn run_for_role(role: anyhow::Result<crate::autopr_host_role::HostRole>, repo_root: &Path, notify: bool, json: bool) -> anyhow::Result<i32> {
     let role = role?;
-    if role == crate::autopr_host_role::HostRole::DaemonOnly {
-        const REMOTE: &str = "auto-ship worker hosted remotely (daemon-only)";
-        if json { println!("[]"); eprintln!("{REMOTE}"); } else { println!("{REMOTE}"); }
-        return Ok(0);
-    }
-    // Cleanup is best effort and uses the same exclusion as builds. Busy
-    // storage remains visible in the findings and is retried next health tick.
     let thresholds = Thresholds { free_gb_floor: crate::build_storage::admission_floor_gb(), ..Default::default() };
+    let cleanup_detail = reconcile_disk_pressure(repo_root, &thresholds);
+    if role == crate::autopr_host_role::HostRole::DaemonOnly {
+        let now = Utc::now();
+        let inputs = disk_inputs(repo_root, &crate::disk::gate_target_dir(), now);
+        return Ok(daemon_only_report(&inputs, &thresholds, &cleanup_detail, notify, json, |text| async move {
+            notify_owner_of(&text).await;
+        })
+        .await);
+    }
+    let inputs = collect(repo_root, role).await;
+    let mut findings = analyze(&inputs, &thresholds);
+    if let Some(finding) = deployment_finding(&crate::autoship_deployment::inspect(repo_root).await) {
+        findings.push(finding);
+    }
+    attach_cleanup(&mut findings, &cleanup_detail);
+
+    if json {
+        println!("{}", findings_json(&findings));
+    } else {
+        println!("{}", render_text(&findings, &inputs));
+    }
+
+    notify_findings(&findings, &inputs, notify, |text| async move {
+        notify_owner_of(&text).await;
+    }).await;
+
+    Ok(i32::from(
+        findings.iter().any(|f| f.severity == Severity::Alert),
+    ))
+}
+
+/// Cleanup is best effort and uses the same exclusion as builds. Busy storage
+/// remains visible in the findings and is retried next health tick.
+fn reconcile_disk_pressure(repo_root: &Path, thresholds: &Thresholds) -> String {
     let before = crate::disk::read_filesystems(repo_root);
     let mut cleanup_detail = String::new();
     if before.iter().any(|r| r.free_gb < thresholds.free_gb_floor) {
@@ -1636,43 +1926,106 @@ async fn run_for_role(role: anyhow::Result<crate::autopr_host_role::HostRole>, r
         if let Err(error) = &result { cleanup_detail.push_str(&format!("cleanup failed: {error:#}")); }
         tracing::info!(result = ?result, cleanup = %cleanup_detail, "disk pressure reconciliation");
     }
-    let inputs = collect(repo_root, role).await;
-    let mut findings = analyze(&inputs, &thresholds);
-    if let Some(finding) = deployment_finding(&crate::autoship_deployment::inspect(repo_root).await) {
-        findings.push(finding);
-    }
+    cleanup_detail
+}
+
+fn attach_cleanup(findings: &mut [Finding], cleanup_detail: &str) {
     for finding in findings.iter_mut().filter(|f| f.code == "disk-low") {
         if !cleanup_detail.is_empty() {
             finding.fix.push_str(&format!(" Cleanup result: {}", cleanup_detail.chars().take(800).collect::<String>()));
         }
     }
+}
 
-    if json {
-        let payload: Vec<_> = findings
-            .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "severity": f.severity.as_str(),
-                    "code": f.code,
-                    "detail": f.detail,
-                    "fix": f.fix,
-                })
+fn findings_json(findings: &[Finding]) -> String {
+    let payload: Vec<_> = findings
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "severity": f.severity.as_str(),
+                "code": f.code,
+                "detail": f.detail,
+                "fix": f.fix,
             })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-    } else {
-        println!("{}", render_text(&findings, &inputs));
-    }
+        })
+        .collect();
+    serde_json::to_string_pretty(&payload).expect("findings serialize")
+}
 
+/// #3492 — this host's own disk findings, titled for what they are rather
+/// than as an auto-PR loop problem. `None` when there is nothing to say.
+fn disk_report(findings: &[Finding]) -> Option<String> {
+    let body = report(findings)?;
+    let alerts = findings.iter().filter(|f| f.severity == Severity::Alert).count();
+    let title = if alerts > 0 {
+        format!("🚨 this host's disks need attention — {alerts} alert(s)\n")
+    } else {
+        "⚠️ this host's disks are filling\n".to_string()
+    };
+    Some(match body.split_once('\n') {
+        Some((_, rest)) => format!("{title}{rest}"),
+        None => title,
+    })
+}
+
+/// #3037/#3492 — on a daemon-only host the worker (and everything this checks
+/// about it) lives on another machine, but this box's own disks still fill.
+/// Run only the disk rules: quiet (the one-line notice, exit 0) when they
+/// pass; otherwise report and notify, exiting 1 on an alert.
+async fn daemon_only_report<F, Fut>(
+    inputs: &HealthInputs,
+    t: &Thresholds,
+    cleanup_detail: &str,
+    notify: bool,
+    json: bool,
+    notifier: F,
+) -> i32
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    const REMOTE: &str = "auto-ship worker hosted remotely (daemon-only)";
+    let mut findings = disk_findings(inputs, t);
+    attach_cleanup(&mut findings, cleanup_detail);
+    if json {
+        println!("{}", findings_json(&findings));
+        eprintln!("{REMOTE}");
+    } else {
+        if let Some(text) = disk_report(&findings) {
+            println!("{text}");
+        }
+        println!("{REMOTE}");
+    }
     if notify {
-        if let Some(text) = report(&findings) {
-            notify_owner_of(&text).await;
+        if let Some(text) = disk_report(&findings) {
+            notifier(text).await;
         }
     }
+    i32::from(findings.iter().any(|f| f.severity == Severity::Alert))
+}
 
-    Ok(i32::from(
-        findings.iter().any(|f| f.severity == Severity::Alert),
-    ))
+async fn notify_findings<F, Fut>(
+    findings: &[Finding],
+    inputs: &HealthInputs,
+    notify: bool,
+    notifier: F,
+)
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if !notify {
+        return;
+    }
+    if let Some(text) = report(findings) {
+        notifier(text).await;
+        if findings.iter().any(|finding| finding.code == "gateway-degraded") {
+            if let Some(episode) = inputs.gateway_degradation {
+                augmentagent_channel_core::gateway_breaker::GatewayBreaker::system()
+                    .acknowledge_health(episode.started_at);
+            }
+        }
+    }
 }
 
 /// #1295 — routed like every health alert: the Discord webhook
@@ -1689,17 +2042,96 @@ mod tests {
     // (tests continue below; the #1030 case is appended at the end)
     use super::*;
     #[tokio::test]
-    async fn daemon_only_role_reports_no_findings() {
-        use crate::autopr_host_role::HostRole;
-        // A repo root with nothing in it: any real check would alert.
+    async fn an_invalid_host_role_refuses() {
+        // #3492 — the daemon-only branch now reads this box's disks, so its
+        // outcome depends on the host; the pure cases below pin it instead.
         let root = tempfile::tempdir().unwrap();
-        for json in [false, true] {
-            assert_eq!(run_for_role(Ok(HostRole::DaemonOnly), root.path(), false, json).await.unwrap(), 0);
-        }
         let error = run_for_role(Err(anyhow::anyhow!("autopr-host-role-invalid: fixture")), root.path(), false, false)
             .await.expect_err("an invalid role refuses");
         assert!(format!("{error:#}").contains("autopr-host-role-invalid"));
     }
+    /// #3492 — Legion became daemon-only, `run_for_role` returned before any
+    /// check, and its root filled to 655 MB with nobody told. Disk rules judge
+    /// this box whatever its role.
+    #[tokio::test]
+    async fn daemon_only_host_still_alerts_on_its_own_disks() {
+        let inputs = HealthInputs {
+            now_or_epoch: Some(t0()),
+            free_gb_root: Some(0.6),
+            free_gb_elsewhere: vec![("/mnt/build".into(), 90.0)],
+            ..Default::default()
+        };
+        let t = Thresholds { free_gb_floor: 25.0, ..Default::default() };
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = sent.clone();
+        let code = daemon_only_report(&inputs, &t, "", true, false, |text| async move {
+            sink.lock().unwrap().push(text);
+        })
+        .await;
+        assert_eq!(code, 1, "an alert fails the check");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "the owner is notified once");
+        assert!(sent[0].contains("disk-low") && sent[0].contains("0.6 GB free"), "{}", sent[0]);
+        assert!(!sent[0].contains("auto-PR loop"), "not framed as an auto-PR problem: {}", sent[0]);
+        let codes: Vec<_> = disk_findings(&inputs, &t).iter().map(|f| f.code).collect();
+        assert_eq!(codes, vec!["disk-low"], "only disk rules run for a daemon-only host");
+    }
+
+    #[tokio::test]
+    async fn daemon_only_host_with_healthy_disks_stays_quiet() {
+        let inputs = HealthInputs { now_or_epoch: Some(t0()), free_gb_root: Some(47.0), ..Default::default() };
+        let t = Thresholds { free_gb_floor: 25.0, ..Default::default() };
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        for json in [false, true] {
+            let sink = sent.clone();
+            let code = daemon_only_report(&inputs, &t, "", true, json, |_| async move {
+                *sink.lock().unwrap() += 1;
+            })
+            .await;
+            assert_eq!(code, 0);
+        }
+        assert_eq!(*sent.lock().unwrap(), 0, "nothing to say, nothing sent");
+    }
+
+    /// #3493 — once `resource watch` reports, it owns disk alerts on this
+    /// host: autopr-health stays quiet about disks so the owner is not told
+    /// twice. It still speaks when the watcher is absent or stale.
+    #[test]
+    fn disk_rules_defer_to_a_reporting_resource_watch() {
+        let t = Thresholds { free_gb_floor: 25.0, ..Default::default() };
+        let low = HealthInputs { free_gb_root: Some(0.6), ..Default::default() };
+        assert_eq!(disk_findings(&low, &t).len(), 1);
+        let owned = HealthInputs { disk_owned_elsewhere: true, ..low };
+        assert!(disk_findings(&owned, &t).is_empty());
+        assert!(analyze(&HealthInputs { disk_owned_elsewhere: true, free_gb_root: Some(0.6), ..healthy() }, &t)
+            .iter()
+            .all(|f| !f.code.starts_with("disk-")));
+    }
+
+    /// #3493 — who watches the watcher: autopr-health runs on its own timer,
+    /// so a resource watch that stopped reporting is caught here, and the
+    /// disk rules speak again in its place.
+    #[test]
+    fn a_stale_resource_watch_is_reported_and_disk_rules_resume() {
+        let t = Thresholds { free_gb_floor: 25.0, ..Default::default() };
+        let i = HealthInputs { resource_watch_stale: true, free_gb_root: Some(0.6), ..Default::default() };
+        let codes: Vec<_> = disk_findings(&i, &t).iter().map(|f| (f.code, f.severity)).collect();
+        assert!(codes.contains(&("resource-watch-stale", Severity::Warn)), "{codes:?}");
+        assert!(codes.iter().any(|(c, _)| *c == "disk-low"), "{codes:?}");
+        let quiet = HealthInputs { free_gb_root: Some(40.0), ..Default::default() };
+        assert!(disk_findings(&quiet, &t).is_empty());
+    }
+
+    #[test]
+    fn analyze_reports_exactly_the_disk_rules_for_disks() {
+        let t = Thresholds::default();
+        let i = HealthInputs { free_gb_root: Some(3.0), ..healthy() };
+        let from_analyze: Vec<_> = analyze(&i, &t).into_iter().filter(|f| f.code.starts_with("disk-")).map(|f| f.detail).collect();
+        let from_rules: Vec<_> = disk_findings(&i, &t).into_iter().map(|f| f.detail).collect();
+        assert!(!from_rules.is_empty());
+        assert_eq!(from_analyze, from_rules);
+    }
+
     #[test]
     fn workflow_metrics_read_worker_store_and_cap_without_creating_a_fallback_store() {
         use crate::autoship_workflow::{Binding,Stage,WorkflowStore};
@@ -2013,12 +2445,80 @@ mod tests {
             .with_timezone(&Utc)
     }
 
+    #[test]
+    fn gateway_degraded_fires_at_fifteen_minutes_not_before() {
+        let now = t0();
+        let early = HealthInputs { gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(14), alerted: false,
+        }), ..healthy() };
+        assert!(!codes(&analyze(&early, &Thresholds::default())).contains(&"gateway-degraded"));
+        let at_threshold = HealthInputs { gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(15), alerted: false,
+        }), ..healthy() };
+        assert!(codes(&analyze(&at_threshold, &Thresholds::default())).contains(&"gateway-degraded"));
+    }
+
+    #[tokio::test]
+    async fn gateway_degraded_notifies_once_and_default_delivery_is_off() {
+        let now = t0();
+        let episode = augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(15),
+            alerted: false,
+        };
+        let inputs = HealthInputs { gateway_degradation: Some(episode), ..healthy() };
+        let findings = analyze(&inputs, &Thresholds::default());
+        let calls = std::cell::Cell::new(0);
+        notify_findings(&findings, &inputs, true, |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(())
+        }).await;
+        assert_eq!(calls.get(), 1);
+
+        notify_findings(&findings, &inputs, false, |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(())
+        }).await;
+        assert_eq!(calls.get(), 1, "default delivery remains disabled");
+
+        let acknowledged = HealthInputs {
+            gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+                alerted: true,
+                ..episode
+            }),
+            ..healthy()
+        };
+        let deduplicated = analyze(&acknowledged, &Thresholds::default());
+        notify_findings(&deduplicated, &acknowledged, true, |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(())
+        }).await;
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn gateway_degraded_acknowledgement_deduplicates_and_recovery_allows_new_episode() {
+        let now = t0();
+        let episode = augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(15), alerted: false,
+        };
+        let input = HealthInputs { gateway_degradation: Some(episode), ..healthy() };
+        assert_eq!(codes(&analyze(&input, &Thresholds::default())), vec!["gateway-degraded"]);
+        let acknowledged = HealthInputs { gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot { alerted: true, ..episode }), ..healthy() };
+        assert!(!codes(&analyze(&acknowledged, &Thresholds::default())).contains(&"gateway-degraded"));
+        let recovered_then_degraded = HealthInputs { gateway_degradation: Some(augmentagent_channel_core::gateway_breaker::HealthSnapshot {
+            started_at: now - Duration::minutes(15), alerted: false,
+        }), ..healthy() };
+        assert!(codes(&analyze(&recovered_then_degraded, &Thresholds::default())).contains(&"gateway-degraded"));
+    }
+
     /// A healthy box: recent poll, recent tick, recent merge, plenty of disk.
     fn healthy() -> HealthInputs {
         HealthInputs {
             now_or_epoch: Some(t0()),
             daemon_active: true,
             worker_only: false,
+            disk_owned_elsewhere: false,
+            resource_watch_stale: false,
             worker_active: false,
             rollout_pending: None,
             last_provider_hold: None,
@@ -2053,6 +2553,8 @@ mod tests {
             workflow_progress: Some(WorkflowProgress::default_complete()),
             workflow_progress_error: None,
             autoship_pin: None,
+            gateway_health: None,
+            gateway_degradation: None,
         }
     }
 
@@ -2085,6 +2587,113 @@ mod tests {
         let findings=analyze(&i,&Thresholds::default());
         assert!(findings.iter().any(|f|f.code=="capacity-state-unavailable" && f.severity==Severity::Alert));
         assert!(!codes(&findings).contains(&"native-capacity-unobserved"));
+    }
+
+    /// #1658 — a routed gateway with its own breaker open: the #1652 shape,
+    /// where every routed call fails and the loop only looks slow.
+    #[test]
+    fn catches_a_gateway_whose_circuit_breaker_is_open() {
+        let body = serde_json::json!({
+            "circuitBreakers": {"claude-primary": {"state": "open"},
+                                "codex-primary": {"state": "closed"}},
+            "statusCounts": {"healthy": 1, "error": 0, "exhausted": 0}});
+        let i = HealthInputs {
+            gateway_health: Some(GatewayHealth {
+                mode: "auto".into(),
+                probe: classify_monitoring(&body),
+            }),
+            ..healthy()
+        };
+        let f = analyze(&i, &Thresholds::default());
+        assert_eq!(codes(&f), vec!["gateway-unhealthy"]);
+        assert_eq!(f[0].severity, Severity::Alert);
+        assert!(f[0].detail.contains("claude-primary"), "{:?}", f[0]);
+        assert!(!f[0].detail.contains("codex-primary"), "a closed breaker is not a fault: {:?}", f[0]);
+        assert!(f[0].fix.contains("direct"), "{:?}", f[0]);
+    }
+
+    /// #1658 — every other way a gateway in the request path is not serving.
+    /// None of them may name the account behind a connection.
+    #[test]
+    fn a_refused_probe_a_non_200_and_an_unavailable_connection_are_all_unhealthy() {
+        let monitoring = |body: serde_json::Value| classify_monitoring(&body);
+        let cases = [
+            (GatewayProbe::Status(201), "HTTP 201"),
+            (GatewayProbe::Status(503), "HTTP 503"),
+            (GatewayProbe::Unreachable("the gateway refused the monitoring connection".into()), "refused"),
+            // A payload we cannot read is never green.
+            (monitoring(serde_json::json!({"ok": true})), "did not report connection status"),
+            (monitoring(serde_json::json!({
+                "connections": [{"provider": "claude", "name": "owner@example.invalid", "available": false}],
+                "statusCounts": {"healthy": 1, "error": 0, "exhausted": 0}})), "unavailable: claude"),
+            (monitoring(serde_json::json!({
+                "statusCounts": {"healthy": 1, "error": 1, "exhausted": 1}})), "1 failing and 1 exhausted"),
+        ];
+        for (probe, expected) in cases {
+            let i = HealthInputs {
+                gateway_health: Some(GatewayHealth { mode: "claude".into(), probe: probe.clone() }),
+                ..healthy()
+            };
+            let f = analyze(&i, &Thresholds::default());
+            assert_eq!(codes(&f), vec!["gateway-unhealthy"], "{probe:?}");
+            assert!(f[0].detail.contains(expected), "{:?}", f[0]);
+            assert!(!f[0].detail.contains('@'), "an account address must never reach a finding: {:?}", f[0]);
+        }
+    }
+
+    /// #1658 — monitoring has a specific success response: an unexpected 2xx
+    /// must remain visible rather than being treated as a healthy probe.
+    #[tokio::test]
+    async fn a_non_200_monitoring_response_is_unhealthy() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 54\r\nConnection: close\r\n\r\n{\"statusCounts\":{\"healthy\":1,\"error\":0,\"exhausted\":0}}")
+                .unwrap();
+        });
+        let raw = serde_json::json!({"version": 1, "gateway": "omniroute", "mode": "auto",
+            "base_url": format!("http://127.0.0.1:{port}/v1"), "api_key": "probe-token",
+            "models": {"claude": {"quality": "cc/quality", "fast": "cc/fast"},
+                       "codex": {"quality": "cx/quality", "fast": "cx/fast"}}});
+        let config = augmentagent_channel_core::model_router::parse(&raw.to_string()).unwrap();
+        assert_eq!(probe_gateway_health(&config).await.unwrap().probe, GatewayProbe::Status(201));
+    }
+
+    /// #1658 — recovery clears the alert, and a direct-mode box is never
+    /// probed in the first place, so it has nothing to clear.
+    #[tokio::test]
+    async fn a_recovered_gateway_is_silent_and_direct_routing_is_never_probed() {
+        let body = serde_json::json!({
+            "circuitBreakers": {"claude-primary": {"state": "closed"}},
+            "connections": [{"name": "claude-primary", "available": true}],
+            "statusCounts": {"healthy": 2, "error": 0, "exhausted": 0}});
+        let i = HealthInputs {
+            gateway_health: Some(GatewayHealth { mode: "auto".into(), probe: classify_monitoring(&body) }),
+            ..healthy()
+        };
+        assert!(analyze(&i, &Thresholds::default()).is_empty(), "a healthy gateway must clear the alert");
+
+        let config = |mode: &str, port: u16| {
+            let raw = serde_json::json!({"version": 1, "gateway": "omniroute", "mode": mode,
+                "base_url": format!("http://127.0.0.1:{port}/v1"), "api_key": "probe-token",
+                "models": {"claude": {"quality": "cc/quality", "fast": "cc/fast"},
+                           "codex": {"quality": "cx/quality", "fast": "cx/fast"}}});
+            augmentagent_channel_core::model_router::parse(&raw.to_string()).unwrap()
+        };
+        // A port nothing is listening on: the probe must report that, not hang.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(probe_gateway_health(&config("direct", closed)).await.is_none(),
+            "direct routing has no gateway in the request path to judge");
+        let health = probe_gateway_health(&config("auto", closed)).await
+            .expect("non-direct routing is always probed");
+        let f = analyze(&HealthInputs { gateway_health: Some(health), ..healthy() }, &Thresholds::default());
+        assert_eq!(codes(&f), vec!["gateway-unhealthy"]);
+        assert!(!f[0].detail.contains("probe-token"), "{:?}", f[0]);
     }
 
     /// 2026-09-04: the CLI-gate permit leak. The process stayed active and
