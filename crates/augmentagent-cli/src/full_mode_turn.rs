@@ -7,33 +7,6 @@ use augmentagent_channel_core::providers::ProviderKind;
 use augmentagent_channel_core::Reasoner as _;
 
 impl crate::WikiQuerier {
-    /// Whether this conversation may run in full mode. Full mode is
-    /// Claude-only; a conversation that selected another provider keeps the
-    /// normal preset on that provider.
-    pub(crate) fn full_mode_provider_ok(
-        &self,
-        ctx: &augmentagent_approval_discord::AuditCtx,
-    ) -> anyhow::Result<bool> {
-        let selected = match augmentagent_channel_core::native_session::CURRENT
-            .try_with(|session| session.provider())
-        {
-            Ok(provider) => Some(provider),
-            Err(_) => match augmentagent_channel_core::model_selection::conversation_selection() {
-                Some(selected) => selected,
-                None => augmentagent_channel_core::model_selection::SelectionStore::new(
-                    augmentagent_channel_core::model_selection::config_path(),
-                )
-                .selected(
-                    ctx.channel_id
-                        .as_ref()
-                        .map(|channel| channel.get().to_string())
-                        .as_deref(),
-                )?,
-            },
-        };
-        Ok(matches!(selected, None | Some(ProviderKind::Claude)))
-    }
-
     /// Answer one full-mode turn. `question` already holds the history the
     /// surface collected and the current message.
     pub(crate) async fn answer_full(
@@ -73,6 +46,129 @@ impl crate::WikiQuerier {
             )
             .await;
         crate::sweep_imessage_attachments(&opts.env);
-        answer
+        // A started turn may already have sent, posted or paid. Its failure is
+        // the reply, so no surface fallback replays it elsewhere (spec D9).
+        Ok(match answer {
+            Ok(answer) => answer,
+            Err(error) => format!("Full-mode turn failed partway: {error:#}. Nothing was retried."),
+        })
+    }
+}
+
+/// Why a full-mode turn ran on the normal preset (spec D9).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Degraded {
+    /// Claude is latched; the reset time when the latch knows one.
+    ClaudeUnavailable(Option<chrono::DateTime<chrono::Utc>>),
+    /// The conversation selected another provider.
+    Selected(ProviderKind),
+}
+
+/// The first line of a degraded full-mode reply.
+pub(crate) fn limited_tag(cause: &Degraded, now: chrono::DateTime<chrono::Utc>) -> String {
+    match cause {
+        Degraded::Selected(provider) => format!("[limited mode: {} selected]", provider.name()),
+        Degraded::ClaudeUnavailable(Some(until)) if *until - now >= chrono::Duration::minutes(10) => {
+            let eastern = until.with_timezone(&chrono_tz::America::New_York);
+            format!("[limited mode: Claude unavailable until {} ET]", eastern.format("%-I:%M %p"))
+        }
+        Degraded::ClaudeUnavailable(_) => "[limited mode: Claude unavailable right now]".into(),
+    }
+}
+
+/// How a full-mode turn runs (spec D9): in full mode, or degraded to the
+/// normal preset for a reason the reply names.
+pub(crate) enum Route {
+    Full,
+    Degraded(Degraded),
+}
+
+fn discord_ctx(guild: Option<u64>, channel: u64) -> augmentagent_approval_discord::AuditCtx {
+    augmentagent_approval_discord::AuditCtx {
+        session_id: String::new(),
+        guild_id: guild,
+        http: None,
+        channel_id: Some(serenity::model::id::ChannelId::new(channel)),
+        owner_authorized: true,
+    }
+}
+
+impl crate::WikiQuerier {
+    /// `/stop` and `/reset` in a Discord conversation (spec D8, D10).
+    pub(crate) fn conversation_control(&self, guild: Option<u64>, channel: u64, text: &str) -> Option<String> {
+        let command = text.trim();
+        if !matches!(command, "/stop" | "/cancel" | "/reset") {
+            return None;
+        }
+        let key = crate::imessage_owner::conversation_key(&discord_ctx(guild, channel));
+        let running: Vec<_> = self
+            .running_text_turns
+            .iter()
+            .filter(|turn| turn.conversation == key)
+            .map(|turn| turn.cancel.clone())
+            .collect();
+        if command != "/reset" {
+            if running.is_empty() {
+                return Some("Nothing is running here.".into());
+            }
+            for token in &running {
+                token.cancel();
+            }
+            return Some(
+                "Stopped. Anything it started in the background, or on other machines, keeps running."
+                    .into(),
+            );
+        }
+        if !running.is_empty() {
+            return Some("A turn is running here. Send /stop first, then /reset.".into());
+        }
+        let Some(guild) = guild else {
+            return Some(
+                "Nothing to reset: this conversation sends its history with each message.".into(),
+            );
+        };
+        let Some(store) = self.conversation_store.as_ref() else {
+            return Some("Reset failed: conversation storage is unavailable.".into());
+        };
+        Some(
+            match store.reset_imessage_owner_conversation(&guild.to_string(), &channel.to_string()) {
+                Ok(()) => "Conversation reset. The next message starts a fresh session.".into(),
+                Err(_) => "A turn is still finishing here. Send /stop, wait for it, then /reset.".into(),
+            },
+        )
+    }
+
+    /// Decide how a full-mode turn runs (spec D9). Degrading happens only
+    /// here, before the turn starts; a turn that started is never re-run.
+    pub(crate) fn full_mode_route(
+        &self,
+        ctx: &augmentagent_approval_discord::AuditCtx,
+    ) -> anyhow::Result<Route> {
+        let selected = match augmentagent_channel_core::native_session::CURRENT
+            .try_with(|session| session.provider())
+        {
+            Ok(provider) => Some(provider),
+            Err(_) => match augmentagent_channel_core::model_selection::conversation_selection() {
+                Some(selected) => selected,
+                None => augmentagent_channel_core::model_selection::SelectionStore::new(
+                    augmentagent_channel_core::model_selection::config_path(),
+                )
+                .selected(
+                    ctx.channel_id
+                        .as_ref()
+                        .map(|channel| channel.get().to_string())
+                        .as_deref(),
+                )?,
+            },
+        };
+        if let Some(provider) = selected.filter(|provider| *provider != ProviderKind::Claude) {
+            return Ok(Route::Degraded(Degraded::Selected(provider)));
+        }
+        if !self.reasoner.provider_ready(ProviderKind::Claude) {
+            return Ok(Route::Degraded(Degraded::ClaudeUnavailable(
+                self.reasoner.provider_latched_until(ProviderKind::Claude),
+            )));
+        }
+        Ok(Route::Full)
     }
 }
