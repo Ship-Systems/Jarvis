@@ -1,0 +1,78 @@
+<%- include('partials/header', { page: 'box-health' }) %>
+<%
+  const gib = (b) => (Number(b || 0) / 2 ** 30).toFixed(1);
+  const tone = { ok: 'text-green-400', warn: 'text-yellow-400', urgent: 'text-orange-400', critical: 'text-red-400' };
+  const s = health.status || {};
+%>
+<div class="space-y-6">
+  <div class="flex items-center justify-between">
+    <div>
+      <h1 class="text-xl font-semibold">Box health</h1>
+      <p class="text-xs text-gray-500 mt-1">
+        Free space per volume, swap and the largest processes, as last measured by
+        Jarvis's resource watch (every 5 minutes).
+        Levels: ok &ge; 25 GiB, warn &lt; 25, urgent &lt; 15, critical &lt; 5.
+      </p>
+    </div>
+    <div class="text-xs text-gray-500">
+      <% if (health.state === 'fresh' || health.state === 'stale') { %>measured <%= health.ageSeconds %>s ago<% } %>
+    </div>
+  </div>
+
+  <% if (health.state !== 'fresh') { %>
+    <div class="bg-red-950 border border-red-800 text-red-200 rounded-lg px-4 py-3 text-sm">
+      Resource monitor not reporting
+      (<%= health.state %><%= health.error ? ': ' + health.error : '' %>).
+      <% if (health.state === 'stale') { %>Showing its last reading.<% } %>
+      Check that the resource watch timer is running on this host.
+    </div>
+  <% } %>
+
+  <% if (s.volumes) { %>
+    <div class="bg-gray-900 border border-gray-800 rounded-lg p-4">
+      <div class="text-sm mb-3">Overall:
+        <span class="font-semibold <%= tone[s.level] || '' %>"><%= s.level %></span>
+        <% if (s.autoship_intake_paused) { %>
+          <span class="ml-3 text-red-300">Autoship intake paused</span>
+        <% } %>
+      </div>
+      <table class="w-full text-sm">
+        <thead>
+          <tr class="border-b border-gray-800 text-left text-xs text-gray-500">
+            <th class="py-2">Volume</th><th>Level</th><th>Free</th><th>Size</th><th>Sets level</th>
+          </tr>
+        </thead>
+        <tbody>
+          <% for (const v of s.volumes) { %>
+            <tr class="border-b border-gray-800/50">
+              <td class="py-2 font-mono"><%= v.mount %></td>
+              <td class="<%= tone[v.level] || '' %>"><%= v.mounted ? v.level : 'not mounted' %></td>
+              <td><%= gib(v.free_bytes) %> GiB</td>
+              <td><%= gib(v.total_bytes) %> GiB</td>
+              <td><%= v.governs_level ? 'yes' : 'report only' %></td>
+            </tr>
+          <% } %>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid md:grid-cols-2 gap-4">
+      <div class="bg-gray-900 border border-gray-800 rounded-lg p-4 text-sm">
+        <div class="text-xs text-gray-500 mb-2">Swap</div>
+        <% if (s.swap) { %><%= gib(s.swap.used_bytes) %> of <%= gib(s.swap.total_bytes) %> GiB used<% } else { %>not reported<% } %>
+        <div class="text-xs text-gray-500 mt-4 mb-2">Largest processes (RSS + swap &ge; 1 GiB)</div>
+        <% for (const o of (s.memory_offenders || [])) { %>
+          <div class="font-mono text-xs"><%= o.pid %> <%= o.comm %> — <%= gib(o.rss_bytes + o.swap_bytes) %> GiB</div>
+        <% } %>
+      </div>
+      <div class="bg-gray-900 border border-gray-800 rounded-lg p-4 text-sm">
+        <div class="text-xs text-gray-500 mb-2">Sessions ended in the last 7 days</div>
+        <% if (!(s.reaped_sessions || []).length) { %><span class="text-gray-500">none</span><% } %>
+        <% for (const r of (s.reaped_sessions || [])) { %>
+          <div class="font-mono text-xs"><%= r.at %> <%= r.comm %> pid <%= r.pid %> — <%= gib(r.freed_bytes) %> GiB · <%= r.resume_cmd %></div>
+        <% } %>
+      </div>
+    </div>
+  <% } %>
+</div>
+<%- include('partials/footer') %>
