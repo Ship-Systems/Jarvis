@@ -644,3 +644,8 @@ not on missing intent. Each is a check at the start of its stage:
   using the existing running-turn registry and `reset_imessage_owner_conversation` (which already clears a
   Discord binding from both tables). `cancel all` is not mapped on Discord. A degraded turn is the normal
   `answer` run with the marker cleared, so it gets the normal preset and provider chain.
+- **A7. Rework (Stage 5).** The button shows on every pending card; without a query channel, pressing it
+  explains that one is needed (the card layout does not know the channel). `approvals set-text` replaces the
+  draft with `revise_pending_action` and posts a fresh card through the broker, as Revise does; the old card's
+  Approve goes stale through its draft fingerprint. Degraded turns cannot run it because `ask_opts` has no
+  grant for it. Rework threads are recorded in `rework_threads` (one per card; a second press links to it).
