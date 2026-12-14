@@ -34,14 +34,6 @@ pub fn seed_text(action_id: &str, subject: &str) -> String {
     format!("Rework of card `{action_id}`: {subject} — reply in the thread to start.")
 }
 
-/// The state directory, as the daemon resolves it.
-pub fn state_dir() -> Option<PathBuf> {
-    match std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
-        Some(dir) => Some(dir.join("augmentagent")),
-        None => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/augmentagent")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

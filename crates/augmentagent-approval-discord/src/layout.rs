@@ -2084,10 +2084,12 @@ mod tests {
         let v = json(&approval_message("act-m1", &e, "evidence", 0));
         assert!(v.contains("aa:act-m1:approve") && v.contains("Approve & Merge"));
         assert!(v.contains("aa:act-m1:skip") && !v.contains(":revise"), "nothing to redraft");
-        // #3491: the Rework button can push a reply card's verbs onto a
-        // second button row; a merge card has no Rework.
-        assert_eq!(row_count(&approval_message("a", &email(), "d", 0)), 4, "other kinds unchanged");
+        // #3491: a merge card has no Rework. A reply card gets it: with no
+        // public dashboard URL its five buttons fit one row; with one, the
+        // conversation link pushes the controls onto a second row.
         assert!(!v.contains(":rework"), "nothing to rework on a merge");
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, None).1.len(), 3, "other kinds");
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, Some("https://jarvis.example")).1.len(), 4);
     }
 
     /// #2039 — a reschedule card is a provider write with nothing to
@@ -2178,22 +2180,30 @@ mod tests {
 
     #[test]
     fn worst_case_card_is_four_rows_with_schedule_last() {
-        // needs-input + under-cap: two button rows (the verbs, the #3491
-        // Rework button and the conversation controls) + FillAsk +
-        // QuickRefine + Schedule = all 5 Discord rows, the documented worst
-        // case. A new row on this card must replace an existing one.
+        // needs-input + under-cap: buttons + FillAsk + QuickRefine + Schedule
+        // = 4 rows; with a public dashboard URL the #3491 Rework button and
+        // the conversation controls take a second button row, so all 5
+        // Discord rows, the documented worst case. A new row on this card
+        // must replace an existing one.
         let marked = append_needs_input_marker(
             "draft",
             &[("share_doc".into(), "the deck".into())],
         );
         let msg = approval_message("act-s2", &email(), &marked, 0);
-        assert_eq!(row_count(&msg), 5);
+        assert_eq!(card_embed_and_rows("act-s2", &email(), &marked, 0, None).1.len(), 4);
+        assert_eq!(
+            card_embed_and_rows("act-s2", &email(), &marked, 0, Some("https://jarvis.example")).1.len(),
+            5,
+            "with a public URL this card uses every Discord row"
+        );
         let v = json(&msg);
         assert!(v.contains("aa:act-s2:schedule_pick"));
         assert!(v.contains("aa:act-s2:fill_ask"));
         assert!(v.contains("quick_refine"));
-        // Plain fresh card: two button rows + QuickRefine + Schedule = 4 rows.
-        assert_eq!(row_count(&approval_message("a", &email(), "d", 0)), 4);
+        // Plain fresh card: buttons + QuickRefine + Schedule, plus a second
+        // button row when the conversation link is shown.
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, None).1.len(), 3);
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, Some("https://jarvis.example")).1.len(), 4);
     }
 
     #[test]

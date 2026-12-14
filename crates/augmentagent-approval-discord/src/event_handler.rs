@@ -1824,11 +1824,12 @@ impl EventHandler for Handler {
                         }
                         let store = self.state.store.clone();
                         let query = self.state.query_channel_id;
+                        let state = self.state.query_handler.as_ref().and_then(|handler| handler.state_dir());
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
                         tokio::spawn(async move {
-                            let text = open_rework_thread(&ctx_clone.http, store.as_deref(), query, &action_id).await;
+                            let text = open_rework_thread(&ctx_clone.http, store.as_deref(), query, state, &action_id).await;
                             if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
                                 show_conversation_followup(&text)).await
                             {
@@ -3473,6 +3474,7 @@ async fn open_rework_thread(
     http: &Arc<Http>,
     store: Option<&augmentagent_store::Store>,
     query: Option<ChannelId>,
+    state: Option<std::path::PathBuf>,
     action_id: &str,
 ) -> String {
     use serenity::all::{AutoArchiveDuration, CreateThread};
@@ -3493,7 +3495,7 @@ async fn open_rework_thread(
     if let Ok(Some(thread)) = store.rework_thread(action_id) {
         return format!("Rework thread: <#{thread}>");
     }
-    let Some(state) = crate::rework::state_dir() else {
+    let Some(state) = state else {
         return "Rework failed: no state directory.".into();
     };
     let path = crate::rework::context_path(&state, action_id);

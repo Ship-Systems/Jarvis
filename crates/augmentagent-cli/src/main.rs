@@ -12977,6 +12977,10 @@ impl QueryHandler for WikiQuerier {
             .is_some_and(|kind| self.reasoner.provider_ready(kind))
     }
 
+    fn state_dir(&self) -> Option<std::path::PathBuf> {
+        augmentagent_channel_core::state_dir::state_dir()
+    }
+
     async fn selected_model(&self, channel_id: u64) -> Result<Option<String>, String> {
         let store = augmentagent_channel_core::model_selection::SelectionStore::new(
             augmentagent_channel_core::model_selection::config_path());

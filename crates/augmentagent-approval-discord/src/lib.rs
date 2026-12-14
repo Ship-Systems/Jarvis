@@ -661,6 +661,9 @@ pub trait QueryHandler: Send + Sync {
 
     /// Model selected for a new scheduled loop in this conversation.
     async fn selected_model(&self, _channel_id: u64) -> Result<Option<String>, String> { Ok(None) }
+    /// #3491 — the daemon's state directory, from the shared resolver (this
+    /// crate cannot link it). `None` disables features that store files there.
+    fn state_dir(&self) -> Option<std::path::PathBuf> { None }
 }
 
 /// Per-request audit context handed to [`QueryHandler::answer`].
