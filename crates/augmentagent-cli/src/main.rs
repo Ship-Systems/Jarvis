@@ -172,6 +172,7 @@ mod db_compact;
 mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
+mod mirrors;
 mod worktree_retention;
 mod resource_watch;
 mod build_storage;
@@ -856,6 +857,12 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
+    /// Channel git mirrors (#3494): keep them shallow and packed. See
+    /// docs/resource-protection.md (D4).
+    Mirrors {
+        #[command(subcommand)]
+        op: MirrorsOp,
+    },
     /// Autoship worktree retention (#3496). See docs/resource-protection.md (D7).
     Worktrees {
         #[command(subcommand)]
@@ -1215,6 +1222,21 @@ enum WorktreesOp {
         /// Report what would be removed; change nothing.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MirrorsOp {
+    /// Re-assert the pack config, gc, and re-shallow a mirror over
+    /// AUGMENTAGENT_MIRROR_CAP_GIB (default 1). Never rewrites a mirror
+    /// with local commits or changes, and never touches ops-archive.
+    Maintain {
+        /// Tell the owner about new trouble (once per mirror).
+        #[arg(long, default_value_t = false)]
+        notify: bool,
         /// Machine-readable output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -3793,6 +3815,11 @@ async fn main() -> Result<()> {
         let code = worktree_retention::run(dry_run, json).await?;
         std::process::exit(code);
     }
+    // Mirror upkeep needs no database.
+    if let Cmd::Mirrors { op: MirrorsOp::Maintain { notify, json } } = cli.cmd {
+        let code = mirrors::run(notify, json).await?;
+        std::process::exit(code);
+    }
     // Build-output housekeeping needs no database either.
     if let Cmd::Disk { ref op } = cli.cmd {
         let repo_root = std::env::current_dir().context("current_dir")?;
@@ -5339,6 +5366,7 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
+        Cmd::Mirrors { .. } => unreachable!("handled before database initialization"),
         Cmd::Worktrees { .. } => unreachable!("handled before database initialization"),
         Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
