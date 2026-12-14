@@ -636,3 +636,11 @@ not on missing intent. Each is a check at the start of its stage:
 - **A4. Dashboard auth.** Node records how `requireAuth` admitted each request and sends `full_mode` on
   `turn.submit` only for an Access login. The daemon socket trusts that field; the socket is owner-only, and
   under D1 a process that can reach it already has the daemon user's reach.
+- **A5. Progress line (Stage 3).** The Discord status message shows elapsed time and the `/stop` hint, not
+  the last tool started: that needs a progress channel from the stream parser (channel-core) to the
+  Discord handler (approval-discord), which share no dependency today. Deferred; trigger: the owner asks for
+  it.
+- **A6. Discord commands (Stage 3).** `/stop`, `/cancel` and `/reset` are handled in `owner_text_command`
+  using the existing running-turn registry and `reset_imessage_owner_conversation` (which already clears a
+  Discord binding from both tables). `cancel all` is not mapped on Discord. A degraded turn is the normal
+  `answer` run with the marker cleared, so it gets the normal preset and provider chain.

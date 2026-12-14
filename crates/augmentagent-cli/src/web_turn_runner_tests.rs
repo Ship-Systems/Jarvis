@@ -988,11 +988,12 @@ async fn the_full_mode_marker_selects_owner_full_opts_only_with_the_switch_on() 
 
     let calls = captured.lock().unwrap();
     assert_eq!(calls.len(), 5);
+    assert!(calls[4].full_mode, "unset means on (stage 3)");
     assert!(calls[0].full_mode, "marker and switch on");
     assert!(calls[0].audit_notifier.is_none(), "no high-risk pings in full mode");
     assert_eq!(calls[0].session_id.as_deref(), Some("2:10"), "audit id stays per turn");
     assert!(calls[0].system_prompt.contains("Full mode"));
-    for (i, call) in calls.iter().enumerate().skip(1) {
+    for (i, call) in calls.iter().enumerate().skip(1).take(3) {
         assert!(!call.full_mode, "call {i} must use the normal preset");
     }
 }
@@ -1022,4 +1023,135 @@ async fn a_dashboard_turn_runs_in_full_mode_only_when_submitted_as_full_mode() {
     assert_eq!(calls.len(), 2, "{} calls", calls.len());
     assert!(!calls[0].full_mode, "a plain dashboard submit keeps the normal preset");
     assert!(calls[1].full_mode, "an Access submit runs in full mode");
+}
+
+// ---- #3491 stage 3: turning full mode on safely (spec D8, D9, D10) ----
+
+fn chain_querier(
+    root: &Path,
+    claude: Arc<dyn Reasoner>,
+) -> (WikiQuerier, Arc<Mutex<Vec<ReasonerOpts>>>, PathBuf) {
+    let codex_calls = Arc::new(Mutex::new(Vec::new()));
+    let latch_path = root.join("cooldowns-full-mode.json");
+    let mut handler = querier(root, &Arc::new(RecordingNativeProvider::new(ProviderKind::Claude)));
+    handler.reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![
+            (ProviderKind::Claude, claude),
+            (ProviderKind::Codex, Arc::new(OptsCapture(Arc::clone(&codex_calls))) as Arc<dyn Reasoner>),
+        ],
+        augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path.clone()),
+    ));
+    (handler, codex_calls, latch_path)
+}
+
+fn discord_ctx(channel: u64) -> augmentagent_approval_discord::AuditCtx {
+    augmentagent_approval_discord::AuditCtx {
+        session_id: format!("{channel}:10"),
+        guild_id: Some(1),
+        http: None,
+        channel_id: Some(serenity::model::id::ChannelId::new(channel)),
+        owner_authorized: true,
+    }
+}
+
+#[test]
+fn the_limited_mode_tag_names_the_reset_in_eastern_time_or_says_right_now() {
+    use crate::full_mode_turn::{limited_tag, Degraded};
+    use chrono::TimeZone;
+    let reset = chrono::Utc.with_ymd_and_hms(2026, 12, 14, 14, 30, 0).unwrap();
+    let now = reset - chrono::Duration::hours(2);
+    assert_eq!(limited_tag(&Degraded::ClaudeUnavailable(Some(reset)), now),
+        "[limited mode: Claude unavailable until 9:30 AM ET]");
+    assert_eq!(limited_tag(&Degraded::ClaudeUnavailable(Some(now + chrono::Duration::minutes(5))), now),
+        "[limited mode: Claude unavailable right now]", "under ten minutes away");
+    assert_eq!(limited_tag(&Degraded::ClaudeUnavailable(None), now),
+        "[limited mode: Claude unavailable right now]");
+    assert_eq!(limited_tag(&Degraded::Selected(ProviderKind::Codex), now), "[limited mode: codex selected]");
+}
+
+/// D9 — Claude latched before the turn: the turn runs on the normal preset
+/// through the chain, and the reply says so. Claude is never called.
+#[tokio::test]
+async fn a_full_mode_turn_degrades_with_a_tag_while_claude_is_latched() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::a_full_mode_turn_degrades_with_a_tag_while_claude_is_latched",
+        "WEB_TURN_FULL_DEGRADED_ROOT",
+    ) else {
+        return;
+    };
+    std::env::set_var("AUGMENTAGENT_FULL_MODE", "on");
+    let claude_calls = Arc::new(Mutex::new(Vec::new()));
+    let (handler, codex_calls, latch_path) =
+        chain_querier(&root, Arc::new(OptsCapture(Arc::clone(&claude_calls))));
+    augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path).latch(
+        "claude",
+        chrono::Utc::now() + chrono::Duration::hours(3),
+        "You've hit your session limit",
+    );
+    let reply = augmentagent_approval_discord::interaction::full_mode_turn(
+        true,
+        handler.answer(&discord_ctx(2), "hi"),
+    )
+    .await
+    .unwrap();
+    assert!(reply.starts_with("[limited mode: Claude unavailable until "), "{reply}");
+    assert!(claude_calls.lock().unwrap().is_empty(), "a latched Claude is never called");
+    let codex = codex_calls.lock().unwrap();
+    assert_eq!(codex.len(), 1);
+    assert!(!codex[0].full_mode, "the degraded turn uses the normal preset");
+}
+
+/// D9 — a full-mode turn that fails partway is reported and never replayed
+/// on another provider: its side effects may already have happened.
+#[tokio::test]
+async fn a_full_mode_turn_that_fails_partway_is_reported_and_not_retried() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::a_full_mode_turn_that_fails_partway_is_reported_and_not_retried",
+        "WEB_TURN_FULL_FAILED_ROOT",
+    ) else {
+        return;
+    };
+    std::env::set_var("AUGMENTAGENT_FULL_MODE", "on");
+    let (handler, codex_calls, _) = chain_querier(&root, Arc::new(Failing));
+    let reply = augmentagent_approval_discord::interaction::full_mode_turn(
+        true,
+        handler.answer(&discord_ctx(2), "hi"),
+    )
+    .await
+    .expect("a partway failure is a reply, so no surface retries it");
+    assert!(reply.starts_with("Full-mode turn failed partway:"), "{reply}");
+    assert!(reply.ends_with("Nothing was retried."), "{reply}");
+    assert!(codex_calls.lock().unwrap().is_empty(), "no other provider replays it");
+}
+
+/// D10 — `/stop` cancels the running turn in this conversation only.
+#[test]
+fn discord_stop_cancels_only_this_conversations_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = querier(root.path(), &Arc::new(RecordingNativeProvider::new(ProviderKind::Claude)));
+    let (here, _here_guard) = crate::imessage_owner::begin_turn(&handler, &discord_ctx(2));
+    let (there, _there_guard) = crate::imessage_owner::begin_turn(&handler, &discord_ctx(3));
+    let reply = handler.conversation_control(Some(1), 2, "/stop").expect("handled");
+    assert!(reply.starts_with("Stopped."), "{reply}");
+    assert!(reply.contains("keeps running"), "says what /stop cannot reach: {reply}");
+    assert!(here.is_cancelled());
+    assert!(!there.is_cancelled(), "another conversation's turn keeps running");
+    assert_eq!(handler.conversation_control(Some(1), 4, "/stop").as_deref(), Some("Nothing is running here."));
+    assert_eq!(handler.conversation_control(Some(1), 2, "hello"), None, "only the commands");
+}
+
+/// D8 — `/reset` is refused while a turn runs, and otherwise starts fresh.
+#[test]
+fn discord_reset_waits_for_the_running_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = querier(root.path(), &Arc::new(RecordingNativeProvider::new(ProviderKind::Claude)));
+    {
+        let (_token, _guard) = crate::imessage_owner::begin_turn(&handler, &discord_ctx(2));
+        let reply = handler.conversation_control(Some(1), 2, "/reset").unwrap();
+        assert!(reply.contains("/stop"), "{reply}");
+    }
+    let reply = handler.conversation_control(Some(1), 2, "/reset").unwrap();
+    assert!(reply.starts_with("Conversation reset."), "{reply}");
+    let reply = handler.conversation_control(None, 9, "/reset").unwrap();
+    assert!(reply.starts_with("Nothing to reset"), "a DM carries its history in each message: {reply}");
 }
