@@ -3911,6 +3911,20 @@
     "evidence": null
   },
   {
+    "id": "cli:registry",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: archives idle Claude transcripts with symlinks, trims tool caches to a 6 GiB cap and moves safety copies to the archive volume with keep-3/30-day retention.",
+    "macos_target": "Same rules on macOS; the open-file check reads /proc and skips everything when it is unavailable.",
+    "prerequisites": [
+      "Rust CLI",
+      "Synthetic dirs; no live archive"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3495",
+    "test_plan": "Unit tests cover archive-day derivation, the session move with symlinks, open-file and dry-run skips, the mount refusal, cache trimming and backup retention.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:deploy",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Pre-deploy snapshots, restore and retention.",
