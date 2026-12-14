@@ -14,7 +14,16 @@ EnvironmentFile=-%h/AugmentAgent/.env
 ExecStart=-%h/AugmentAgent/target/release/augmentagent disk prune
 # #3494 (D4) — channel git mirrors stay shallow and packed (35 GiB of loose
 # objects filled root on 2026-12-13).
+# #3495 (D2/D3/D8/D9) — idle Claude transcripts to the archive volume (symlinks
+# left behind), tool caches under 6 GiB, safety copies to the archive.
+ExecStart=-%h/AugmentAgent/target/release/augmentagent registry apply
 ExecStart=-%h/AugmentAgent/target/release/augmentagent mirrors maintain --notify
+# #3496 (D7) — Autoship worktrees whose PR is merged or closed, nothing
+# unpushed, clean, 14 days idle. Runs from WorkingDirectory (the repo root).
+ExecStart=-%h/AugmentAgent/target/release/augmentagent worktrees prune
+# #3497 (D10) — terminal Claude/Codex sessions idle over 72 h holding over
+# 2 GiB; AUGMENTAGENT_SESSION_REAP=0 in .env makes it a dry run.
+ExecStart=-%h/AugmentAgent/target/release/augmentagent session reap --notify
 # #1413 — rotate and compress the state dir's logs and sinks.
 ExecStart=-%h/AugmentAgent/target/release/augmentagent log-rotate
 # #1414 — push rotated logs to the private ops archive. A no-op unless
