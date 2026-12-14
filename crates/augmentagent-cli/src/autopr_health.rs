@@ -80,6 +80,9 @@ pub struct HealthInputs {
     /// #3199 — this host's role is `worker-only`: no local daemon, and the
     /// worker unit is the liveness signal.
     pub worker_only: bool,
+    /// #3493 — `resource watch` published a fresh status here, so disk
+    /// alerts are its job; the disk rules stay quiet to avoid a double ping.
+    pub disk_owned_elsewhere: bool,
     /// #3199 — `augmentagent-autopr.service` is active. Read on worker-only.
     pub worker_active: bool,
     /// #3260 — `(first, last)` of the current run of `controller rollout
@@ -486,6 +489,9 @@ fn mins_since(now: DateTime<Utc>, then: DateTime<Utc>) -> i64 {
 /// role, so a daemon-only host still hears that its own disks are filling.
 pub fn disk_findings(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     let mut out = Vec::new();
+    if i.disk_owned_elsewhere {
+        return out;
+    }
     let disks = [("/", i.free_gb_root), ("the gate target", i.free_gb_gate)]
         .into_iter()
         .chain(i.free_gb_elsewhere.iter().map(|(l, gb)| (l.as_str(), Some(*gb))));
@@ -1756,6 +1762,7 @@ fn disk_inputs(repo_root: &Path, gate_dir: &Path, now: DateTime<Utc>) -> HealthI
         free_gb_gate: gate_dir.exists().then(|| free_gb(gate_dir)).flatten(),
         free_gb_elsewhere,
         disk_drops,
+        disk_owned_elsewhere: crate::resource_watch::is_reporting(now),
         ..Default::default()
     }
 }
@@ -1821,6 +1828,7 @@ pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) 
         free_gb_root: disk.free_gb_root,
         free_gb_elsewhere: disk.free_gb_elsewhere,
         disk_drops: disk.disk_drops,
+        disk_owned_elsewhere: disk.disk_owned_elsewhere,
         snapshot_budget: crate::deploy_snapshot::snapshot_root()
             .and_then(|root| crate::deploy_snapshot::budget_status(&root)),
         free_gb_gate: disk.free_gb_gate,
@@ -2070,6 +2078,21 @@ mod tests {
             assert_eq!(code, 0);
         }
         assert_eq!(*sent.lock().unwrap(), 0, "nothing to say, nothing sent");
+    }
+
+    /// #3493 — once `resource watch` reports, it owns disk alerts on this
+    /// host: autopr-health stays quiet about disks so the owner is not told
+    /// twice. It still speaks when the watcher is absent or stale.
+    #[test]
+    fn disk_rules_defer_to_a_reporting_resource_watch() {
+        let t = Thresholds { free_gb_floor: 25.0, ..Default::default() };
+        let low = HealthInputs { free_gb_root: Some(0.6), ..Default::default() };
+        assert_eq!(disk_findings(&low, &t).len(), 1);
+        let owned = HealthInputs { disk_owned_elsewhere: true, ..low };
+        assert!(disk_findings(&owned, &t).is_empty());
+        assert!(analyze(&HealthInputs { disk_owned_elsewhere: true, free_gb_root: Some(0.6), ..healthy() }, &t)
+            .iter()
+            .all(|f| !f.code.starts_with("disk-")));
     }
 
     #[test]
@@ -2467,6 +2490,7 @@ mod tests {
             now_or_epoch: Some(t0()),
             daemon_active: true,
             worker_only: false,
+            disk_owned_elsewhere: false,
             worker_active: false,
             rollout_pending: None,
             last_provider_hold: None,
