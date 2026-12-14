@@ -289,14 +289,33 @@ pub fn is_fresh(status: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) 
     (now - at.with_timezone(&chrono::Utc)).num_seconds() <= limit
 }
 
+/// Whether `resource watch` runs on this host, and is keeping up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchState {
+    /// No status file: the watcher was never installed here.
+    Absent,
+    /// A fresh status: disk alerts are its job.
+    Reporting,
+    /// Installed, but its status is old or unreadable: it stopped.
+    Stale,
+}
+
+pub fn watch_state_at(path: &Path, now: chrono::DateTime<chrono::Utc>) -> WatchState {
+    let Ok(text) = std::fs::read_to_string(path) else { return WatchState::Absent };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(status) if is_fresh(&status, now) => WatchState::Reporting,
+        _ => WatchState::Stale,
+    }
+}
+
+pub fn watch_state(now: chrono::DateTime<chrono::Utc>) -> WatchState {
+    augmentagent_channel_core::state_dir::state_dir().map_or(WatchState::Absent, |dir| watch_state_at(&dir.join(STATUS_FILE), now))
+}
+
 /// Whether `resource watch` on this host published a fresh status, so other
 /// checks can leave disk alerting to it (one home for each alert).
 pub fn is_reporting(now: chrono::DateTime<chrono::Utc>) -> bool {
-    let Some(dir) = augmentagent_channel_core::state_dir::state_dir() else { return false };
-    std::fs::read_to_string(dir.join(STATUS_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|status| is_fresh(&status, now))
+    watch_state(now) == WatchState::Reporting
 }
 
 /// `/proc/swaps`: sizes are KiB.
@@ -799,6 +818,19 @@ mod tests {
             tick(dir.path(), vec![vol("/", Role::Governed, 10.0)], None, vec![], at, |_| { let t = t.clone(); async move { *t.lock().unwrap() += 1; false } }, || {}).await;
         }
         assert_eq!(*tries.lock().unwrap(), 2, "nothing delivered, so the crossing is sent again");
+    }
+
+    #[test]
+    fn watch_state_tells_absent_from_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATUS_FILE);
+        let now = chrono::Utc::now();
+        assert_eq!(watch_state_at(&path, now), WatchState::Absent, "never installed: not an alarm");
+        std::fs::write(&path, serde_json::json!({"generated_at": now.to_rfc3339(), "stale_after_s": 900}).to_string()).unwrap();
+        assert_eq!(watch_state_at(&path, now), WatchState::Reporting);
+        assert_eq!(watch_state_at(&path, now + chrono::Duration::seconds(901)), WatchState::Stale);
+        std::fs::write(&path, "{broken").unwrap();
+        assert_eq!(watch_state_at(&path, now), WatchState::Stale, "unreadable counts as not reporting");
     }
 
     #[test]
