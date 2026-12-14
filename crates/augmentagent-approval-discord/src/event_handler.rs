@@ -876,6 +876,14 @@ impl EventHandler for Handler {
             return;
         }
 
+        // #3491 (spec D3) — an owner message in an owner conversation runs
+        // in full mode; a relay or a yolo thread never does.
+        let full_mode = crate::interaction::full_mode_eligible(crate::interaction::FullModeFacts {
+            relayed,
+            owner_author: is_authorized(self.state.allowed_user_id, msg.author.id),
+            yolo_thread,
+            owner_conversation: is_dm || in_query_channel,
+        });
         let handler = Arc::clone(handler);
         let ctx_for_history = ctx.clone();
         let http = ctx.http.clone();
@@ -900,13 +908,13 @@ impl EventHandler for Handler {
             // see the prior exchange. Bounded by age + char cap inside the fn.
             // #2219 — everything this turn does runs under the yolo flag when
             // the message is in a yolo thread; the isolation checks key on it.
-            let history = crate::interaction::yolo_turn(yolo_thread, fetch_conversation_context(
+            let history = crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, fetch_conversation_context(
                 &ctx_for_history,
                 channel_id,
                 msg_id,
                 bot_user_id,
                 allowed_user_id,
-            ))
+            )))
             .await;
 
             // Download attachments to /tmp so the reasoner's Read tool can open
@@ -991,12 +999,13 @@ impl EventHandler for Handler {
                 channel_id: Some(channel_id),
                 owner_authorized: allowed_user_id.is_some(),
             };
-            let result = run_with_typing(
+            let result = run_with_typing_progress(
                 &http,
                 channel_id,
-                crate::interaction::yolo_turn(yolo_thread, crate::interaction::owner_history(
+                full_mode && crate::interaction::full_mode_enabled(),
+                crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, crate::interaction::owner_history(
                     allowed_user_id.is_some() && (is_dm || in_query_channel),
-                    crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current)))),
+                    crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current))))),
             ).await;
             // Every message posted for a yolo turn starts with this line.
             // A reply to a relayed query says so on its first line.
@@ -2135,6 +2144,56 @@ where
 }
 
 const TYPING_REFRESH_SECS: u64 = 9;
+
+/// #3491 (spec D11) — `run_with_typing` for a full-mode turn: from five
+/// minutes in, one status message, edited every five minutes and deleted
+/// when the turn ends, so a long Claude Code session is visibly alive.
+async fn run_with_typing_progress<F, T>(http: &Http, channel_id: ChannelId, full_mode: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if !full_mode {
+        return run_with_typing(http, channel_id, fut).await;
+    }
+    let started = std::time::Instant::now();
+    let status: std::sync::Mutex<Option<MessageId>> = std::sync::Mutex::new(None);
+    let progress = async {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let elapsed = started.elapsed();
+            let Some(line) = crate::interaction::full_mode_progress(elapsed) else { continue };
+            if (elapsed.as_secs() / 60) % 5 != 0 {
+                continue;
+            }
+            let current = *status.lock().unwrap_or_else(|e| e.into_inner());
+            match current {
+                None => match channel_id.send_message(http, CreateMessage::new().content(line)).await {
+                    Ok(message) => *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.id),
+                    Err(e) => debug!("full-mode status post failed: {e}"),
+                },
+                Some(id) => {
+                    if let Err(e) = channel_id.edit_message(http, id, EditMessage::new().content(line)).await {
+                        debug!("full-mode status edit failed: {e}");
+                    }
+                }
+            }
+        }
+    };
+    let out = tokio::select! {
+        biased;
+        out = run_with_typing(http, channel_id, fut) => out,
+        _ = progress => unreachable!("the status loop runs until the answer completes"),
+    };
+    let posted = status.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(id) = posted {
+        if let Err(e) = channel_id.delete_message(http, id).await {
+            debug!("full-mode status delete failed: {e}");
+        }
+    }
+    out
+}
 
 // Private interaction replies are absent from gateway messages and REST history.
 struct OwnerMirrorKey;
@@ -3417,6 +3476,11 @@ async fn open_yolo_thread(http: &Arc<Http>, msg: &Message, intro: &str) -> Strin
 
 /// Shared bounded owner-only history for text and phone session bootstrap.
 /// Private setup controls and their replies use the same filter on both paths.
+/// #3491 — Jarvis's reply to a relayed question, by its first-line tag.
+fn is_relay_reply(role: &str, body: &str) -> bool {
+    role == "assistant" && body.starts_with(crate::relay::REPLY_TAG)
+}
+
 pub async fn fetch_owner_history(
     http: &serenity::http::Http,
     channel_id: ChannelId,
@@ -3485,6 +3549,12 @@ pub async fn fetch_owner_history(
             }
         }
         if body.is_empty() {
+            continue;
+        }
+        // #3491 (spec D13) — a reply to a webhook relay answers text anyone
+        // holding the webhook URL wrote; it is never owner context for a
+        // full-mode turn.
+        if crate::interaction::is_full_mode_turn() && is_relay_reply(role, &body) {
             continue;
         }
         turns.push(HistoryTurn {
@@ -3854,6 +3924,14 @@ mod tests {
     }
 
     use augmentagent_docs::doc_command_for;
+
+    #[test]
+    fn relay_replies_are_recognised_by_their_tag() {
+        let tagged = format!("{}\nthe answer", crate::relay::REPLY_TAG);
+        assert!(is_relay_reply("assistant", &tagged));
+        assert!(!is_relay_reply("user", &tagged), "the owner's own text is never dropped");
+        assert!(!is_relay_reply("assistant", "an ordinary reply"));
+    }
 
     #[test]
     fn query_threads_are_separate_conversations_under_the_configured_channel() {

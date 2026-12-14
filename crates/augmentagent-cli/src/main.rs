@@ -21,6 +21,7 @@ mod provider_migration_tests;
 mod model_tool;
 mod yolo_command;
 mod yolo_turn;
+mod full_mode_turn;
 mod web;
 #[cfg(test)]
 mod yolo_isolation_tests;
@@ -171,6 +172,7 @@ mod db_compact;
 mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
+mod worktree_retention;
 mod resource_watch;
 mod build_storage;
 mod build_relocation;
@@ -854,6 +856,11 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
+    /// Autoship worktree retention (#3496). See docs/resource-protection.md (D7).
+    Worktrees {
+        #[command(subcommand)]
+        op: WorktreesOp,
+    },
     /// Live free-space watch with owner alerts (#3493): levels per volume,
     /// Discord on a change, `resource-status.json` for the dashboard. See
     /// docs/resource-protection.md.
@@ -1193,6 +1200,21 @@ enum ResourceOp {
         /// nothing is recorded as delivered.
         #[arg(long, default_value_t = false)]
         notify: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WorktreesOp {
+    /// Remove `.self-improve-worktrees/*` whose PR is merged or closed,
+    /// with nothing unpushed, a clean tree, 14 days idle and nothing
+    /// running in it. Any doubt keeps the worktree.
+    Prune {
+        /// Report what would be removed; change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
         /// Machine-readable output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -3758,6 +3780,11 @@ async fn main() -> Result<()> {
         let code = resource_watch::run(notify, json).await?;
         std::process::exit(code);
     }
+    // Worktree retention needs no database.
+    if let Cmd::Worktrees { op: WorktreesOp::Prune { dry_run, json } } = cli.cmd {
+        let code = worktree_retention::run(dry_run, json).await?;
+        std::process::exit(code);
+    }
     // Build-output housekeeping needs no database either.
     if let Cmd::Disk { ref op } = cli.cmd {
         let repo_root = std::env::current_dir().context("current_dir")?;
@@ -5300,6 +5327,7 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
+        Cmd::Worktrees { .. } => unreachable!("handled before database initialization"),
         Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
@@ -12571,6 +12599,7 @@ async fn run_reasoner_selftest(prompt: &str, profile: Option<&str>, tool_probe: 
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     };
     let probe = if tool_probe {
         let kind = selected.ok_or_else(|| anyhow::anyhow!("--tool-probe requires --profile"))?;
@@ -12728,6 +12757,24 @@ fn wiki_querier(
 ///
 /// Returns `None` when me.md is missing or has none of the wanted sections
 /// (fresh installs) — the prompt then behaves exactly as before.
+/// The prompt for an owner turn: the owner's standing rules and the current
+/// time ahead of the question. Shared by normal and full-mode turns (#3491).
+fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
+    // #389 — prepend the owner's standing rules as a highest-priority
+    // block so they apply on the first attempt, every turn.
+    let prompt = match owner_rules_block(&wiki_root) {
+        Some(rules) => format!(
+            "<owner_rules>\nStanding rules from the owner (wiki/about/me.md). These are \
+             HIGHEST PRIORITY: when they conflict with any default behavior in your \
+             instructions, the owner's rules win. Apply them on the first attempt, \
+             without being asked.\n\n{rules}</owner_rules>\n\n{question}"
+        ),
+        None => question.to_string(),
+    };
+    // #236 — prepend the current time so the agent can reason about "now".
+    format!("{}{prompt}", now_awareness_line())
+}
+
 fn owner_rules_block(wiki_root: &std::path::Path) -> Option<String> {
     // "Writing style preferences" = how drafts read; "Agent behavior rules"
     // = how turns are conducted (deliverable placement, routing). The split
@@ -12938,6 +12985,22 @@ impl QueryHandler for WikiQuerier {
         if augmentagent_approval_discord::interaction::is_yolo_turn() {
             return self.answer_yolo(ctx, question).await;
         }
+        // #3491 (spec D3, D7) — an owner full-mode turn. A conversation that
+        // selected a non-Claude provider keeps the normal preset.
+        if augmentagent_approval_discord::interaction::is_full_mode_turn() {
+            match self.full_mode_route(ctx)? {
+                full_mode_turn::Route::Full => return self.answer_full(ctx, question).await,
+                full_mode_turn::Route::Degraded(cause) => {
+                    let tag = full_mode_turn::limited_tag(&cause, chrono::Utc::now());
+                    let answer = augmentagent_approval_discord::interaction::full_mode_turn(
+                        false,
+                        self.answer(ctx, question),
+                    )
+                    .await?;
+                    return Ok(format!("{tag}\n{answer}"));
+                }
+            }
+        }
         let discord_history = ctx.owner_authorized && ctx.channel_id.is_some_and(|channel| {
             std::env::var("DISCORD_QUERY_CHANNEL_ID").or_else(|_|std::env::var("DISCORD_CHANNEL_ID"))
                 .ok().and_then(|v|v.parse::<u64>().ok()) == Some(channel.get())
@@ -13027,19 +13090,7 @@ impl QueryHandler for WikiQuerier {
             notify::router(),
             origin,
         )));
-        // #389 — prepend the owner's standing rules as a highest-priority
-        // block so they apply on the first attempt, every turn.
-        let prompt = match owner_rules_block(&self.wiki_root) {
-            Some(rules) => format!(
-                "<owner_rules>\nStanding rules from the owner (wiki/about/me.md). These are \
-                 HIGHEST PRIORITY: when they conflict with any default behavior in your \
-                 instructions, the owner's rules win. Apply them on the first attempt, \
-                 without being asked.\n\n{rules}</owner_rules>\n\n{question}"
-            ),
-            None => question.to_string(),
-        };
-        // #236 — prepend the current time so the agent can reason about "now".
-        let prompt = format!("{}{prompt}", now_awareness_line());
+        let prompt = owner_prompt(&self.wiki_root, question);
         // #446 — see `wiki ask`: the Discord reply must carry every text block
         // the model emitted, not just the trailing wiki-filing receipt.
         // The dispatch override is resolved once, before the option set is
@@ -13218,6 +13269,13 @@ impl QueryHandler for WikiQuerier {
         cx: augmentagent_approval_discord::owner_text::OwnerCommandCtx,
         text: &str,
     ) -> Option<augmentagent_approval_discord::owner_text::OwnerCommandOutcome> {
+        // #3491 — `/stop` and `/reset` for this conversation (spec D8, D10).
+        // Not in a yolo thread: it keeps its own command rules.
+        if augmentagent_store::yolo_threads::mark(cx.channel_id) == augmentagent_store::yolo_threads::ThreadMark::No {
+            if let Some(reply) = self.conversation_control(cx.guild_id, cx.channel_id, text) {
+                return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply));
+            }
+        }
         // #2208 — `/search`: configuration only, never a vendor call.
         let (availability, _) = web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
         if let Some(reply) = web::command::run(
