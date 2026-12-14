@@ -4669,21 +4669,6 @@
     "evidence": null
   },
   {
-    "id": "cli:mirrors",
-    "source": "crates/augmentagent-cli/src/main.rs",
-    "linux_baseline": "Hourly: channel git mirrors keep fetch/transfer.unpackLimit=1, gc, and re-shallow over a size cap; never rewrites a mirror with local work or the ops archive.",
-    "macos_target": "Same CLI behavior on macOS (git-only); native evidence has not been recorded.",
-    "prerequisites": [
-      "Rust CLI",
-      "git",
-      "Synthetic repos; no live mirrors"
-    ],
-    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3494",
-    "test_plan": "Unit tests build real origin/mirror repos in a tempdir: config drift, lock skip, re-shallow under cap, still over cap, rewritten origin, local commits and dirty tree kept, ops-archive excluded.",
-    "status": "unverified",
-    "evidence": null
-  },
-  {
     "id": "cli:resource",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Every 5 minutes: free space per watched volume, alert levels, owner alerts on a change, autoship intake marker, resource-status.json.",
@@ -4723,6 +4708,37 @@
     "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
     "test_plan": "Verify the 5-minute schedule, catch-up after sleep, and that the unit starts with an unmounted volume.",
     "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "cli:worktrees",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: removes Autoship worktrees whose PR is merged or closed, with nothing unpushed, a clean tree, 14 days idle and nothing running in them.",
+    "macos_target": "Same CLI behavior on macOS (git and gh only; the live check reads /proc and keeps everything when it is unavailable).",
+    "prerequisites": [
+      "Rust CLI",
+      "git",
+      "gh",
+      "Synthetic repos"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3496",
+    "test_plan": "Unit tests cover the keep/remove matrix, PR lookup parsing, pushed and clean checks on real repos, and idle time ignoring build output; dry-run on each platform.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:mirrors",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: channel git mirrors keep fetch/transfer.unpackLimit=1, gc, and re-shallow over a size cap; never rewrites a mirror with local work or the ops archive.",
+    "macos_target": "Same CLI behavior on macOS (git-only); native evidence has not been recorded.",
+    "prerequisites": [
+      "Rust CLI",
+      "git",
+      "Synthetic repos; no live mirrors"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3494",
+    "test_plan": "Unit tests build real origin/mirror repos in a tempdir: config drift, lock skip, re-shallow under cap, still over cap, rewritten origin, local commits and dirty tree kept, ops-archive excluded.",
+    "status": "unverified",
     "evidence": null
   }
 ]

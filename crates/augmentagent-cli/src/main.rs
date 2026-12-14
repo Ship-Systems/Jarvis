@@ -173,6 +173,7 @@ mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
 mod mirrors;
+mod worktree_retention;
 mod resource_watch;
 mod build_storage;
 mod build_relocation;
@@ -862,6 +863,11 @@ enum Cmd {
         #[command(subcommand)]
         op: MirrorsOp,
     },
+    /// Autoship worktree retention (#3496). See docs/resource-protection.md (D7).
+    Worktrees {
+        #[command(subcommand)]
+        op: WorktreesOp,
+    },
     /// Live free-space watch with owner alerts (#3493): levels per volume,
     /// Discord on a change, `resource-status.json` for the dashboard. See
     /// docs/resource-protection.md.
@@ -1191,12 +1197,14 @@ enum DeployOp {
 }
 
 #[derive(Subcommand, Debug)]
-enum MirrorsOp {
-    /// Re-assert the pack config, gc, and re-shallow a mirror over
-    /// AUGMENTAGENT_MIRROR_CAP_GIB (default 1). Never rewrites a mirror
-    /// with local commits or changes, and never touches ops-archive.
-    Maintain {
-        /// Tell the owner about new trouble (once per mirror).
+enum ResourceOp {
+    /// Measure every watched volume, alert on a level change and write
+    /// `resource-status.json`. `augmentagent-resource-watch.timer` runs it
+    /// every five minutes; quiet when nothing changed.
+    Watch {
+        /// Tell the owner (Discord and/or Slack, per
+        /// AUGMENTAGENT_NOTIFY_SURFACES). Without it nothing is sent and
+        /// nothing is recorded as delivered.
         #[arg(long, default_value_t = false)]
         notify: bool,
         /// Machine-readable output.
@@ -1206,14 +1214,27 @@ enum MirrorsOp {
 }
 
 #[derive(Subcommand, Debug)]
-enum ResourceOp {
-    /// Measure every watched volume, alert on a level change and write
-    /// `resource-status.json`. `augmentagent-resource-watch.timer` runs it
-    /// every five minutes; quiet when nothing changed.
-    Watch {
-        /// Tell the owner (Discord and/or Slack, per
-        /// AUGMENTAGENT_NOTIFY_SURFACES). Without it nothing is sent and
-        /// nothing is recorded as delivered.
+enum WorktreesOp {
+    /// Remove `.self-improve-worktrees/*` whose PR is merged or closed,
+    /// with nothing unpushed, a clean tree, 14 days idle and nothing
+    /// running in it. Any doubt keeps the worktree.
+    Prune {
+        /// Report what would be removed; change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MirrorsOp {
+    /// Re-assert the pack config, gc, and re-shallow a mirror over
+    /// AUGMENTAGENT_MIRROR_CAP_GIB (default 1). Never rewrites a mirror
+    /// with local commits or changes, and never touches ops-archive.
+    Maintain {
+        /// Tell the owner about new trouble (once per mirror).
         #[arg(long, default_value_t = false)]
         notify: bool,
         /// Machine-readable output.
@@ -3776,14 +3797,19 @@ async fn main() -> Result<()> {
             }
         };
     }
-    // Mirror upkeep needs no database.
-    if let Cmd::Mirrors { op: MirrorsOp::Maintain { notify, json } } = cli.cmd {
-        let code = mirrors::run(notify, json).await?;
-        std::process::exit(code);
-    }
     // The resource watch needs no database: it has to run when nothing else can.
     if let Cmd::Resource { op: ResourceOp::Watch { notify, json } } = cli.cmd {
         let code = resource_watch::run(notify, json).await?;
+        std::process::exit(code);
+    }
+    // Worktree retention needs no database.
+    if let Cmd::Worktrees { op: WorktreesOp::Prune { dry_run, json } } = cli.cmd {
+        let code = worktree_retention::run(dry_run, json).await?;
+        std::process::exit(code);
+    }
+    // Mirror upkeep needs no database.
+    if let Cmd::Mirrors { op: MirrorsOp::Maintain { notify, json } } = cli.cmd {
+        let code = mirrors::run(notify, json).await?;
         std::process::exit(code);
     }
     // Build-output housekeeping needs no database either.
@@ -5329,6 +5355,7 @@ async fn main() -> Result<()> {
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
         Cmd::Mirrors { .. } => unreachable!("handled before database initialization"),
+        Cmd::Worktrees { .. } => unreachable!("handled before database initialization"),
         Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
@@ -12988,8 +13015,19 @@ impl QueryHandler for WikiQuerier {
         }
         // #3491 (spec D3, D7) — an owner full-mode turn. A conversation that
         // selected a non-Claude provider keeps the normal preset.
-        if augmentagent_approval_discord::interaction::is_full_mode_turn() && self.full_mode_provider_ok(ctx)? {
-            return self.answer_full(ctx, question).await;
+        if augmentagent_approval_discord::interaction::is_full_mode_turn() {
+            match self.full_mode_route(ctx)? {
+                full_mode_turn::Route::Full => return self.answer_full(ctx, question).await,
+                full_mode_turn::Route::Degraded(cause) => {
+                    let tag = full_mode_turn::limited_tag(&cause, chrono::Utc::now());
+                    let answer = augmentagent_approval_discord::interaction::full_mode_turn(
+                        false,
+                        self.answer(ctx, question),
+                    )
+                    .await?;
+                    return Ok(format!("{tag}\n{answer}"));
+                }
+            }
         }
         let discord_history = ctx.owner_authorized && ctx.channel_id.is_some_and(|channel| {
             std::env::var("DISCORD_QUERY_CHANNEL_ID").or_else(|_|std::env::var("DISCORD_CHANNEL_ID"))
@@ -13259,6 +13297,13 @@ impl QueryHandler for WikiQuerier {
         cx: augmentagent_approval_discord::owner_text::OwnerCommandCtx,
         text: &str,
     ) -> Option<augmentagent_approval_discord::owner_text::OwnerCommandOutcome> {
+        // #3491 — `/stop` and `/reset` for this conversation (spec D8, D10).
+        // Not in a yolo thread: it keeps its own command rules.
+        if augmentagent_store::yolo_threads::mark(cx.channel_id) == augmentagent_store::yolo_threads::ThreadMark::No {
+            if let Some(reply) = self.conversation_control(cx.guild_id, cx.channel_id, text) {
+                return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply));
+            }
+        }
         // #2208 — `/search`: configuration only, never a vendor call.
         let (availability, _) = web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
         if let Some(reply) = web::command::run(
