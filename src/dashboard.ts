@@ -77,6 +77,7 @@ import { createReplayRoutes } from "./web/replay";
 import { createAttachmentRoutes } from "./web/attachments";
 import { webReadDb } from "./web/routes";
 import { createActivityRoutes } from "./web/activity";
+import { createDraftingFetchRoutes } from "./web/draftingFetches";
 import { createLiveRoutes } from "./web/live";
 import { createPeopleRoutes, defaultWikiDir, palettePeople } from "./web/people";
 import { createBrainRoutes } from "./web/brainPage";
@@ -171,6 +172,8 @@ router.use(createReplayRoutes());
 router.use(createAttachmentRoutes({ answer: (turnId) => webReadDb().answerText(turnId), wikiDir: defaultWikiDir }));
 // A turn's live activity (tool calls, thinking, browser frame) for the loader.
 router.use(createActivityRoutes());
+// #3491 (spec R2) — web calls made while drafting replies.
+router.use(createDraftingFetchRoutes());
 // A running turn's TabAgent browser, live (#3090): an SSE proxy to the bridge.
 router.use(createLiveRoutes());
 // People / CRM view and relationship stats (#2797).
