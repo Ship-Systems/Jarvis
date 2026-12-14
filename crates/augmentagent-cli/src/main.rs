@@ -21,6 +21,7 @@ mod provider_migration_tests;
 mod model_tool;
 mod yolo_command;
 mod yolo_turn;
+mod full_mode_turn;
 mod web;
 #[cfg(test)]
 mod yolo_isolation_tests;
@@ -12575,6 +12576,7 @@ async fn run_reasoner_selftest(prompt: &str, profile: Option<&str>, tool_probe: 
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     };
     let probe = if tool_probe {
         let kind = selected.ok_or_else(|| anyhow::anyhow!("--tool-probe requires --profile"))?;
@@ -12732,6 +12734,24 @@ fn wiki_querier(
 ///
 /// Returns `None` when me.md is missing or has none of the wanted sections
 /// (fresh installs) — the prompt then behaves exactly as before.
+/// The prompt for an owner turn: the owner's standing rules and the current
+/// time ahead of the question. Shared by normal and full-mode turns (#3491).
+fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
+    // #389 — prepend the owner's standing rules as a highest-priority
+    // block so they apply on the first attempt, every turn.
+    let prompt = match owner_rules_block(&wiki_root) {
+        Some(rules) => format!(
+            "<owner_rules>\nStanding rules from the owner (wiki/about/me.md). These are \
+             HIGHEST PRIORITY: when they conflict with any default behavior in your \
+             instructions, the owner's rules win. Apply them on the first attempt, \
+             without being asked.\n\n{rules}</owner_rules>\n\n{question}"
+        ),
+        None => question.to_string(),
+    };
+    // #236 — prepend the current time so the agent can reason about "now".
+    format!("{}{prompt}", now_awareness_line())
+}
+
 fn owner_rules_block(wiki_root: &std::path::Path) -> Option<String> {
     // "Writing style preferences" = how drafts read; "Agent behavior rules"
     // = how turns are conducted (deliverable placement, routing). The split
@@ -12942,6 +12962,11 @@ impl QueryHandler for WikiQuerier {
         if augmentagent_approval_discord::interaction::is_yolo_turn() {
             return self.answer_yolo(ctx, question).await;
         }
+        // #3491 (spec D3, D7) — an owner full-mode turn. A conversation that
+        // selected a non-Claude provider keeps the normal preset.
+        if augmentagent_approval_discord::interaction::is_full_mode_turn() && self.full_mode_provider_ok(ctx)? {
+            return self.answer_full(ctx, question).await;
+        }
         let discord_history = ctx.owner_authorized && ctx.channel_id.is_some_and(|channel| {
             std::env::var("DISCORD_QUERY_CHANNEL_ID").or_else(|_|std::env::var("DISCORD_CHANNEL_ID"))
                 .ok().and_then(|v|v.parse::<u64>().ok()) == Some(channel.get())
@@ -13031,19 +13056,7 @@ impl QueryHandler for WikiQuerier {
             notify::router(),
             origin,
         )));
-        // #389 — prepend the owner's standing rules as a highest-priority
-        // block so they apply on the first attempt, every turn.
-        let prompt = match owner_rules_block(&self.wiki_root) {
-            Some(rules) => format!(
-                "<owner_rules>\nStanding rules from the owner (wiki/about/me.md). These are \
-                 HIGHEST PRIORITY: when they conflict with any default behavior in your \
-                 instructions, the owner's rules win. Apply them on the first attempt, \
-                 without being asked.\n\n{rules}</owner_rules>\n\n{question}"
-            ),
-            None => question.to_string(),
-        };
-        // #236 — prepend the current time so the agent can reason about "now".
-        let prompt = format!("{}{prompt}", now_awareness_line());
+        let prompt = owner_prompt(&self.wiki_root, question);
         // #446 — see `wiki ask`: the Discord reply must carry every text block
         // the model emitted, not just the trailing wiki-filing receipt.
         // The dispatch override is resolved once, before the option set is

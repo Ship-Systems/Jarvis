@@ -946,3 +946,80 @@ async fn web_turns_hand_composer_attachments_to_the_model() {
     let replay = runner.submit_with(&thread, turn_id, "", &[id.to_string()]).unwrap();
     assert_eq!((replay.fresh, replay.status), (false, WebTurnStatus::Done), "a replay runs nothing");
 }
+
+fn capturing_querier(root: &Path) -> (WikiQuerier, Arc<Mutex<Vec<ReasonerOpts>>>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut handler = querier(root, &Arc::new(RecordingNativeProvider::new(ProviderKind::Claude)));
+    handler.reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![(ProviderKind::Claude, Arc::new(OptsCapture(Arc::clone(&captured))) as Arc<dyn Reasoner>)],
+        augmentagent_channel_core::cooldown::CooldownLatch::at(root.join("cooldowns.json")),
+    ));
+    (handler, captured)
+}
+
+/// #3491 (spec D3, D7, D12) — the full-mode marker selects the full-mode
+/// preset, and only while the kill switch is on. Without the marker every
+/// turn keeps the normal preset.
+#[tokio::test]
+async fn the_full_mode_marker_selects_owner_full_opts_only_with_the_switch_on() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::the_full_mode_marker_selects_owner_full_opts_only_with_the_switch_on",
+        "WEB_TURN_FULL_MODE_ROOT",
+    ) else {
+        return;
+    };
+    let (handler, captured) = capturing_querier(&root);
+    let discord = augmentagent_approval_discord::AuditCtx {
+        session_id: "2:10".into(),
+        guild_id: Some(1),
+        http: None,
+        channel_id: Some(serenity::model::id::ChannelId::new(2)),
+        owner_authorized: true,
+    };
+    use augmentagent_approval_discord::interaction::full_mode_turn;
+    std::env::set_var("AUGMENTAGENT_FULL_MODE", "on");
+    full_mode_turn(true, handler.answer(&discord, "hi")).await.unwrap();
+    full_mode_turn(false, handler.answer(&discord, "hi")).await.unwrap();
+    handler.answer(&discord, "hi").await.unwrap();
+    std::env::set_var("AUGMENTAGENT_FULL_MODE", "off");
+    full_mode_turn(true, handler.answer(&discord, "hi")).await.unwrap();
+    std::env::remove_var("AUGMENTAGENT_FULL_MODE");
+    full_mode_turn(true, handler.answer(&discord, "hi")).await.unwrap();
+
+    let calls = captured.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    assert!(calls[0].full_mode, "marker and switch on");
+    assert!(calls[0].audit_notifier.is_none(), "no high-risk pings in full mode");
+    assert_eq!(calls[0].session_id.as_deref(), Some("2:10"), "audit id stays per turn");
+    assert!(calls[0].system_prompt.contains("Full mode"));
+    for (i, call) in calls.iter().enumerate().skip(1) {
+        assert!(!call.full_mode, "call {i} must use the normal preset");
+    }
+}
+
+/// #3491 (spec D3) — a dashboard turn runs in full mode only when Node sent
+/// `full_mode` (an Access login); an ordinary submit stays normal.
+#[tokio::test]
+async fn a_dashboard_turn_runs_in_full_mode_only_when_submitted_as_full_mode() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::a_dashboard_turn_runs_in_full_mode_only_when_submitted_as_full_mode",
+        "WEB_TURN_FULL_MODE_WEB_ROOT",
+    ) else {
+        return;
+    };
+    std::env::set_var("AUGMENTAGENT_FULL_MODE", "on");
+    let (handler, captured) = capturing_querier(&root);
+    let store = handler.conversation_store.clone().unwrap();
+    let runner = WebTurnRunner::new(Arc::clone(&store), Arc::new(handler), root.display().to_string());
+    let thread = store.web_create_thread(None).unwrap();
+    let plain = "0193a000-0000-7000-8000-000000000101";
+    let full = "0193a000-0000-7000-8000-000000000102";
+    runner.submit_full(&thread.id, plain, "hello", &[], false).unwrap();
+    terminal(&store, plain).await;
+    runner.submit_full(&thread.id, full, "hello again", &[], true).unwrap();
+    terminal(&store, full).await;
+    let calls = captured.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{} calls", calls.len());
+    assert!(!calls[0].full_mode, "a plain dashboard submit keeps the normal preset");
+    assert!(calls[1].full_mode, "an Access submit runs in full mode");
+}

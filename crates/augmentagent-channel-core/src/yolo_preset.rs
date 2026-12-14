@@ -176,6 +176,7 @@ pub fn yolo_opts(wiki_root: PathBuf, repo_root: PathBuf, workspace: PathBuf) -> 
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
