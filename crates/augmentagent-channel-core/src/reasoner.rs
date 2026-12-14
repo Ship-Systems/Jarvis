@@ -358,6 +358,17 @@ pub(crate) fn caller_tag(opts: &ReasonerOpts) -> String {
 /// than a triage/draft call — give them 2× the base budget so the watchdog
 /// catches hangs, not honest work.
 pub(crate) fn reasoner_timeout_for(opts: &ReasonerOpts) -> std::time::Duration {
+    // #3491 (spec D11) — a full-mode turn may get its own budget. Full mode
+    // keeps no handoff journal, so the retention floor is unaffected.
+    if opts.full_mode {
+        if let Some(secs) = std::env::var("AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|s| *s > 0)
+        {
+            return std::time::Duration::from_secs(secs);
+        }
+    }
     reasoner_timeout_for_class(crate::providers::classify(opts))
 }
 
@@ -6046,6 +6057,21 @@ echo "{{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"reviewed\"}
         assert!(!ask_opts(wiki.path().into(), repo.path().into()).full_mode);
         assert!(!triage_opts(None).full_mode);
         assert!(!draft_opts(String::new(), None).full_mode);
+    }
+
+    #[test]
+    fn the_full_mode_timeout_override_applies_to_full_mode_only() {
+        let _guard = audit_env_guard();
+        let (_repo, _wiki, full) = owner_full_fixture();
+        let other = triage_opts(None);
+        std::env::remove_var("AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS");
+        assert_eq!(reasoner_timeout_for(&full), reasoner_timeout() * 2, "default: the full-agentic budget");
+        std::env::set_var("AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS", "10800");
+        let overridden = reasoner_timeout_for(&full);
+        let untouched = reasoner_timeout_for(&other);
+        std::env::remove_var("AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS");
+        assert_eq!(overridden, std::time::Duration::from_secs(10800));
+        assert_eq!(untouched, reasoner_timeout(), "other presets keep their class budget");
     }
 
     #[test]
