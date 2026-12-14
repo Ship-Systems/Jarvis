@@ -1282,6 +1282,20 @@
     "evidence": null
   },
   {
+    "id": "cli:session",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: ends terminal Claude/Codex sessions (app-*.scope, never augmentagent*) idle over 72 h holding over 2 GiB; journals and reports each with a resume command.",
+    "macos_target": "Equivalent on macOS needs a different session/terminal model (no cgroups or /proc); not implemented.",
+    "prerequisites": [
+      "Rust CLI",
+      "Synthetic candidates; no live processes"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3497",
+    "test_plan": "Unit tests cover the eligibility matrix, /proc stat parsing, tree discovery, the 3-per-pass cap, journal rows, dry run and notification flag.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
     "id": "cli:service",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent service; record its command-specific effects and authorization.",
@@ -4711,17 +4725,47 @@
     "evidence": null
   },
   {
-    "id": "cli:session",
+    "id": "cli:worktrees",
     "source": "crates/augmentagent-cli/src/main.rs",
-    "linux_baseline": "Hourly: ends terminal Claude/Codex sessions (app-*.scope, never augmentagent*) idle over 72 h holding over 2 GiB; journals and reports each with a resume command.",
-    "macos_target": "Equivalent on macOS needs a different session/terminal model (no cgroups or /proc); not implemented.",
+    "linux_baseline": "Hourly: removes Autoship worktrees whose PR is merged or closed, with nothing unpushed, a clean tree, 14 days idle and nothing running in them.",
+    "macos_target": "Same CLI behavior on macOS (git and gh only; the live check reads /proc and keeps everything when it is unavailable).",
     "prerequisites": [
       "Rust CLI",
-      "Synthetic candidates; no live processes"
+      "git",
+      "gh",
+      "Synthetic repos"
     ],
-    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3497",
-    "test_plan": "Unit tests cover the eligibility matrix, /proc stat parsing, tree discovery, the 3-per-pass cap, journal rows, dry run and notification flag.",
-    "status": "gap",
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3496",
+    "test_plan": "Unit tests cover the keep/remove matrix, PR lookup parsing, pushed and clean checks on real repos, and idle time ignoring build output; dry-run on each platform.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/draftingFetches:GET:/api/web/drafting-fetches",
+    "source": "src/web/draftingFetches.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/drafting-fetches with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/drafting-fetches with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic tool-audit log"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/drafting-fetches in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/draftingFetches:GET:/web/drafting-fetches",
+    "source": "src/web/draftingFetches.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/drafting-fetches with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/drafting-fetches with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic tool-audit log"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/drafting-fetches in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
     "evidence": null
   }
 ]

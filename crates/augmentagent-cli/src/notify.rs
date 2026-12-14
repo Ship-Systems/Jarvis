@@ -266,11 +266,11 @@ const CLI: &str = "crates/augmentagent-cli/src/main.rs";
 pub static PRODUCERS: &[Producer] = &[
     // -- Routed here (#1295) -------------------------------------------------
     p("email_digest", CLI, "notify_owner(", 1, routed(C::Digest, D::Channel), "`digest --post-discord`: the email digest"),
+    p("session_reap", "crates/augmentagent-cli/src/session_reap.rs", "notify_owner(", 1, routed(C::Health, D::Webhook), "`session reap --notify`: an idle terminal session was ended, with its resume command (#3497)"),
     p("research_digest", "crates/augmentagent-cli/src/research.rs", "notify_owner(", 2, routed(C::Research, D::Channel), "`research`: the daily research digest"),
     p("calendar_alert", "crates/augmentagent-cli/src/notify.rs", "notify_owner(", 0, routed(C::Reminder, D::Channel), "calendar reminders and conflict alerts (RoutedAlertSink)"),
     p("tool_audit", "crates/augmentagent-cli/src/notify.rs", "notify_owner(", 0, routed(C::Audit, D::Origin), "high-risk tool call notices (RoutedAuditNotifier)"),
     p("autopr_health", "crates/augmentagent-cli/src/autopr_health.rs", "notify_owner(", 1, routed(C::Health, D::Webhook), "`autopr-health --notify`: auto-PR health alerts"),
-    p("session_reap", "crates/augmentagent-cli/src/session_reap.rs", "notify_owner(", 1, routed(C::Health, D::Webhook), "`session reap --notify`: an idle terminal session was ended, with its resume command (#3497)"),
     p("resource_watch", "crates/augmentagent-cli/src/resource_watch.rs", "notify_owner(", 1, routed(C::Health, D::Webhook), "`resource watch --notify`: low-disk alerts and autoship intake pause/resume (#3493)"),
     p("self_improve", "crates/augmentagent-cli/src/self_improve.rs", "notify_owner(", 1, routed(C::Review, D::Webhook), "self-improve / auto-PR review results"),
     p("provider_auth", "crates/augmentagent-cli/src/provider_auth_watch.rs", "notify_owner(", 1, routed(C::Health, D::Webhook), "a provider login was lost or restored on the daemon host"),
@@ -350,6 +350,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("yolo_thread_replies", "crates/augmentagent-approval-discord/src/event_handler.rs", "CreateMessage::new(", 4, REPLY, "yolo thread gate notices, and the intro and could-not-register messages posted in a new yolo thread (#2219)"),
     p("relay_replies", "crates/augmentagent-approval-discord/src/event_handler.rs", "send_message(&", 1, REPLY, "refusal of a command relayed through a trusted webhook"),
     p("relay_replies", "crates/augmentagent-approval-discord/src/event_handler.rs", "CreateMessage::new(", 1, REPLY, "refusal of a command relayed through a trusted webhook"),
+    p("full_mode_status", "crates/augmentagent-approval-discord/src/event_handler.rs", "CreateMessage::new(", 1, REPLY, "full-mode progress status in the owner conversation, edited every five minutes and deleted when the turn ends (#3491)"),
     p("phone_transcripts", "crates/augmentagent-approval-discord/src/phone_delivery.rs", "send_message(&", 1, REPLY, "phone transcripts restricted to the originating owner conversation"),
     p("phone_transcripts", "crates/augmentagent-approval-discord/src/phone_delivery.rs", "CreateMessage::new(", 1, REPLY, "phone transcripts restricted to the originating owner conversation"),
     p("autoship_replies", "crates/augmentagent-approval-discord/src/autoship.rs", "send_message(&", 1, REPLY, "autoship acknowledgements restricted to the verified originating owner DM"),
