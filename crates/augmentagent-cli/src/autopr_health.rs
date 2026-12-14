@@ -83,6 +83,8 @@ pub struct HealthInputs {
     /// #3493 — `resource watch` published a fresh status here, so disk
     /// alerts are its job; the disk rules stay quiet to avoid a double ping.
     pub disk_owned_elsewhere: bool,
+    /// #3493 — the resource watch is installed here but stopped reporting.
+    pub resource_watch_stale: bool,
     /// #3199 — `augmentagent-autopr.service` is active. Read on worker-only.
     pub worker_active: bool,
     /// #3260 — `(first, last)` of the current run of `controller rollout
@@ -491,6 +493,15 @@ pub fn disk_findings(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     let mut out = Vec::new();
     if i.disk_owned_elsewhere {
         return out;
+    }
+    if i.resource_watch_stale {
+        out.push(Finding {
+            severity: Severity::Warn,
+            code: "resource-watch-stale",
+            detail: "the resource watch has stopped reporting; disk alerts fall back to this check".into(),
+            fix: "`systemctl --user status augmentagent-resource-watch.timer` and its log, \
+                  `resource-watch.log` in the state dir.".into(),
+        });
     }
     let disks = [("/", i.free_gb_root), ("the gate target", i.free_gb_gate)]
         .into_iter()
@@ -1762,7 +1773,8 @@ fn disk_inputs(repo_root: &Path, gate_dir: &Path, now: DateTime<Utc>) -> HealthI
         free_gb_gate: gate_dir.exists().then(|| free_gb(gate_dir)).flatten(),
         free_gb_elsewhere,
         disk_drops,
-        disk_owned_elsewhere: crate::resource_watch::is_reporting(now),
+        disk_owned_elsewhere: crate::resource_watch::watch_state(now) == crate::resource_watch::WatchState::Reporting,
+        resource_watch_stale: crate::resource_watch::watch_state(now) == crate::resource_watch::WatchState::Stale,
         ..Default::default()
     }
 }
@@ -1829,6 +1841,7 @@ pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) 
         free_gb_elsewhere: disk.free_gb_elsewhere,
         disk_drops: disk.disk_drops,
         disk_owned_elsewhere: disk.disk_owned_elsewhere,
+        resource_watch_stale: disk.resource_watch_stale,
         snapshot_budget: crate::deploy_snapshot::snapshot_root()
             .and_then(|root| crate::deploy_snapshot::budget_status(&root)),
         free_gb_gate: disk.free_gb_gate,
@@ -2093,6 +2106,20 @@ mod tests {
         assert!(analyze(&HealthInputs { disk_owned_elsewhere: true, free_gb_root: Some(0.6), ..healthy() }, &t)
             .iter()
             .all(|f| !f.code.starts_with("disk-")));
+    }
+
+    /// #3493 — who watches the watcher: autopr-health runs on its own timer,
+    /// so a resource watch that stopped reporting is caught here, and the
+    /// disk rules speak again in its place.
+    #[test]
+    fn a_stale_resource_watch_is_reported_and_disk_rules_resume() {
+        let t = Thresholds { free_gb_floor: 25.0, ..Default::default() };
+        let i = HealthInputs { resource_watch_stale: true, free_gb_root: Some(0.6), ..Default::default() };
+        let codes: Vec<_> = disk_findings(&i, &t).iter().map(|f| (f.code, f.severity)).collect();
+        assert!(codes.contains(&("resource-watch-stale", Severity::Warn)), "{codes:?}");
+        assert!(codes.iter().any(|(c, _)| *c == "disk-low"), "{codes:?}");
+        let quiet = HealthInputs { free_gb_root: Some(40.0), ..Default::default() };
+        assert!(disk_findings(&quiet, &t).is_empty());
     }
 
     #[test]
@@ -2491,6 +2518,7 @@ mod tests {
             daemon_active: true,
             worker_only: false,
             disk_owned_elsewhere: false,
+            resource_watch_stale: false,
             worker_active: false,
             rollout_pending: None,
             last_provider_hold: None,
