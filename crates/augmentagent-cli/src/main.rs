@@ -171,6 +171,7 @@ mod db_compact;
 mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
+mod resource_watch;
 mod build_storage;
 mod build_relocation;
 // #1930 — the storage admission authority, its growth ledger and its
@@ -853,6 +854,13 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
+    /// Live free-space watch with owner alerts (#3493): levels per volume,
+    /// Discord on a change, `resource-status.json` for the dashboard. See
+    /// docs/resource-protection.md.
+    Resource {
+        #[command(subcommand)]
+        op: ResourceOp,
+    },
     Doctor {
         /// Force JSON (`--json`) or human table. Default: auto — JSON when
         /// stdout is piped, table on a tty.
@@ -1171,6 +1179,23 @@ enum DeployOp {
         /// Replace an existing file.
         #[arg(long, default_value_t = false)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ResourceOp {
+    /// Measure every watched volume, alert on a level change and write
+    /// `resource-status.json`. `augmentagent-resource-watch.timer` runs it
+    /// every five minutes; quiet when nothing changed.
+    Watch {
+        /// Tell the owner (Discord and/or Slack, per
+        /// AUGMENTAGENT_NOTIFY_SURFACES). Without it nothing is sent and
+        /// nothing is recorded as delivered.
+        #[arg(long, default_value_t = false)]
+        notify: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -3728,6 +3753,11 @@ async fn main() -> Result<()> {
             }
         };
     }
+    // The resource watch needs no database: it has to run when nothing else can.
+    if let Cmd::Resource { op: ResourceOp::Watch { notify, json } } = cli.cmd {
+        let code = resource_watch::run(notify, json).await?;
+        std::process::exit(code);
+    }
     // Build-output housekeeping needs no database either.
     if let Cmd::Disk { ref op } = cli.cmd {
         let repo_root = std::env::current_dir().context("current_dir")?;
@@ -5274,6 +5304,7 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
+        Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
