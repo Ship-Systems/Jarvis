@@ -80,6 +80,9 @@ pub struct HealthInputs {
     /// #3199 — this host's role is `worker-only`: no local daemon, and the
     /// worker unit is the liveness signal.
     pub worker_only: bool,
+    /// #3493 — `resource watch` published a fresh status here, so disk
+    /// alerts are its job; the disk rules stay quiet to avoid a double ping.
+    pub disk_owned_elsewhere: bool,
     /// #3199 — `augmentagent-autopr.service` is active. Read on worker-only.
     pub worker_active: bool,
     /// #3260 — `(first, last)` of the current run of `controller rollout
@@ -482,6 +485,55 @@ fn mins_since(now: DateTime<Utc>, then: DateTime<Utc>) -> i64 {
 
 /// The rules. Order is severity-then-cause, so the first line of a Discord
 /// message is the thing to act on.
+/// #3492 — the disk rules alone. They judge *this* box whatever its auto-ship
+/// role, so a daemon-only host still hears that its own disks are filling.
+pub fn disk_findings(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if i.disk_owned_elsewhere {
+        return out;
+    }
+    let disks = [("/", i.free_gb_root), ("the gate target", i.free_gb_gate)]
+        .into_iter()
+        .chain(i.free_gb_elsewhere.iter().map(|(l, gb)| (l.as_str(), Some(*gb))));
+    for (label, free) in disks {
+        if let Some(gb) = free {
+            if gb < t.free_gb_floor {
+                out.push(Finding {
+                    severity: Severity::Alert,
+                    code: "disk-low",
+                    detail: format!(
+                        "{label} has {gb:.1} GB free, below the {:.0} GB a workspace \
+                         test build needs",
+                        t.free_gb_floor
+                    ),
+                    fix: "Automatic cleanup could not restore build headroom. Inspect \
+                          `augmentagent disk prune --dry-run` for busy or unmanaged targets."
+                        .into(),
+                });
+            }
+        }
+    }
+
+    // #1409 — a runaway writer, caught before the floor: a build cache that
+    // adds tens of GB between two checks fills the volume within the day.
+    for d in &i.disk_drops {
+        if d.lost_gb >= t.disk_drop_gb {
+            out.push(Finding {
+                severity: Severity::Warn,
+                code: "disk-shrinking",
+                detail: format!(
+                    "{} lost {:.0} GB in {:.1} h ({:.1} GB left)",
+                    d.label, d.lost_gb, d.hours, d.free_gb
+                ),
+                fix: "`augmentagent disk prune --dry-run` shows what is cold; \
+                      `augmentagent disk status` shows what lives on each filesystem."
+                    .into(),
+            });
+        }
+    }
+    out
+}
+
 pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     let Some(now) = i.now_or_epoch else {
@@ -653,45 +705,7 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
         });
     }
 
-    let disks = [("/", i.free_gb_root), ("the gate target", i.free_gb_gate)]
-        .into_iter()
-        .chain(i.free_gb_elsewhere.iter().map(|(l, gb)| (l.as_str(), Some(*gb))));
-    for (label, free) in disks {
-        if let Some(gb) = free {
-            if gb < t.free_gb_floor {
-                out.push(Finding {
-                    severity: Severity::Alert,
-                    code: "disk-low",
-                    detail: format!(
-                        "{label} has {gb:.1} GB free, below the {:.0} GB a workspace \
-                         test build needs",
-                        t.free_gb_floor
-                    ),
-                    fix: "Automatic cleanup could not restore build headroom. Inspect \
-                          `augmentagent disk prune --dry-run` for busy or unmanaged targets."
-                        .into(),
-                });
-            }
-        }
-    }
-
-    // #1409 — a runaway writer, caught before the floor: a build cache that
-    // adds tens of GB between two checks fills the volume within the day.
-    for d in &i.disk_drops {
-        if d.lost_gb >= t.disk_drop_gb {
-            out.push(Finding {
-                severity: Severity::Warn,
-                code: "disk-shrinking",
-                detail: format!(
-                    "{} lost {:.0} GB in {:.1} h ({:.1} GB left)",
-                    d.label, d.lost_gb, d.hours, d.free_gb
-                ),
-                fix: "`augmentagent disk prune --dry-run` shows what is cold; \
-                      `augmentagent disk status` shows what lives on each filesystem."
-                    .into(),
-            });
-        }
-    }
+    out.extend(disk_findings(i, t));
 
     // #1815 — only pinned, referenced, newest-per-database or evidence
     // material is left, so `deploy snapshot` refuses new rollback points.
@@ -1723,23 +1737,12 @@ fn workflow_metrics(config:&crate::autoship_deployment::WorkerWorkflowConfigurat
     Ok(WorkflowMetrics{allowance,allowance_error,unresolved_holds,capacity_waits,capacity_wait_error,global_model_budget})
 }
 
-/// Gather everything the rules need from this box.
-pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) -> HealthInputs {
-    let worker_only = role == crate::autopr_host_role::HostRole::WorkerOnly;
-    let now = Utc::now();
-    let dir = state_dir();
-    // #1413 — right after a rotation the live log is nearly empty; the tail
-    // of the rotated one keeps the last hours in view.
-    let log = crate::log_rotate::tail_with_rotated(&dir.join("stderr.log"), 4 * 1024 * 1024)
-        .unwrap_or_default();
-    let gate_dir = crate::disk::gate_target_dir();
-
-    let deploy = deploy_state(repo_root, &dir);
-    let (running_binary, unit_dropins) = running_binary(repo_root);
-    // #1409 — everything beyond `/` and the gate cache, de-duplicated by
-    // mount, plus how fast each is shrinking since the last check.
+/// #1409/#3492 — free space on `/`, the gate cache and every other watched
+/// filesystem (one reading per mount), plus how fast each is shrinking since
+/// the last check. Only the disk fields of the result are set.
+fn disk_inputs(repo_root: &Path, gate_dir: &Path, now: DateTime<Utc>) -> HealthInputs {
     let filesystems = crate::disk::read_filesystems(repo_root);
-    let already = [Path::new("/"), gate_dir.as_path()].map(crate::disk::device_id);
+    let already = [Path::new("/"), gate_dir].map(crate::disk::device_id);
     let free_gb_elsewhere = filesystems
         .iter()
         .filter(|r| !already.contains(&Some(r.dev)))
@@ -1753,6 +1756,31 @@ pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) 
         DISK_DROP_WINDOW_HOURS,
     );
     crate::disk::save_readings(&filesystems, now);
+    HealthInputs {
+        now_or_epoch: Some(now),
+        free_gb_root: free_gb(Path::new("/")),
+        free_gb_gate: gate_dir.exists().then(|| free_gb(gate_dir)).flatten(),
+        free_gb_elsewhere,
+        disk_drops,
+        disk_owned_elsewhere: crate::resource_watch::is_reporting(now),
+        ..Default::default()
+    }
+}
+
+/// Gather everything the rules need from this box.
+pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) -> HealthInputs {
+    let worker_only = role == crate::autopr_host_role::HostRole::WorkerOnly;
+    let now = Utc::now();
+    let dir = state_dir();
+    // #1413 — right after a rotation the live log is nearly empty; the tail
+    // of the rotated one keeps the last hours in view.
+    let log = crate::log_rotate::tail_with_rotated(&dir.join("stderr.log"), 4 * 1024 * 1024)
+        .unwrap_or_default();
+    let gate_dir = crate::disk::gate_target_dir();
+
+    let deploy = deploy_state(repo_root, &dir);
+    let (running_binary, unit_dropins) = running_binary(repo_root);
+    let disk = disk_inputs(repo_root, &gate_dir, now);
     // #1658 — a missing or unreadable router configuration is direct routing
     // as far as this rule is concerned: quiet, never an outage.
     let gateway_health = match augmentagent_channel_core::model_router::load() {
@@ -1797,15 +1825,13 @@ pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) 
         deploy_lag_mins: deploy.1,
         running_binary,
         unit_dropins,
-        free_gb_root: free_gb(Path::new("/")),
-        free_gb_elsewhere,
-        disk_drops,
+        free_gb_root: disk.free_gb_root,
+        free_gb_elsewhere: disk.free_gb_elsewhere,
+        disk_drops: disk.disk_drops,
+        disk_owned_elsewhere: disk.disk_owned_elsewhere,
         snapshot_budget: crate::deploy_snapshot::snapshot_root()
             .and_then(|root| crate::deploy_snapshot::budget_status(&root)),
-        free_gb_gate: gate_dir
-            .exists()
-            .then(|| free_gb(&gate_dir))
-            .flatten(),
+        free_gb_gate: disk.free_gb_gate,
         red_main_since: resolve_red_since(
             read_baseline_red(&dir),
             current_origin_main(repo_root).as_deref(),
@@ -1838,52 +1864,30 @@ pub async fn run(repo_root: &Path, notify: bool, json: bool) -> anyhow::Result<i
     run_for_role(crate::autopr_host_role::current(), repo_root, notify, json).await
 }
 
-/// #3037 — on a daemon-only host the worker (and everything this checks
-/// about it) lives on another machine: say so, report nothing, exit 0. An
-/// invalid role refuses with `autopr-host-role-invalid`.
+/// #3037 — on a daemon-only host the worker lives on another machine, so only
+/// this box's disk rules run (#3492; see `daemon_only_report`). An invalid
+/// role refuses with `autopr-host-role-invalid`.
 async fn run_for_role(role: anyhow::Result<crate::autopr_host_role::HostRole>, repo_root: &Path, notify: bool, json: bool) -> anyhow::Result<i32> {
     let role = role?;
-    if role == crate::autopr_host_role::HostRole::DaemonOnly {
-        const REMOTE: &str = "auto-ship worker hosted remotely (daemon-only)";
-        if json { println!("[]"); eprintln!("{REMOTE}"); } else { println!("{REMOTE}"); }
-        return Ok(0);
-    }
-    // Cleanup is best effort and uses the same exclusion as builds. Busy
-    // storage remains visible in the findings and is retried next health tick.
     let thresholds = Thresholds { free_gb_floor: crate::build_storage::admission_floor_gb(), ..Default::default() };
-    let before = crate::disk::read_filesystems(repo_root);
-    let mut cleanup_detail = String::new();
-    if before.iter().any(|r| r.free_gb < thresholds.free_gb_floor) {
-        let mut cleanup = Vec::new();
-        let result = crate::disk::run_prune(repo_root, &crate::disk::Options::default(), &mut cleanup);
-        cleanup_detail = String::from_utf8_lossy(&cleanup).into_owned();
-        if let Err(error) = &result { cleanup_detail.push_str(&format!("cleanup failed: {error:#}")); }
-        tracing::info!(result = ?result, cleanup = %cleanup_detail, "disk pressure reconciliation");
+    let cleanup_detail = reconcile_disk_pressure(repo_root, &thresholds);
+    if role == crate::autopr_host_role::HostRole::DaemonOnly {
+        let now = Utc::now();
+        let inputs = disk_inputs(repo_root, &crate::disk::gate_target_dir(), now);
+        return Ok(daemon_only_report(&inputs, &thresholds, &cleanup_detail, notify, json, |text| async move {
+            notify_owner_of(&text).await;
+        })
+        .await);
     }
     let inputs = collect(repo_root, role).await;
     let mut findings = analyze(&inputs, &thresholds);
     if let Some(finding) = deployment_finding(&crate::autoship_deployment::inspect(repo_root).await) {
         findings.push(finding);
     }
-    for finding in findings.iter_mut().filter(|f| f.code == "disk-low") {
-        if !cleanup_detail.is_empty() {
-            finding.fix.push_str(&format!(" Cleanup result: {}", cleanup_detail.chars().take(800).collect::<String>()));
-        }
-    }
+    attach_cleanup(&mut findings, &cleanup_detail);
 
     if json {
-        let payload: Vec<_> = findings
-            .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "severity": f.severity.as_str(),
-                    "code": f.code,
-                    "detail": f.detail,
-                    "fix": f.fix,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        println!("{}", findings_json(&findings));
     } else {
         println!("{}", render_text(&findings, &inputs));
     }
@@ -1895,6 +1899,96 @@ async fn run_for_role(role: anyhow::Result<crate::autopr_host_role::HostRole>, r
     Ok(i32::from(
         findings.iter().any(|f| f.severity == Severity::Alert),
     ))
+}
+
+/// Cleanup is best effort and uses the same exclusion as builds. Busy storage
+/// remains visible in the findings and is retried next health tick.
+fn reconcile_disk_pressure(repo_root: &Path, thresholds: &Thresholds) -> String {
+    let before = crate::disk::read_filesystems(repo_root);
+    let mut cleanup_detail = String::new();
+    if before.iter().any(|r| r.free_gb < thresholds.free_gb_floor) {
+        let mut cleanup = Vec::new();
+        let result = crate::disk::run_prune(repo_root, &crate::disk::Options::default(), &mut cleanup);
+        cleanup_detail = String::from_utf8_lossy(&cleanup).into_owned();
+        if let Err(error) = &result { cleanup_detail.push_str(&format!("cleanup failed: {error:#}")); }
+        tracing::info!(result = ?result, cleanup = %cleanup_detail, "disk pressure reconciliation");
+    }
+    cleanup_detail
+}
+
+fn attach_cleanup(findings: &mut [Finding], cleanup_detail: &str) {
+    for finding in findings.iter_mut().filter(|f| f.code == "disk-low") {
+        if !cleanup_detail.is_empty() {
+            finding.fix.push_str(&format!(" Cleanup result: {}", cleanup_detail.chars().take(800).collect::<String>()));
+        }
+    }
+}
+
+fn findings_json(findings: &[Finding]) -> String {
+    let payload: Vec<_> = findings
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "severity": f.severity.as_str(),
+                "code": f.code,
+                "detail": f.detail,
+                "fix": f.fix,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&payload).expect("findings serialize")
+}
+
+/// #3492 — this host's own disk findings, titled for what they are rather
+/// than as an auto-PR loop problem. `None` when there is nothing to say.
+fn disk_report(findings: &[Finding]) -> Option<String> {
+    let body = report(findings)?;
+    let alerts = findings.iter().filter(|f| f.severity == Severity::Alert).count();
+    let title = if alerts > 0 {
+        format!("🚨 this host's disks need attention — {alerts} alert(s)\n")
+    } else {
+        "⚠️ this host's disks are filling\n".to_string()
+    };
+    Some(match body.split_once('\n') {
+        Some((_, rest)) => format!("{title}{rest}"),
+        None => title,
+    })
+}
+
+/// #3037/#3492 — on a daemon-only host the worker (and everything this checks
+/// about it) lives on another machine, but this box's own disks still fill.
+/// Run only the disk rules: quiet (the one-line notice, exit 0) when they
+/// pass; otherwise report and notify, exiting 1 on an alert.
+async fn daemon_only_report<F, Fut>(
+    inputs: &HealthInputs,
+    t: &Thresholds,
+    cleanup_detail: &str,
+    notify: bool,
+    json: bool,
+    notifier: F,
+) -> i32
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    const REMOTE: &str = "auto-ship worker hosted remotely (daemon-only)";
+    let mut findings = disk_findings(inputs, t);
+    attach_cleanup(&mut findings, cleanup_detail);
+    if json {
+        println!("{}", findings_json(&findings));
+        eprintln!("{REMOTE}");
+    } else {
+        if let Some(text) = disk_report(&findings) {
+            println!("{text}");
+        }
+        println!("{REMOTE}");
+    }
+    if notify {
+        if let Some(text) = disk_report(&findings) {
+            notifier(text).await;
+        }
+    }
+    i32::from(findings.iter().any(|f| f.severity == Severity::Alert))
 }
 
 async fn notify_findings<F, Fut>(
@@ -1935,17 +2029,82 @@ mod tests {
     // (tests continue below; the #1030 case is appended at the end)
     use super::*;
     #[tokio::test]
-    async fn daemon_only_role_reports_no_findings() {
-        use crate::autopr_host_role::HostRole;
-        // A repo root with nothing in it: any real check would alert.
+    async fn an_invalid_host_role_refuses() {
+        // #3492 — the daemon-only branch now reads this box's disks, so its
+        // outcome depends on the host; the pure cases below pin it instead.
         let root = tempfile::tempdir().unwrap();
-        for json in [false, true] {
-            assert_eq!(run_for_role(Ok(HostRole::DaemonOnly), root.path(), false, json).await.unwrap(), 0);
-        }
         let error = run_for_role(Err(anyhow::anyhow!("autopr-host-role-invalid: fixture")), root.path(), false, false)
             .await.expect_err("an invalid role refuses");
         assert!(format!("{error:#}").contains("autopr-host-role-invalid"));
     }
+    /// #3492 — Legion became daemon-only, `run_for_role` returned before any
+    /// check, and its root filled to 655 MB with nobody told. Disk rules judge
+    /// this box whatever its role.
+    #[tokio::test]
+    async fn daemon_only_host_still_alerts_on_its_own_disks() {
+        let inputs = HealthInputs {
+            now_or_epoch: Some(t0()),
+            free_gb_root: Some(0.6),
+            free_gb_elsewhere: vec![("/mnt/build".into(), 90.0)],
+            ..Default::default()
+        };
+        let t = Thresholds { free_gb_floor: 25.0, ..Default::default() };
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = sent.clone();
+        let code = daemon_only_report(&inputs, &t, "", true, false, |text| async move {
+            sink.lock().unwrap().push(text);
+        })
+        .await;
+        assert_eq!(code, 1, "an alert fails the check");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "the owner is notified once");
+        assert!(sent[0].contains("disk-low") && sent[0].contains("0.6 GB free"), "{}", sent[0]);
+        assert!(!sent[0].contains("auto-PR loop"), "not framed as an auto-PR problem: {}", sent[0]);
+        let codes: Vec<_> = disk_findings(&inputs, &t).iter().map(|f| f.code).collect();
+        assert_eq!(codes, vec!["disk-low"], "only disk rules run for a daemon-only host");
+    }
+
+    #[tokio::test]
+    async fn daemon_only_host_with_healthy_disks_stays_quiet() {
+        let inputs = HealthInputs { now_or_epoch: Some(t0()), free_gb_root: Some(47.0), ..Default::default() };
+        let t = Thresholds { free_gb_floor: 25.0, ..Default::default() };
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        for json in [false, true] {
+            let sink = sent.clone();
+            let code = daemon_only_report(&inputs, &t, "", true, json, |_| async move {
+                *sink.lock().unwrap() += 1;
+            })
+            .await;
+            assert_eq!(code, 0);
+        }
+        assert_eq!(*sent.lock().unwrap(), 0, "nothing to say, nothing sent");
+    }
+
+    /// #3493 — once `resource watch` reports, it owns disk alerts on this
+    /// host: autopr-health stays quiet about disks so the owner is not told
+    /// twice. It still speaks when the watcher is absent or stale.
+    #[test]
+    fn disk_rules_defer_to_a_reporting_resource_watch() {
+        let t = Thresholds { free_gb_floor: 25.0, ..Default::default() };
+        let low = HealthInputs { free_gb_root: Some(0.6), ..Default::default() };
+        assert_eq!(disk_findings(&low, &t).len(), 1);
+        let owned = HealthInputs { disk_owned_elsewhere: true, ..low };
+        assert!(disk_findings(&owned, &t).is_empty());
+        assert!(analyze(&HealthInputs { disk_owned_elsewhere: true, free_gb_root: Some(0.6), ..healthy() }, &t)
+            .iter()
+            .all(|f| !f.code.starts_with("disk-")));
+    }
+
+    #[test]
+    fn analyze_reports_exactly_the_disk_rules_for_disks() {
+        let t = Thresholds::default();
+        let i = HealthInputs { free_gb_root: Some(3.0), ..healthy() };
+        let from_analyze: Vec<_> = analyze(&i, &t).into_iter().filter(|f| f.code.starts_with("disk-")).map(|f| f.detail).collect();
+        let from_rules: Vec<_> = disk_findings(&i, &t).into_iter().map(|f| f.detail).collect();
+        assert!(!from_rules.is_empty());
+        assert_eq!(from_analyze, from_rules);
+    }
+
     #[test]
     fn workflow_metrics_read_worker_store_and_cap_without_creating_a_fallback_store() {
         use crate::autoship_workflow::{Binding,Stage,WorkflowStore};
@@ -2331,6 +2490,7 @@ mod tests {
             now_or_epoch: Some(t0()),
             daemon_active: true,
             worker_only: false,
+            disk_owned_elsewhere: false,
             worker_active: false,
             rollout_pending: None,
             last_provider_hold: None,
