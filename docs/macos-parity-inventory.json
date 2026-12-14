@@ -4725,5 +4725,33 @@
     "test_plan": "Unit tests cover the keep/remove matrix, PR lookup parsing, pushed and clean checks on real repos, and idle time ignoring build output; dry-run on each platform.",
     "status": "unverified",
     "evidence": null
+  },
+  {
+    "id": "route:dashboard:GET:/health/box",
+    "source": "src/dashboard.ts",
+    "linux_baseline": "Linux dashboard serves GET /health/box with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /health/box with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic resource-status.json"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "test/boxHealth.test.js covers fresh, stale, missing and malformed status files and the state-dir rule; render the page against a synthetic file on each platform.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:dashboard:GET:/api/box-health",
+    "source": "src/dashboard.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/box-health with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/box-health with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic resource-status.json"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "test/boxHealth.test.js covers fresh, stale, missing and malformed status files and the state-dir rule; render the page against a synthetic file on each platform.",
+    "status": "unverified",
+    "evidence": null
   }
 ]

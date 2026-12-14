@@ -81,6 +81,7 @@ import { createLiveRoutes } from "./web/live";
 import { createPeopleRoutes, defaultWikiDir, palettePeople } from "./web/people";
 import { createBrainRoutes } from "./web/brainPage";
 import { createSessionManager } from "./sessionProcesses";
+import { readBoxHealth } from "./boxHealth";
 // Auto-update signature gate (security #298). Shared with the 5-min poller in
 // index.ts so both auto-update paths enforce the same owner-signature
 // requirement before any pull/build/restart. See src/updateGuard.ts.
@@ -2221,6 +2222,15 @@ router.get("/api/sessions", (_req, res) => {
   } catch (e) {
     res.status(500).json({ error: (e as Error).message });
   }
+});
+
+// #3493 — Box health: what `augmentagent resource watch` last measured.
+router.get("/health/box", (_req, res) => {
+  res.render("box-health", { page: "box-health", health: readBoxHealth() });
+});
+
+router.get("/api/box-health", (_req, res) => {
+  res.json(readBoxHealth());
 });
 
 router.post("/api/sessions/:pid/stop", (req, res) => {
