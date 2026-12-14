@@ -172,6 +172,7 @@ mod db_compact;
 mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
+mod registry;
 mod resource_watch;
 mod build_storage;
 mod build_relocation;
@@ -855,6 +856,11 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
+    /// Retention for paths nothing else owns (#3495). See docs/resource-protection.md (D2, D3, D8, D9).
+    Registry {
+        #[command(subcommand)]
+        op: RegistryOp,
+    },
     /// Live free-space watch with owner alerts (#3493): levels per volume,
     /// Discord on a change, `resource-status.json` for the dashboard. See
     /// docs/resource-protection.md.
@@ -1194,6 +1200,21 @@ enum ResourceOp {
         /// nothing is recorded as delivered.
         #[arg(long, default_value_t = false)]
         notify: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RegistryOp {
+    /// Archive idle Claude transcripts (symlinks left behind), trim tool
+    /// caches to 6 GiB and move safety copies to the archive volume,
+    /// never writing to an archive path that is not a mounted volume.
+    Apply {
+        /// Report what would be removed; change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
         /// Machine-readable output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -3759,6 +3780,11 @@ async fn main() -> Result<()> {
         let code = resource_watch::run(notify, json).await?;
         std::process::exit(code);
     }
+    // Retention apply needs no database.
+    if let Cmd::Registry { op: RegistryOp::Apply { dry_run, json } } = cli.cmd {
+        let code = registry::run(dry_run, json).await?;
+        std::process::exit(code);
+    }
     // Build-output housekeeping needs no database either.
     if let Cmd::Disk { ref op } = cli.cmd {
         let repo_root = std::env::current_dir().context("current_dir")?;
@@ -5301,6 +5327,7 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
+        Cmd::Registry { .. } => unreachable!("handled before database initialization"),
         Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
