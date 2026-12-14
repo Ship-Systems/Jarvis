@@ -1229,3 +1229,65 @@ fn set_text_request_speaks_the_daemon_socket_protocol() {
     let seen = server.join().unwrap();
     assert_eq!(seen[0], serde_json::json!({"v": 1, "op": "action.set_text", "action_id": "act-7", "text": "Warmer draft"}));
 }
+
+/// #3491 follow-up — a full-mode turn keeps every per-turn Jarvis tool a
+/// normal owner turn gets. TabAgent is the one exception: it comes from the
+/// owner's own MCP server, tagged with the turn's run id so the dashboard's
+/// live view and "Show work" find the browser.
+#[tokio::test]
+async fn full_mode_turns_keep_the_owner_tool_surface_and_tag_the_browser_run() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::full_mode_turns_keep_the_owner_tool_surface_and_tag_the_browser_run",
+        "WEB_TURN_FULL_PARITY_ROOT",
+    ) else {
+        return;
+    };
+    std::fs::create_dir_all(root.join("sidecars/computer-use")).unwrap();
+    std::fs::write(root.join("sidecars/computer-use/mcp.mjs"), "").unwrap();
+    let token = root.join("tabagent.token");
+    std::fs::write(&token, "token-for-tests\n").unwrap();
+    std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    std::env::set_var("AUGMENTAGENT_TABAGENT_TOKEN_FILE", &token);
+    std::env::set_var("NEWSLETTERBUDDY_URL", "http://127.0.0.1:9");
+    std::env::set_var("AUGMENTAGENT_FULL_MODE", "on");
+    let (handler, captured) = capturing_querier(&root);
+    use augmentagent_approval_discord::interaction::{full_mode_turn, owner_history};
+    let discord = augmentagent_approval_discord::AuditCtx {
+        session_id: "2:10".into(),
+        guild_id: Some(1),
+        http: None,
+        channel_id: Some(serenity::model::id::ChannelId::new(2)),
+        owner_authorized: true,
+    };
+    owner_history(true, handler.answer(&discord, "hi")).await.unwrap();
+    owner_history(true, full_mode_turn(true, handler.answer(&discord, "hi"))).await.unwrap();
+    let web = web_audit_ctx("thread", "turn");
+    in_web_turn("thread", owner_history(true, full_mode_turn(true, handler.answer(&web, "hi"))))
+        .await
+        .unwrap();
+
+    let calls = captured.lock().unwrap();
+    let (normal, full, web_full) = (&calls[0], &calls[1], &calls[2]);
+    assert!(!normal.full_mode && full.full_mode && web_full.full_mode);
+    let servers = |opts: &ReasonerOpts| -> BTreeSet<String> {
+        let settings: serde_json::Value =
+            serde_json::from_str(opts.settings_json.as_deref().unwrap_or("{}")).unwrap();
+        settings["mcpServers"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    };
+    let (normal_servers, full_servers) = (servers(normal), servers(full));
+    assert!(normal_servers.contains("computer") && normal_servers.contains("model"),
+        "fixture attaches the per-turn tools: {normal_servers:?}");
+    for server in &normal_servers {
+        if server == "tabagent" {
+            continue;
+        }
+        assert!(full_servers.contains(server), "full mode lost the {server} tool: {full_servers:?}");
+    }
+    assert!(!full_servers.contains("tabagent"), "TabAgent comes from the owner's own server");
+    let env = |opts: &ReasonerOpts, name: &str| opts.env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    assert_eq!(env(normal, "NEWSLETTERBUDDY_REQUEST_ID").is_some(), env(full, "NEWSLETTERBUDDY_REQUEST_ID").is_some(),
+        "newsletter tools match the normal turn");
+    assert_eq!(env(web_full, "TABAGENT_RUN_ID").as_deref(), Some("web:turn"),
+        "the dashboard live view finds the run by this tag");
+    assert_eq!(env(full, "TABAGENT_RUN_ID"), None, "Discord turns have no replay view");
+}
