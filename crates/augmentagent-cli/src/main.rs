@@ -610,12 +610,6 @@ enum Cmd {
         #[command(subcommand)]
         op: ProactiveOp,
     },
-    /// Headless-browser client (CDP-driven Chromium) for channels that fall
-    /// back to DOM automation. All ops stubs in foundation/swarm-v1.
-    Browser {
-        #[command(subcommand)]
-        op: BrowserOp,
-    },
     /// Render a vertical (1080x1920) branded short-card mp4 from JSON props
     /// via the Remotion renderer sidecar (Phase 0 — see docs/REMOTION.md).
     /// Manually triggerable; no scheduler/governor/posting wiring yet.
@@ -967,8 +961,7 @@ enum Cmd {
         json: bool,
     },
     /// #6 — install a component by shelling out to the matching
-    /// `scripts/install-*.sh` (or the systemd unit-template copy for
-    /// `browser-sidecar`). Idempotent — re-running is safe.
+    /// `scripts/install-*.sh`. Idempotent — re-running is safe.
     ///
     /// Each component subcommand accepts `--rebuild` (cargo + npm build
     /// before the install script) and `--json` (suppress live stream, emit
@@ -1041,7 +1034,7 @@ enum Cmd {
         #[command(subcommand)]
         op: service::ServiceOp,
         /// Unit alias: `daemon` (default) | `dashboard` | `updater` | `digest`
-        /// | `tone-refresh` | `browser-sidecar` | `tenant:<name>` | `all`, or
+        /// | `tone-refresh` | `tenant:<name>` | `all`, or
         /// a full systemd unit name (e.g. `augmentagent-digest.timer`).
         #[arg(long, default_value = "daemon")]
         unit: String,
@@ -1078,8 +1071,7 @@ enum Cmd {
         refresh: bool,
     },
     /// #6 — uninstall a component by shelling out to the matching
-    /// `scripts/uninstall-*.sh` (or undoing the systemd unit-file copy for
-    /// `browser-sidecar`). Idempotent — safe on a never-installed system.
+    /// `scripts/uninstall-*.sh`. Idempotent — safe on a never-installed system.
     ///
     /// Each component subcommand accepts `--json` (suppress live stream,
     /// emit a single JSON summary).
@@ -2352,34 +2344,6 @@ enum ProactiveOp {
     /// Dismiss a signal by id.
     Dismiss {
         id: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum BrowserOp {
-    /// Start the browser sidecar stack (Xvfb + Chromium + Python sidecar)
-    /// via systemd, or (macOS) the Chromium + sidecar launchd agents from
-    /// `install browser-sidecar`. Idempotent.
-    Start,
-    /// Stop the browser sidecar stack.
-    Stop,
-    /// Import cookies from the local Chrome profile into the managed jar.
-    /// Stub — wire when the cookie-jar story lands (out of scope for #75 v0).
-    ImportCookies {
-        #[arg(long)]
-        profile: Option<String>,
-    },
-    /// Probe the sidecar (`ping`) and print connection info.
-    Status {
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        json: bool,
-    },
-    /// Run the §10 acceptance test: navigate twitter.com, screenshot, and
-    /// check for a logged-in DOM marker. Pass criterion = the spike works.
-    AcceptanceTest {
-        /// Where to save the screenshot.
-        #[arg(long, default_value = "/tmp/twitter-acceptance.png")]
-        out: PathBuf,
     },
 }
 
@@ -6278,17 +6242,6 @@ async fn main() -> Result<()> {
                 run_proactive_dismiss(Arc::clone(&store), id.clone())
             }
         },
-        Cmd::Browser { op } => match op {
-            BrowserOp::Start => run_browser_start().await,
-            BrowserOp::Stop => run_browser_stop().await,
-            BrowserOp::Status { json } => run_browser_status(json).await,
-            BrowserOp::AcceptanceTest { out } => run_browser_acceptance(out).await,
-            BrowserOp::ImportCookies { .. } => {
-                // Out of scope for #75 v0 — cookie jar lands later (depends
-                // on the persistent profile having been logged-in via VNC).
-                unimplemented!("cookie import deferred — see follow-up to #75")
-            }
-        },
         Cmd::Render { props, out, codec } => run_render(props, out, codec).await,
         Cmd::Tone { op } => match op {
             ToneOp::Backfill { account, limit, since } => {
@@ -7047,214 +7000,6 @@ fn indent_body(body: &str, cols: usize) -> String {
         .map(|l| format!("{pad}{l}"))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-// ---------------------------------------------------------------------------
-// Browser sidecar CLI handlers (issue #75 v0).
-//
-// `start`/`stop`/`status` are thin systemd wrappers; `acceptance-test` does
-// the §10 round-trip through the sidecar. `import-cookies` is unimplemented
-// — deferred to a follow-up issue.
-// ---------------------------------------------------------------------------
-
-const BROWSER_UNITS: &[&str] = &[
-    "augmentagent-xvfb.service",
-    "augmentagent-chromium.service",
-    "augmentagent-browser-sidecar.service",
-];
-
-/// #1079 — macOS has a real display, so its stack has no Xvfb job.
-const BROWSER_UNITS_LAUNCHD: &[&str] = &[
-    "augmentagent-chromium.service",
-    "augmentagent-browser-sidecar.service",
-];
-
-fn browser_units() -> &'static [&'static str] {
-    if platform::ServiceManager::detect().is_launchd() {
-        BROWSER_UNITS_LAUNCHD
-    } else {
-        BROWSER_UNITS
-    }
-}
-
-fn run_systemctl(args: &[&str]) -> Result<std::process::Output> {
-    use std::process::Command;
-    let out = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to spawn systemctl --user {}", args.join(" ")))?;
-    Ok(out)
-}
-
-async fn run_browser_start() -> Result<()> {
-    if platform::ServiceManager::detect().is_launchd() {
-        for unit in BROWSER_UNITS_LAUNCHD {
-            service::run_service(service::ServiceOp::Start, unit, false).await?;
-            println!("started {unit}");
-        }
-        println!(
-            "\nchromium + sidecar agents up. socket: {:?}",
-            augmentagent_browser_client::default_socket_path()
-        );
-        println!("if this is a fresh profile: complete one-time login per sidecars/browser/README.md");
-        return Ok(());
-    }
-    for unit in BROWSER_UNITS {
-        let out = run_systemctl(&["start", unit])?;
-        if !out.status.success() {
-            eprintln!(
-                "systemctl start {unit} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            return Err(anyhow::anyhow!("systemctl start {unit} failed"));
-        }
-        println!("started {unit}");
-    }
-    println!(
-        "\nall three units up. socket: {:?}",
-        augmentagent_browser_client::default_socket_path()
-    );
-    println!("if this is a fresh profile: complete one-time login per sidecars/browser/README.md");
-    Ok(())
-}
-
-async fn run_browser_stop() -> Result<()> {
-    if platform::ServiceManager::detect().is_launchd() {
-        for unit in BROWSER_UNITS_LAUNCHD.iter().rev() {
-            match service::run_service(service::ServiceOp::Stop, unit, false).await {
-                Ok(()) => println!("stopped {unit}"),
-                Err(e) => eprintln!("stop {unit} failed (continuing): {e:#}"),
-            }
-        }
-        return Ok(());
-    }
-    // Stop in reverse order so dependents go down first.
-    for unit in BROWSER_UNITS.iter().rev() {
-        let out = run_systemctl(&["stop", unit])?;
-        if !out.status.success() {
-            eprintln!(
-                "systemctl stop {unit} failed (continuing): {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        } else {
-            println!("stopped {unit}");
-        }
-    }
-    Ok(())
-}
-
-async fn run_browser_status(json: bool) -> Result<()> {
-    use augmentagent_browser_client::{default_socket_path, BrowserClient};
-
-    let mut units_state = Vec::new();
-    for unit in browser_units() {
-        let state = if platform::ServiceManager::detect().is_launchd() {
-            match platform::unit_is_active(unit) {
-                Some(true) => "active",
-                Some(false) => "inactive",
-                None => "unknown",
-            }
-            .to_string()
-        } else {
-            let out = run_systemctl(&["is-active", unit])?;
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        units_state.push((*unit, state));
-    }
-
-    let sock = default_socket_path();
-    let sock_exists = sock.exists();
-    let mut ping_ok = false;
-    let mut ping_err: Option<String> = None;
-    if sock_exists {
-        match BrowserClient::connect(&sock).await {
-            Ok(client) => match client.ping().await {
-                Ok(()) => ping_ok = true,
-                Err(e) => ping_err = Some(e.to_string()),
-            },
-            Err(e) => ping_err = Some(e.to_string()),
-        }
-    } else {
-        ping_err = Some(format!("socket not present at {:?}", sock));
-    }
-
-    if json {
-        let body = serde_json::json!({
-            "units": units_state.iter().map(|(u, s)| {
-                serde_json::json!({"unit": u, "state": s})
-            }).collect::<Vec<_>>(),
-            "socket": sock.to_string_lossy(),
-            "socket_exists": sock_exists,
-            "ping_ok": ping_ok,
-            "ping_error": ping_err,
-        });
-        println!("{}", serde_json::to_string_pretty(&body)?);
-    } else {
-        for (u, s) in &units_state {
-            println!("{u}: {s}");
-        }
-        println!("socket: {} (exists={})", sock.display(), sock_exists);
-        if ping_ok {
-            println!("ping: OK");
-        } else if let Some(e) = ping_err {
-            println!("ping: FAIL — {e}");
-        }
-    }
-    Ok(())
-}
-
-async fn run_browser_acceptance(out_path: PathBuf) -> Result<()> {
-    use augmentagent_browser_client::{default_socket_path, BrowserClient};
-
-    let sock = default_socket_path();
-    println!("connecting to sidecar at {}", sock.display());
-    let client = BrowserClient::connect(&sock).await.with_context(|| {
-        format!(
-            "connect failed — is augmentagent-browser-sidecar.service running? socket: {}",
-            sock.display()
-        )
-    })?;
-
-    println!("ping...");
-    client.ping().await.context("ping failed")?;
-
-    println!("navigate https://twitter.com");
-    if let Err(e) = client.navigate("https://twitter.com").await {
-        if e.is_auth_required() {
-            println!(
-                "FAIL — AuthRequired: complete one-time login per sidecars/browser/README.md"
-            );
-            return Err(anyhow::anyhow!("auth required"));
-        }
-        return Err(e).context("navigate failed");
-    }
-
-    println!("screenshot -> {}", out_path.display());
-    let _bytes = client
-        .screenshot(&out_path)
-        .await
-        .context("screenshot failed")?;
-
-    println!("evaluate logged-in DOM marker");
-    let v = client
-        .evaluate(
-            "!!document.querySelector(\"[data-testid='SideNav_AccountSwitcher_Button']\")",
-        )
-        .await
-        .context("evaluate failed")?;
-    let logged_in = v.as_bool().unwrap_or(false);
-    if logged_in {
-        println!("PASS — screenshot at {}", out_path.display());
-        Ok(())
-    } else {
-        println!(
-            "FAIL — logged-out DOM. Complete one-time login per sidecars/browser/README.md\n\
-             screenshot saved to {} for inspection.",
-            out_path.display()
-        );
-        Err(anyhow::anyhow!("not logged in"))
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -8,7 +8,7 @@
 //!
 //! ## Sidecar location
 //!
-//! Mirrors the convention `augmentagent-browser-client` uses for its
+//! Mirrors the convention the retired `augmentagent-browser-client` (#75 §6) uses for its
 //! socket path:
 //!
 //! 1. `AUGMENTAGENT_CODE_MODE_SIDECAR` env var (absolute path to

@@ -1,22 +1,18 @@
 //! `augmentagent install <component>` / `augmentagent uninstall <component>` —
 //! thin Rust shims that shell out to the idempotent `scripts/install-*.sh` /
-//! `scripts/uninstall-*.sh` family (plus the systemd unit-template copy for
-//! the browser sidecar stack).
+//! `scripts/uninstall-*.sh` family.
 //!
 //! Pattern mirrors `invoice.rs`: env-resolved script dir, `tokio::process::Command`,
 //! `Stdio::inherit()` for live stream, anyhow errors with stderr inlined.
 //!
 //! The shell installers branch on `uname -s` themselves (systemd user units
-//! on Linux, launchd agents on macOS). The browser-sidecar stack is the one
-//! component installed from Rust: systemd unit templates on Linux, generated
-//! launchd agents on macOS (#1079), where there is a real display and so no
-//! Xvfb.
+//! on Linux, launchd agents on macOS). The tenant daemon on macOS is the one
+//! component installed from Rust.
 //!
 //! Install logic is NOT reimplemented in Rust — every component delegates to
 //! the existing shell installer, which owns argument validation, idempotency,
 //! and systemd interactions.
 
-use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::{Context, Result};
@@ -50,34 +46,6 @@ fn parse_tenant_name(name: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
-/// Where the systemd unit templates live (browser-sidecar uses these directly
-/// rather than via a shell installer). Override with `AUGMENTAGENT_SYSTEMD_DIR`.
-fn systemd_dir() -> String {
-    std::env::var("AUGMENTAGENT_SYSTEMD_DIR").unwrap_or_else(|_| "systemd".to_string())
-}
-
-/// Per-user systemd unit directory (`$XDG_CONFIG_HOME/systemd/user`, default
-/// `~/.config/systemd/user`). Matches what every install-*.sh script targets.
-fn user_unit_dir() -> Result<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Ok(PathBuf::from(xdg).join("systemd").join("user"));
-        }
-    }
-    let home = std::env::var("HOME").context(
-        "HOME unset — cannot resolve ~/.config/systemd/user. Set HOME or XDG_CONFIG_HOME.",
-    )?;
-    Ok(PathBuf::from(home).join(".config").join("systemd").join("user"))
-}
-
-/// Sibling unit files copied as a set for `browser-sidecar` (matches
-/// `systemd/README.md`'s install incantation, ~lines 34-47).
-const BROWSER_SIDECAR_UNITS: &[&str] = &[
-    "augmentagent-xvfb.service",
-    "augmentagent-chromium.service",
-    "augmentagent-browser-sidecar.service",
-];
-
 /// Flags every install variant accepts. Flattened into each `Component`
 /// variant so the user can write `install dashboard --rebuild --json`
 /// (clap-style: parent flags must precede the subcommand otherwise).
@@ -104,8 +72,7 @@ pub struct UninstallFlags {
 }
 
 /// One component the `/setup` skill can install. Each variant maps 1:1 to a
-/// `scripts/install-<name>.sh` (or the systemd unit-file copy for
-/// `BrowserSidecar`).
+/// `scripts/install-<name>.sh`.
 ///
 /// Each variant carries its own `InstallFlags` (rebuild + json) so the flags
 /// can be passed positionally after the component name, matching the issue's
@@ -152,13 +119,6 @@ pub enum InstallComponent {
         #[command(flatten)]
         flags: InstallFlags,
     },
-    /// Xvfb + headed Chromium + Python browser sidecar stack. Copies the
-    /// three `.service` files from `systemd/` to `~/.config/systemd/user/`,
-    /// reloads, and enables them.
-    BrowserSidecar {
-        #[command(flatten)]
-        flags: InstallFlags,
-    },
 }
 
 /// One component the `/setup` skill can uninstall. Mirrors `InstallComponent`
@@ -199,12 +159,6 @@ pub enum UninstallComponent {
         #[command(flatten)]
         flags: UninstallFlags,
     },
-    /// Xvfb + headed Chromium + Python browser sidecar stack. Disables +
-    /// stops the three units, removes the copied unit files, reloads.
-    BrowserSidecar {
-        #[command(flatten)]
-        flags: UninstallFlags,
-    },
 }
 
 impl InstallComponent {
@@ -215,8 +169,7 @@ impl InstallComponent {
             | InstallComponent::Dashboard { flags }
             | InstallComponent::Digest { flags }
             | InstallComponent::Calendar { flags }
-            | InstallComponent::Tenant { flags, .. }
-            | InstallComponent::BrowserSidecar { flags } => flags,
+            | InstallComponent::Tenant { flags, .. } => flags,
         }
     }
     fn label(&self) -> String {
@@ -227,7 +180,6 @@ impl InstallComponent {
             InstallComponent::Digest { .. } => "digest".into(),
             InstallComponent::Calendar { .. } => "calendar".into(),
             InstallComponent::Tenant { name, .. } => format!("tenant:{name}"),
-            InstallComponent::BrowserSidecar { .. } => "browser-sidecar".into(),
         }
     }
 }
@@ -240,8 +192,7 @@ impl UninstallComponent {
             | UninstallComponent::Dashboard { flags }
             | UninstallComponent::Digest { flags }
             | UninstallComponent::Calendar { flags }
-            | UninstallComponent::Tenant { flags, .. }
-            | UninstallComponent::BrowserSidecar { flags } => flags,
+            | UninstallComponent::Tenant { flags, .. } => flags,
         }
     }
     fn label(&self) -> String {
@@ -252,7 +203,6 @@ impl UninstallComponent {
             UninstallComponent::Digest { .. } => "digest".into(),
             UninstallComponent::Calendar { .. } => "calendar".into(),
             UninstallComponent::Tenant { name, .. } => format!("tenant:{name}"),
-            UninstallComponent::BrowserSidecar { .. } => "browser-sidecar".into(),
         }
     }
 }
@@ -358,200 +308,6 @@ fn note(json: bool, cap: &mut Captured, tag: &str, msg: String) {
         cap.stdout.push('\n');
     } else {
         eprintln!("[{tag}] {msg}");
-    }
-}
-
-/// #1079 — the macOS browser stack: a headed Chrome/Chromium on the real
-/// display plus the Python sidecar, each a launchd agent. Paths are absolute
-/// because launchd has no `%h`.
-mod macos_browser {
-    use std::path::{Path, PathBuf};
-
-    use anyhow::{Context, Result};
-
-    use crate::platform::{self, gui_domain, launchd_job, plist_path, service_target, AgentPlist};
-
-    pub const CHROMIUM_LABEL: &str = "com.nolanmak.augmentagent.chromium";
-    pub const SIDECAR_LABEL: &str = "com.nolanmak.augmentagent.browser-sidecar";
-
-    const CHROME_CANDIDATES: &[&str] = &[
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    ];
-
-    /// `AUGMENTAGENT_CHROMIUM_BIN`, else the first installed Chrome/Chromium.
-    fn chromium_bin() -> Result<String> {
-        if let Ok(p) = std::env::var("AUGMENTAGENT_CHROMIUM_BIN") {
-            if !p.is_empty() {
-                return Ok(p);
-            }
-        }
-        CHROME_CANDIDATES
-            .iter()
-            .find(|p| Path::new(p).exists())
-            .map(|p| p.to_string())
-            .context(
-                "no Chrome or Chromium in /Applications — install one or set AUGMENTAGENT_CHROMIUM_BIN",
-            )
-    }
-
-    fn state_dir() -> Result<PathBuf> {
-        augmentagent_channel_core::state_dir::state_dir()
-            .context("cannot resolve the state dir (HOME unset)")
-    }
-
-    /// Both plists, rendered. Pure apart from path lookups, so it is testable.
-    pub fn render(repo_root: &Path, chromium: &str, state: &Path, home: &str) -> Vec<(&'static str, String)> {
-        let path_env = format!("{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
-        let profile = state.join("browser-profile").to_string_lossy().to_string();
-        let log = |name: &str| state.join(name).to_string_lossy().to_string();
-        let chromium_args: Vec<String> = [
-            chromium,
-            "--remote-debugging-port=9223",
-            "--remote-debugging-address=127.0.0.1",
-            &format!("--user-data-dir={profile}"),
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-features=IsolateOrigins,site-per-process",
-            "--window-size=1600,1200",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let chromium_env = [("PATH", path_env.clone())];
-        let chromium_log = log("chromium.log");
-        let chromium_plist = AgentPlist {
-            label: CHROMIUM_LABEL,
-            program_arguments: &chromium_args,
-            working_directory: None,
-            environment: &chromium_env,
-            stdout_path: &chromium_log,
-            stderr_path: &chromium_log,
-        }
-        .render();
-
-        let sidecar_dir = repo_root.join("sidecars/browser");
-        let sock = augmentagent_browser_client::default_socket_path()
-            .to_string_lossy()
-            .to_string();
-        let python = sidecar_dir.join(".venv/bin/python").to_string_lossy().to_string();
-        let sidecar_args = vec![
-            python.clone(),
-            repo_root.join("scripts/start-sidecar.py").to_string_lossy().to_string(),
-            "browser".to_string(),
-            sock.clone(),
-            python,
-            sidecar_dir.join("sidecar.py").to_string_lossy().to_string(),
-        ];
-        let sidecar_env = [
-            ("PATH", path_env),
-            ("PYTHONUNBUFFERED", "1".to_string()),
-            ("AUGMENTAGENT_BROWSER_CDP", "http://127.0.0.1:9223".to_string()),
-            ("AUGMENTAGENT_BROWSER_SOCK", sock),
-        ];
-        let sidecar_log = log("browser-sidecar.log");
-        let sidecar_dir_s = sidecar_dir.to_string_lossy().to_string();
-        let sidecar_plist = AgentPlist {
-            label: SIDECAR_LABEL,
-            program_arguments: &sidecar_args,
-            working_directory: Some(&sidecar_dir_s),
-            environment: &sidecar_env,
-            stdout_path: &sidecar_log,
-            stderr_path: &sidecar_log,
-        }
-        .render();
-        vec![(CHROMIUM_LABEL, chromium_plist), (SIDECAR_LABEL, sidecar_plist)]
-    }
-
-    fn launchctl_ok(args: &[&str], notes: &mut Vec<String>) -> bool {
-        match platform::launchctl(args) {
-            Ok((true, _)) => true,
-            Ok((false, err)) => {
-                notes.push(format!("launchctl {} failed: {err}", args.join(" ")));
-                false
-            }
-            Err(e) => {
-                notes.push(format!("spawning launchctl failed: {e}"));
-                false
-            }
-        }
-    }
-
-    pub fn install(notes: &mut Vec<String>) -> Result<bool> {
-        let repo_root = std::env::current_dir().context("resolving the repo root (cwd)")?;
-        let python = repo_root.join("sidecars/browser/.venv/bin/python");
-        if !python.exists() {
-            anyhow::bail!(
-                "{} missing — run sidecars/browser/setup.sh first",
-                python.display()
-            );
-        }
-        let home = std::env::var("HOME").context("HOME unset")?;
-        let state = state_dir()?;
-        std::fs::create_dir_all(state.join("browser-profile"))
-            .with_context(|| format!("creating {}", state.display()))?;
-        let chromium = chromium_bin()?;
-        let dir = platform::launch_agents_dir().context("HOME unset")?;
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let mut ok = true;
-        for (label, body) in render(&repo_root, &chromium, &state, &home) {
-            let plist = plist_path(label).context("HOME unset")?;
-            if launchd_job(label).loaded {
-                launchctl_ok(&["bootout", &service_target(label)], notes);
-            }
-            std::fs::write(&plist, body).with_context(|| format!("writing {}", plist.display()))?;
-            notes.push(format!("wrote {}", plist.display()));
-            let plist_s = plist.to_string_lossy().to_string();
-            ok &= launchctl_ok(&["bootstrap", &gui_domain(), &plist_s], notes);
-        }
-        Ok(ok)
-    }
-
-    pub fn uninstall(notes: &mut Vec<String>) -> Result<bool> {
-        let mut ok = true;
-        for label in [SIDECAR_LABEL, CHROMIUM_LABEL] {
-            if launchd_job(label).loaded {
-                ok &= launchctl_ok(&["bootout", &service_target(label)], notes);
-            }
-            let plist = plist_path(label).context("HOME unset")?;
-            if plist.exists() {
-                match std::fs::remove_file(&plist) {
-                    Ok(()) => notes.push(format!("removed {}", plist.display())),
-                    Err(e) => notes.push(format!("failed to remove {}: {e}", plist.display())),
-                }
-            }
-        }
-        Ok(ok)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn renders_chromium_and_sidecar_agents_without_xvfb() {
-            let plists = render(
-                Path::new("/Users/op/AugmentAgent"),
-                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                Path::new("/Users/op/.local/state/augmentagent"),
-                "/Users/op",
-            );
-            let labels: Vec<_> = plists.iter().map(|(l, _)| *l).collect();
-            assert_eq!(labels, vec![CHROMIUM_LABEL, SIDECAR_LABEL]);
-            let (_, chromium) = &plists[0];
-            assert!(chromium.contains("<string>--remote-debugging-port=9223</string>"));
-            assert!(chromium.contains(
-                "--user-data-dir=/Users/op/.local/state/augmentagent/browser-profile"
-            ));
-            assert!(!chromium.contains("DISPLAY"));
-            let (_, sidecar) = &plists[1];
-            assert!(sidecar.contains(
-                "<string>/Users/op/AugmentAgent/sidecars/browser/.venv/bin/python</string>"
-            ));
-            assert!(sidecar.contains("/Users/op/AugmentAgent/scripts/start-sidecar.py"));
-            assert!(sidecar.contains("<key>AUGMENTAGENT_BROWSER_SOCK</key>"));
-            assert!(sidecar.contains("/Users/op/.local/state/augmentagent/browser-sidecar.log"));
-        }
     }
 }
 
@@ -808,102 +564,6 @@ async fn uninstall_macos_tenant(name: &str, json: bool, cap: &mut Captured) -> R
     res
 }
 
-async fn install_browser_sidecar(json: bool, cap: &mut Captured) -> Result<bool> {
-    if crate::platform::ServiceManager::detect().is_launchd() {
-        let mut notes = Vec::new();
-        let res = macos_browser::install(&mut notes);
-        for n in notes {
-            note(json, cap, "install browser-sidecar", n);
-        }
-        return res;
-    }
-    install_browser_sidecar_systemd(json, cap).await
-}
-
-async fn uninstall_browser_sidecar(json: bool, cap: &mut Captured) -> Result<bool> {
-    if crate::platform::ServiceManager::detect().is_launchd() {
-        let mut notes = Vec::new();
-        let res = macos_browser::uninstall(&mut notes);
-        for n in notes {
-            note(json, cap, "uninstall browser-sidecar", n);
-        }
-        return res;
-    }
-    uninstall_browser_sidecar_systemd(json, cap).await
-}
-
-/// Copy the three browser-sidecar unit files into `~/.config/systemd/user/`,
-/// reload systemd, then enable + start them. Mirrors `systemd/README.md`.
-async fn install_browser_sidecar_systemd(json: bool, cap: &mut Captured) -> Result<bool> {
-    let dest = user_unit_dir()?;
-    std::fs::create_dir_all(&dest)
-        .with_context(|| format!("creating {}", dest.display()))?;
-    let src_dir = systemd_dir();
-    for unit in BROWSER_SIDECAR_UNITS {
-        let src = PathBuf::from(&src_dir).join(unit);
-        let dst = dest.join(unit);
-        std::fs::copy(&src, &dst).with_context(|| {
-            format!("copying {} → {}", src.display(), dst.display())
-        })?;
-        if !json {
-            eprintln!("[install browser-sidecar] copied {} → {}", src.display(), dst.display());
-        } else {
-            cap.stdout
-                .push_str(&format!("copied {} → {}\n", src.display(), dst.display()));
-        }
-    }
-    let mut reload = Command::new("systemctl");
-    reload.arg("--user").arg("daemon-reload");
-    if !run_child(reload, json, cap).await? {
-        return Ok(false);
-    }
-    let mut enable = Command::new("systemctl");
-    enable.arg("--user").arg("enable").arg("--now");
-    for unit in BROWSER_SIDECAR_UNITS {
-        enable.arg(unit);
-    }
-    run_child(enable, json, cap).await
-}
-
-/// Inverse of `install_browser_sidecar`: disable + stop, remove unit files,
-/// reload. Safe to re-run on a system that was never installed (systemctl
-/// no-ops on missing units; we tolerate copy-removal failures).
-async fn uninstall_browser_sidecar_systemd(json: bool, cap: &mut Captured) -> Result<bool> {
-    let mut disable = Command::new("systemctl");
-    disable.arg("--user").arg("disable").arg("--now");
-    for unit in BROWSER_SIDECAR_UNITS {
-        disable.arg(unit);
-    }
-    // Disable may fail if units don't exist — that's fine, keep going.
-    let _ = run_child(disable, json, cap).await?;
-
-    let dest = user_unit_dir()?;
-    for unit in BROWSER_SIDECAR_UNITS {
-        let path = dest.join(unit);
-        if path.exists() {
-            if let Err(e) = std::fs::remove_file(&path) {
-                if json {
-                    cap.stderr
-                        .push_str(&format!("failed to remove {}: {e}\n", path.display()));
-                } else {
-                    eprintln!(
-                        "[uninstall browser-sidecar] failed to remove {}: {e}",
-                        path.display()
-                    );
-                }
-            } else if !json {
-                eprintln!("[uninstall browser-sidecar] removed {}", path.display());
-            } else {
-                cap.stdout
-                    .push_str(&format!("removed {}\n", path.display()));
-            }
-        }
-    }
-    let mut reload = Command::new("systemctl");
-    reload.arg("--user").arg("daemon-reload");
-    run_child(reload, json, cap).await
-}
-
 /// Public entry point — `augmentagent install <component> [--rebuild] [--json]`.
 pub async fn run_install(component: InstallComponent) -> Result<()> {
     let label = component.label();
@@ -976,9 +636,6 @@ pub async fn run_install(component: InstallComponent) -> Result<()> {
                 run_script("install-tenant.sh", &[name.as_str()], flags.json, &mut cap).await?
             }
         }
-        InstallComponent::BrowserSidecar { .. } => {
-            install_browser_sidecar(flags.json, &mut cap).await?
-        }
     };
     if flags.json {
         emit_summary(&label, "install", ok, &cap);
@@ -1040,9 +697,6 @@ pub async fn run_uninstall(component: UninstallComponent) -> Result<()> {
                 run_script("uninstall-tenant.sh", &[name.as_str()], json, &mut cap).await?
             }
         }
-        UninstallComponent::BrowserSidecar { .. } => {
-            uninstall_browser_sidecar(json, &mut cap).await?
-        }
     };
     if json {
         emit_summary(&label, "uninstall", ok, &cap);
@@ -1060,6 +714,7 @@ pub async fn run_uninstall(component: UninstallComponent) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use clap::Parser;
 
     #[test]
@@ -1173,10 +828,6 @@ mod tests {
             "dashboard"
         );
         assert_eq!(
-            InstallComponent::BrowserSidecar { flags: f.clone() }.label(),
-            "browser-sidecar"
-        );
-        assert_eq!(
             InstallComponent::Tenant {
                 name: "code-coffee".into(),
                 flags: f,
@@ -1274,5 +925,23 @@ mod tests {
             .label(),
             "tenant:alpha"
         );
+    }
+
+    #[test]
+    fn retired_browser_stack_commands_no_longer_parse() {
+        // The Playwright browser sidecar (Xvfb + Chromium + Python) is
+        // retired; TabAgent drives the owner's real Chrome instead.
+        use clap::Parser;
+        for argv in [
+            &["augmentagent", "browser", "status"][..],
+            &["augmentagent", "browser", "start"][..],
+            &["augmentagent", "install", "browser-sidecar"][..],
+            &["augmentagent", "uninstall", "browser-sidecar"][..],
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(argv).is_err(),
+                "{argv:?} should no longer parse"
+            );
+        }
     }
 }
