@@ -163,16 +163,15 @@ impl WebTurnRunner {
         self.submit_with(thread_id, turn_id, text, &[])
     }
 
-    /// [`Self::submit`] with staged composer uploads. The owner message
-    /// records the attached and skipped files; the files reach the model
-    /// only when the turn runs. A replay of a turn with attachments returns
-    /// the stored status, since its uploads were consumed by the first run.
-    pub fn submit_with(
+    /// #3491 — [`Self::submit_with`] for a turn Node marked as an owner
+    /// full-mode turn (an Access login, spec D3).
+    pub fn submit_full(
         self: &Arc<Self>,
         thread_id: &str,
         turn_id: &str,
         text: &str,
         attachment_ids: &[String],
+        full_mode: bool,
     ) -> WebChatResult<WebSubmitted> {
         if !attachment_ids.is_empty() {
             if let Ok(turn) = self.store.web_turn(turn_id) {
@@ -193,11 +192,25 @@ impl WebTurnRunner {
                 (thread_id.to_string(), turn_id.to_string(), text.to_string());
             tokio::spawn(async move {
                 runner
-                    .run(&thread_id, &turn_id, &text, attachments, token)
+                    .run(&thread_id, &turn_id, &text, attachments, token, full_mode)
                     .await
             });
         }
         Ok(submitted)
+    }
+
+    /// [`Self::submit`] with staged composer uploads. The owner message
+    /// records the attached and skipped files; the files reach the model
+    /// only when the turn runs. A replay of a turn with attachments returns
+    /// the stored status, since its uploads were consumed by the first run.
+    pub fn submit_with(
+        self: &Arc<Self>,
+        thread_id: &str,
+        turn_id: &str,
+        text: &str,
+        attachment_ids: &[String],
+    ) -> WebChatResult<WebSubmitted> {
+        self.submit_full(thread_id, turn_id, text, attachment_ids, false)
     }
 
     /// `turn.cancel`: fire the token if one is registered, and cancel a
@@ -234,6 +247,7 @@ impl WebTurnRunner {
         text: &str,
         attachments: Vec<web_attachments::WebAttachment>,
         token: CancellationToken,
+        full_mode: bool,
     ) {
         // App phone controls are opt-in until the external phone backend is
         // qualified for this surface. Recognized commands must never reach a
@@ -309,11 +323,15 @@ impl WebTurnRunner {
                     anyhow::bail!("web turn was cancelled before it started");
                 }
                 let ctx = web_audit_ctx(thread_id, turn_id);
+                // #3491 — an Access login's turn runs in owner full mode.
                 let answer = in_web_turn(
                     thread_id,
-                    augmentagent_approval_discord::interaction::owner_history(
-                        true,
-                        self.handler.answer(&ctx, &prompt),
+                    augmentagent_approval_discord::interaction::full_mode_turn(
+                        full_mode,
+                        augmentagent_approval_discord::interaction::owner_history(
+                            true,
+                            self.handler.answer(&ctx, &prompt),
+                        ),
                     ),
                 )
                 .await;
