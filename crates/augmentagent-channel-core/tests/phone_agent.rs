@@ -243,6 +243,7 @@ async fn phone_tool_configuration_requires_authenticated_context_and_preserves_o
         ("wiki_migrate_opts", wiki_migrate_opts("Synthetic instructions".into(), wiki.clone())),
         ("ingest_opts", ingest_opts("Synthetic instructions".into(), wiki.clone())),
         ("resume_opts", resume_opts(wiki.clone())),
+        ("owner_full_opts", owner_full_opts(wiki.clone(), dir.path().into())),
         ("ask_opts", ask_opts(wiki, dir.path().into())),
         ("tone_summarize_opts", tone_summarize_opts()),
         ("social_adapter_opts", social_adapter_opts("Synthetic instructions".into())),
