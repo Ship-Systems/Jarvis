@@ -602,6 +602,11 @@ impl FallbackReasoner {
             .any(|(provider, until)| *provider == kind && until.is_none())
     }
 
+    /// #3491 — when one provider's latch lifts, if it is latched.
+    pub fn provider_latched_until(&self, kind: ProviderKind) -> Option<chrono::DateTime<Utc>> {
+        self.latch.latched_until(kind.name())
+    }
+
     pub fn provider_names(&self) -> Vec<&'static str> {
         self.entries.iter().map(|e| e.kind.name()).collect()
     }
@@ -1902,6 +1907,21 @@ mod tests {
 
     fn latch_in(dir: &tempfile::TempDir) -> CooldownLatch {
         CooldownLatch::at(dir.path().join("cooldowns.json"))
+    }
+
+    #[test]
+    fn provider_latched_until_reports_one_providers_latch() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        let reset = Utc::now() + chrono::Duration::hours(2);
+        latch.latch("claude", reset, "synthetic quota");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, Scripted::ok("claude")),
+            (ProviderKind::Codex, Scripted::ok("codex")),
+        ], latch.clone());
+        let until = chain.provider_latched_until(ProviderKind::Claude).expect("claude is latched");
+        assert!((until - reset).num_seconds().abs() <= 1);
+        assert_eq!(chain.provider_latched_until(ProviderKind::Codex), None);
     }
 
     #[test]
