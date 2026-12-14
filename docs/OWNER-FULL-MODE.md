@@ -32,7 +32,13 @@ non-Claude provider keeps the normal preset on that provider.
   daemon user in `$HOME`, with the daemon's environment (minus `PLAID_*` and
   `ANTHROPIC_API_KEY`).
 - The owner's `~/.claude` settings, hooks, plugins, skills and MCP servers,
-  plus Jarvis's read-only memory MCP.
+  plus Jarvis's read-only memory MCP and every per-turn Jarvis tool a normal
+  owner turn gets: computer use, model switching, Composio sign-in, compute,
+  phone, voice and NewsletterBuddy.
+- TabAgent from the owner's own MCP server, with its full tool set. A
+  dashboard turn tags its browser session with the turn
+  (`TABAGENT_RUN_ID=web:<turn id>`), so the live browser preview and "Show
+  work" follow it.
 - Jarvis's instructions appended to Claude Code's own system prompt
   (`schema/wiki-owner-full.md`, then `schema/wiki-ask.md` without its
   restricted-mode sections).
