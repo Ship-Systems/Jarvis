@@ -192,7 +192,9 @@
       "operations": [
         "host shell (skip-permissions)",
         "owner Claude settings, skills, plugins and MCP",
-        "Jarvis memory MCP"
+        "Jarvis memory MCP",
+        "per-turn Jarvis tools (computer, model, composio auth, compute, phone, voice, newsletter)",
+        "TabAgent run tag for the dashboard live view"
       ]
     },
     "draft-research": {
