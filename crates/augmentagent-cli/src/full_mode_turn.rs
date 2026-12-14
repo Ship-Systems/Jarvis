@@ -34,6 +34,62 @@ impl crate::WikiQuerier {
         // #1288 — per-turn environment from the surface running this turn.
         opts.env
             .extend(augmentagent_channel_core::surface_turn::turn_env());
+        // The per-turn Jarvis tools a normal owner turn gets, so full mode
+        // loses none of them. Each one checks its own authority (owner, a
+        // scoped surface, a configured sidecar). Their MCP servers reach the
+        // CLI beside the owner's own; the allowlist entries they add are
+        // moot under skip-permissions.
+        crate::enable_newsletter_tools(&mut opts, ctx);
+        crate::computer_tool::configure(&mut opts, ctx, &self.repo_root);
+        crate::model_tool::configure(
+            &mut opts,
+            ctx,
+            &self.reasoner,
+            &self.repo_root.join("target/release/augmentagent"),
+        );
+        #[cfg(test)]
+        let auth_bin = self.repo_root.join("target/release/augmentagent");
+        #[cfg(not(test))]
+        let auth_bin = std::env::current_exe()?;
+        // TabAgent is the exception: the owner's own MCP server (full tool
+        // set) serves it. Tag its browser session with this turn's run id so
+        // the dashboard's live view and "Show work" find it (TabAgent RD12).
+        if let Some(run) = crate::tabagent_tool::run_id(ctx) {
+            opts.env.push(("TABAGENT_RUN_ID".into(), run));
+        }
+        crate::composio_auth_tool::configure(
+            &mut opts,
+            ctx,
+            &auth_bin,
+            self.conversation_store.as_ref().map(|store| store.db_path()),
+        )?;
+        let compute_turn =
+            match crate::compute_tool::attach(&mut opts, ctx, &std::env::current_exe()?).await {
+                Ok(turn) => turn,
+                Err(_) => {
+                    tracing::warn!("owner compute unavailable: host policy or runtime setup failed");
+                    None
+                }
+            };
+        let _phone_grant = self
+            .phone_tools
+            .get()
+            .map(|server| augmentagent_channel_core::phone_agent::attach_tools(&mut opts, server, &auth_bin))
+            .transpose()?
+            .flatten();
+        let voice_grant = self.voice_tools.get().and_then(|service| {
+            let guild = ctx.guild_id?;
+            let channel = ctx.channel_id?;
+            if !ctx.owner_authorized {
+                return None;
+            }
+            service
+                .grant(&guild.to_string(), &format!("{guild}:{}", channel.get()), &ctx.session_id)
+                .map(|grant| (service, grant))
+        });
+        if let Some((service, grant)) = &voice_grant {
+            crate::voice_tool::configure(&mut opts, grant, service, &std::env::current_exe()?)?;
+        }
         // #3491 (spec D6) — a turn in a card's rework thread is told which
         // card, where its context is, and how to post the revision back.
         if let (Some(store), Some(channel)) = (self.conversation_store.as_ref(), ctx.channel_id) {
@@ -62,6 +118,14 @@ impl crate::WikiQuerier {
                 self.reasoner.call_transcript(&opts, &prompt),
             )
             .await;
+        if answer.is_ok() && voice_grant.as_ref().is_some_and(|(_, grant)| grant.final_spoken()) {
+            self.final_spoken_turns.insert(ctx.session_id.clone(), ());
+        }
+        if let Some(turn) = compute_turn {
+            if let Err(error) = turn.finish().await {
+                tracing::warn!("compute task cleanup could not be verified: {error:#}");
+            }
+        }
         crate::sweep_imessage_attachments(&opts.env);
         // A started turn may already have sent, posted or paid. Its failure is
         // the reply, so no surface fallback replays it elsewhere (spec D9).
