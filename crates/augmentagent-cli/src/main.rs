@@ -154,6 +154,7 @@ mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
+mod session_reap;
 mod autopr_host_role;
 mod autoship_commands;
 mod autoship_cache_recovery;
@@ -173,6 +174,7 @@ mod db_compact;
 mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
+mod mirrors;
 mod worktree_retention;
 mod resource_watch;
 mod build_storage;
@@ -857,6 +859,12 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
+    /// Channel git mirrors (#3494): keep them shallow and packed. See
+    /// docs/resource-protection.md (D4).
+    Mirrors {
+        #[command(subcommand)]
+        op: MirrorsOp,
+    },
     /// Autoship worktree retention (#3496). See docs/resource-protection.md (D7).
     Worktrees {
         #[command(subcommand)]
@@ -1020,6 +1028,12 @@ enum Cmd {
     Loop {
         #[command(subcommand)]
         op: loop_cmd::LoopOp,
+    },
+    /// Interactive Claude/Codex sessions (#3497). See
+    /// docs/resource-protection.md (D10).
+    Session {
+        #[command(subcommand)]
+        op: SessionOp,
     },
     /// #1317/#2285 — the heartbeat: a daily safety net that surfaces things
     /// that slipped through the cracks days ago, judged against
@@ -1216,6 +1230,21 @@ enum WorktreesOp {
         /// Report what would be removed; change nothing.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MirrorsOp {
+    /// Re-assert the pack config, gc, and re-shallow a mirror over
+    /// AUGMENTAGENT_MIRROR_CAP_GIB (default 1). Never rewrites a mirror
+    /// with local commits or changes, and never touches ops-archive.
+    Maintain {
+        /// Tell the owner about new trouble (once per mirror).
+        #[arg(long, default_value_t = false)]
+        notify: bool,
         /// Machine-readable output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -1525,6 +1554,14 @@ enum DraftsOp {
 
 #[derive(Subcommand)]
 enum ApprovalsOp {
+    /// #3491 (spec D6) — replace a pending card's draft with exactly the
+    /// file's text, through the running daemon, which posts the card again.
+    /// Used from a "Rework in full mode" thread; Approve on the card sends.
+    SetText {
+        action_id: String,
+        #[arg(long)]
+        text_file: PathBuf,
+    },
     /// Read-only decision and execution history. Cursor pagination, newest first.
     History {
         #[arg(long)] before: Option<i64>,
@@ -3535,6 +3572,21 @@ async fn drain_then_stop_phone(
     result
 }
 
+#[derive(Subcommand, Debug)]
+enum SessionOp {
+    /// End terminal Claude/Codex sessions idle over 72 h whose process tree
+    /// holds over 2 GiB (at most 3 per pass), journal each and tell the
+    /// owner how to resume. AUGMENTAGENT_SESSION_REAP=0 makes it a dry run.
+    Reap {
+        /// Tell the owner about each reap.
+        #[arg(long, default_value_t = false)]
+        notify: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -3693,6 +3745,11 @@ async fn main() -> Result<()> {
     if let Cmd::Newsletter { ref op } = cli.cmd {
         return newsletter::run(op).await;
     }
+    // Session reaping needs no database.
+    if let Cmd::Session { op: SessionOp::Reap { notify, json } } = cli.cmd {
+        let code = session_reap::run(notify, json).await?;
+        std::process::exit(code);
+    }
     // Log rotation needs no database.
     if let Cmd::LogRotate { dry_run, json, ref dir } = cli.cmd {
         let dir = dir
@@ -3784,6 +3841,11 @@ async fn main() -> Result<()> {
     // Worktree retention needs no database.
     if let Cmd::Worktrees { op: WorktreesOp::Prune { dry_run, json } } = cli.cmd {
         let code = worktree_retention::run(dry_run, json).await?;
+        std::process::exit(code);
+    }
+    // Mirror upkeep needs no database.
+    if let Cmd::Mirrors { op: MirrorsOp::Maintain { notify, json } } = cli.cmd {
+        let code = mirrors::run(notify, json).await?;
         std::process::exit(code);
     }
     // Build-output housekeeping needs no database either.
@@ -5332,9 +5394,11 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
+        Cmd::Mirrors { .. } => unreachable!("handled before database initialization"),
         Cmd::Worktrees { .. } => unreachable!("handled before database initialization"),
         Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
+        Cmd::Session { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
         Cmd::Google { ref op } => google_cmd::run(store, op.clone()).await,
@@ -6357,6 +6421,16 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Approvals { op } => match op {
+            ApprovalsOp::SetText { action_id, text_file } => {
+                let text = std::fs::read_to_string(&text_file)
+                    .with_context(|| format!("reading {}", text_file.display()))?;
+                let socket = std::env::var_os("AUGMENTAGENT_WEB_SOCKET")
+                    .context("AUGMENTAGENT_WEB_SOCKET is not set: set-text goes through the running daemon")?;
+                let socket = web_surface_transport::socket_path(&socket)?;
+                set_text_request(&socket, &action_id, &text)?;
+                println!("Posted the revised draft on card {action_id}. Approve on the card sends it.");
+                Ok(())
+            }
             ApprovalsOp::History { before, limit, action } => {
                 println!("{}",serde_json::to_string_pretty(&store.approval_history(before,limit,action.as_deref())?)?);
                 Ok(())
@@ -12764,6 +12838,30 @@ fn wiki_querier(
 /// (fresh installs) — the prompt then behaves exactly as before.
 /// The prompt for an owner turn: the owner's standing rules and the current
 /// time ahead of the question. Shared by normal and full-mode turns (#3491).
+/// #3491 — one `action.set_text` request to the daemon's web socket.
+fn set_text_request(socket: &Path, action_id: &str, text: &str) -> Result<()> {
+    use std::io::{BufRead, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+        .with_context(|| format!("connecting to {}", socket.display()))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
+    let mut frame = serde_json::to_vec(&serde_json::json!({
+        "v": 1, "op": "action.set_text", "action_id": action_id, "text": text,
+    }))?;
+    frame.push(b'\n');
+    stream.write_all(&frame)?;
+    let mut line = String::new();
+    std::io::BufReader::new(&stream).read_line(&mut line)?;
+    let reply: serde_json::Value = serde_json::from_str(line.trim()).context("unreadable daemon reply")?;
+    if reply["ok"] == serde_json::Value::Bool(true) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{}: {}",
+        reply["code"].as_str().unwrap_or("error"),
+        reply["error"].as_str().unwrap_or("set-text refused")
+    )
+}
+
 fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
     // #389 — prepend the owner's standing rules as a highest-priority
     // block so they apply on the first attempt, every turn.
@@ -12968,6 +13066,10 @@ impl QueryHandler for WikiQuerier {
     fn native_provider_ready(&self, provider: &str) -> bool {
         augmentagent_channel_core::ProviderKind::parse(provider)
             .is_some_and(|kind| self.reasoner.provider_ready(kind))
+    }
+
+    fn state_dir(&self) -> Option<std::path::PathBuf> {
+        augmentagent_channel_core::state_dir::state_dir()
     }
 
     async fn selected_model(&self, channel_id: u64) -> Result<Option<String>, String> {
@@ -16367,6 +16469,10 @@ impl ApprovalActionHandler for ReplyApprover {
         }
     }
 
+    async fn set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        self.audited(action_id, "set_text", self.run_set_text(action_id, text)).await
+    }
+
     async fn schedule(&self, action_id: &str, at_ms: i64) -> ApprovalActionOutcome {
         let outcome = self.audited(action_id, "schedule", self.run_schedule(action_id, at_ms)).await;
         if matches!(outcome, ApprovalActionOutcome::Scheduled { .. }) {
@@ -17842,6 +17948,38 @@ impl ReplyApprover {
     /// The unschedule CAS itself seeds the row as the ACTIVE nudge
     /// (nudgeCount 1), so no record_nudge follows; a lost CAS rolls the
     /// pre-posted card back down via its returned message ids.
+    /// #3491 (spec D6) — replace a pending card's draft with exactly `text`
+    /// and post the card again, so its Approve button carries the new draft.
+    async fn run_set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        match self.store.revise_pending_action(action_id, text) {
+            Ok(true) => {}
+            Ok(false) => {
+                return match self.handle_load(action_id) {
+                    Some(action) => ApprovalActionOutcome::AlreadyResolved { status: action.action.status, detail: None },
+                    None => ApprovalActionOutcome::NotFound,
+                };
+            }
+            Err(e) => return ApprovalActionOutcome::Failed { message: format!("could not save the draft: {e}") },
+        }
+        let Some(action) = self.handle_load(action_id) else {
+            return ApprovalActionOutcome::NotFound;
+        };
+        if let Some(broker) = self.broker_handle() {
+            let draft = augmentagent_approval_discord::append_envelope_markers(
+                text.to_string(),
+                Some(self.store.as_ref()),
+                action_id,
+                &action.email.from,
+                None,
+            );
+            let count = self.store.redraft_count(action_id).unwrap_or(0).max(0) as u32;
+            if let Err(e) = broker.post_approval_card(action_id, &action.email, &draft, count).await {
+                tracing::warn!(action_id, "set-text: card repost failed; the next nudge reposts it: {e}");
+            }
+        }
+        ApprovalActionOutcome::Revised { email: action.email, draft: text.to_string() }
+    }
+
     async fn run_back_to_queue(&self, action_id: &str) -> ApprovalActionOutcome {
         // Snapshot the notice pointers FIRST — unschedule clears them in the
         // same UPDATE.
