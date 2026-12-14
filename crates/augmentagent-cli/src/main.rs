@@ -35,6 +35,9 @@ mod voice_tool;
 mod phone_runtime;
 mod phone_attention;
 mod phone_metrics;
+mod chat_metrics;
+mod chat_primer;
+mod deferred_filing;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
@@ -64,6 +67,8 @@ mod discord_voice_session_tests;
 mod discord_phone_session_tests;
 #[cfg(test)]
 mod whatsapp_phone_session_tests;
+#[cfg(test)]
+mod chat_turn_metrics_tests;
 #[cfg(test)]
 mod surface_conformance_tests;
 #[cfg(test)]
@@ -936,6 +941,11 @@ enum Cmd {
         #[command(subcommand)]
         op: PhoneOp,
     },
+    /// Chat turn diagnostics (#3406 per-phase timing).
+    Chat {
+        #[command(subcommand)]
+        op: ChatOp,
+    },
     /// Reconcile one known phone call from provider evidence; never dials.
     PhoneReconcile {
         #[arg(long)]
@@ -1323,6 +1333,34 @@ enum DiskOp {
         /// of `{path, bytes, idle_days}`.
         #[arg(long, default_value_t = false)]
         unmanaged: bool,
+    },
+}
+#[derive(Subcommand)]
+enum ChatOp {
+    /// Print p50/p90 per phase for recorded chat turns. Reads stored
+    /// `chat_turn_metrics` only; no provider requests. Exits non-zero when
+    /// fewer than 10 turns match.
+    Metrics {
+        /// Turns received at or after this RFC 3339 time or YYYY-MM-DD date
+        /// (UTC). Default: the last 7 days.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only claimed turns on this platform (discord, web, slack, ...).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Report turns with the wiki primer injected and without, apart.
+        #[arg(long, value_parser = ["primer"])]
+        split: Option<String>,
+        #[command(subcommand)]
+        action: Option<ChatMetricsAction>,
+    },
+}
+#[derive(Subcommand)]
+enum ChatMetricsAction {
+    /// Delete rows older than `--days` days.
+    Prune {
+        #[arg(long, default_value_t = 90)]
+        days: u32,
     },
 }
 #[derive(Subcommand)]
@@ -3390,6 +3428,10 @@ enum WikiOp {
         /// expansion off. Ignored with --daemon.
         #[arg(long, default_value_t = augmentagent_wiki::ask_context::DEFAULT_NEIGHBORS)]
         neighbors: usize,
+        /// Claude CLI effort level for this ask (#3408 effort eval). Omitted:
+        /// the CLI's default, as every daemon turn uses. Ignored with --daemon.
+        #[arg(long, value_parser = ["low", "medium", "high", "xhigh", "max"])]
+        effort: Option<String>,
     },
     /// Backfill v2 schema fields onto cold person pages via Haiku. See #78.
     ///
@@ -5341,13 +5383,16 @@ async fn main() -> Result<()> {
         },
         Cmd::Wiki { ref op } => match op {
             WikiOp::Lint { out } => run_wiki_lint(&cli, Arc::clone(&store), out.clone()).await,
-            WikiOp::Ask { question, stdin, post, daemon, neighbors } => {
+            WikiOp::Ask { question, stdin, post, daemon, neighbors, effort } => {
                 let question = if *stdin { read_wiki_question(std::io::stdin().lock())? }
                     else { question.clone().context("question or --stdin is required")? };
                 if *daemon {
                     println!("{}", local_phone::ask(question).await?);
                     Ok(())
-                } else { run_wiki_ask(&cli, &store, question, *post, *neighbors).await }
+                } else {
+                    augmentagent_channel_core::reasoner::effort_scope(effort.clone(),
+                        run_wiki_ask(&cli, &store, question, *post, *neighbors)).await
+                }
             },
             WikiOp::Migrate {
                 to,
@@ -6623,6 +6668,10 @@ async fn main() -> Result<()> {
         Cmd::VoiceTool => voice_tool::serve(),
         Cmd::PhoneTool => Ok(augmentagent_phone::mcp::serve()?),
         Cmd::Phone { op: PhoneOp::Metrics { last } } => phone_metrics::run(&store, last),
+        Cmd::Chat { op: ChatOp::Metrics { action: Some(ChatMetricsAction::Prune { days }), .. } } =>
+            chat_metrics::prune(&store, days),
+        Cmd::Chat { op: ChatOp::Metrics { since, platform, split, action: None } } =>
+            chat_metrics::run(&store, since.as_deref(), platform.as_deref(), split.is_some()),
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
@@ -10908,6 +10957,12 @@ mod wiki_question_stdin_tests {
     fn wiki_ask_accepts_exactly_one_question_source() {
         let cli = Cli::try_parse_from(["augmentagent", "wiki", "ask", "--stdin"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Wiki { op: WikiOp::Ask { question: None, stdin: true, .. } }));
+        // #3408 — `--effort` takes the CLI's levels only; omitted means none.
+        let with = Cli::try_parse_from(["augmentagent", "wiki", "ask", "--effort", "medium", "q"]).unwrap();
+        assert!(matches!(&with.cmd, Cmd::Wiki { op: WikiOp::Ask { effort: Some(level), .. } } if level == "medium"));
+        let without = Cli::try_parse_from(["augmentagent", "wiki", "ask", "q"]).unwrap();
+        assert!(matches!(&without.cmd, Cmd::Wiki { op: WikiOp::Ask { effort: None, .. } }));
+        assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask", "--effort", "extreme", "q"]).is_err());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask"]).is_err());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask", "private", "--stdin"]).is_err());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask", "--stdin", "--daemon"]).is_ok());
@@ -11192,19 +11247,36 @@ fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool, include_memory: bool
 /// #3099 — search hits plus graph neighbours as a bounded `<wiki_context>`
 /// block, touching each page as `wiki_ask`. Empty on any graph failure.
 fn wiki_ask_context(wiki_root: &std::path::Path, store: &Store, question: &str, neighbors: usize) -> String {
+    let (context, touches) = wiki_ask_context_collect(wiki_root, store, question, neighbors);
+    for event in touches {
+        augmentagent_wiki::touch::record(store, event);
+    }
+    context
+}
+
+/// #3407 — [`wiki_ask_context`] without recording its touches: the chat
+/// primer records them only when it actually injects the block.
+pub(crate) fn wiki_ask_context_collect(
+    wiki_root: &std::path::Path,
+    store: &Store,
+    question: &str,
+    neighbors: usize,
+) -> (String, Vec<augmentagent_wiki::touch::TouchEvent>) {
     use augmentagent_wiki::ask_context::{build_ask_context, AskContextOpts};
     let resolve = |id: &str| store.evidence_first_seen_at(id).ok().flatten();
     let graph = match augmentagent_wiki::build_graph(wiki_root, &resolve) {
         Ok(graph) => graph,
         Err(error) => {
             warn!(%error, "wiki ask: graph context skipped");
-            return String::new();
+            return (String::new(), Vec::new());
         }
     };
-    let touch = |event| augmentagent_wiki::touch::record(store, event);
+    let touches = std::cell::RefCell::new(Vec::new());
+    let touch = |event| touches.borrow_mut().push(event);
     let opts = AskContextOpts { neighbors, ..Default::default() };
     let context = build_ask_context(wiki_root, &graph, question, opts, &touch).render();
-    if context.is_empty() { context } else { format!("{context}\n") }
+    let context = if context.is_empty() { context } else { format!("{context}\n") };
+    (context, touches.into_inner())
 }
 
 fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<()> {
@@ -13209,6 +13281,27 @@ impl QueryHandler for WikiQuerier {
             notify::router(),
             origin,
         )));
+        // #3407 — the #3099 wiki primer, built from the owner's current
+        // message (never the history above it), right before the question:
+        // time line, owner rules, primer, question, as `wiki ask` does.
+        let primed;
+        let question = match chat_primer::prime(&self.wiki_root, chat_primer::Mode::from_env()).await {
+            Some(primer) => {
+                primed = format!("{primer}{question}");
+                primed.as_str()
+            }
+            None => question,
+        };
+        // #404 — a chat turn can leave the durable-facts pass to a call that
+        // runs after its reply is sent (AUGMENTAGENT_DEFERRED_FILING=on).
+        let defer_filing = ctx.owner_authorized && deferred_filing::active();
+        let with_turn_rules;
+        let question = if defer_filing {
+            with_turn_rules = format!("{}{question}", deferred_filing::TURN_RULES);
+            with_turn_rules.as_str()
+        } else {
+            question
+        };
         let prompt = owner_prompt(&self.wiki_root, question);
         // #446 — see `wiki ask`: the Discord reply must carry every text block
         // the model emitted, not just the trailing wiki-filing receipt.
@@ -13256,6 +13349,23 @@ impl QueryHandler for WikiQuerier {
             turn.finish().await.context("compute task cleanup could not be verified")?;
         }
         sweep_imessage_attachments(&opts.env);
+        if let (true, Ok(reply), Some(turn)) =
+            (defer_filing, answer.as_ref(), augmentagent_channel_core::chat_turn::current())
+        {
+            let reasoner = Arc::clone(&self.reasoner);
+            let wiki_root = self.wiki_root.clone();
+            let repo_root = self.repo_root.clone();
+            let current = turn.current_message().to_string();
+            let reply = reply.clone();
+            augmentagent_approval_discord::interaction::after_reply(move || {
+                deferred_filing::spawn(
+                    reasoner,
+                    deferred_filing::opts(&wiki_root, &repo_root),
+                    current,
+                    reply,
+                );
+            });
+        }
         answer
     }
 
@@ -13265,6 +13375,14 @@ impl QueryHandler for WikiQuerier {
         history: &str,
         current: &str,
     ) -> anyhow::Result<String> {
+        // #3406 — every owner text turn (Discord, WhatsApp, iMessage owner)
+        // runs as a chat turn so its calls are timed; voice turns never do.
+        // The nested call finds the turn already running and goes on below.
+        if let Some(turn) = augmentagent_channel_core::chat_turn::begin_text_turn(
+            current, self.conversation_store.clone())
+        {
+            return turn.scope(self.answer_turn(ctx, history, current)).await;
+        }
         if let Some(refusal) = yolo_thread_refusal(ctx) { return Ok(refusal); }
         // #2219 — a yolo turn: its own thread's history plus the message, no
         // native session, no iMessage owner history, no other route.
