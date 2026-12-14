@@ -5,11 +5,11 @@ interactive Claude Code session on the Legion: shell, the owner's skills,
 plugins and MCP servers, and no permission prompts. Spec:
 [specs/owner-full-mode.md](specs/owner-full-mode.md). Tracking: #3491.
 
-## Turning it on
+## Turning it off
 
-Set `AUGMENTAGENT_FULL_MODE=on` in the daemon's environment. Anything else,
-including unset, leaves it off, and every turn uses the normal `ask_opts`
-preset. Turning it off is the response to anything unexpected (spec R1).
+Full mode is on by default. Set `AUGMENTAGENT_FULL_MODE=off` in the daemon's
+environment to turn it off; every turn then uses the normal `ask_opts` preset.
+That is the response to anything unexpected (spec R1).
 
 ## Which turns run in full mode
 
@@ -45,6 +45,33 @@ A full-mode turn can do anything the daemon user can, including sending,
 paying, deleting and changing Jarvis itself. That is the accepted risk in the
 spec (R1): only the owner can start one, but text the turn reads (an email, a
 web page) can still try to steer it.
+
+## Controls in a Discord conversation
+
+- `/stop` (or `/cancel`) stops the running turn in this conversation. It ends
+  the CLI process tree only: anything the turn started in the background, or
+  on other machines, keeps running.
+- `/reset` starts a fresh Claude session in a channel that has one. It is
+  refused while a turn is running. In a DM it has nothing to reset: DMs send
+  their history with each message.
+- Neither works in a yolo thread.
+
+## When Claude is unavailable
+
+A full-mode turn needs Claude. When Claude is latched (out of quota or down),
+or the conversation selected another provider, the turn runs on the normal
+preset and the reply starts with a tag such as
+`[limited mode: Claude unavailable until 9:30 AM ET]`. A full-mode turn that
+fails after it started is reported as `Full-mode turn failed partway: …` and is
+never re-run elsewhere, because it may already have acted.
+
+## Long turns
+
+The timeout is the full-agentic budget (twice `AUGMENTAGENT_REASONER_TIMEOUT_SECS`,
+2 hours by default). `AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS` overrides it for full
+mode only. From five minutes in, Discord shows one status message
+(`Still working · 15m elapsed · /stop to cancel`), edited every five minutes and
+deleted when the turn ends.
 
 ## Related
 

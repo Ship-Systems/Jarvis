@@ -999,9 +999,10 @@ impl EventHandler for Handler {
                 channel_id: Some(channel_id),
                 owner_authorized: allowed_user_id.is_some(),
             };
-            let result = run_with_typing(
+            let result = run_with_typing_progress(
                 &http,
                 channel_id,
+                full_mode && crate::interaction::full_mode_enabled(),
                 crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, crate::interaction::owner_history(
                     allowed_user_id.is_some() && (is_dm || in_query_channel),
                     crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current))))),
@@ -2143,6 +2144,56 @@ where
 }
 
 const TYPING_REFRESH_SECS: u64 = 9;
+
+/// #3491 (spec D11) — `run_with_typing` for a full-mode turn: from five
+/// minutes in, one status message, edited every five minutes and deleted
+/// when the turn ends, so a long Claude Code session is visibly alive.
+async fn run_with_typing_progress<F, T>(http: &Http, channel_id: ChannelId, full_mode: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if !full_mode {
+        return run_with_typing(http, channel_id, fut).await;
+    }
+    let started = std::time::Instant::now();
+    let status: std::sync::Mutex<Option<MessageId>> = std::sync::Mutex::new(None);
+    let progress = async {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let elapsed = started.elapsed();
+            let Some(line) = crate::interaction::full_mode_progress(elapsed) else { continue };
+            if (elapsed.as_secs() / 60) % 5 != 0 {
+                continue;
+            }
+            let current = *status.lock().unwrap_or_else(|e| e.into_inner());
+            match current {
+                None => match channel_id.send_message(http, CreateMessage::new().content(line)).await {
+                    Ok(message) => *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.id),
+                    Err(e) => debug!("full-mode status post failed: {e}"),
+                },
+                Some(id) => {
+                    if let Err(e) = channel_id.edit_message(http, id, EditMessage::new().content(line)).await {
+                        debug!("full-mode status edit failed: {e}");
+                    }
+                }
+            }
+        }
+    };
+    let out = tokio::select! {
+        biased;
+        out = run_with_typing(http, channel_id, fut) => out,
+        _ = progress => unreachable!("the status loop runs until the answer completes"),
+    };
+    let posted = status.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(id) = posted {
+        if let Err(e) = channel_id.delete_message(http, id).await {
+            debug!("full-mode status delete failed: {e}");
+        }
+    }
+    out
+}
 
 // Private interaction replies are absent from gateway messages and REST history.
 struct OwnerMirrorKey;
