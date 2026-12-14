@@ -500,7 +500,7 @@ pub fn disk_findings(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
             code: "resource-watch-stale",
             detail: "the resource watch has stopped reporting; disk alerts fall back to this check".into(),
             fix: "`systemctl --user status augmentagent-resource-watch.timer` and its log, \
-                  `~/.local/state/augmentagent/resource-watch.log`.".into(),
+                  `resource-watch.log` in the state dir.".into(),
         });
     }
     let disks = [("/", i.free_gb_root), ("the gate target", i.free_gb_gate)]
