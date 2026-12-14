@@ -153,6 +153,7 @@ mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
+mod session_reap;
 mod autopr_host_role;
 mod autoship_commands;
 mod autoship_cache_recovery;
@@ -172,6 +173,7 @@ mod db_compact;
 mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
+mod mirrors;
 mod worktree_retention;
 mod resource_watch;
 mod build_storage;
@@ -856,6 +858,12 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
+    /// Channel git mirrors (#3494): keep them shallow and packed. See
+    /// docs/resource-protection.md (D4).
+    Mirrors {
+        #[command(subcommand)]
+        op: MirrorsOp,
+    },
     /// Autoship worktree retention (#3496). See docs/resource-protection.md (D7).
     Worktrees {
         #[command(subcommand)]
@@ -1019,6 +1027,12 @@ enum Cmd {
     Loop {
         #[command(subcommand)]
         op: loop_cmd::LoopOp,
+    },
+    /// Interactive Claude/Codex sessions (#3497). See
+    /// docs/resource-protection.md (D10).
+    Session {
+        #[command(subcommand)]
+        op: SessionOp,
     },
     /// #1317/#2285 — the heartbeat: a daily safety net that surfaces things
     /// that slipped through the cracks days ago, judged against
@@ -1215,6 +1229,21 @@ enum WorktreesOp {
         /// Report what would be removed; change nothing.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MirrorsOp {
+    /// Re-assert the pack config, gc, and re-shallow a mirror over
+    /// AUGMENTAGENT_MIRROR_CAP_GIB (default 1). Never rewrites a mirror
+    /// with local commits or changes, and never touches ops-archive.
+    Maintain {
+        /// Tell the owner about new trouble (once per mirror).
+        #[arg(long, default_value_t = false)]
+        notify: bool,
         /// Machine-readable output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -3542,6 +3571,21 @@ async fn drain_then_stop_phone(
     result
 }
 
+#[derive(Subcommand, Debug)]
+enum SessionOp {
+    /// End terminal Claude/Codex sessions idle over 72 h whose process tree
+    /// holds over 2 GiB (at most 3 per pass), journal each and tell the
+    /// owner how to resume. AUGMENTAGENT_SESSION_REAP=0 makes it a dry run.
+    Reap {
+        /// Tell the owner about each reap.
+        #[arg(long, default_value_t = false)]
+        notify: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -3700,6 +3744,11 @@ async fn main() -> Result<()> {
     if let Cmd::Newsletter { ref op } = cli.cmd {
         return newsletter::run(op).await;
     }
+    // Session reaping needs no database.
+    if let Cmd::Session { op: SessionOp::Reap { notify, json } } = cli.cmd {
+        let code = session_reap::run(notify, json).await?;
+        std::process::exit(code);
+    }
     // Log rotation needs no database.
     if let Cmd::LogRotate { dry_run, json, ref dir } = cli.cmd {
         let dir = dir
@@ -3791,6 +3840,11 @@ async fn main() -> Result<()> {
     // Worktree retention needs no database.
     if let Cmd::Worktrees { op: WorktreesOp::Prune { dry_run, json } } = cli.cmd {
         let code = worktree_retention::run(dry_run, json).await?;
+        std::process::exit(code);
+    }
+    // Mirror upkeep needs no database.
+    if let Cmd::Mirrors { op: MirrorsOp::Maintain { notify, json } } = cli.cmd {
+        let code = mirrors::run(notify, json).await?;
         std::process::exit(code);
     }
     // Build-output housekeeping needs no database either.
@@ -5339,9 +5393,11 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
+        Cmd::Mirrors { .. } => unreachable!("handled before database initialization"),
         Cmd::Worktrees { .. } => unreachable!("handled before database initialization"),
         Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
+        Cmd::Session { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
         Cmd::Google { ref op } => google_cmd::run(store, op.clone()).await,
