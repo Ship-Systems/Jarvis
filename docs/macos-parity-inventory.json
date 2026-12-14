@@ -4667,5 +4667,63 @@
     "test_plan": "Exercise GET /web/approvals/:id/conversation in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
+  },
+  {
+    "id": "cli:resource",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Every 5 minutes: free space per watched volume, alert levels, owner alerts on a change, autoship intake marker, resource-status.json.",
+    "macos_target": "Same levels and status file on macOS (statvfs is portable; /proc-based swap and offenders are Linux-only and report empty).",
+    "prerequisites": [
+      "Rust CLI",
+      "Synthetic state dir; no live notification"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "Unit tests cover levels, crossings, hysteresis, markers and failed writes; run resource watch --json on each platform.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-resource-watch.service",
+    "source": "scripts/systemd/augmentagent-resource-watch.service",
+    "linux_baseline": "Every 5 minutes: free space per watched volume, alert levels, owner alerts on a change, autoship intake marker, resource-status.json.",
+    "macos_target": "Equivalent launchd 5-minute schedule; the systemd unit itself is Linux-only.",
+    "prerequisites": [
+      "User service manager",
+      "Rust CLI"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "Verify the 5-minute schedule, catch-up after sleep, and that the unit starts with an unmounted volume.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-resource-watch.timer",
+    "source": "scripts/systemd/augmentagent-resource-watch.timer",
+    "linux_baseline": "Every 5 minutes: free space per watched volume, alert levels, owner alerts on a change, autoship intake marker, resource-status.json.",
+    "macos_target": "Equivalent launchd 5-minute schedule; the systemd unit itself is Linux-only.",
+    "prerequisites": [
+      "User service manager",
+      "Rust CLI"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "Verify the 5-minute schedule, catch-up after sleep, and that the unit starts with an unmounted volume.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "cli:worktrees",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: removes Autoship worktrees whose PR is merged or closed, with nothing unpushed, a clean tree, 14 days idle and nothing running in them.",
+    "macos_target": "Same CLI behavior on macOS (git and gh only; the live check reads /proc and keeps everything when it is unavailable).",
+    "prerequisites": [
+      "Rust CLI",
+      "git",
+      "gh",
+      "Synthetic repos"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3496",
+    "test_plan": "Unit tests cover the keep/remove matrix, PR lookup parsing, pushed and clean checks on real repos, and idle time ignoring build output; dry-run on each platform.",
+    "status": "unverified",
+    "evidence": null
   }
 ]
