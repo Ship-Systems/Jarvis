@@ -266,6 +266,7 @@ const CLI: &str = "crates/augmentagent-cli/src/main.rs";
 pub static PRODUCERS: &[Producer] = &[
     // -- Routed here (#1295) -------------------------------------------------
     p("email_digest", CLI, "notify_owner(", 1, routed(C::Digest, D::Channel), "`digest --post-discord`: the email digest"),
+    p("session_reap", "crates/augmentagent-cli/src/session_reap.rs", "notify_owner(", 1, routed(C::Health, D::Webhook), "`session reap --notify`: an idle terminal session was ended, with its resume command (#3497)"),
     p("research_digest", "crates/augmentagent-cli/src/research.rs", "notify_owner(", 2, routed(C::Research, D::Channel), "`research`: the daily research digest"),
     p("calendar_alert", "crates/augmentagent-cli/src/notify.rs", "notify_owner(", 0, routed(C::Reminder, D::Channel), "calendar reminders and conflict alerts (RoutedAlertSink)"),
     p("tool_audit", "crates/augmentagent-cli/src/notify.rs", "notify_owner(", 0, routed(C::Audit, D::Origin), "high-risk tool call notices (RoutedAuditNotifier)"),
