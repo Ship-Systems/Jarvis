@@ -654,6 +654,10 @@ fn card_embed_and_rows(
         CreateButton::new(CustomId::new(action_id, Verb::Skip).to_string())
             .label("Skip")
             .style(ButtonStyle::Secondary),
+        // #3491 (spec D6) — rework the draft with the owner in a full-mode thread.
+        CreateButton::new(CustomId::new(action_id, Verb::Rework).to_string())
+            .label("Rework in full mode")
+            .style(ButtonStyle::Secondary),
     ];
     buttons.extend(conversation_buttons(action_id, email, public_base));
 
@@ -1887,6 +1891,13 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_card_offers_rework_in_full_mode() {
+        let v = json(&approval_message("act-r1", &email(), "Hi", 0));
+        assert!(v.contains("aa:act-r1:rework"), "missing rework button: {v}");
+        assert!(v.contains("Rework in full mode"));
+    }
+
+    #[test]
     fn assumes_marker_round_trips() {
         let draft = "Hi,\n\nThe 14th works.\n\nBest,\nN";
         let facts = vec![
@@ -2073,7 +2084,12 @@ mod tests {
         let v = json(&approval_message("act-m1", &e, "evidence", 0));
         assert!(v.contains("aa:act-m1:approve") && v.contains("Approve & Merge"));
         assert!(v.contains("aa:act-m1:skip") && !v.contains(":revise"), "nothing to redraft");
-        assert_eq!(row_count(&approval_message("a", &email(), "d", 0)), 3, "other kinds unchanged");
+        // #3491: a merge card has no Rework. A reply card gets it: with no
+        // public dashboard URL its five buttons fit one row; with one, the
+        // conversation link pushes the controls onto a second row.
+        assert!(!v.contains(":rework"), "nothing to rework on a merge");
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, None).1.len(), 3, "other kinds");
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, Some("https://jarvis.example")).1.len(), 4);
     }
 
     /// #2039 — a reschedule card is a provider write with nothing to
@@ -2165,19 +2181,29 @@ mod tests {
     #[test]
     fn worst_case_card_is_four_rows_with_schedule_last() {
         // needs-input + under-cap: buttons + FillAsk + QuickRefine + Schedule
-        // = 4 of Discord's 5 rows — the documented worst case.
+        // = 4 rows; with a public dashboard URL the #3491 Rework button and
+        // the conversation controls take a second button row, so all 5
+        // Discord rows, the documented worst case. A new row on this card
+        // must replace an existing one.
         let marked = append_needs_input_marker(
             "draft",
             &[("share_doc".into(), "the deck".into())],
         );
         let msg = approval_message("act-s2", &email(), &marked, 0);
-        assert_eq!(row_count(&msg), 4);
+        assert_eq!(card_embed_and_rows("act-s2", &email(), &marked, 0, None).1.len(), 4);
+        assert_eq!(
+            card_embed_and_rows("act-s2", &email(), &marked, 0, Some("https://jarvis.example")).1.len(),
+            5,
+            "with a public URL this card uses every Discord row"
+        );
         let v = json(&msg);
         assert!(v.contains("aa:act-s2:schedule_pick"));
         assert!(v.contains("aa:act-s2:fill_ask"));
         assert!(v.contains("quick_refine"));
-        // Plain fresh card: buttons + QuickRefine + Schedule = 3 rows.
-        assert_eq!(row_count(&approval_message("a", &email(), "d", 0)), 3);
+        // Plain fresh card: buttons + QuickRefine + Schedule, plus a second
+        // button row when the conversation link is shown.
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, None).1.len(), 3);
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, Some("https://jarvis.example")).1.len(), 4);
     }
 
     #[test]
@@ -2791,12 +2817,15 @@ mod tests {
     #[test]
     fn reply_card_links_the_conversation_when_a_public_url_is_set() {
         let rows = card_rows(&email(), "Sounds good.", Some("https://jarvis.example"));
-        let first = buttons(&rows[0]);
+        // #3491: with Rework, the verbs and conversation controls are six
+        // buttons, five on the first row and the rest on the next.
+        let first: Vec<_> = buttons(&rows[0]).into_iter().chain(buttons(&rows[1])).collect();
         let link = first.iter().find(|b| b["label"] == "View conversation").expect("link button");
         assert_eq!(link["style"], 5, "link style");
         assert_eq!(link["url"], "https://jarvis.example/web?pane=approvals&action=act-c&view=conversation");
         assert!(first.iter().any(|b| b["custom_id"] == "aa:act-c:show_conv"));
-        assert_eq!(first.len(), 5);
+        assert_eq!(buttons(&rows[0]).len(), 5);
+        assert_eq!(first.len(), 6);
     }
 
     #[test]
