@@ -170,9 +170,10 @@ mod compute_tool;
 mod doc_cmd;
 mod db_compact;
 mod deploy_snapshot;
+mod registry;
 mod snapshot_refs;
 mod disk;
-mod registry;
+mod worktree_retention;
 mod resource_watch;
 mod build_storage;
 mod build_relocation;
@@ -856,10 +857,10 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
-    /// Retention for paths nothing else owns (#3495). See docs/resource-protection.md (D2, D3, D8, D9).
-    Registry {
+    /// Autoship worktree retention (#3496). See docs/resource-protection.md (D7).
+    Worktrees {
         #[command(subcommand)]
-        op: RegistryOp,
+        op: WorktreesOp,
     },
     /// Live free-space watch with owner alerts (#3493): levels per volume,
     /// Discord on a change, `resource-status.json` for the dashboard. See
@@ -1028,6 +1029,12 @@ enum Cmd {
     Heartbeat {
         #[command(subcommand)]
         op: heartbeat_cmd::HeartbeatOp,
+    },
+    /// Retention for paths nothing else owns (#3495). See
+    /// docs/resource-protection.md (D2, D3, D8, D9).
+    Registry {
+        #[command(subcommand)]
+        op: RegistryOp,
     },
     /// #175 — list + signal `claude` CLI processes on this host. Addresses
     /// orphan Claude Code sessions whose `/loop` skill kept firing after the
@@ -1207,11 +1214,11 @@ enum ResourceOp {
 }
 
 #[derive(Subcommand, Debug)]
-enum RegistryOp {
-    /// Archive idle Claude transcripts (symlinks left behind), trim tool
-    /// caches to 6 GiB and move safety copies to the archive volume,
-    /// never writing to an archive path that is not a mounted volume.
-    Apply {
+enum WorktreesOp {
+    /// Remove `.self-improve-worktrees/*` whose PR is merged or closed,
+    /// with nothing unpushed, a clean tree, 14 days idle and nothing
+    /// running in it. Any doubt keeps the worktree.
+    Prune {
         /// Report what would be removed; change nothing.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
@@ -3710,6 +3717,11 @@ async fn main() -> Result<()> {
     if let Cmd::OpsArchive { op: OpsArchiveOp::Sync { dry_run, json } } = cli.cmd {
         return ops_archive::run_cli(dry_run, json, &mut std::io::stdout().lock());
     }
+    // Retention apply needs no database.
+    if let Cmd::Registry { op: RegistryOp::Apply { dry_run, json } } = cli.cmd {
+        let code = registry::run(dry_run, json).await?;
+        std::process::exit(code);
+    }
     // Snapshots read the database file directly; they must not open (and
     // migrate) it through the store.
     if let Cmd::Deploy { ref op } = cli.cmd {
@@ -3780,9 +3792,9 @@ async fn main() -> Result<()> {
         let code = resource_watch::run(notify, json).await?;
         std::process::exit(code);
     }
-    // Retention apply needs no database.
-    if let Cmd::Registry { op: RegistryOp::Apply { dry_run, json } } = cli.cmd {
-        let code = registry::run(dry_run, json).await?;
+    // Worktree retention needs no database.
+    if let Cmd::Worktrees { op: WorktreesOp::Prune { dry_run, json } } = cli.cmd {
+        let code = worktree_retention::run(dry_run, json).await?;
         std::process::exit(code);
     }
     // Build-output housekeeping needs no database either.
@@ -4123,6 +4135,10 @@ async fn main() -> Result<()> {
             // macOS). The daemon never hosts the loop; the old mode flag
             // only earns a deprecation warning.
             autoship_worker::warn_if_external_flag_set();
+            // #3491 — drafting workspaces a crash left behind (spec D5).
+            if let Some(state) = augmentagent_channel_core::state_dir::state_dir() {
+                augmentagent_channel_core::draft_research::sweep(&state);
+            }
             match autoship_deployment::record("daemon", dry_run, true).await {
                 Ok(()) => {
                     // A second serve must preserve both live configuration
@@ -5327,11 +5343,12 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
-        Cmd::Registry { .. } => unreachable!("handled before database initialization"),
+        Cmd::Worktrees { .. } => unreachable!("handled before database initialization"),
         Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
+        Cmd::Registry { .. } => unreachable!("handled before database initialization"),
         Cmd::Google { ref op } => google_cmd::run(store, op.clone()).await,
         Cmd::Gmail { ref op } => match op {
             GmailOp::Guide => {
@@ -12987,8 +13004,19 @@ impl QueryHandler for WikiQuerier {
         }
         // #3491 (spec D3, D7) — an owner full-mode turn. A conversation that
         // selected a non-Claude provider keeps the normal preset.
-        if augmentagent_approval_discord::interaction::is_full_mode_turn() && self.full_mode_provider_ok(ctx)? {
-            return self.answer_full(ctx, question).await;
+        if augmentagent_approval_discord::interaction::is_full_mode_turn() {
+            match self.full_mode_route(ctx)? {
+                full_mode_turn::Route::Full => return self.answer_full(ctx, question).await,
+                full_mode_turn::Route::Degraded(cause) => {
+                    let tag = full_mode_turn::limited_tag(&cause, chrono::Utc::now());
+                    let answer = augmentagent_approval_discord::interaction::full_mode_turn(
+                        false,
+                        self.answer(ctx, question),
+                    )
+                    .await?;
+                    return Ok(format!("{tag}\n{answer}"));
+                }
+            }
         }
         let discord_history = ctx.owner_authorized && ctx.channel_id.is_some_and(|channel| {
             std::env::var("DISCORD_QUERY_CHANNEL_ID").or_else(|_|std::env::var("DISCORD_CHANNEL_ID"))
@@ -13258,6 +13286,13 @@ impl QueryHandler for WikiQuerier {
         cx: augmentagent_approval_discord::owner_text::OwnerCommandCtx,
         text: &str,
     ) -> Option<augmentagent_approval_discord::owner_text::OwnerCommandOutcome> {
+        // #3491 — `/stop` and `/reset` for this conversation (spec D8, D10).
+        // Not in a yolo thread: it keeps its own command rules.
+        if augmentagent_store::yolo_threads::mark(cx.channel_id) == augmentagent_store::yolo_threads::ThreadMark::No {
+            if let Some(reply) = self.conversation_control(cx.guild_id, cx.channel_id, text) {
+                return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply));
+            }
+        }
         // #2208 — `/search`: configuration only, never a vendor call.
         let (availability, _) = web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
         if let Some(reply) = web::command::run(
@@ -26407,6 +26442,21 @@ async fn dispatch_linkedin_read(op: &LinkedinOp, reader: &augmentagent_channel_l
 #[cfg(test)]
 mod linkedin_read_dispatch_tests;
 
+
+#[derive(Subcommand, Debug)]
+enum RegistryOp {
+    /// Archive idle Claude transcripts (symlinks left behind), trim tool
+    /// caches to 6 GiB and move safety copies to the archive volume,
+    /// never writing to an archive path that is not a mounted volume.
+    Apply {
+        /// Report what would happen; change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
 
 #[cfg(test)]
 #[path = "build_volume_cli_tests.rs"]

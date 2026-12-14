@@ -3869,6 +3869,20 @@
     "evidence": null
   },
   {
+    "id": "cli:registry",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: archives idle Claude transcripts with symlinks, trims tool caches to a 6 GiB cap and moves safety copies to the archive volume with keep-3/30-day retention.",
+    "macos_target": "Same rules on macOS; the open-file check reads /proc and skips everything when it is unavailable.",
+    "prerequisites": [
+      "Rust CLI",
+      "Synthetic dirs; no live archive"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3495",
+    "test_plan": "Unit tests cover archive-day derivation, the session move with symlinks, open-file and dry-run skips, the mount refusal, cache trimming and backup retention.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:deploy",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Pre-deploy snapshots, restore and retention.",
@@ -4711,16 +4725,46 @@
     "evidence": null
   },
   {
-    "id": "cli:registry",
+    "id": "cli:worktrees",
     "source": "crates/augmentagent-cli/src/main.rs",
-    "linux_baseline": "Hourly: archives idle Claude transcripts with symlinks, trims tool caches to a 6 GiB cap and moves safety copies to the archive volume with keep-3/30-day retention.",
-    "macos_target": "Same rules on macOS; the open-file check reads /proc and skips everything when it is unavailable.",
+    "linux_baseline": "Hourly: removes Autoship worktrees whose PR is merged or closed, with nothing unpushed, a clean tree, 14 days idle and nothing running in them.",
+    "macos_target": "Same CLI behavior on macOS (git and gh only; the live check reads /proc and keeps everything when it is unavailable).",
     "prerequisites": [
       "Rust CLI",
-      "Synthetic dirs; no live archive"
+      "git",
+      "gh",
+      "Synthetic repos"
     ],
-    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3495",
-    "test_plan": "Unit tests cover archive-day derivation, the session move with symlinks, open-file and dry-run skips, the mount refusal, cache trimming and backup retention.",
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3496",
+    "test_plan": "Unit tests cover the keep/remove matrix, PR lookup parsing, pushed and clean checks on real repos, and idle time ignoring build output; dry-run on each platform.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/draftingFetches:GET:/api/web/drafting-fetches",
+    "source": "src/web/draftingFetches.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/drafting-fetches with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/drafting-fetches with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic tool-audit log"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/drafting-fetches in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/draftingFetches:GET:/web/drafting-fetches",
+    "source": "src/web/draftingFetches.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/drafting-fetches with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/drafting-fetches with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic tool-audit log"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/drafting-fetches in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   }

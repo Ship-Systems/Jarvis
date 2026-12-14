@@ -358,6 +358,17 @@ pub(crate) fn caller_tag(opts: &ReasonerOpts) -> String {
 /// than a triage/draft call — give them 2× the base budget so the watchdog
 /// catches hangs, not honest work.
 pub(crate) fn reasoner_timeout_for(opts: &ReasonerOpts) -> std::time::Duration {
+    // #3491 (spec D11) — a full-mode turn may get its own budget. Full mode
+    // keeps no handoff journal, so the retention floor is unaffected.
+    if opts.full_mode {
+        if let Some(secs) = std::env::var("AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|s| *s > 0)
+        {
+            return std::time::Duration::from_secs(secs);
+        }
+    }
     reasoner_timeout_for_class(crate::providers::classify(opts))
 }
 
@@ -1405,7 +1416,10 @@ impl ClaudeCliReasoner {
         let launch_audit=opts.audit_logger.clone().or_else(default_audit_logger);
         let vm_required = crate::native_vm::required(launch_audit.as_ref());
         let native_scope = crate::autoship_scope::NativeScope::from_opts(opts)?;
-        let claude_bridge = if native_scope.is_some() {
+        // #3491 — reply drafting also runs bridged (spec D5).
+        let drafting_bridge = opts.env.iter()
+            .any(|(key, value)| key == crate::codex_tools::CLAUDE_BRIDGE_ENV && value == "1");
+        let claude_bridge = if native_scope.is_some() || drafting_bridge {
             Some(crate::codex_tools::ClaudeBridgeLaunch::prepare(opts)?)
         } else { None };
         if let Some(bridge) = &claude_bridge {
@@ -1434,7 +1448,8 @@ impl ClaudeCliReasoner {
         // Full mode keeps Claude Code's own system prompt and appends Jarvis's.
         args.push(if opts.full_mode { "--append-system-prompt" } else { "--system-prompt" }.into());
         let effective_system = if claude_bridge.is_some() {
-            format!("{effective_system}\n\nAll file and command tools are guarded jarvis MCP tools. Relative paths resolve in {}. Use mcp__jarvis__Read/Write/Edit/Glob/Grep/Bash as available. Commands accept one executable and arguments; split compound shell operations. Build with cargo/npm through the bridge; it owns build isolation and storage. Native shell/file/web tools are disabled.", opts.cwd.as_ref().map(|p|p.display().to_string()).unwrap_or_default())
+            format!("{effective_system}\n\nAll file and command tools are guarded jarvis MCP tools. Relative paths resolve in {}. Use mcp__jarvis__Read/Write/Edit/Glob/Grep/Bash as available. Commands accept one executable and arguments; split compound shell operations. Build with cargo/npm through the bridge; it owns build isolation and storage. {}", opts.cwd.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),
+                if claude_bridge.as_ref().is_some_and(|b| !b.native_tools.is_empty()) { "Native shell and file tools are disabled; WebSearch and WebFetch are available natively." } else { "Native shell/file/web tools are disabled." })
         } else { effective_system.to_owned() };
         args.push(effective_system);
 
@@ -6046,6 +6061,21 @@ echo "{{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"reviewed\"}
         assert!(!ask_opts(wiki.path().into(), repo.path().into()).full_mode);
         assert!(!triage_opts(None).full_mode);
         assert!(!draft_opts(String::new(), None).full_mode);
+    }
+
+    #[test]
+    fn the_full_mode_timeout_override_applies_to_full_mode_only() {
+        let _guard = audit_env_guard();
+        let (_repo, _wiki, full) = owner_full_fixture();
+        let other = triage_opts(None);
+        std::env::remove_var("AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS");
+        assert_eq!(reasoner_timeout_for(&full), reasoner_timeout() * 2, "default: the full-agentic budget");
+        std::env::set_var("AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS", "10800");
+        let overridden = reasoner_timeout_for(&full);
+        let untouched = reasoner_timeout_for(&other);
+        std::env::remove_var("AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS");
+        assert_eq!(overridden, std::time::Duration::from_secs(10800));
+        assert_eq!(untouched, reasoner_timeout(), "other presets keep their class budget");
     }
 
     #[test]
