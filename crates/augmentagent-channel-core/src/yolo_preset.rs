@@ -50,7 +50,7 @@ pub const SHELL_PROGRAMS: [&str; 25] = [
 /// elsewhere the commands are not offered at all.
 pub const SHELL_AVAILABLE: bool = cfg!(target_os = "linux");
 
-fn shell_tools() -> Vec<String> {
+pub(crate) fn shell_tools() -> Vec<String> {
     SHELL_PROGRAMS
         .iter()
         .flat_map(|program| [format!("Bash({program})"), format!("Bash({program} *)")])
@@ -176,6 +176,7 @@ pub fn yolo_opts(wiki_root: PathBuf, repo_root: PathBuf, workspace: PathBuf) -> 
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
