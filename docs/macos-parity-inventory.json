@@ -4753,5 +4753,20 @@
     "test_plan": "Exercise GET /web/drafting-fetches in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
+  },
+  {
+    "id": "cli:mirrors",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: channel git mirrors keep fetch/transfer.unpackLimit=1, gc, and re-shallow over a size cap; never rewrites a mirror with local work or the ops archive.",
+    "macos_target": "Same CLI behavior on macOS (git-only); native evidence has not been recorded.",
+    "prerequisites": [
+      "Rust CLI",
+      "git",
+      "Synthetic repos; no live mirrors"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3494",
+    "test_plan": "Unit tests build real origin/mirror repos in a tempdir: config drift, lock skip, re-shallow under cap, still over cap, rewritten origin, local commits and dirty tree kept, ops-archive excluded.",
+    "status": "unverified",
+    "evidence": null
   }
 ]
