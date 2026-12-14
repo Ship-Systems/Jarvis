@@ -1815,6 +1815,28 @@ impl EventHandler for Handler {
                             }
                         });
                     }
+                    Verb::Rework => {
+                        // #3491 (spec D6) — owner-only (checked above); the
+                        // answer is ephemeral: a link to the rework thread.
+                        if let Err(e) = defer_ephemeral(&ctx, &comp).await {
+                            warn!("failed to defer Rework: {e}");
+                            return;
+                        }
+                        let store = self.state.store.clone();
+                        let query = self.state.query_channel_id;
+                        let state = self.state.query_handler.as_ref().and_then(|handler| handler.state_dir());
+                        let action_id = cid.action_id.clone();
+                        let ctx_clone = ctx.clone();
+                        let comp_clone = comp.clone();
+                        tokio::spawn(async move {
+                            let text = open_rework_thread(&ctx_clone.http, store.as_deref(), query, state, &action_id).await;
+                            if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
+                                show_conversation_followup(&text)).await
+                            {
+                                warn!(%action_id, "failed to answer Rework: {e}");
+                            }
+                        });
+                    }
                     Verb::ReviseModal | Verb::FillAskModal | Verb::ScheduleModal => {
                         debug!("unexpected modal verb on component interaction");
                     }
@@ -2813,7 +2835,9 @@ fn classify_custom_id(raw: &str) -> Option<(String, SweptKind)> {
         | Verb::CalendarDecline
         // #3108 — a read-only view control; the card's Approve button
         // already classifies it.
-        | Verb::ShowConversation => return None,
+        | Verb::ShowConversation
+        // #3491 — opens a thread; the card's Approve button classifies it.
+        | Verb::Rework => return None,
     };
     Some((parsed.action_id, kind))
 }
@@ -3439,6 +3463,83 @@ async fn fetch_conversation_context(
     match fetch_owner_history(&ctx.http, channel_id, Some(before), bot_user_id, allowed_user_id).await {
         Ok(history) => history,
         Err(_) => { warn!("fetch conversation history failed"); String::new() }
+    }
+}
+
+/// #3491 (spec D6) — open (or link to) a card's rework thread: a public
+/// thread in the query channel, seeded from one message, with the card's
+/// context written to `<state>/rework/<action_id>.md`. Returns the text to
+/// show the owner.
+async fn open_rework_thread(
+    http: &Arc<Http>,
+    store: Option<&augmentagent_store::Store>,
+    query: Option<ChannelId>,
+    state: Option<std::path::PathBuf>,
+    action_id: &str,
+) -> String {
+    use serenity::all::{AutoArchiveDuration, CreateThread};
+    let Some(query) = query else {
+        return "Rework needs the query channel (DISCORD_QUERY_CHANNEL_ID).".into();
+    };
+    let Some(store) = store else {
+        return "Rework is unavailable: the store is not configured.".into();
+    };
+    let action = match store.get_action_with_email(action_id) {
+        Ok(Some(action)) => action,
+        Ok(None) => return "That card no longer exists.".into(),
+        Err(error) => return format!("Rework failed: {error}"),
+    };
+    if action.action.status != "pending" {
+        return format!("This card is already {}; there is nothing to rework.", action.action.status);
+    }
+    if let Ok(Some(thread)) = store.rework_thread(action_id) {
+        return format!("Rework thread: <#{thread}>");
+    }
+    let Some(state) = state else {
+        return "Rework failed: no state directory.".into();
+    };
+    let path = crate::rework::context_path(&state, action_id);
+    let draft = action.action.draft_body.clone().unwrap_or_default();
+    let context = crate::rework::context(action_id, &action.email.from, &action.email.subject, &action.email.body, &draft);
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = path.parent().expect("context path has a parent");
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+        file.write_all(context.as_bytes())
+    })();
+    if let Err(error) = written {
+        return format!("Rework failed: could not write the context file: {error}");
+    }
+    let seed = match query
+        .send_message(http, CreateMessage::new().content(crate::rework::seed_text(action_id, &action.email.subject)))
+        .await
+    {
+        Ok(seed) => seed,
+        Err(error) => return format!("Rework failed: could not post in the query channel: {error}"),
+    };
+    let name: String = format!("rework {}", action.email.subject).chars().take(90).collect();
+    let builder = CreateThread::new(name).auto_archive_duration(AutoArchiveDuration::OneWeek);
+    let thread = match query.create_thread_from_message(http, seed.id, builder).await {
+        Ok(thread) => thread,
+        Err(error) => {
+            warn!(%action_id, "rework thread creation failed: {error}");
+            return "Could not create the rework thread. Jarvis needs the Create Public Threads permission in the query channel.".into();
+        }
+    };
+    match store.record_rework_thread(action_id, thread.id.get()) {
+        Ok(recorded) if recorded == thread.id.get() => format!("Rework thread: <#{recorded}>"),
+        // Another press won the race: keep its thread.
+        Ok(recorded) => {
+            let _ = thread.id.delete(http).await;
+            format!("Rework thread: <#{recorded}>")
+        }
+        Err(error) => {
+            let _ = thread.id.delete(http).await;
+            format!("Rework failed: could not record the thread: {error}")
+        }
     }
 }
 
