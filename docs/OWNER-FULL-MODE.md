@@ -73,6 +73,23 @@ mode only. From five minutes in, Discord shows one status message
 (`Still working · 15m elapsed · /stop to cancel`), edited every five minutes and
 deleted when the turn ends.
 
+## Rework in full mode
+
+Pending approval cards have a **Rework in full mode** button (owner only). It
+opens a public thread in the query channel, or links to the card's existing
+one, and writes `<state dir>/rework/<action id>.md`: the inbound message,
+fenced as untrusted data, and the current draft. Every message in that thread
+is a full-mode turn that knows which card it is reworking. When a revision is
+ready, the turn posts it back with
+`augmentagent approvals set-text <action id> --text-file <path>`, which goes
+through the running daemon: the draft is replaced exactly and the card is
+posted again. Approve on the new card sends it. A card that is no longer
+pending refuses set-text with its status.
+
+The thread's instruction not to send directly is a discipline: a full-mode
+turn could send. It holds because the owner is in that conversation (spec D6,
+R1).
+
 ## Related
 
 - The auto-updater now tells the owner once when the deployed checkout is
