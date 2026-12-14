@@ -110,6 +110,11 @@ pub enum CapabilityClass {
 }
 
 pub fn classify(opts: &ReasonerOpts) -> CapabilityClass {
+    // #3491 — an owner full-mode turn has every tool, with no allowlist to
+    // derive the class from.
+    if opts.full_mode {
+        return CapabilityClass::FullAgentic;
+    }
     let agentic = opts.settings_json.is_some()
         || opts.restrict_env
         || opts
@@ -301,6 +306,7 @@ mod tests {
             audit_notifier: None,
             session_id: None,
             handoff_path: None,
+            full_mode: false,
         }
     }
 

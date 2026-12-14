@@ -52,6 +52,9 @@ enum Op {
         /// Staged composer uploads (`web_attachments`), in order.
         #[serde(default)]
         attachments: Vec<String>,
+        /// #3491 — set by Node only for a Cloudflare Access login (spec D3).
+        #[serde(default)]
+        full_mode: bool,
     },
     #[serde(rename = "turn.cancel")]
     TurnCancel { turn_id: String },
@@ -159,8 +162,10 @@ impl WebSurface {
                 turn_id,
                 text,
                 attachments,
+                full_mode,
             } => {
-                let submitted = self.runner.submit_with(&thread_id, &turn_id, &text, &attachments)?;
+                let submitted =
+                    self.runner.submit_full(&thread_id, &turn_id, &text, &attachments, full_mode)?;
                 json!({"turn_id": turn_id, "status": submitted.status.as_str()})
             }
             Op::TurnCancel { turn_id } => {
