@@ -14,21 +14,9 @@ use crate::tool_audit::{default_audit_log_path, AuditLogger};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The one list of integration commands yolo may run, shared with the bridge
-/// test that proves each is read-only.
-const READONLY_COMMANDS: &str =
-    include_str!("yolo_readonly_commands.json");
-
-/// Read-only memory tools, the same seven `ask_opts` grants.
-pub const MEMORY_TOOLS: [&str; 7] = [
-    "mcp__memory__search_conversation_history",
-    "mcp__memory__read_conversation_thread",
-    "mcp__memory__search_messages",
-    "mcp__memory__conversation_stats",
-    "mcp__memory__search_notes",
-    "mcp__memory__memory_search",
-    "mcp__memory__memory_recent",
-];
+use crate::readonly_lookups::LookupScope;
+/// Read-only memory tools, shared with reply drafting (#3491).
+pub use crate::readonly_lookups::MEMORY_TOOLS;
 
 /// Environment names a yolo turn may carry. Not here on purpose: the Discord
 /// bot token and channel id, every cloud credential, and the iMessage and
@@ -69,41 +57,10 @@ fn shell_tools() -> Vec<String> {
         .collect()
 }
 
-fn readonly_commands() -> Vec<(String, Vec<String>)> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(READONLY_COMMANDS).expect("fixture is valid JSON");
-    ["augmentagent", "aa-gh"]
-        .into_iter()
-        .map(|program| {
-            let commands = parsed[program]
-                .as_array()
-                .expect("fixture lists commands per program")
-                .iter()
-                .map(|command| command.as_str().expect("command is a string").to_string())
-                .collect();
-            (program.to_string(), commands)
-        })
-        .collect()
-}
-
-/// `Bash(...)` permission entries for the read-only commands, in the bare
-/// and absolute-binary forms `ask_opts` uses.
+/// `Bash(...)` permission entries for every read-only command, finance
+/// included: the yolo scope of the shared list.
 fn command_tools(repo_root: &Path) -> Vec<String> {
-    let binary = repo_root.join("target/release/augmentagent");
-    let aa_gh = repo_root.join("scripts/aa-gh");
-    let mut tools = Vec::new();
-    for (program, commands) in readonly_commands() {
-        let absolute = if program == "augmentagent" {
-            &binary
-        } else {
-            &aa_gh
-        };
-        for command in commands {
-            tools.push(format!("Bash({program} {command})"));
-            tools.push(format!("Bash({} {command})", absolute.display()));
-        }
-    }
-    tools
+    crate::readonly_lookups::command_tools(repo_root, LookupScope::Yolo)
 }
 
 /// Where one yolo thread keeps its files: under the state directory, which
@@ -219,6 +176,7 @@ pub fn yolo_opts(wiki_root: PathBuf, repo_root: PathBuf, workspace: PathBuf) -> 
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
