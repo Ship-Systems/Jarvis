@@ -3691,6 +3691,11 @@ mod tests {
             },
             channels,
             queue: status::QueueStatus { pending: 0 },
+            reasoner: status::ReasonerStatus {
+                chain: Vec::new(),
+                latches: Vec::new(),
+                calls_24h: BTreeMap::new(),
+            },
             delivery: BTreeMap::new(),
             interactive: BTreeMap::new(),
             credentials: status::CredentialsStatus {

@@ -602,6 +602,11 @@ impl FallbackReasoner {
             .any(|(provider, until)| *provider == kind && until.is_none())
     }
 
+    /// #3491 — when one provider's latch lifts, if it is latched.
+    pub fn provider_latched_until(&self, kind: ProviderKind) -> Option<chrono::DateTime<Utc>> {
+        self.latch.latched_until(kind.name())
+    }
+
     pub fn provider_names(&self) -> Vec<&'static str> {
         self.entries.iter().map(|e| e.kind.name()).collect()
     }
@@ -1108,6 +1113,15 @@ impl FallbackReasoner {
 
 #[async_trait]
 impl Reasoner for FallbackReasoner {
+    fn chain_latched_until(&self) -> Option<chrono::DateTime<Utc>> {
+        self.entries
+            .iter()
+            .map(|entry| self.latch.latched_until(entry.kind.name()))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .min()
+    }
+
     async fn call_calibrated(&self,opts:&ReasonerOpts,user_message:&str,supplement:&str,serving_model:&str)->anyhow::Result<String>{
         crate::triage_capture::with_supplement(supplement,serving_model,self.dispatch(opts,user_message,false,None)).await
     }
@@ -1883,6 +1897,7 @@ mod tests {
             audit_notifier: None,
             session_id: None,
             handoff_path: None,
+            full_mode: false,
         }
     }
 
@@ -1934,6 +1949,39 @@ mod tests {
 
     fn latch_in(dir: &tempfile::TempDir) -> CooldownLatch {
         CooldownLatch::at(dir.path().join("cooldowns.json"))
+    }
+
+    #[test]
+    fn provider_latched_until_reports_one_providers_latch() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        let reset = Utc::now() + chrono::Duration::hours(2);
+        latch.latch("claude", reset, "synthetic quota");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, Scripted::ok("claude")),
+            (ProviderKind::Codex, Scripted::ok("codex")),
+        ], latch.clone());
+        let until = chain.provider_latched_until(ProviderKind::Claude).expect("claude is latched");
+        assert!((until - reset).num_seconds().abs() <= 1);
+        assert_eq!(chain.provider_latched_until(ProviderKind::Codex), None);
+    }
+
+    #[test]
+    fn chain_latched_until_reports_earliest_reset_only_when_every_provider_latched() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        let earlier = Utc::now() + chrono::Duration::minutes(2);
+        let later = earlier + chrono::Duration::minutes(1);
+        latch.latch("claude", later, "synthetic outage");
+        latch.latch("codex", earlier, "synthetic outage");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, Scripted::ok("claude")),
+            (ProviderKind::Codex, Scripted::ok("codex")),
+        ], latch.clone());
+
+        assert_eq!(chain.chain_latched_until(), Some(earlier));
+        latch.clear("codex");
+        assert_eq!(chain.chain_latched_until(), None);
     }
 
     #[tokio::test]
