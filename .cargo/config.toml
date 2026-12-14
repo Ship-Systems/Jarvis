@@ -1,0 +1,8 @@
+# Test threads default to a 2 MiB stack. clap builds the whole CLI command
+# tree on whichever thread parses, and with the current command count that
+# overflows on a test thread in a debug build. Give every thread started by
+# a cargo-run program 16 MiB, the size child test processes here already
+# request. An RUST_MIN_STACK already in the environment wins. Deployed
+# binaries run without cargo and are unaffected.
+[env]
+RUST_MIN_STACK = "16777216"
