@@ -21,6 +21,7 @@ mod provider_migration_tests;
 mod model_tool;
 mod yolo_command;
 mod yolo_turn;
+mod full_mode_turn;
 mod web;
 #[cfg(test)]
 mod yolo_isolation_tests;
@@ -171,6 +172,8 @@ mod db_compact;
 mod deploy_snapshot;
 mod snapshot_refs;
 mod disk;
+mod worktree_retention;
+mod resource_watch;
 mod build_storage;
 mod build_relocation;
 // #1930 — the storage admission authority, its growth ledger and its
@@ -853,6 +856,18 @@ enum Cmd {
         #[command(subcommand)]
         op: DiskOp,
     },
+    /// Autoship worktree retention (#3496). See docs/resource-protection.md (D7).
+    Worktrees {
+        #[command(subcommand)]
+        op: WorktreesOp,
+    },
+    /// Live free-space watch with owner alerts (#3493): levels per volume,
+    /// Discord on a change, `resource-status.json` for the dashboard. See
+    /// docs/resource-protection.md.
+    Resource {
+        #[command(subcommand)]
+        op: ResourceOp,
+    },
     Doctor {
         /// Force JSON (`--json`) or human table. Default: auto — JSON when
         /// stdout is piped, table on a tty.
@@ -1175,6 +1190,38 @@ enum DeployOp {
 }
 
 #[derive(Subcommand, Debug)]
+enum ResourceOp {
+    /// Measure every watched volume, alert on a level change and write
+    /// `resource-status.json`. `augmentagent-resource-watch.timer` runs it
+    /// every five minutes; quiet when nothing changed.
+    Watch {
+        /// Tell the owner (Discord and/or Slack, per
+        /// AUGMENTAGENT_NOTIFY_SURFACES). Without it nothing is sent and
+        /// nothing is recorded as delivered.
+        #[arg(long, default_value_t = false)]
+        notify: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WorktreesOp {
+    /// Remove `.self-improve-worktrees/*` whose PR is merged or closed,
+    /// with nothing unpushed, a clean tree, 14 days idle and nothing
+    /// running in it. Any doubt keeps the worktree.
+    Prune {
+        /// Report what would be removed; change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum DiskOp {
     /// Select a new owned build volume; retire old caches without copying.
     Relocate { #[arg(long)] to: PathBuf, #[arg(long)] dry_run: bool },
@@ -1477,6 +1524,14 @@ enum DraftsOp {
 
 #[derive(Subcommand)]
 enum ApprovalsOp {
+    /// #3491 (spec D6) — replace a pending card's draft with exactly the
+    /// file's text, through the running daemon, which posts the card again.
+    /// Used from a "Rework in full mode" thread; Approve on the card sends.
+    SetText {
+        action_id: String,
+        #[arg(long)]
+        text_file: PathBuf,
+    },
     /// Read-only decision and execution history. Cursor pagination, newest first.
     History {
         #[arg(long)] before: Option<i64>,
@@ -3728,6 +3783,16 @@ async fn main() -> Result<()> {
             }
         };
     }
+    // The resource watch needs no database: it has to run when nothing else can.
+    if let Cmd::Resource { op: ResourceOp::Watch { notify, json } } = cli.cmd {
+        let code = resource_watch::run(notify, json).await?;
+        std::process::exit(code);
+    }
+    // Worktree retention needs no database.
+    if let Cmd::Worktrees { op: WorktreesOp::Prune { dry_run, json } } = cli.cmd {
+        let code = worktree_retention::run(dry_run, json).await?;
+        std::process::exit(code);
+    }
     // Build-output housekeeping needs no database either.
     if let Cmd::Disk { ref op } = cli.cmd {
         let repo_root = std::env::current_dir().context("current_dir")?;
@@ -4066,6 +4131,10 @@ async fn main() -> Result<()> {
             // macOS). The daemon never hosts the loop; the old mode flag
             // only earns a deprecation warning.
             autoship_worker::warn_if_external_flag_set();
+            // #3491 — drafting workspaces a crash left behind (spec D5).
+            if let Some(state) = augmentagent_channel_core::state_dir::state_dir() {
+                augmentagent_channel_core::draft_research::sweep(&state);
+            }
             match autoship_deployment::record("daemon", dry_run, true).await {
                 Ok(()) => {
                     // A second serve must preserve both live configuration
@@ -5270,6 +5339,8 @@ async fn main() -> Result<()> {
         Cmd::Autonomy { .. } => unreachable!("handled before database initialization"),
         Cmd::HandoffPrune { .. } => unreachable!("handled before database initialization"),
         Cmd::Disk { .. } => unreachable!("handled before database initialization"),
+        Cmd::Worktrees { .. } => unreachable!("handled before database initialization"),
+        Cmd::Resource { .. } => unreachable!("handled before database initialization"),
         Cmd::Deploy { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
@@ -6293,6 +6364,16 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Approvals { op } => match op {
+            ApprovalsOp::SetText { action_id, text_file } => {
+                let text = std::fs::read_to_string(&text_file)
+                    .with_context(|| format!("reading {}", text_file.display()))?;
+                let socket = std::env::var_os("AUGMENTAGENT_WEB_SOCKET")
+                    .context("AUGMENTAGENT_WEB_SOCKET is not set: set-text goes through the running daemon")?;
+                let socket = web_surface_transport::socket_path(&socket)?;
+                set_text_request(&socket, &action_id, &text)?;
+                println!("Posted the revised draft on card {action_id}. Approve on the card sends it.");
+                Ok(())
+            }
             ApprovalsOp::History { before, limit, action } => {
                 println!("{}",serde_json::to_string_pretty(&store.approval_history(before,limit,action.as_deref())?)?);
                 Ok(())
@@ -12540,6 +12621,7 @@ async fn run_reasoner_selftest(prompt: &str, profile: Option<&str>, tool_probe: 
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     };
     let probe = if tool_probe {
         let kind = selected.ok_or_else(|| anyhow::anyhow!("--tool-probe requires --profile"))?;
@@ -12697,6 +12779,48 @@ fn wiki_querier(
 ///
 /// Returns `None` when me.md is missing or has none of the wanted sections
 /// (fresh installs) — the prompt then behaves exactly as before.
+/// The prompt for an owner turn: the owner's standing rules and the current
+/// time ahead of the question. Shared by normal and full-mode turns (#3491).
+/// #3491 — one `action.set_text` request to the daemon's web socket.
+fn set_text_request(socket: &Path, action_id: &str, text: &str) -> Result<()> {
+    use std::io::{BufRead, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+        .with_context(|| format!("connecting to {}", socket.display()))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
+    let mut frame = serde_json::to_vec(&serde_json::json!({
+        "v": 1, "op": "action.set_text", "action_id": action_id, "text": text,
+    }))?;
+    frame.push(b'\n');
+    stream.write_all(&frame)?;
+    let mut line = String::new();
+    std::io::BufReader::new(&stream).read_line(&mut line)?;
+    let reply: serde_json::Value = serde_json::from_str(line.trim()).context("unreadable daemon reply")?;
+    if reply["ok"] == serde_json::Value::Bool(true) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{}: {}",
+        reply["code"].as_str().unwrap_or("error"),
+        reply["error"].as_str().unwrap_or("set-text refused")
+    )
+}
+
+fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
+    // #389 — prepend the owner's standing rules as a highest-priority
+    // block so they apply on the first attempt, every turn.
+    let prompt = match owner_rules_block(&wiki_root) {
+        Some(rules) => format!(
+            "<owner_rules>\nStanding rules from the owner (wiki/about/me.md). These are \
+             HIGHEST PRIORITY: when they conflict with any default behavior in your \
+             instructions, the owner's rules win. Apply them on the first attempt, \
+             without being asked.\n\n{rules}</owner_rules>\n\n{question}"
+        ),
+        None => question.to_string(),
+    };
+    // #236 — prepend the current time so the agent can reason about "now".
+    format!("{}{prompt}", now_awareness_line())
+}
+
 fn owner_rules_block(wiki_root: &std::path::Path) -> Option<String> {
     // "Writing style preferences" = how drafts read; "Agent behavior rules"
     // = how turns are conducted (deliverable placement, routing). The split
@@ -12884,6 +13008,10 @@ impl QueryHandler for WikiQuerier {
             .is_some_and(|kind| self.reasoner.provider_ready(kind))
     }
 
+    fn state_dir(&self) -> Option<std::path::PathBuf> {
+        augmentagent_channel_core::state_dir::state_dir()
+    }
+
     async fn selected_model(&self, channel_id: u64) -> Result<Option<String>, String> {
         let store = augmentagent_channel_core::model_selection::SelectionStore::new(
             augmentagent_channel_core::model_selection::config_path());
@@ -12906,6 +13034,22 @@ impl QueryHandler for WikiQuerier {
         if let Some(refusal) = yolo_thread_refusal(ctx) { return Ok(refusal); }
         if augmentagent_approval_discord::interaction::is_yolo_turn() {
             return self.answer_yolo(ctx, question).await;
+        }
+        // #3491 (spec D3, D7) — an owner full-mode turn. A conversation that
+        // selected a non-Claude provider keeps the normal preset.
+        if augmentagent_approval_discord::interaction::is_full_mode_turn() {
+            match self.full_mode_route(ctx)? {
+                full_mode_turn::Route::Full => return self.answer_full(ctx, question).await,
+                full_mode_turn::Route::Degraded(cause) => {
+                    let tag = full_mode_turn::limited_tag(&cause, chrono::Utc::now());
+                    let answer = augmentagent_approval_discord::interaction::full_mode_turn(
+                        false,
+                        self.answer(ctx, question),
+                    )
+                    .await?;
+                    return Ok(format!("{tag}\n{answer}"));
+                }
+            }
         }
         let discord_history = ctx.owner_authorized && ctx.channel_id.is_some_and(|channel| {
             std::env::var("DISCORD_QUERY_CHANNEL_ID").or_else(|_|std::env::var("DISCORD_CHANNEL_ID"))
@@ -12996,19 +13140,7 @@ impl QueryHandler for WikiQuerier {
             notify::router(),
             origin,
         )));
-        // #389 — prepend the owner's standing rules as a highest-priority
-        // block so they apply on the first attempt, every turn.
-        let prompt = match owner_rules_block(&self.wiki_root) {
-            Some(rules) => format!(
-                "<owner_rules>\nStanding rules from the owner (wiki/about/me.md). These are \
-                 HIGHEST PRIORITY: when they conflict with any default behavior in your \
-                 instructions, the owner's rules win. Apply them on the first attempt, \
-                 without being asked.\n\n{rules}</owner_rules>\n\n{question}"
-            ),
-            None => question.to_string(),
-        };
-        // #236 — prepend the current time so the agent can reason about "now".
-        let prompt = format!("{}{prompt}", now_awareness_line());
+        let prompt = owner_prompt(&self.wiki_root, question);
         // #446 — see `wiki ask`: the Discord reply must carry every text block
         // the model emitted, not just the trailing wiki-filing receipt.
         // The dispatch override is resolved once, before the option set is
@@ -13187,6 +13319,13 @@ impl QueryHandler for WikiQuerier {
         cx: augmentagent_approval_discord::owner_text::OwnerCommandCtx,
         text: &str,
     ) -> Option<augmentagent_approval_discord::owner_text::OwnerCommandOutcome> {
+        // #3491 — `/stop` and `/reset` for this conversation (spec D8, D10).
+        // Not in a yolo thread: it keeps its own command rules.
+        if augmentagent_store::yolo_threads::mark(cx.channel_id) == augmentagent_store::yolo_threads::ThreadMark::No {
+            if let Some(reply) = self.conversation_control(cx.guild_id, cx.channel_id, text) {
+                return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply));
+            }
+        }
         // #2208 — `/search`: configuration only, never a vendor call.
         let (availability, _) = web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
         if let Some(reply) = web::command::run(
@@ -16270,6 +16409,10 @@ impl ApprovalActionHandler for ReplyApprover {
         }
     }
 
+    async fn set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        self.audited(action_id, "set_text", self.run_set_text(action_id, text)).await
+    }
+
     async fn schedule(&self, action_id: &str, at_ms: i64) -> ApprovalActionOutcome {
         let outcome = self.audited(action_id, "schedule", self.run_schedule(action_id, at_ms)).await;
         if matches!(outcome, ApprovalActionOutcome::Scheduled { .. }) {
@@ -17745,6 +17888,38 @@ impl ReplyApprover {
     /// The unschedule CAS itself seeds the row as the ACTIVE nudge
     /// (nudgeCount 1), so no record_nudge follows; a lost CAS rolls the
     /// pre-posted card back down via its returned message ids.
+    /// #3491 (spec D6) — replace a pending card's draft with exactly `text`
+    /// and post the card again, so its Approve button carries the new draft.
+    async fn run_set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        match self.store.revise_pending_action(action_id, text) {
+            Ok(true) => {}
+            Ok(false) => {
+                return match self.handle_load(action_id) {
+                    Some(action) => ApprovalActionOutcome::AlreadyResolved { status: action.action.status, detail: None },
+                    None => ApprovalActionOutcome::NotFound,
+                };
+            }
+            Err(e) => return ApprovalActionOutcome::Failed { message: format!("could not save the draft: {e}") },
+        }
+        let Some(action) = self.handle_load(action_id) else {
+            return ApprovalActionOutcome::NotFound;
+        };
+        if let Some(broker) = self.broker_handle() {
+            let draft = augmentagent_approval_discord::append_envelope_markers(
+                text.to_string(),
+                Some(self.store.as_ref()),
+                action_id,
+                &action.email.from,
+                None,
+            );
+            let count = self.store.redraft_count(action_id).unwrap_or(0).max(0) as u32;
+            if let Err(e) = broker.post_approval_card(action_id, &action.email, &draft, count).await {
+                tracing::warn!(action_id, "set-text: card repost failed; the next nudge reposts it: {e}");
+            }
+        }
+        ApprovalActionOutcome::Revised { email: action.email, draft: text.to_string() }
+    }
+
     async fn run_back_to_queue(&self, action_id: &str) -> ApprovalActionOutcome {
         // Snapshot the notice pointers FIRST — unschedule clears them in the
         // same UPDATE.
