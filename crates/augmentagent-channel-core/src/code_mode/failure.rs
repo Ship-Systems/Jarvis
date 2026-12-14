@@ -884,6 +884,7 @@ mod tests {
                 audit_notifier: None,
                 session_id: None,
                 handoff_path: None,
+                full_mode: false,
             },
             user_msg: "draft a reply".to_string(),
             manifest: manifest_v1(),
