@@ -4150,6 +4150,10 @@ async fn main() -> Result<()> {
             // macOS). The daemon never hosts the loop; the old mode flag
             // only earns a deprecation warning.
             autoship_worker::warn_if_external_flag_set();
+            // #3491 — drafting workspaces a crash left behind (spec D5).
+            if let Some(state) = augmentagent_channel_core::state_dir::state_dir() {
+                augmentagent_channel_core::draft_research::sweep(&state);
+            }
             match autoship_deployment::record("daemon", dry_run, true).await {
                 Ok(()) => {
                     // A second serve must preserve both live configuration

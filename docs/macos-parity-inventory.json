@@ -4727,6 +4727,34 @@
     "evidence": null
   },
   {
+    "id": "route:web/draftingFetches:GET:/api/web/drafting-fetches",
+    "source": "src/web/draftingFetches.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/drafting-fetches with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/drafting-fetches with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic tool-audit log"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/drafting-fetches in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/draftingFetches:GET:/web/drafting-fetches",
+    "source": "src/web/draftingFetches.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/drafting-fetches with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/drafting-fetches with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic tool-audit log"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/drafting-fetches in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:mirrors",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Hourly: channel git mirrors keep fetch/transfer.unpackLimit=1, gc, and re-shallow over a size cap; never rewrites a mirror with local work or the ops archive.",
