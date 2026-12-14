@@ -1065,9 +1065,16 @@ async fn needs_context_redraft(
         "{base}{reused_block}\n\nThe owner's instruction needed this information: {need}\n\n{}",
         context.prompt()
     );
-    let opts = crate::reasoner::draft_opts(system_prompt.into(), wiki_root.map(Path::to_path_buf));
+    // #3491 (spec D5) — research tools through the bridge, else the classic draft.
     let redraft_at = std::time::Instant::now();
-    let raw = reasoner.call(&opts, &prompt).await?;
+    let raw = crate::draft_research::research_draft(
+        reasoner,
+        system_prompt.into(),
+        wiki_root.map(Path::to_path_buf),
+        &email.message_id,
+        &prompt,
+    )
+    .await?;
     let redraft_ms = ms(redraft_at);
     anyhow::ensure!(!raw.trim().is_empty(), "Revised draft is empty");
     if context.enabled {
@@ -1124,9 +1131,16 @@ async fn full_redraft(
         reused_block.unwrap_or(""),
         context.prompt()
     );
-    let opts = crate::reasoner::draft_opts(system_prompt.into(), wiki_root.map(Path::to_path_buf));
+    // #3491 (spec D5) — research tools through the bridge, else the classic draft.
     let redraft_at = std::time::Instant::now();
-    let raw = reasoner.call(&opts, &prompt).await?;
+    let raw = crate::draft_research::research_draft(
+        reasoner,
+        system_prompt.into(),
+        wiki_root.map(Path::to_path_buf),
+        &email.message_id,
+        &prompt,
+    )
+    .await?;
     let redraft_ms = ms(redraft_at);
     anyhow::ensure!(!raw.trim().is_empty(), "Revised draft is empty");
     if context.enabled {
