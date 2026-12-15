@@ -3,8 +3,9 @@
 # (scripts/install-autoship-worker-host.sh), with systemctl stubbed and a
 # temporary XDG_CONFIG_HOME. Asserts:
 #   - it refuses (exit 2) unless the host role is worker-only;
-#   - it writes exactly the five managed service/timer pairs, each running
+#   - it writes exactly the six managed service/timer pairs, each running
 #     the pinned binary or a script that execs it, from the deploy checkout;
+#   - the provider auth refresh runs every 2 h at low priority and is enabled;
 #   - the Discord relay timer stays disabled without --enable-discord-relay;
 #   - it never overwrites an unmanaged unit;
 #   - reruns are idempotent and --uninstall removes only managed units;
@@ -22,7 +23,7 @@ trap 'rm -rf "$TMP"' EXIT
 FIX="$TMP/repo"; BIN="$TMP/bin"; CALLS="$TMP/calls"; CONFIG="$TMP/config"
 UNITS="$CONFIG/systemd/user"; PINNED="$TMP/pinned/bin/augmentagent"
 mkdir -p "$FIX/scripts/lib" "$BIN" "$CONFIG/augmentagent" "$TMP/pinned/bin"
-for name in install-autoship-worker-host.sh stale-pr-sweep.sh lib/autoship-pin.sh lib/autopr-host-role.sh; do
+for name in install-autoship-worker-host.sh stale-pr-sweep.sh refresh-provider-auth.sh lib/autoship-pin.sh lib/autopr-host-role.sh; do
   [ -f "$REPO_ROOT/scripts/$name" ] && cp "$REPO_ROOT/scripts/$name" "$FIX/scripts/$name"
 done
 printf '#!/bin/sh\necho "systemctl $*" >> "%s"\n' "$CALLS" > "$BIN/systemctl"
@@ -38,7 +39,7 @@ install_host() {
 role() { printf '%s\n' "$1" > "$CONFIG/augmentagent/autopr-host-role"; }
 listing() { (cd "$UNITS" 2>/dev/null && ls -A | sort | tr '\n' ' '); }
 exec_lines() { grep '^ExecStart=' "$UNITS/$1" | tr '\n' '|'; }
-JOBS="autopr-health disk-prune discord-relay stale-prs worker-update"
+JOBS="autopr-health disk-prune discord-relay provider-auth-refresh stale-prs worker-update"
 EXPECTED=$(for job in $JOBS; do printf 'augmentagent-%s.service\naugmentagent-%s.timer\n' "$job" "$job"; done | sort | tr '\n' ' ')
 
 echo "refuses off worker-only (#3043):"
@@ -52,7 +53,7 @@ check "refusal calls no systemctl" "$(wc -l < "$CALLS" | tr -d ' ')" 0
 echo "worker-only install:"
 role worker-only
 install_host; check "install: exit 0" "$?" 0
-check "exactly the five managed service/timer pairs" "$(listing)" "$EXPECTED"
+check "exactly the six managed service/timer pairs" "$(listing)" "$EXPECTED"
 all_managed=1
 for unit in $EXPECTED; do
   [ "$(head -n 1 "$UNITS/$unit")" = "# Managed by install-autoship-worker-host.sh" ] || all_managed=0
@@ -66,12 +67,19 @@ check "autopr-health ExecStart is pinned" "$(exec_lines augmentagent-autopr-heal
 check "disk-prune ExecStart is pinned" "$(exec_lines augmentagent-disk-prune.service)" "ExecStart=\"$PINNED\" disk prune|ExecStart=\"$PINNED\" log-rotate|"
 check "stale-prs ExecStart" "$(exec_lines augmentagent-stale-prs.service)" "ExecStart=\"$FIX/scripts/stale-pr-sweep.sh\"|"
 check "discord-relay ExecStart is pinned" "$(exec_lines augmentagent-discord-relay.service)" "ExecStart=\"$PINNED\" autopr discord-relay --once|"
+check "provider-auth-refresh ExecStart" "$(exec_lines augmentagent-provider-auth-refresh.service)" "ExecStart=\"$FIX/scripts/refresh-provider-auth.sh\"|"
+check "provider-auth-refresh reads the worker env (CLAUDE_CLI/CODEX_CLI)" "$(grep -c "^EnvironmentFile=$CONFIG/augmentagent/autoship-worker.env$" "$UNITS/augmentagent-provider-auth-refresh.service")" 1
+check "provider-auth-refresh is low priority" "$(grep -c '^Nice=19$' "$UNITS/augmentagent-provider-auth-refresh.service")" 1
+check "provider-auth-refresh is bounded" "$(grep -c '^TimeoutStartSec=' "$UNITS/augmentagent-provider-auth-refresh.service")" 1
+check "provider-auth-refresh finding is not a unit failure" "$(grep -c '^SuccessExitStatus=0 1$' "$UNITS/augmentagent-provider-auth-refresh.service")" 1
 check "no unit runs target/release" "$(grep -l 'target/release' "$UNITS"/* 2>/dev/null | wc -l | tr -d ' ')" 0
 check "worker-update every 5 min" "$(grep -c '^OnUnitActiveSec=5min' "$UNITS/augmentagent-worker-update.timer")" 1
 check "stale-prs every 2 min" "$(grep -c '^OnCalendar=\*:0/2' "$UNITS/augmentagent-stale-prs.timer")" 1
 check "disk-prune daily" "$(grep -c '^OnCalendar=daily' "$UNITS/augmentagent-disk-prune.timer")" 1
 check "discord-relay every 30 s" "$(grep -c '^OnUnitActiveSec=30s' "$UNITS/augmentagent-discord-relay.timer")" 1
-for job in worker-update autopr-health disk-prune stale-prs; do
+check "provider-auth-refresh every 2 h" "$(grep -c '^OnCalendar=\*-\*-\* 00/2:' "$UNITS/augmentagent-provider-auth-refresh.timer")" 1
+check "provider-auth-refresh catches up after downtime" "$(grep -c '^Persistent=true' "$UNITS/augmentagent-provider-auth-refresh.timer")" 1
+for job in worker-update autopr-health disk-prune stale-prs provider-auth-refresh; do
   check "$job timer enabled" "$(grep -c "enable --now augmentagent-$job.timer" "$CALLS")" 1
 done
 check "relay timer not enabled without the flag" "$(grep -c 'systemctl --user enable.*discord-relay' "$CALLS")" 0
@@ -100,7 +108,7 @@ check "unmanaged unit: no enable" "$(grep -c 'enable' "$CALLS")" 0
 echo "--uninstall:"
 install_host --uninstall; check "uninstall: exit 0" "$?" 0
 check "uninstall: only the unmanaged unit remains" "$(listing)" "augmentagent-stale-prs.service "
-check "uninstall: managed timers disabled" "$(grep -c 'disable --now augmentagent-.*\.timer' "$CALLS")" 5
+check "uninstall: managed timers disabled" "$(grep -c 'disable --now augmentagent-.*\.timer' "$CALLS")" 6
 rm -f "$UNITS/augmentagent-stale-prs.service"
 
 echo "stale-pr-sweep.sh on worker-only:"
