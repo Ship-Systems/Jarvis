@@ -303,13 +303,12 @@ async fn reconcile_one(repo:&Path,repository:&str,store:&mut crate::autoship_wor
                     let paused=store.owner_control(id)?.is_some_and(|control|control.paused);
                     let checked=already_on_main(&mut Transport {root:&request.worktree,guard:&guard,issue:request.issue,automatic:request.automatic},&request,paused).await;
                     match checked {
-                        Ok(Some(stage))=>{
+                        Ok(Some(reason))=>{
                             for operation in guard.pending_operations()?.into_iter().filter(|operation|operation.kind==OperationKind::CreatePr) {
                                 guard.observe_remote(&operation,&format!("github-no-diff:{}",request.head),None)?;
                             }
                             guard.forget_publication()?;
-                            let (reason,action)=if stage==crate::autoship_workflow::Stage::Retired {("target_closed","complete")} else {("already_on_main","await_owner_decision")};
-                            guard.transition(stage,reason,action,now).await?;
+                            guard.transition(crate::autoship_workflow::Stage::Retired,reason,"complete",now).await?;
                             guard.finish()?;
                             info!(workflow=%id,"branch has no commits beyond main; publication retired");
                             return Ok(());
@@ -330,8 +329,8 @@ const ALREADY_ON_MAIN:&str="<!-- autoship:already-on-main -->";
 /// main and <branch>". Only a compare proving the retained tip is contained
 /// in main ends publication: the source issue is closed with one comment, or
 /// an epic, `autoship-manual` or owner-paused issue gets one comment and
-/// stays open. Returns the stage to settle in; `None` keeps the backoff.
-async fn already_on_main(github:&mut impl Github,request:&PendingPublication,paused:bool)->Result<Option<crate::autoship_workflow::Stage>> {
+/// stays open. Returns the retirement reason; `None` keeps the backoff.
+async fn already_on_main(github:&mut impl Github,request:&PendingPublication,paused:bool)->Result<Option<&'static str>> {
     let (repository,branch,head,issue)=(&request.repository,&request.branch,&request.head,request.issue.to_string());
     let compare:serde_json::Value=serde_json::from_str(&github.call(&["api",&format!("repos/{repository}/compare/main...{head}")]).await?)?;
     if compare["ahead_by"].as_u64()!=Some(0) || !matches!(compare["status"].as_str(),Some("behind"|"identical")) {return Ok(None);}
@@ -355,7 +354,7 @@ async fn already_on_main(github:&mut impl Github,request:&PendingPublication,pau
         }
         _=>{}
     }
-    Ok(Some(if open && hold.is_some() {crate::autoship_workflow::Stage::Held} else {crate::autoship_workflow::Stage::Retired}))
+    Ok(Some(if open && hold.is_some() {"already_on_main"} else {"target_closed"}))
 }
 
 pub(super) async fn pending_issue(repo:&Path,issue:u64)->Result<bool> {
@@ -1826,7 +1825,7 @@ else:sys.exit(2)
                 assert!(lines("closes").is_empty(),"{mode} issue auto-closed");
                 assert_eq!(comments.len(),1,"{comments:?}");
                 assert!(comments[0].contains("already on main") && !comments[0].starts_with("Closing"),"{comments:?}");
-                assert_eq!((snapshot.checkpoint.stage,snapshot.checkpoint.next.reason.as_str()),(crate::autoship_workflow::Stage::Held,"already_on_main"));
+                assert_eq!((snapshot.checkpoint.stage,snapshot.checkpoint.next.reason.as_str()),(crate::autoship_workflow::Stage::Retired,"already_on_main"));
             }
             _=>{
                 assert!(lines("closes").is_empty() && comments.is_empty(),"{mode}: unproven no-diff acted: {comments:?}");
