@@ -1056,6 +1056,20 @@
     "evidence": null
   },
   {
+    "id": "cli:chat",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "augmentagent chat metrics [--since] [--platform] [--split primer] prints p50/p90 per chat-turn phase from the local chat_turn_metrics table, and `chat metrics prune --days N` deletes old rows; read-only otherwise, no provider requests and no message text.",
+    "macos_target": "The same table, report and prune on macOS against the daemon database.",
+    "prerequisites": [
+      "Rust CLI",
+      "Local daemon database with recorded chat turns; synthetic rows for offline tests"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3406",
+    "test_plan": "Run cargo test --locked -p augmentagent-cli --bin augmentagent chat_metrics:: on Linux and macOS; paste redacted live `chat metrics --since <date>` output in #3406 before marking verified.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:phone",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "augmentagent phone metrics --last N prints nearest-rank p50/p95 per latency field from the local phone_turn_metrics table; read-only, no provider requests and no speech text.",
@@ -4822,6 +4836,20 @@
     ],
     "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3494",
     "test_plan": "Unit tests build real origin/mirror repos in a tempdir: config drift, lock skip, re-shallow under cap, still over cap, rewritten origin, local commits and dirty tree kept, ops-archive excluded.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:GET:/api/web/threads/:id/model",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/threads/:id/model with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/threads/:id/model with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic model-selection file"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/threads/:id/model in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   }
