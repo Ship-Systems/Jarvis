@@ -47,7 +47,12 @@ async fn fixture(fail: bool, name: &str, mime: &str, text: &str) -> (Arc<Recordi
         while let Some(line) = lines.next_line().await.unwrap() {
             let request: Value = serde_json::from_str(&line).unwrap();
             let result = if request["op"] == "download_media" {
-                json!({"path":file})
+                // The sidecar addresses retained media by chat and message id.
+                assert_eq!(request["params"]["chat_jid"], "12025550111@s.whatsapp.net");
+                assert_eq!(request["params"]["message_id"], "media");
+                assert!(request["params"]["max_bytes"].as_u64().is_some_and(|cap| cap > 0));
+                assert!(request["params"].get("key").is_none());
+                json!({"path":file,"size":4,"sha256":"fixture","mime_type":"application/octet-stream","file_name":"fixture"})
             } else {
                 sent.lock().unwrap().push(request["params"]["text"].as_str().unwrap().to_string());
                 json!({"message_id":"reply"})

@@ -250,8 +250,7 @@ async fn prepare_media_query(client: &WaClient, msg: &WaMessage, caption: &str) 
             return PreparedMediaQuery { prompt: caption.to_string(), rejected, paths };
         }
     };
-    let key = format!("{}|{}", msg.chat.bare(), msg.id);
-    let downloaded = match client.download_media(&key, kind.download_cap()).await {
+    let downloaded = match client.download_media(&msg.chat.bare(), &msg.id, kind.download_cap()).await {
         Ok(file) => file.path,
         Err(_) => {
             rejected.push(inbound::Rejected { filename: filename.into(), reason: inbound::RejectReason::Unavailable("unavailable".into()) });

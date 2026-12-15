@@ -64,12 +64,6 @@ pub struct WaHistoryPage {
     pub complete: bool,
 }
 
-/// A media file materialized by the local WhatsApp sidecar.
-#[derive(Debug, Clone)]
-pub struct WaDownloadedMedia {
-    pub path: PathBuf,
-}
-
 const PROTOCOL_VERSION: u32 = 1;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -385,17 +379,6 @@ impl WaClient {
         Ok(self.fetch_history_page(chat_jid, limit, None).await?.messages)
     }
 
-    /// Materialize cached media for a message. The sidecar enforces the cap
-    /// while fetching, before it writes the private local file.
-    pub async fn download_media(&self, key: &str, max_bytes: u64) -> Result<WaDownloadedMedia, WaError> {
-        let v = self.call("download_media", serde_json::json!({
-            "key": key, "max_bytes": max_bytes,
-        })).await?;
-        let path = v.get("path").and_then(Value::as_str).filter(|path| !path.is_empty())
-            .ok_or_else(|| WaError::Protocol("download_media response had no path".into()))?;
-        Ok(WaDownloadedMedia { path: PathBuf::from(path) })
-    }
-
     /// `send_text` — outbound text to a chat. Returns the server message id.
     pub async fn send_text(&self, chat_jid: &str, text: &str) -> Result<String, WaError> {
         let v = self
@@ -423,7 +406,9 @@ impl WaClient {
         Ok((result.get("sent").and_then(Value::as_bool) == Some(true)).then(|| result.get("message_id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned)).flatten())
     }
 
-    /// `download_media` — download retained media within the caller's size limit.
+    /// `download_media` — materialize retained media for `(chat, message)`.
+    /// The sidecar enforces `max_bytes` before it fetches and again on the
+    /// bytes, then writes a private, content-hashed local file.
     pub async fn download_media(
         &self,
         chat_jid: &str,
@@ -780,7 +765,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let client = WaClient::connect(&path, tx).await.unwrap();
         let media = client.download_media("chat@example.invalid", "media-1", 1024).await.unwrap();
-        assert_eq!(media.path, "/tmp/media/hash.bin");
+        assert_eq!(media.path, std::path::Path::new("/tmp/media/hash.bin"));
         assert_eq!(media.size, 3);
         assert_eq!(media.file_name, "display.bin");
 

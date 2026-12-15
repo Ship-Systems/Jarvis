@@ -129,9 +129,10 @@ pub struct WaMessageMetadata {
     pub is_ephemeral: bool,
 }
 
+/// A media file materialized by the local WhatsApp sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaDownloadedMedia {
-    pub path: String,
+    pub path: std::path::PathBuf,
     pub size: u64,
     pub sha256: String,
     pub mime_type: String,
