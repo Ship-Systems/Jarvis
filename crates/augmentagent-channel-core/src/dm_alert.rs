@@ -143,10 +143,16 @@ pub fn evaluate(
 /// The origin check is shared with the Discord card's conversation link
 /// (`augmentagent_approval_discord::dashboard_public_base`, #3108).
 pub fn dashboard_history_url() -> String {
+    format!("{}/history", dashboard_base_url())
+}
+
+/// The dashboard's origin, without a trailing slash: `AUGMENTAGENT_PUBLIC_URL`
+/// when it is an HTTP(S) origin, else `http://localhost:<DASHBOARD_PORT>`.
+pub fn dashboard_base_url() -> String {
     if let Some(public) = augmentagent_approval_discord::dashboard_public_base() {
-        return format!("{public}/history");
+        return public;
     }
-    format!("http://localhost:{}/history",
+    format!("http://localhost:{}",
         std::env::var("DASHBOARD_PORT").unwrap_or_else(|_| "3000".into()))
 }
 
