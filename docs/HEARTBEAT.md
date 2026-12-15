@@ -104,11 +104,13 @@ leaves out anything already offered, surfaced or marked done.
    triage flagged it or drafted a reply; mail triage skipped or sent to the
    digest is never "a person waiting", and mailing-list mail is left out.
    The reply check is the `ReplyEvidence` trait. Its default implementation
-   (`StoreReplyEvidence`) looks for an owner message later in the same
-   conversation (`message_index.from_me`), a send in the same Gmail thread
-   (`outbound_thread_log`, `self_sent_messages`), or an owner message to the
-   same person on another channel (`message_people`). The cross-channel reply
-   detection from #2284 plugs in through
+   (`StoreReplyEvidence`) asks the cross-channel answer of #2284 first
+   (`Store::owner_replied_since`, which reads the `owner_messages` ledger as
+   well as the index and the Gmail send ledgers), then falls back to an owner
+   message later in the same conversation (`message_index.from_me`), a send in
+   the same Gmail thread (`outbound_thread_log`, `self_sent_messages`), or an
+   owner message to the same person on another channel (`message_people`).
+   Another implementation can be plugged in through
    `HeartbeatRunner::with_reply_evidence`.
 2. **Automated mail triage skipped** (up to 60, one per sender). Gmail that
    triage skipped or never triaged. These are left out by sender and
