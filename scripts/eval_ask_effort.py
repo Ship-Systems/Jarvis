@@ -7,8 +7,9 @@ uses), grades the answer by string match, and prints a pass rate and p50/p90
 latency per level, plus each case's PASS/FAIL for the owner to confirm.
 
 The cases are the owner's real questions, so they never live in this public
-repository: `--cases` must point outside the checkout (for example the
-private wiki repo's `evals/ask-effort.json`). See
+repository: `--cases` (and `--out`) must be a path the checkout cannot
+commit, outside it or git-ignored by it, such as the private wiki repo's
+`wiki/evals/ask-effort.json`. See
 `eval/wiki-ask-effort.example.json` for the schema with a synthetic case.
 
 Guards, because every run spends the owner's Claude subscription:
@@ -74,6 +75,16 @@ def _trim(stamp):
     return stamp
 
 
+def committable(repo, path):
+    """Whether the checkout at `repo` could commit `path`: inside it and not
+    git-ignored. Without git (or outside a work tree) anything inside counts."""
+    if not path.is_relative_to(repo):
+        return False
+    ignored = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", str(path)],
+                             capture_output=True)
+    return ignored.returncode != 0
+
+
 def fail(message):
     print(message, file=sys.stderr)
     sys.exit(2)
@@ -95,8 +106,9 @@ def main(argv=None):
 
     repo = pathlib.Path(args.repo_root).resolve()
     for label, path in (("--cases", args.cases), ("--out", args.out)):
-        if path and pathlib.Path(path).resolve().is_relative_to(repo):
-            fail(f"{label} must be outside the repository ({repo}): the cases are the owner's own questions")
+        if path and committable(repo, pathlib.Path(path).resolve()):
+            fail(f"{label} could be committed to the public repository ({repo}); keep the owner's "
+                 "questions outside it or in a git-ignored folder such as wiki/")
 
     levels = [level.strip() for level in args.levels.split(",") if level.strip()]
     unknown = [level for level in levels if level not in LEVELS]

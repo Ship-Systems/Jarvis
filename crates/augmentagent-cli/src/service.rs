@@ -290,7 +290,7 @@ mod launchd {
             anyhow::bail!(
                 "no augmentagent launchd agents matched `--unit {unit}` (try `--unit all` or \
                  one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, crm-tags, \
-                 tenant:<name>)"
+                 crm-score, tenant:<name>)"
             );
         }
         if matches!(op, ServiceOp::Status) {

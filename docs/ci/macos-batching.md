@@ -252,6 +252,24 @@ a fresh ref, so it would not batch, and main's push run covers macOS after
 the merge. `scripts/tests/ci_contract_test.py` and
 `scripts/tests/ci_targeted_test.py` pin both rules.
 
+To merge a PR, enqueue it: `gh pr merge <n> --auto` (no method flag; the
+queue merges with a merge commit). With checks still running this enables
+auto-merge and the PR joins the queue once they pass. Nobody updates the
+branch by hand.
+
+Autoship enqueues its own approved PRs the same way (`gh pr merge <n> --auto
+--match-head-commit <head>`, readying a draft first) from the fresh path, the
+resume path and the merge sweep. It never enqueues a head with a red required
+check (CI repair owns that), skips a PR that is already queued, and retries a
+refused enqueue on the next sweep. Complexity, research-filed issues, the
+issue author and receipt-gated files no longer hold an approved PR for a
+human. The remaining holds are explicit config: `AUGMENTAGENT_AUTOPR_AUTOMERGE`
+(the master switch) and `AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD=1`, which keeps
+PRs touching prompts (`schema/*.md`, `skills/`) or `reasoner.rs` (owner ruling
+#404) for a human. That flag is off by default, so those PRs are enqueued too.
+PRs labelled `autoship-manual` are routed away from autoship entirely and are
+never enqueued by it.
+
 ## Where the goals are not met
 
 - **`macos.yml` and `check (macos-latest)` do not wait for Linux.**

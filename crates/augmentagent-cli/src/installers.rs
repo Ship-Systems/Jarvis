@@ -319,7 +319,35 @@ mod macos_tenant {
 
     use anyhow::{Context, Result};
 
-    use crate::platform::{self, gui_domain, launchd_job, service_target, AgentPlist};
+    use crate::platform::{self, gui_domain, launchd_job, service_target, AgentPlist, ResourceLimits};
+
+    /// The Linux unit's defaults (`scripts/install-autostart.sh`), so a
+    /// tenant gets the same ceilings on either platform.
+    pub const DEFAULT_LIMITS: ResourceLimits = ResourceLimits { processes: 2048, open_files: 4096 };
+
+    /// Ceilings from the same variables the Linux unit reads; an override
+    /// that is not a positive integer refuses the install.
+    pub fn resource_limits_from_env() -> Result<ResourceLimits> {
+        let read = |variable: &str, default: u32| match std::env::var(variable) {
+            Ok(value) => parse_resource_limit(variable, Some(&value), default),
+            Err(std::env::VarError::NotPresent) => parse_resource_limit(variable, None, default),
+            Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{variable} must be a positive integer"),
+        };
+        Ok(ResourceLimits {
+            processes: read("AUGMENTAGENT_UNIT_TASKS_MAX", DEFAULT_LIMITS.processes)?,
+            open_files: read("AUGMENTAGENT_UNIT_NOFILE", DEFAULT_LIMITS.open_files)?,
+        })
+    }
+
+    pub fn parse_resource_limit(variable: &str, value: Option<&str>, default: u32) -> Result<u32> {
+        match value {
+            None => Ok(default),
+            Some(value) => match value.trim().parse::<u32>() {
+                Ok(value) if value > 0 => Ok(value),
+                _ => anyhow::bail!("{variable} must be a positive integer"),
+            },
+        }
+    }
 
     pub struct TenantPlan {
         pub creates: Vec<PathBuf>,
@@ -365,6 +393,10 @@ mod macos_tenant {
     /// Produce a tenant-only lifecycle plan. `.env` is loaded by dotenv from
     /// the plist's working directory.
     pub fn plan(home: &Path, name: &str, env_exists: bool) -> TenantPlan {
+        plan_with_limits(home, name, env_exists, DEFAULT_LIMITS)
+    }
+
+    pub fn plan_with_limits(home: &Path, name: &str, env_exists: bool, limits: ResourceLimits) -> TenantPlan {
         let data_dir = home
             .join(".local/share")
             .join(format!("augmentagent-tenant-{name}"));
@@ -386,6 +418,7 @@ mod macos_tenant {
             &log_dir,
             &db,
             env_exists,
+            limits,
         );
         let mut writes = vec![plist.clone()];
         if !env_exists {
@@ -414,6 +447,7 @@ mod macos_tenant {
         log_dir: &Path,
         db: &Path,
         start_at_load: bool,
+        limits: ResourceLimits,
     ) -> String {
         let binary = home.join(".local/bin/augmentagent").to_string_lossy().to_string();
         let args = vec![
@@ -440,6 +474,7 @@ mod macos_tenant {
             environment: &[],
             stdout_path: &stdout,
             stderr_path: &stderr,
+            resource_limits: Some(limits),
         }
         .render();
         if start_at_load {
@@ -536,7 +571,8 @@ mod macos_tenant {
             .join(".local/share")
             .join(format!("augmentagent-tenant-{name}/.env"))
             .exists();
-        execute_install(&plan(&home, name, env_exists), notes)
+        let limits = resource_limits_from_env()?;
+        execute_install(&plan_with_limits(&home, name, env_exists, limits), notes)
     }
 
     pub fn uninstall(name: &str, notes: &mut Vec<String>) -> Result<bool> {
@@ -758,6 +794,32 @@ mod tests {
         assert!(!uninstall.removes.contains(&plan.data_dir));
         assert!(!uninstall.removes.contains(&plan.wiki_dir));
         assert!(!uninstall.removes.contains(&plan.log_dir));
+    }
+
+    #[test]
+    fn macos_tenant_plist_bounds_processes_and_open_files() {
+        let home = PathBuf::from("/Users/tenant-owner");
+        let limits = |body: &str, processes: u32, files: u32| {
+            for key in ["SoftResourceLimits", "HardResourceLimits"] {
+                let dict = format!(
+                    "<key>{key}</key>\n    <dict>\n        <key>NumberOfProcesses</key>\n        <integer>{processes}</integer>\n        <key>NumberOfFiles</key>\n        <integer>{files}</integer>\n    </dict>"
+                );
+                assert!(body.contains(&dict), "{key} missing or wrong:\n{body}");
+            }
+        };
+        // The Linux unit's defaults (scripts/install-autostart.sh).
+        limits(&macos_tenant::plan(&home, "alpha", true).plist_body, 2048, 4096);
+        let custom = crate::platform::ResourceLimits { processes: 24, open_files: 48 };
+        limits(&macos_tenant::plan_with_limits(&home, "alpha", false, custom).plist_body, 24, 48);
+    }
+
+    #[test]
+    fn macos_tenant_resource_limit_overrides_must_be_positive_integers() {
+        assert_eq!(macos_tenant::parse_resource_limit("TEST_LIMIT", None, 12).unwrap(), 12);
+        assert_eq!(macos_tenant::parse_resource_limit("TEST_LIMIT", Some("24"), 12).unwrap(), 24);
+        for value in ["", "zero", "0", "-1"] {
+            assert!(macos_tenant::parse_resource_limit("TEST_LIMIT", Some(value), 12).is_err(), "{value:?}");
+        }
     }
 
     #[test]

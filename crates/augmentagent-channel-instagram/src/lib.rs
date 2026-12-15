@@ -30,6 +30,7 @@
 pub mod api;
 pub mod auth;
 pub mod channel;
+pub mod conversation;
 pub mod failure;
 pub mod feed;
 pub mod types;
@@ -49,12 +50,13 @@ pub use channel::{
     InstagramChannel, InstagramChannelConfig, InstagramDmTrigger, PollOutcome,
     DEFAULT_POLL_SECS,
 };
+pub use conversation::InstagramConversationSource;
 pub use failure::{classify_body, FailureKind};
 pub use feed::{
     close_instagram_contacts, post_to_work_item, CloseContact,
     FeedTriggerConfig, InstagramFeedTrigger, DAILY_ENGAGE_CAP,
 };
 pub use types::{
-    extract_instagram_pk, is_instagram_email, Dm, FeedPost, ACCOUNT_PREFIX,
-    PLATFORM,
+    extract_instagram_pk, is_instagram_email, Dm, FeedPost, ThreadMessage,
+    ACCOUNT_PREFIX, PLATFORM,
 };

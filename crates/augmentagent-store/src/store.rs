@@ -7,6 +7,9 @@ pub use loop_options::{loop_delivery_footer, LoopOptions};
 #[path = "wiki_touches.rs"]
 mod wiki_touches;
 pub use wiki_touches::{WikiTouch, WIKI_TOUCH_KINDS, WIKI_TOUCH_RETENTION_MS};
+#[path = "crm_strength.rs"]
+mod crm_strength;
+pub use crm_strength::{CrmStrengthRow, NEVER_HEARD_DAYS};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1171,6 +1174,8 @@ impl Store {
         crate::chat_metrics::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
         crate::web_chat::migrate(conn)?;
+        // #2873 — the dashboard notifications inbox.
+        crate::web_notifications::migrate(conn)?;
         // #1287 — live listener health reported by interactive surfaces.
         crate::surface_health::migrate(conn)?;
         // #1289 — approval-card pointers per surface.
@@ -1415,6 +1420,8 @@ impl Store {
         crate::team_coverage::migrate(conn)?;
         // #1833 — trusted-contact autonomy state and D12 sender auth.
         crate::autonomy::migrate(conn)?;
+        // docs/INBOUND-TRUST.md stage 1 — needs email_sender_auth (above).
+        crate::inbound_trust::migrate(conn)?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS email_guard_observations (
             id INTEGER PRIMARY KEY, message_id TEXT NOT NULL, action_id TEXT NOT NULL,
             attempt_n INTEGER NOT NULL, guard TEXT NOT NULL, disposition TEXT NOT NULL,
@@ -1790,6 +1797,7 @@ impl Store {
         loop_memory::migrate(conn)?;
         loop_options::migrate(conn)?;
         wiki_touches::migrate(conn)?;
+        crm_strength::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
         // migrate cleanly with `None` (run forever until manually stopped).
         if !column_exists(conn, "user_loops", "expires_at_ms")? {
@@ -4691,6 +4699,8 @@ impl Store {
             "SELECT fromEmail, subject, triageResult \
              FROM emails \
              WHERE firstSeenAt >= ?1 \
+               AND NOT EXISTS (SELECT 1 FROM message_trust t WHERE t.message_id = emails.messageId \
+                               AND t.level IN ('junk', 'scam')) \
              ORDER BY firstSeenAt DESC \
              LIMIT ?2",
         )?;

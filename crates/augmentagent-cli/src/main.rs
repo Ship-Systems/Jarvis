@@ -41,6 +41,7 @@ mod deferred_filing;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
+mod web_inbox;
 mod web_loop_commands;
 mod person_consolidate_cmd;
 mod person_suggest;
@@ -57,6 +58,7 @@ mod discord_phone;
 mod computer_tool;
 mod tabagent_handoff;
 mod tabagent_tool;
+mod discord_live;
 #[cfg(test)]
 mod provider_channel_tests;
 #[cfg(test)]
@@ -77,6 +79,8 @@ mod web_turn_runner_tests;
 mod web_command_tests;
 #[cfg(test)]
 mod web_surface_action_tests;
+#[cfg(test)]
+mod web_inbox_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
@@ -216,6 +220,7 @@ mod doctor;
 mod env_cfg;
 mod gmail_attach;
 mod google_cmd;
+mod gateway_cmd;
 mod gdrive_query;
 mod repo_docs;
 mod wiki_attach;
@@ -229,6 +234,7 @@ mod ops_archive;
 mod newsletter;
 mod notify;
 mod loop_cmd;
+mod inbound_cmd;
 mod loops;
 mod platform;
 mod research;
@@ -281,6 +287,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Gateway settings for interactive native CLI wrappers.
+    Gateway {
+        #[command(subcommand)]
+        op: gateway_cmd::Command,
+    },
     /// Research and draft newsletters through NewsletterBuddy.
     Newsletter {
         #[command(subcommand)]
@@ -375,6 +386,11 @@ enum Cmd {
     Wiki {
         #[command(subcommand)]
         op: WikiOp,
+    },
+    /// Read-only guides for conversation recall.
+    Recall {
+        #[command(subcommand)]
+        op: RecallOp,
     },
     /// FlyOnTheWall meeting transcripts (#915).
     Transcripts {
@@ -485,6 +501,12 @@ enum Cmd {
     Journal {
         #[command(subcommand)]
         op: JournalOp,
+    },
+    /// Inbound trust (docs/INBOUND-TRUST.md): withheld messages, owner
+    /// overrides, the backfill, and the hook acting agents run.
+    Inbound {
+        #[command(subcommand)]
+        op: inbound_cmd::Op,
     },
     /// iMessage history bundle → KB (#882). Opt-in: inert unless
     /// AUGMENTAGENT_IMESSAGE_REPO_DIR points at the bundle repo.
@@ -3495,6 +3517,21 @@ enum WikiOp {
 }
 
 #[derive(Subcommand)]
+enum RecallOp {
+    /// Print the recall-tool selection and usage guide.
+    Guide,
+}
+
+fn recall_guide() -> &'static str {
+    include_str!("../../../schema/recall-guide.md")
+}
+
+fn print_recall_guide(mut writer: impl std::io::Write) -> Result<()> {
+    std::io::Write::write_all(&mut writer, recall_guide().as_bytes())?;
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum RatelimitOp {
     /// Dump rate_events for one account in `[since, until]`. The artifact
     /// you'd attach to a LinkedIn / X appeal. Defaults to the last 7 days
@@ -3637,9 +3674,23 @@ enum SessionOp {
     },
 }
 
+/// The database the daemon uses, absolute, for tool subprocesses (the
+/// inbound hook) that run with another working directory.
+fn daemon_db_path() -> PathBuf {
+    let db = std::env::var("AUGMENTAGENT_DB").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("data.db"));
+    if db.is_absolute() {
+        db
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(&db)).unwrap_or(db)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Recall { op: RecallOp::Guide } = cli.cmd {
+        return print_recall_guide(std::io::stdout().lock());
+    }
     if let Cmd::Imessage { op: ImessageOp::Alerts { op: owner_alerts::Op::Calibrate { ref input } } } = cli.cmd {
         return owner_alerts::calibrate(input);
     }
@@ -3746,6 +3797,9 @@ async fn main() -> Result<()> {
     }
     if let Cmd::AutoPrWorker { dry_run } = cli.cmd {
         return autoship_worker::run(std::env::current_dir()?, dry_run).await;
+    }
+    if let Cmd::Gateway { ref op } = cli.cmd {
+        return gateway_cmd::run(op.clone());
     }
     if let Cmd::ComposioAuthTool = cli.cmd {
         return composio_auth_tool::serve().await;
@@ -5191,7 +5245,7 @@ async fn main() -> Result<()> {
                 let nudge = Arc::new(augmentagent_approval_discord::NudgeScheduler::new(
                     Arc::clone(&store),
                     Arc::clone(&broker),
-                ));
+                ).with_time_check(augmentagent_channel_core::stale_time::card_time_warnings));
                 if let Some(ref approver) = approver {
                     approver
                         .nudge
@@ -5312,6 +5366,24 @@ async fn main() -> Result<()> {
                 // staleness in #449. Opt out with
                 // AUGMENTAGENT_OUTBOUND_OBSERVER=0. Self-disables on
                 // Gmail-less ("--no-email") tenants.
+                // Inbound trust D4 — re-classify verdicts from an older
+                // classifier version (and anything never classified) once per
+                // start, off the async runtime; resumable because it selects
+                // only stale rows. Also prunes 90-day-old link provenance.
+                {
+                    let sweep_store = Arc::clone(&store);
+                    tokio::task::spawn_blocking(move || {
+                        match inbound_cmd::backfill(&sweep_store, 365, true, None) {
+                            Ok((g, i)) if g + i > 0 => info!(gmail = g, imessage = i, "inbound trust: startup sweep classified messages"),
+                            Ok(_) => {}
+                            Err(e) => warn!("inbound trust: startup sweep failed: {e:#}"),
+                        }
+                        let cutoff = chrono::Utc::now().timestamp_millis() - 90 * 86_400_000;
+                        if let Err(e) = sweep_store.prune_link_provenance(cutoff) {
+                            warn!("inbound trust: provenance prune failed: {e:#}");
+                        }
+                    });
+                }
                 let outbound_enabled = std::env::var("AUGMENTAGENT_OUTBOUND_OBSERVER")
                     .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                     .unwrap_or(true);
@@ -5424,6 +5496,7 @@ async fn main() -> Result<()> {
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
+        Cmd::Recall { .. } => unreachable!("handled before database initialization"),
         Cmd::Digest {
             since,
             post_discord,
@@ -5985,6 +6058,7 @@ async fn main() -> Result<()> {
         Cmd::WhatsappHistory { op } => whatsapp_history::policy_command(&store, &op),
         Cmd::Messages { op } => messages_cmd::run(store, op, cli.wiki_dir.clone()).await,
         Cmd::Embeddings { op } => embeddings_cmd::run(store, op).await,
+        Cmd::Inbound { op } => inbound_cmd::run(&store, op).await,
         Cmd::TriageCalibration { op } => self_improve::triage_calibration::run(store, op).await,
         Cmd::TriagePrefilter { op } => triage_prefilter_cmd::run(store, op).await,
         Cmd::Uploads { op } => uploads_cmd::run(op).await,
@@ -6656,6 +6730,7 @@ async fn main() -> Result<()> {
         Cmd::TabagentTool { ref session, ref tools } => tabagent_tool::serve(session, tools).await,
         Cmd::TabagentHandoffUrl => tabagent_handoff::print_url(),
         Cmd::ComposioAuthTool => composio_auth_tool::serve().await,
+        Cmd::Gateway { ref op } => gateway_cmd::run(op.clone()),
         Cmd::VoiceTool => voice_tool::serve(),
         Cmd::PhoneTool => Ok(augmentagent_phone::mcp::serve()?),
         Cmd::Phone { op: PhoneOp::Metrics { last } } => phone_metrics::run(&store, last),
@@ -8194,6 +8269,7 @@ async fn run_gmail_compose(
     let cc = normalize_recipients("--cc", &cc)?;
     let bcc = normalize_recipients("--bcc", &bcc)?;
     let body = read_body(body, body_file)?;
+    inbound_cmd::refuse_low_trust_links(&store, &format!("{subject}\n{body}"))?;
     // #994 — the inbound is read here, ahead of the body gate, so a reply
     // is held to the recipient's own casing before any Gmail write.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
@@ -10569,6 +10645,19 @@ async fn run_digest(
         Ok(None) => {}
         Err(error) => warn!("LinkedIn session state unavailable for the digest: {error:#}"),
     }
+    // Inbound trust D15 — appended after composition, like the LinkedIn
+    // line: counts only, so no attacker-written text reaches the digest model.
+    match store.quarantined_counts_since(since_ms) {
+        Ok((junk, scam)) if junk + scam > 0 => {
+            let mut line = format!("{} messages withheld ({junk} junk, {scam} possible scam); run `augmentagent inbound list`.", junk + scam);
+            if scam > 0 {
+                line = format!("⚠ {line} Possible scams: `augmentagent inbound list --level scam`.");
+            }
+            digest = format!("{}\n\n{line}", digest.trim_end());
+        }
+        Ok(_) => {}
+        Err(error) => warn!("inbound trust counts unavailable for the digest: {error:#}"),
+    }
 
     println!("{digest}");
 
@@ -10723,6 +10812,21 @@ fn read_wiki_question(mut reader: impl std::io::Read) -> Result<String> {
     anyhow::ensure!(question.len() as u64 <= MAX_QUESTION_BYTES, "wiki question exceeds size limit");
     anyhow::ensure!(!question.trim().is_empty(), "wiki question is required");
     Ok(question)
+}
+
+#[cfg(test)]
+mod recall_guide_tests {
+    use super::*;
+
+    #[test]
+    fn recall_guide_parses_and_uses_compiled_schema() {
+        let cli = Cli::try_parse_from(["augmentagent", "recall", "guide"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Recall { op: RecallOp::Guide }));
+
+        let mut output = Vec::new();
+        print_recall_guide(&mut output).unwrap();
+        assert_eq!(output, include_str!("../../../schema/recall-guide.md").as_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -12907,7 +13011,14 @@ impl QueryHandler for WikiQuerier {
     fn autoship_ack_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainAcknowledgement>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::ack_uncertain(&db,bot,owner)}
     fn autoship_progress_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainProgress>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::progress_uncertain(&db,bot,owner)}
     fn autoship_progress_pending(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::ProgressDelivery>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::progress_pending(&db,bot,owner)}
-    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {autoship_discord_command::progress_claim(&wiki_autoship_db()?,delivery)}
+    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {
+        let reply=autoship_discord_command::progress_claim(&wiki_autoship_db()?,delivery)?;
+        // #2873 — the dashboard inbox shows the same progress, one row per workflow.
+        if let (Some(store),Some(reply))=(&self.conversation_store,&reply) {
+            web_inbox::record_autoship_progress(store,&delivery.workflow,&reply.content,chrono::Utc::now().timestamp_millis());
+        }
+        Ok(reply)
+    }
     fn autoship_progress_confirm(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,message:u64)->anyhow::Result<()> {autoship_discord_command::progress_confirm(&wiki_autoship_db()?,delivery,message)}
     fn autoship_progress_defer(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,retry_after_ms:Option<i64>)->anyhow::Result<()> {autoship_discord_command::progress_defer(&wiki_autoship_db()?,delivery,retry_after_ms)}
     fn autoship_progress_edit_target(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<u64>> {autoship_discord_command::progress_edit_target(&wiki_autoship_db()?,delivery)}
@@ -12998,6 +13109,16 @@ impl QueryHandler for WikiQuerier {
             }
         }
 
+        // Inbound trust D9/D10 — the agent's tools know its session and
+        // whether the owner is in the turn; the hook checks outbound links.
+        augmentagent_channel_core::reasoner::install_trust_guard(
+            &mut opts,
+            &self.repo_root.join("target/release/augmentagent"),
+            &ctx.session_id,
+            ctx.owner_authorized,
+            &daemon_db_path(),
+        );
+
         // #1288 — per-turn environment from the surface running this turn
         // (Slack's inbound file directory, which the scope guard and the
         // Codex bridge grant read-only). Empty for Discord turns.
@@ -13013,6 +13134,13 @@ impl QueryHandler for WikiQuerier {
         #[cfg(not(test))]
         let auth_bin = std::env::current_exe()?;
         tabagent_tool::configure(&mut opts, ctx, &auth_bin);
+        // #3091 — a Discord message turn's browser, live in its channel
+        // (JARVIS_DISCORD_LIVE=1). Dropped when this turn returns, however
+        // it ends, which edits the status to "Done".
+        let _discord_live = discord_live::start(
+            ctx,
+            opts.allowed_tools.iter().any(|tool| tool.starts_with("mcp__tabagent__")),
+        );
         composio_auth_tool::configure(
             &mut opts,
             ctx,
@@ -13665,6 +13793,15 @@ impl LoopRunner for LoopReasonerRunner {
     ) -> anyhow::Result<String> {
         let mut opts = ask_opts(self.wiki_root.clone(), self.repo_root.clone());
         opts.session_id = Some(request_id.to_string());
+        // Inbound trust D10 — loops are unattended: memory tools defang an
+        // unknown sender's links and the hook refuses to fetch or send them.
+        augmentagent_channel_core::reasoner::install_trust_guard(
+            &mut opts,
+            &self.repo_root.join("target/release/augmentagent"),
+            &format!("loop:{request_id}"),
+            false,
+            &daemon_db_path(),
+        );
         let mut newsletter_ctx = augmentagent_approval_discord::AuditCtx::empty();
         newsletter_ctx.session_id = request_id.to_string();
         newsletter_ctx.owner_authorized = self.allowed_owner_id.as_deref() == Some(owner);
@@ -18312,6 +18449,11 @@ async fn build_approval_surfaces(
     } else {
         Arc::new(augmentagent_approval_discord::MultiSurfaceBroker::new(brokers))
     };
+    // #2873 — every owner notice is also written to the dashboard inbox,
+    // and a web decision on an owner alert redraws its Discord card.
+    web_inbox::set_card_refresher(Arc::clone(&surfaces_broker));
+    let surfaces_broker: Arc<dyn ApprovalBroker> =
+        Arc::new(web_inbox::InboxBroker::new(surfaces_broker, Arc::clone(&approver.store)));
     // #1833 D6 — every channel's post_approval passes through here: wrap the
     // final broker in the autonomy gate (a pass-through unless
     // AUGMENTAGENT_AUTONOMY=on; see autonomy_cmd).
@@ -20002,12 +20144,14 @@ async fn imessage_poll_loop(
         for delta in deltas
             .iter()
             .filter(|d| !d.first_run && !augmentagent_channel_imessage::only_own_sends(&store, d))
+            // Inbound trust D14: each entry gated for the wiki by its own verdict.
+            .filter_map(|d| augmentagent_channel_imessage::gated_delta(&store, d))
         {
             augmentagent_channel_core::ingest::spawn_ingest(
                 Arc::clone(&reasoner),
                 root.clone(),
                 schema.clone(),
-                augmentagent_channel_imessage::batched_delta_email(delta),
+                augmentagent_channel_imessage::batched_delta_email(&delta),
                 augmentagent_channel_core::decision::DecisionKind::Capture,
                 Some("imessage history sync".to_string()),
                 None,
