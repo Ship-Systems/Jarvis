@@ -44,6 +44,9 @@ pub struct ImessageDiff {
     pub action: String,
     pub last_message: Option<String>,
     pub filled: Vec<String>,
+    /// Existing people pages that share one or more name tokens with an
+    /// unassociated iMessage contact. Suggestions never attach an identity.
+    pub suggested_pages: Vec<String>,
 }
 
 /// Person-page backfill. Dry-run by default (`apply: false`): full report,
@@ -99,8 +102,9 @@ impl ImessageSyncer<'_> {
             if handle.starts_with('+') {
                 patch = patch.identity("phone", &handle);
             }
-            let (slug, existing_path) = match self.resolve(&index, &handle) {
-                Some(hit) => hit,
+            let resolution = self.resolve(&index, &handle);
+            let (slug, existing_path, suggested_pages) = match resolution {
+                Some((slug, path)) => (slug, path, Vec::new()),
                 None => {
                     // The bundle resolves contact names itself: a title equal
                     // to the raw identifier means "not in the operator's
@@ -117,6 +121,7 @@ impl ImessageSyncer<'_> {
                             action: "skip".into(),
                             last_message: last_date.map(str::to_string),
                             filled: Vec::new(),
+                            suggested_pages: Vec::new(),
                         });
                         continue;
                     }
@@ -126,6 +131,7 @@ impl ImessageSyncer<'_> {
                     // people pages carried a phone, so without this step
                     // every texter with an email-only page got a duplicate
                     // `<name>_at_contact.md` stub.
+                    let suggested_pages = self.suggest_pages_by_name(&index, &title);
                     let by_name = self.resolve_by_name(&title).map(|(slug, _)| slug);
                     let new_slug = by_name
                         .clone()
@@ -136,7 +142,7 @@ impl ImessageSyncer<'_> {
                     if by_name.as_ref() == Some(&target.slug) {
                         report.resolved_by_name += 1;
                     }
-                    (target.slug, target.path)
+                    (target.slug, target.path, suggested_pages)
                 }
             };
 
@@ -191,6 +197,7 @@ impl ImessageSyncer<'_> {
                 action: action.into(),
                 last_message: last_date.map(str::to_string),
                 filled: merged.filled,
+                suggested_pages,
             });
         }
         Ok(report)
@@ -229,6 +236,7 @@ impl ImessageSyncer<'_> {
                     action: "group-source".into(),
                     last_message: last_date.map(str::to_string),
                     filled: merged.filled,
+                    suggested_pages: Vec::new(),
                 });
             }
         }
@@ -267,6 +275,40 @@ impl ImessageSyncer<'_> {
         let path = self.layout.people_dir().join(format!("{slug}.md"));
         path.is_file().then_some((slug, path))
     }
+
+    /// Rank existing pages that may describe an unassociated contact without
+    /// attaching the contact's handle to any of them.
+    fn suggest_pages_by_name(&self, index: &IdentityIndex, title: &str) -> Vec<String> {
+        let contact_tokens = name_tokens(title);
+        if contact_tokens.len() < 2 {
+            return Vec::new();
+        }
+
+        let mut matches: Vec<(usize, String)> = index
+            .pages()
+            .iter()
+            .filter_map(|page| {
+                let mut page_tokens = name_tokens(page.name.as_deref().unwrap_or(&page.slug));
+                for alias in &page.aliases {
+                    page_tokens.extend(name_tokens(alias));
+                }
+                let overlap = contact_tokens.intersection(&page_tokens).count();
+                (overlap > 0).then(|| (overlap, page.slug.clone()))
+            })
+            .collect();
+        matches.sort_by(|(left_score, left_slug), (right_score, right_slug)| {
+            right_score.cmp(left_score).then_with(|| left_slug.cmp(right_slug))
+        });
+        matches.into_iter().map(|(_, slug)| slug).collect()
+    }
+}
+
+fn name_tokens(value: &str) -> std::collections::BTreeSet<String> {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_ascii_lowercase())
+        .collect()
 }
 
 /// Contact display names sometimes arrive with the surname doubled
@@ -333,9 +375,9 @@ pub const WIKI_DIR_ENV: &str = "AUGMENTAGENT_WIKI_DIR";
 /// Everything one poll pass needs to evaluate new DMs, resolved once.
 struct DmAlertPass {
     policy: DmAlertPolicy,
-    /// `None` when the configured wiki is unreadable, suppressing DM alerts
-    /// rather than calling a known person a stranger; an empty index (no wiki
-    /// configured) still allows first contacts.
+    /// `None` when the configured wiki is unreadable. Identity-dependent
+    /// modes are suppressed rather than calling a known person a stranger;
+    /// first-contact mode can safely use an empty index.
     index: Option<IdentityIndex>,
     source_url: String,
 }
@@ -344,9 +386,17 @@ impl DmAlertPass {
     fn open() -> Self {
         let index = match std::env::var_os(WIKI_DIR_ENV).filter(|root| !root.is_empty()) {
             None => Some(IdentityIndex::default()),
-            Some(root) => IdentityIndex::build(&WikiLayout::new(PathBuf::from(root)))
-                .inspect_err(|e| warn!(error = %e, "wiki index unavailable; skipping DM alerts"))
-                .ok(),
+            Some(root) => {
+                let root = PathBuf::from(root);
+                if !root.is_dir() {
+                    warn!(path = %root.display(), "wiki index unavailable; skipping DM alerts");
+                    None
+                } else {
+                    IdentityIndex::build(&WikiLayout::new(root))
+                        .inspect_err(|e| warn!(error = %e, "wiki index unavailable; skipping DM alerts"))
+                        .ok()
+                }
+            },
         };
         Self {
             policy: DmAlertPolicy::from_env(), index,
@@ -358,7 +408,15 @@ impl DmAlertPass {
     /// `poll_once` stores it. An evaluation failure is logged and swallowed:
     /// a missed notification must never drop a message.
     fn evaluate(&self, store: &Store, conv: &Conversation, entry: &MessageEntry, prior: bool) {
-        let Some(index) = self.index.as_ref() else { return };
+        let empty_index;
+        let index = match self.index.as_ref() {
+            Some(index) => index,
+            None if self.policy.mode("imessage") == dm_alert::DmAlertMode::FirstContact => {
+                empty_index = IdentityIndex::default();
+                &empty_index
+            }
+            None => return,
+        };
         let title = clean_title(&conv.title);
         let mut event =
             DmEvent::inbound_dm("imessage", &conv.identifier, &entry.sender, &self.source_url);
@@ -523,7 +581,10 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tempfile::TempDir;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn fixture_bundle(dir: &std::path::Path, convs: &[(&str, &str, &str, &str)]) -> Bundle {
         // (identifier, dir, title, messages.md content)
@@ -696,6 +757,35 @@ mod tests {
                 .person_slug,
             "derek-meegan"
         );
+    }
+
+    #[test]
+    fn backfill_suggests_existing_pages_with_overlapping_name_tokens() {
+        let (dir, layout, store) = fresh_env();
+        std::fs::write(
+            layout.people_dir().join("jane-roe.md"),
+            "---\nkind: person\nname: Jane Roe\n---\n\n# Jane Roe\n",
+        )
+        .unwrap();
+        std::fs::write(
+            layout.people_dir().join("alex-doe.md"),
+            "---\nkind: person\nname: Alex Doe\n---\n\n# Alex Doe\n",
+        )
+        .unwrap();
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[("+14155550123", "Jane_Doe", "Jane Doe", DM_MD)],
+        );
+        let syncer = ImessageSyncer {
+            bundle: &bundle,
+            layout: &layout,
+            store: &store,
+            apply: false,
+        };
+
+        let report = syncer.run().unwrap();
+
+        assert_eq!(report.diffs[0].suggested_pages, vec!["alex-doe", "jane-roe"]);
     }
 
     /// #3183: the page holds the number in another format (as LLM ingest
@@ -877,6 +967,128 @@ mod tests {
         assert!(page.contains("iMessage group 'Ski Trip'"), "page:\n{page}");
     }
 
+    struct EnvGuard {
+        policy: Option<std::ffi::OsString>,
+        wiki_dir: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn capture() -> Self {
+            Self {
+                policy: std::env::var_os(dm_alert::POLICY_ENV),
+                wiki_dir: std::env::var_os(WIKI_DIR_ENV),
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.policy {
+                Some(value) => std::env::set_var(dm_alert::POLICY_ENV, value),
+                None => std::env::remove_var(dm_alert::POLICY_ENV),
+            }
+            match &self.wiki_dir {
+                Some(value) => std::env::set_var(WIKI_DIR_ENV, value),
+                None => std::env::remove_var(WIKI_DIR_ENV),
+            }
+        }
+    }
+
+    #[test]
+    fn poll_first_contact_alert_survives_unreadable_wiki() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::capture();
+        let (dir, _layout, store) = fresh_env();
+        let baseline = "---\n---\n\n### [2026-08-26T10:00:00-04:00] +14155550123\nold\n";
+        let incoming = "---\n---\n\n### [2026-08-26T11:00:00-04:00] +14155550456\nhello\n";
+        poll_once(
+            &fixture_bundle(
+                dir.path(),
+                &[("+14155550123", "Baseline", "Baseline", baseline)],
+            ),
+            &store,
+        )
+        .unwrap();
+
+        let unreadable_wiki = dir.path().join("unreadable-wiki");
+        std::fs::write(&unreadable_wiki, "not a directory").unwrap();
+        std::env::set_var(dm_alert::POLICY_ENV, "imessage=first-contact");
+        std::env::set_var(WIKI_DIR_ENV, &unreadable_wiki);
+        assert!(
+            DmAlertPass::open().index.is_none(),
+            "a non-directory wiki is unreadable"
+        );
+        poll_once(
+            &fixture_bundle(
+                dir.path(),
+                &[
+                    ("+14155550123", "Baseline", "Baseline", baseline),
+                    ("+14155550456", "New Contact", "New Contact", incoming),
+                ],
+            ),
+            &store,
+        )
+        .unwrap();
+
+        let high: i64 = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM owner_alerts WHERE urgency='high'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(high, 1);
+    }
+
+    #[test]
+    fn poll_all_mode_stays_suppressed_with_unreadable_wiki() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::capture();
+        let baseline = "---\n---\n\n### [2026-08-26T10:00:00-04:00] +14155550123\nold\n";
+        let incoming = "---\n---\n\n### [2026-08-26T11:00:00-04:00] +14155550456\nhello\n";
+
+        for mode in ["all", "priority"] {
+            let (dir, _layout, store) = fresh_env();
+            poll_once(
+                &fixture_bundle(
+                    dir.path(),
+                    &[("+14155550123", "Baseline", "Baseline", baseline)],
+                ),
+                &store,
+            )
+            .unwrap();
+
+            let unreadable_wiki = dir.path().join("unreadable-wiki");
+            std::fs::write(&unreadable_wiki, "not a directory").unwrap();
+            std::env::set_var(dm_alert::POLICY_ENV, format!("imessage={mode}"));
+            std::env::set_var(WIKI_DIR_ENV, &unreadable_wiki);
+            poll_once(
+                &fixture_bundle(
+                    dir.path(),
+                    &[
+                        ("+14155550123", "Baseline", "Baseline", baseline),
+                        ("+14155550456", "New Contact", "New Contact", incoming),
+                    ],
+                ),
+                &store,
+            )
+            .unwrap();
+
+            let high: i64 = store
+                .with_conn(|c| {
+                    c.query_row(
+                        "SELECT COUNT(*) FROM owner_alerts WHERE urgency='high'",
+                        [],
+                        |r| r.get(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(high, 0, "{mode} alerts are suppressed");
+        }
+    }
+
     /// #2422 — every new DM is evaluated against the policy before it is
     /// stored: nothing until the owner opts the platform in, then one alert
     /// for a conversation's first inbound contact and nothing after it. A
@@ -884,6 +1096,8 @@ mod tests {
     /// alerts; one whose messages predate the previous poll is a backfill.
     #[test]
     fn poll_alerts_once_on_a_new_dm_only_once_the_policy_opts_imessage_in() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::capture();
         let (dir, _layout, store) = fresh_env();
         let entry = |ts: &str, handle: &str| format!("\n### [{ts}] {handle}\nyo\n");
         let page = |entries: &[String]| format!("---\n---\n{}", entries.concat());

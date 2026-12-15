@@ -25,7 +25,7 @@
 //! from an explicitly requested credential-access probe.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -145,6 +145,7 @@ pub async fn run(
     findings.push(check_sqlite_migrated().await);
     // 3. keyring_reachable — secret-tool present + libsecret reachable
     findings.push(check_keyring_reachable().await);
+    findings.push(check_provider_supervision());
     if keychain_probe {
         findings.push(if cfg!(target_os = "macos") {
             check_keychain_probe_with(std::path::Path::new("security"), Duration::from_secs(30))
@@ -236,6 +237,7 @@ pub async fn run(
     findings.push(check_calendar_scheduled(&store));
     // 13. reasoner chain — configured providers + the model each tier runs (#658)
     findings.push(check_reasoner_chain());
+    findings.push(check_gemini_cwd_env());
     findings.extend(check_reasoner_workloads());
     // 14. reasoner CLI gate — is the daemon's #898 gate wedged? (#954)
     findings.push(check_reasoner_gate());
@@ -315,6 +317,37 @@ pub async fn run(
 // ---------------------------------------------------------------------------
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn provider_supervision_finding(os: &str, children_readable: bool) -> Finding {
+    const NAME: &str = "provider_supervision";
+    if os != "linux" {
+        return Finding::error(
+            NAME,
+            "provider supervision needs Linux subreaper and /proc support; provider calls cannot run on this host yet (#1252)",
+            None,
+        );
+    }
+    if children_readable {
+        Finding::ok(NAME, "subreaper supervision available")
+    } else {
+        Finding::error(
+            NAME,
+            "provider calls fail: kernel lacks /proc/<pid>/task/<tid>/children",
+            None,
+        )
+    }
+}
+
+fn check_provider_supervision() -> Finding {
+    let os = std::env::consts::OS;
+    let children_readable = if os == "linux" {
+        let pid = std::process::id();
+        std::fs::read(format!("/proc/self/task/{pid}/children")).is_ok()
+    } else {
+        false
+    };
+    provider_supervision_finding(os, children_readable)
+}
 
 async fn check_sqlite_open() -> Finding {
     let db_path = std::env::var("AUGMENTAGENT_DB").unwrap_or_else(|_| "data.db".to_string());
@@ -1240,6 +1273,64 @@ fn reasoner_chain_finding(raw: &str, ineligible: &[(ProviderKind, String)]) -> F
     }
 }
 
+/// Finds dotenv files that Gemini loads while walking its pinned cwd ancestors.
+fn stray_env_files(start: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut current = Some(start);
+
+    while let Some(dir) = current {
+        for path in [dir.join(".env"), dir.join(".gemini/.env")] {
+            if path.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                files.push(path);
+            }
+        }
+        current = dir.parent();
+    }
+
+    files
+}
+
+fn check_gemini_cwd_env() -> Finding {
+    let raw = std::env::var("AUGMENTAGENT_REASONER_CHAIN").unwrap_or_default();
+    if !parse_chain(&raw).providers.contains(&ProviderKind::Gemini) {
+        return Finding::ok(
+            "gemini_cwd_env",
+            "gemini is not in AUGMENTAGENT_REASONER_CHAIN — skipped",
+        );
+    }
+    let Some(wiki_root) = std::env::var_os("WIKI_ROOT").map(PathBuf::from) else {
+        return Finding::ok("gemini_cwd_env", "WIKI_ROOT is not set — skipped");
+    };
+    gemini_cwd_env_finding(&raw, &wiki_root)
+}
+
+fn gemini_cwd_env_finding(raw: &str, wiki_root: &Path) -> Finding {
+    if !parse_chain(raw).providers.contains(&ProviderKind::Gemini) {
+        return Finding::ok(
+            "gemini_cwd_env",
+            "gemini is not in AUGMENTAGENT_REASONER_CHAIN — skipped",
+        );
+    }
+
+    let files = stray_env_files(wiki_root);
+    if files.is_empty() {
+        Finding::ok("gemini_cwd_env", "no .env files in the Gemini cwd chain")
+    } else {
+        Finding::warn(
+            "gemini_cwd_env",
+            format!(
+                "Gemini loads .env files from its cwd chain: {}",
+                files
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some("move these files out of the Gemini cwd chain"),
+        )
+    }
+}
+
 fn check_reasoner_workloads() -> Vec<Finding> {
     let raw = std::env::var("AUGMENTAGENT_REASONER_CHAIN").unwrap_or_default();
     let providers = parse_chain(&raw).providers;
@@ -1465,6 +1556,7 @@ fn check_build_vm() -> Finding {
     use augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config;
     let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
     check_build_vm_with(
+        std::env::consts::OS,
         &augmentagent_channel_core::codex_tools::build_runner(),
         sandbox_for_config,
         || probe_kvm(std::path::Path::new(KVM_DEVICE)),
@@ -1476,12 +1568,20 @@ fn check_build_vm() -> Finding {
 /// from the shared probe and cache, and `/dev/kvm` is never examined. A v1
 /// (QEMU) config keeps today's KVM finding until Stage 9b removes it.
 fn check_build_vm_with(
+    os: &str,
     runner: &augmentagent_channel_core::codex_tools::BuildRunner,
     sandbox: impl FnOnce(&std::path::Path) -> Option<String>,
     kvm: impl FnOnce() -> KvmProbe,
     user: &str,
 ) -> Finding {
     use augmentagent_channel_core::codex_tools::BuildRunner;
+    if os != "linux" {
+        return build_vm_finding(os, runner, &VmConfigProbe::Missing, &KvmProbe {
+            exists: false,
+            read_write: false,
+            durable: false,
+        }, user);
+    }
     if let BuildRunner::Vm(path) = runner {
         if let Some(status) = sandbox(path) {
             return sandbox_finding(&status);
@@ -1499,7 +1599,7 @@ fn check_build_vm_with(
         BuildRunner::Vm(path) => probe_vm_config(path),
         _ => VmConfigProbe::Missing,
     };
-    build_vm_finding(runner, &config, &kvm(), user)
+    build_vm_finding(os, runner, &config, &kvm(), user)
 }
 
 /// True when the file parses as a JSON object whose `version` is present and
@@ -1698,6 +1798,7 @@ fn durable_kvm_access(
 }
 
 fn build_vm_finding(
+    os: &str,
     runner: &augmentagent_channel_core::codex_tools::BuildRunner,
     config: &VmConfigProbe,
     kvm: &KvmProbe,
@@ -1706,6 +1807,16 @@ fn build_vm_finding(
     use augmentagent_channel_core::codex_tools::BuildRunner;
     const NAME: &str = "build_vm";
     const DOCS: &str = "see docs/BUILD-VM.md";
+    if os != "linux" {
+        return Finding::error(
+            NAME,
+            format!(
+                "{}; Codex build commands fail closed (JARVIS_READINESS:build_vm_unavailable)",
+                augmentagent_channel_core::codex_tools::BUILD_VM_UNAVAILABLE_REASON,
+            ),
+            None,
+        );
+    }
     let group_cmd = format!("sudo usermod -aG kvm {user}  # then log out fully (or reboot) and restart augmentagent.service");
     match runner {
         BuildRunner::Host => return Finding::warn(NAME,
@@ -2477,6 +2588,85 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn gemini_stray_env_finds_dotenv_files_in_wiki_root_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ancestor = dir.path().join("a");
+        let wiki = ancestor.join("b/wiki");
+        let gemini_dotenv = wiki.parent().unwrap().join(".gemini/.env");
+        std::fs::create_dir_all(&wiki).unwrap();
+        std::fs::create_dir_all(gemini_dotenv.parent().unwrap()).unwrap();
+        std::fs::write(ancestor.join(".env"), "synthetic=true\n").unwrap();
+        std::fs::write(&gemini_dotenv, "synthetic=true\n").unwrap();
+
+        let files = stray_env_files(&wiki);
+        assert_eq!(files, vec![gemini_dotenv, ancestor.join(".env")]);
+    }
+
+    #[test]
+    fn gemini_cwd_env_check_is_ok_when_gemini_not_in_chain() {
+        let finding =
+            gemini_cwd_env_finding("claude,codex", Path::new("/nonexistent-wiki-root"));
+        assert_eq!(finding.severity, Severity::Ok);
+        assert!(finding.message.contains("gemini is not in AUGMENTAGENT_REASONER_CHAIN"));
+    }
+
+    #[test]
+    fn gemini_cwd_env_check_is_ok_when_no_dotenv_files_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let finding = gemini_cwd_env_finding("gemini", dir.path());
+        assert_eq!(finding.severity, Severity::Ok);
+    }
+
+    #[test]
+    fn gemini_cwd_env_check_warns_with_paths_and_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path().join("wiki");
+        std::fs::create_dir_all(&wiki).unwrap();
+        let dotenv = wiki.join(".env");
+        std::fs::write(&dotenv, "synthetic-unread-content\n").unwrap();
+
+        let finding = gemini_cwd_env_finding("gemini", &wiki);
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(finding.message.contains(&dotenv.display().to_string()));
+        assert!(!finding.message.contains("synthetic-unread-content"));
+        assert_eq!(
+            finding.suggested_cmd.as_deref(),
+            Some("move these files out of the Gemini cwd chain")
+        );
+    }
+
+    #[test]
+    fn provider_supervision_finding_covers_linux_and_other_hosts() {
+        let available = provider_supervision_finding("linux", true);
+        assert_eq!(available.name, "provider_supervision");
+        assert_eq!(available.severity, Severity::Ok);
+        assert_eq!(available.message, "subreaper supervision available");
+
+        let unavailable = provider_supervision_finding("linux", false);
+        assert_eq!(unavailable.severity, Severity::Error);
+        assert!(unavailable.message.contains("provider calls fail"));
+        assert!(unavailable.message.contains("/proc/<pid>/task/<tid>/children"));
+
+        let macos = provider_supervision_finding("macos", true);
+        assert_eq!(macos.severity, Severity::Error);
+        assert!(macos.message.contains("#1252"));
+    }
+
+    #[test]
+    fn provider_supervision_finding_never_suggests_bypassing_the_supervisor() {
+        for finding in [
+            provider_supervision_finding("linux", false),
+            provider_supervision_finding("macos", true),
+        ] {
+            let text = format!("{} {}", finding.message, finding.suggested_cmd.unwrap_or_default())
+                .to_lowercase();
+            assert!(!text.contains("bypass"));
+            assert!(!text.contains("unsupervised"));
+            assert!(!text.contains("disable"));
+        }
+    }
+
     /// Write a fake `security` script without this test process holding a
     /// write descriptor on it: tests on other threads fork, a child forked
     /// while `std::fs::write` has the file open keeps the descriptor until it
@@ -2711,6 +2901,7 @@ mod tests {
 
     #[test]
     fn env_file_present_warns_in_empty_tempdir() {
+        let _lock = crate::test_env::test_env_lock();
         let tmp = tempfile::tempdir().unwrap();
         let prev = std::env::current_dir().unwrap();
         // Mask HOME so the ~/.config/augmentagent/.env candidate misses too.
@@ -2765,6 +2956,7 @@ mod tests {
     /// closed port: any attempt surfaces as the "could not list" warning.
     #[tokio::test]
     async fn cerebras_models_skips_the_call_when_cerebras_is_not_in_the_chain() {
+        let _lock = crate::test_env::test_env_lock();
         std::env::set_var("AUGMENTAGENT_REASONER_CHAIN", "claude,gemini");
         std::env::set_var("AUGMENTAGENT_CEREBRAS_BASE_URL", "http://127.0.0.1:1/v1");
         let f = check_cerebras_models().await;
@@ -3020,6 +3212,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn build_vm_finding_on_macos_names_the_missing_backend_without_kvm_hints() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        let finding = build_vm_finding(
+            "macos",
+            &BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json")),
+            &VmConfigProbe::Missing,
+            &KvmProbe { exists: false, read_write: false, durable: false },
+            "synthetic-user",
+        );
+
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(finding.message.contains("JARVIS_READINESS:build_vm_unavailable"), "{}", finding.message);
+        assert!(finding.message.contains("#1253"), "{}", finding.message);
+        for forbidden in ["modprobe", "usermod", "kvm group", "BUILD_VM=host", "provision"] {
+            assert!(!finding.message.contains(forbidden), "{}", finding.message);
+            assert!(!finding.suggested_cmd.as_deref().unwrap_or_default().contains(forbidden));
+        }
+    }
+
     /// D8 — a v2 (gVisor) config reports the preflight sandbox status.
     #[test]
     fn build_vm_finding_reports_sandbox_status_for_v2_config() {
@@ -3027,7 +3239,7 @@ mod tests {
         let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
         let durable = KvmProbe { exists: true, read_write: true, durable: true };
         for status in ["unsupported-os", "config-invalid", "launcher-unavailable", "smoke-failed", "ready"] {
-            let finding = check_build_vm_with(&vm, |_| Some(status.to_owned()), || durable.clone(), "u");
+            let finding = check_build_vm_with("linux", &vm, |_| Some(status.to_owned()), || durable.clone(), "u");
             assert!(finding.message.starts_with(&format!("sandbox:{status}")), "{}", finding.message);
             assert!(!finding.message.contains("kvm"), "{}", finding.message);
             assert_eq!(finding.severity, if status == "ready" { Severity::Ok } else { Severity::Error }, "{status}");
@@ -3039,7 +3251,7 @@ mod tests {
             "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
         std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         let shared = augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config(&config).unwrap();
-        let finding = check_build_vm_with(&BuildRunner::Vm(config.clone()),
+        let finding = check_build_vm_with("linux", &BuildRunner::Vm(config.clone()),
             augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config, || durable.clone(), "u");
         assert!(finding.message.starts_with(&format!("sandbox:{shared} ")), "{}", finding.message);
     }
@@ -3050,13 +3262,13 @@ mod tests {
         use augmentagent_channel_core::codex_tools::BuildRunner;
         let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
         for status in ["config-invalid", "ready"] {
-            check_build_vm_with(&vm, |_| Some(status.to_owned()), || panic!("v2 config probed /dev/kvm"), "u");
+            check_build_vm_with("linux", &vm, |_| Some(status.to_owned()), || panic!("v2 config probed /dev/kvm"), "u");
         }
         let probed = std::cell::Cell::new(false);
         let missing = KvmProbe { exists: false, read_write: false, durable: false };
-        let finding = check_build_vm_with(&vm, |_| None, || { probed.set(true); missing.clone() }, "u");
+        let finding = check_build_vm_with("linux", &vm, |_| None, || { probed.set(true); missing.clone() }, "u");
         assert!(probed.get(), "v1 config skipped its KVM check");
-        assert_eq!(finding.message, build_vm_finding(&vm, &VmConfigProbe::Missing, &missing, "u").message);
+        assert_eq!(finding.message, build_vm_finding("linux", &vm, &VmConfigProbe::Missing, &missing, "u").message);
     }
 
     /// D8 — a config that declares v2 but is not owner-private is still a
@@ -3071,7 +3283,7 @@ mod tests {
         std::fs::write(&config, serde_json::json!({"version": 2, "gvisor_dir": "/opt/gvisor",
             "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let finding = check_build_vm_with(&BuildRunner::Vm(config.clone()), sandbox_for_config,
+        let finding = check_build_vm_with("linux", &BuildRunner::Vm(config.clone()), sandbox_for_config,
             || panic!("a v2 config probed /dev/kvm"), "u");
         assert!(finding.message.starts_with("sandbox:config-invalid"), "{}", finding.message);
         assert!(finding.message.contains("runtime.json must be owner-private (0600)"), "{}", finding.message);
@@ -3085,13 +3297,13 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             let probed = std::cell::Cell::new(false);
             let runner = BuildRunner::Vm(path.clone());
-            let finding = check_build_vm_with(&runner, sandbox_for_config, || { probed.set(true); missing.clone() }, "u");
+            let finding = check_build_vm_with("linux", &runner, sandbox_for_config, || { probed.set(true); missing.clone() }, "u");
             assert!(probed.get(), "{name}: v1 config skipped its KVM check");
             assert!(!finding.message.starts_with("sandbox:"), "{name}: {}", finding.message);
-            assert_eq!(finding.message, build_vm_finding(&runner, &probe_vm_config(&path), &missing, "u").message, "{name}");
+            assert_eq!(finding.message, build_vm_finding("linux", &runner, &probe_vm_config(&path), &missing, "u").message, "{name}");
         }
         let absent = BuildRunner::Vm(root.path().join("absent.json"));
-        let finding = check_build_vm_with(&absent, sandbox_for_config, || missing.clone(), "u");
+        let finding = check_build_vm_with("linux", &absent, sandbox_for_config, || missing.clone(), "u");
         assert!(finding.message.starts_with("config missing"), "{}", finding.message);
     }
 
@@ -3106,7 +3318,7 @@ mod tests {
             read_write: true,
             durable: true,
         };
-        let ok = build_vm_finding(&vm, &loaded, &durable, "synthetic-user");
+        let ok = build_vm_finding("linux", &vm, &loaded, &durable, "synthetic-user");
         assert_eq!(ok.severity, Severity::Ok, "{}", ok.message);
         assert!(ok.message.starts_with("ok"), "{}", ok.message);
 
@@ -3114,8 +3326,8 @@ mod tests {
             reason: "build VM runtime configuration is missing",
         };
         for finding in [
-            build_vm_finding(&unavailable, &VmConfigProbe::Missing, &durable, "u"),
-            build_vm_finding(&vm, &VmConfigProbe::Missing, &durable, "u"),
+            build_vm_finding("linux", &unavailable, &VmConfigProbe::Missing, &durable, "u"),
+            build_vm_finding("linux", &vm, &VmConfigProbe::Missing, &durable, "u"),
         ] {
             assert_eq!(finding.severity, Severity::Error);
             assert!(
@@ -3124,7 +3336,7 @@ mod tests {
                 finding.message
             );
         }
-        let host = build_vm_finding(&BuildRunner::Host, &VmConfigProbe::Missing, &durable, "u");
+        let host = build_vm_finding("linux", &BuildRunner::Host, &VmConfigProbe::Missing, &durable, "u");
         assert_eq!(host.severity, Severity::Warn);
         assert!(
             host.message.contains("AUGMENTAGENT_BUILD_VM=host"),
@@ -3133,6 +3345,7 @@ mod tests {
         );
 
         let no_qemu = build_vm_finding(
+            "linux",
             &vm,
             &VmConfigProbe::Loaded {
                 missing: vec!["qemu"],
@@ -3146,6 +3359,7 @@ mod tests {
                 && no_qemu.message.contains("qemu")
         );
         let no_kernel = build_vm_finding(
+            "linux",
             &vm,
             &VmConfigProbe::Loaded {
                 missing: vec!["kernel"],
@@ -3170,7 +3384,7 @@ mod tests {
                 durable: false,
             },
         ] {
-            let finding = build_vm_finding(&vm, &loaded, &kvm, "u");
+            let finding = build_vm_finding("linux", &vm, &loaded, &kvm, "u");
             assert_eq!(finding.severity, Severity::Error, "{kvm:?}");
             assert!(
                 finding.message.starts_with("kvm not accessible"),
@@ -3190,6 +3404,7 @@ mod tests {
             durable: false,
         };
         let finding = build_vm_finding(
+            "linux",
             &vm,
             &VmConfigProbe::Loaded { missing: vec![] },
             &acl_only,
@@ -3476,6 +3691,11 @@ mod tests {
             },
             channels,
             queue: status::QueueStatus { pending: 0 },
+            reasoner: status::ReasonerStatus {
+                chain: Vec::new(),
+                latches: Vec::new(),
+                calls_24h: BTreeMap::new(),
+            },
             delivery: BTreeMap::new(),
             interactive: BTreeMap::new(),
             credentials: status::CredentialsStatus {

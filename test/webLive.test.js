@@ -352,7 +352,7 @@ function fakePanel({ ready = true, recorded = true } = {}) {
   const mk = (extra = {}) => {
     const attrs = {};
     return { hidden: false, textContent: "", dataset: {}, classList: { set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, contains(c) { return this.set.has(c); } },
-      getAttribute: (n) => attrs[n] ?? null, setAttribute: (n, v) => { attrs[n] = v; }, ...extra };
+      getAttribute: (n) => attrs[n] ?? null, setAttribute: (n, v) => { attrs[n] = v; }, removeAttribute: (n) => { delete attrs[n]; }, ...extra };
   };
   const img = mk();
   Object.defineProperty(img, "src", { get() { return this._src; }, set(v) { this._src = v; this.setAttribute("src", v); } });
@@ -398,7 +398,7 @@ function loadWebLive(panel) {
     URL: { createObjectURL: (b) => { created.push(b); return `blob:fake/${++n}`; }, revokeObjectURL: (u) => revoked.push(u) },
     Blob, atob: (s) => Buffer.from(s, "base64").toString("latin1"), Uint8Array, JSON,
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {},
-    setInterval: (fn, ms) => { timers.push({ fn, ms, every: true }); return timers.length; },
+    setInterval: (fn, ms) => { timers.push({ fn, ms, every: true }); return timers.length; }, clearInterval() {},
   };
   context.window.htmx = { ajax: (method, url, opts) => ajax.push({ method, url, opts }) };
   const src = fs.readFileSync(path.join(root, "public", "web-live.js"), "utf8");
@@ -411,7 +411,7 @@ test("web-live.js shows frames through object URLs, revoking the previous one, w
   const w = loadWebLive(p.panel);
   assert.equal(w.sources.length, 1);
   assert.equal(w.sources[0].url, `/web/turns/${TURN}/live`);
-  assert.equal(p.badge.textContent, "Live · 2 fps");
+  assert.equal(p.badge.textContent, "Live · waiting for the browser");
   assert.equal(p.fig.hidden, true, "nothing shows before the first frame");
   const es = w.sources[0];
   es.emit("status", { seq: 1, state: "waiting" });
@@ -522,4 +522,43 @@ test("web-live.js drops the panel on end when the turn has no recording, instead
   assert.equal(w.ajax.length, 0);
   assert.equal(p.panel.hidden, true);
   assert.equal(w.sources[0].closed, true);
+});
+
+// The stream's frame is an object URL: once freed it can only draw as a broken
+// image, so on end the frame leaves the page before the URL is revoked, and the
+// polled recording frame stays aside while the replay loads.
+test("web-live.js hides the stream frame and drops its image before freeing it on end", () => {
+  const p = fakePanel();
+  const w = loadWebLive(p.panel);
+  const es = w.sources[0];
+  es.emit("frame", FRAME);
+  es.emit("end", { seq: 9, reason: "session-ended" });
+  assert.equal(p.fig.hidden, true, "no empty frame left behind");
+  assert.equal(p.img.getAttribute("src"), null, "no revoked blob: URL left on the image");
+  assert.deepEqual(w.revoked, ["blob:fake/1"]);
+  assert.equal(p.recFig.hidden, true, "the recording frame stays aside");
+  assert.equal(p.panel.dataset.liveEnded, "1", "web.js can tell the stream is over");
+});
+
+test("web-live.js hides a stream frame that fails to draw", () => {
+  const p = fakePanel();
+  const w = loadWebLive(p.panel);
+  w.sources[0].emit("frame", FRAME);
+  assert.equal(p.fig.hidden, false);
+  assert.equal(typeof p.img.onerror, "function");
+  p.img.onerror();
+  assert.equal(p.fig.hidden, true);
+});
+
+test("web-live.js says how fresh the live frame is", () => {
+  const p = fakePanel();
+  const w = loadWebLive(p.panel);
+  const badgeText = w.window.jarvisLive.badgeText;
+  assert.equal(typeof badgeText, "function");
+  assert.equal(badgeText(0, 1000), "Live · waiting for the browser");
+  assert.equal(badgeText(10_000, 11_500), "Live");
+  assert.equal(badgeText(10_000, 22_000), "Live · no change for 12s",
+    "TabAgent only sends a frame when the page changes");
+  assert.equal(badgeText(10_000, 140_000), "Live · no change for 2m");
+  assert.ok(w.timers.some((t) => t.every && t.ms === 1000), "the badge ticks every second");
 });

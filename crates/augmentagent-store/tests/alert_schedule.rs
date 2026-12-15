@@ -378,3 +378,58 @@ fn reply_after_receipt_but_before_ingestion_resolves_a_reply_task() {
         AlertState::Resolved
     );
 }
+
+#[test]
+fn alert_starved_threshold_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.db")).unwrap();
+    let now = 1_000_000_000;
+    let start = now - 86_400_000;
+    store.with_conn(|c| {
+        for i in 0..51 {
+            c.execute(
+                "INSERT INTO emails(messageId, fromEmail, subject, firstSeenAt, triageResult)
+                 VALUES(?1, 'sender@example.invalid', 'synthetic', ?2, 'reply')",
+                rusqlite::params![format!("in-{i}"), start],
+            )?;
+        }
+        c.execute(
+            "INSERT INTO emails(messageId, fromEmail, subject, firstSeenAt, triageResult)
+             VALUES('before', 'sender@example.invalid', 'synthetic', ?1, 'reply'),
+                   ('at-now', 'sender@example.invalid', 'synthetic', ?2, 'reply')",
+            rusqlite::params![start - 1, now],
+        )?;
+        Ok(())
+    }).unwrap();
+
+    let starved = store.owner_alert_starved(now, 50).unwrap();
+    assert!(starved.starved);
+    assert_eq!(starved.triaged, 51);
+    assert_eq!(starved.assessed, 0);
+    assert_eq!(starved.window_start_ms, start);
+    assert_eq!(starved.window_end_ms, now);
+
+    store
+        .with_conn(|c| c.execute("DELETE FROM emails WHERE messageId='in-50'", []))
+        .unwrap();
+    assert!(!store.owner_alert_starved(now, 50).unwrap().starved);
+
+    store.with_conn(|c| {
+        for i in 0..50 {
+            c.execute(
+                "INSERT INTO emails(messageId, fromEmail, subject, firstSeenAt, triageResult)
+                 VALUES(?1, 'sender@example.invalid', 'synthetic', ?2, 'reply')",
+                rusqlite::params![format!("more-{i}"), start],
+            )?;
+        }
+        c.execute(
+            "INSERT INTO owner_alert_assessments(message_id, assessed_at_ms)
+             VALUES('outside', ?1), ('assessed', ?2)",
+            rusqlite::params![start - 1, start],
+        )
+    }).unwrap();
+    let assessed = store.owner_alert_starved(now, 50).unwrap();
+    assert_eq!(assessed.triaged, 100);
+    assert_eq!(assessed.assessed, 1);
+    assert!(!assessed.starved);
+}
