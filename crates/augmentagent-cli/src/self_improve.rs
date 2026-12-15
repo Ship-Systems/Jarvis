@@ -2223,15 +2223,6 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
     merged
 }
 
-async fn sweep_merged_exact(repo_root: &Path, pr: u64, expected: &str) -> bool {
-    match run(&gh_bin(), &["pr", "view", &pr.to_string(), "--json", "state,headRefOid"], repo_root).await {
-        Ok((true, out, _)) => serde_json::from_str::<serde_json::Value>(&out).ok().is_some_and(|v|
-            v.get("state").and_then(|s| s.as_str()) == Some("MERGED") &&
-            v.get("headRefOid").and_then(|s| s.as_str()) == Some(expected)),
-        _ => false,
-    }
-}
-
 /// Return whether this attempt changed a draft to ready. Unknown state or a
 /// failed transition defers merging; an already-ready PR needs no mutation.
 async fn ready_for_merge(repo_root: &Path, pr: u64, draft: Option<bool>, before_dispatch:impl FnOnce()->Result<()>) -> Option<bool> {
