@@ -106,7 +106,7 @@ pub fn parse_control_command(body: &str) -> ControlCommand {
             Some(reference) => ControlCommand::Decline(Some(reference)),
             None => ControlCommand::Query(trimmed.to_string()),
         },
-        "revise" | "redo" | "edit" if words.len() >= 1 => match words.get(1).and_then(|word| reference(word)) {
+        "revise" | "redo" | "edit" if !words.is_empty() => match words.get(1).and_then(|word| reference(word)) {
             Some(reference) => ControlCommand::Revise { reference: Some(reference), feedback: words[2..].join(" ") },
             None => ControlCommand::Revise {
                 reference: None,
@@ -921,7 +921,6 @@ impl WhatsappControlSurface {
 
     /// Send a human acknowledgement for an action outcome. `Revised` re-posts
     /// a fresh card for the same action.
-
     async fn ack_outcome(
         &self,
         _chat_jid: &str,
