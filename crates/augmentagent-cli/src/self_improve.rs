@@ -13612,6 +13612,10 @@ impl AutoPrLoop {
                 let reservation = DailyCounter::update(&counter_path,
                     |counter| Ok(counter.begin_attempt(started_day)))?;
                 let _ = std::fs::write(&tick_stamp, b"");
+                // #2642: a failure is only this tick's issue's once this tick
+                // commits to one. A run that fails before selection (the
+                // execution preflight) must not inherit the previous tick's.
+                note_current_issue(0);
                 let outcome = {
                     let run = async {
                         match &points {
