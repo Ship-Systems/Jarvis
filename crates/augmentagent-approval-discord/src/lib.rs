@@ -76,7 +76,7 @@ pub use layout::{
 pub use layout::{append_assumes_marker, split_assumes, strip_assumes_for_send, unwrap_code_fence, unwrap_fenced_draft};
 // #2014: the DM compose paths attach the register warning via
 // `register::attach_dm_register_warning`; the card renders it as "⚠️ Register".
-pub use layout::{append_register_warning, split_register};
+pub use layout::{append_register_warning, split_register, append_time_warning, split_time_warning};
 // #501 — scheduled-notice layout, for brokers/tests outside this crate.
 pub use layout::{scheduled_notice_message, schedule_modal, SCHEDULE_CUSTOM_VALUE};
 pub use layout::reminder_buttons;
@@ -229,6 +229,13 @@ pub trait ApprovalBroker: Send + Sync {
     async fn post_owner_alert(&self, _notice: &augmentagent_store::alert_schedule::AlertNotice)
         -> Result<String,ApprovalError> {
         Err(ApprovalError::Discord("owner alerts are not supported by this broker".into()))
+    }
+    /// #2873 — redraw the owner alert card at `message_url` (returned by
+    /// [`Self::post_owner_alert`]) after a decision taken on another surface.
+    /// The default has no card to redraw.
+    async fn refresh_owner_alert(&self, _message_url: &str, _alert: &augmentagent_store::owner_alerts::OwnerAlert)
+        -> Result<(),ApprovalError> {
+        Ok(())
     }
     async fn post_approval(
         &self,
