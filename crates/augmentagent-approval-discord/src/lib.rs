@@ -14,6 +14,7 @@ pub mod imessage_owner;
 pub mod imessage_owner_control;
 pub mod compute_inputs;
 pub mod conversation;
+pub mod conversation_card;
 pub mod interaction;
 pub mod owner_text;
 #[cfg(test)]
@@ -41,6 +42,7 @@ mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
 pub mod register;
+pub mod rework;
 pub mod relay;
 mod status_bus;
 mod surface;
@@ -55,10 +57,12 @@ pub mod sync;
 pub mod timeparse;
 
 pub use broker::{DiscordApprovalBroker, DiscordConfig};
+pub use conversation_card::{dashboard_public_base, ConversationReader, ConversationSnapshot};
 // #501 — `append_envelope_markers` is shared with the CLI's Back-to-queue
 // repost so it renders the same To/cc/bcc decoration as the Revise repost.
 pub use event_handler::{append_envelope_markers, chunk_for_discord, edit_card_for_action, note_compose_card};
 pub use event_handler::{fetch_owner_history, interrupted_turn_target, INTERRUPTED_TURN_NOTICE};
+pub use crm_cmd::{web_crm_reply, CRM_NO_WIKI, CRM_TEXT_USAGE};
 pub use journal_cmd::{parse_journal_command, JournalCmd, JOURNAL_NOT_CONFIGURED, JOURNAL_USAGE};
 // #35 Phase 5: the email channel appends the needs-input marker to the
 // persisted draft via this; the card decodes it on render. `NeedsInput` is
@@ -82,6 +86,11 @@ pub use loops::{
     next_cron_firing_ms, normalize_and_validate_cron, parse_interval, pause_after_failures,
     validate_tz, LoopCommandParser, LoopPoster, LoopRunner, LoopScheduler, ParsedLoop,
 };
+// #2817 — loops and reminders in Jarvis Dashboard threads.
+pub use loops::{
+    handle_loop_command_on, handle_web_text, is_web_loop_text, parse_one_shot_reminder, parse_web_loop_ref,
+    resolve_web_reminder, web_loop_ref, WebAwareLoopPoster, WebReminderOutcome, WEB_LOOP_CHANNEL,
+};
 // #1292 — Slack's loop command reuses the deterministic grammar and checks.
 pub use loops::{parse_create_args, validate_parsed};
 // #2246 — loop findings emailed to allowlisted owner addresses.
@@ -92,7 +101,7 @@ pub use loops::{
 pub use nudge::NudgeScheduler;
 pub use status_bus::{StatusBus, StatusChanged};
 pub use surface::{ApprovalSurface, ComposedSurface};
-pub use presets::{Preset, MAX_REDRAFT_ITERATIONS, PRESETS};
+pub use presets::{redraft, refine as quick_refine, Preset, Refine, MAX_REDRAFT_ITERATIONS, PRESETS};
 // #1289 — what the Slack approval surface reuses unchanged from the Discord
 // card: the needs-input feedback shape and the Revise-result header.
 pub use layout::{fill_feedback, revise_result_prefix};
@@ -100,6 +109,8 @@ pub use sync::{
     deciding, deciding_surface, ApprovalCardSurface, CardSurfaces, MultiSurfaceBroker,
     SyncingActionHandler,
 };
+// Shared owner-attachment policy is also consumed by WhatsApp.
+pub use augmentagent_docs::{extract_text, inbound};
 
 use async_trait::async_trait;
 use augmentagent_store::Email;
@@ -494,6 +505,16 @@ pub trait ApprovalActionHandler: Send + Sync {
 
     /// #1224 — "Decline" on a calendar auto-accept notice: replace the
     /// automatic answer with a decline. Default: unsupported.
+    /// #3491 (spec D6) — replace a pending card's draft with exactly `text`
+    /// and post the card again. Used by `augmentagent approvals set-text`
+    /// from a rework thread; not the Revise button's model redraft.
+    async fn set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        let _ = (action_id, text);
+        ApprovalActionOutcome::Failed {
+            message: "set-text is not supported by this handler".into(),
+        }
+    }
+
     async fn calendar_decline(&self, action_id: &str) -> ApprovalActionOutcome {
         let _ = action_id;
         ApprovalActionOutcome::Failed {
@@ -616,6 +637,23 @@ pub trait QueryHandler: Send + Sync {
         None
     }
 
+    /// #2874 — whether `text` typed in a Jarvis Dashboard thread is one of
+    /// this handler's owner commands. Must be pure: the runner asks this
+    /// before it claims the turn, and runs the command only once the claim
+    /// proves the turn was not cancelled while queued.
+    fn is_web_owner_command(&self, _text: &str) -> bool {
+        false
+    }
+
+    /// #2874 — run an owner command typed in Jarvis Dashboard thread
+    /// `thread_id` as turn `turn_id`, with no model call. Called only for
+    /// text [`Self::is_web_owner_command`] accepted, and only after the
+    /// turn was claimed, because a command may change state. `Some` is the
+    /// reply, stored as the turn's answer.
+    async fn web_owner_command(&self, _thread_id: &str, _turn_id: &str, _text: &str) -> Option<String> {
+        None
+    }
+
     /// #2219 — the first line of every message posted for a yolo turn.
     fn yolo_tag(&self) -> String {
         "[yolo]".into()
@@ -623,6 +661,9 @@ pub trait QueryHandler: Send + Sync {
 
     /// Model selected for a new scheduled loop in this conversation.
     async fn selected_model(&self, _channel_id: u64) -> Result<Option<String>, String> { Ok(None) }
+    /// #3491 — the daemon's state directory, from the shared resolver (this
+    /// crate cannot link it). `None` disables features that store files there.
+    fn state_dir(&self) -> Option<std::path::PathBuf> { None }
 }
 
 /// Per-request audit context handed to [`QueryHandler::answer`].

@@ -318,15 +318,15 @@ pub fn failed_turn_reply(error: &impl std::fmt::Display, interrupted: bool) -> S
     }
 }
 
-/// #2413 — the prefix of a hosted bank-link URL. A hosted link authorizes a
-/// bank connection for whoever opens it, so a generated reply carrying one is
-/// never posted. Mirrors
-/// `augmentagent_channel_core::outbound_scrub::HOSTED_LINK_URL` but kept local
-/// so the approval crate doesn't take a dependency on channel-core (the dep
-/// edge runs the other way); the test pins the two together.
-const HOSTED_LINK_URL: &str = "secure.plaid.com/";
+/// #2413 — the host serving a hosted bank-link URL. A hosted link authorizes
+/// a bank connection for whoever opens it, so a generated reply carrying one
+/// is never posted. Mirrors
+/// `augmentagent_channel_core::outbound_scrub::HOSTED_LINK_HOST` but kept
+/// local so the approval crate doesn't take a dependency on channel-core (the
+/// dep edge runs the other way); the test pins the two together.
+const HOSTED_LINK_HOST: &str = "secure.plaid.com";
 
-/// What we log and show for a reply [`HOSTED_LINK_URL`] made unsendable. The
+/// What we log and show for a reply [`HOSTED_LINK_HOST`] made unsendable. The
 /// matched URL never reaches a log line, the notice, or the channel.
 const HOSTED_LINK_CLASSIFICATION: &str = "hosted_link_url";
 
@@ -334,9 +334,26 @@ const HOSTED_LINK_CLASSIFICATION: &str = "hosted_link_url";
 /// reply goes rather than the line carrying the link: an answer with that line
 /// removed is still an answer written around handing the link over.
 fn unsendable_reply_classification(answer: &str) -> Option<&'static str> {
-    answer
-        .contains(HOSTED_LINK_URL)
-        .then_some(HOSTED_LINK_CLASSIFICATION)
+    carries_hosted_link(answer).then_some(HOSTED_LINK_CLASSIFICATION)
+}
+
+/// Does `text` carry a URL served by [`HOSTED_LINK_HOST`]?
+///
+/// The *parsed host* is what matches, not a substring of the text (#2641): a
+/// mixed-case host and an explicit port address the same hosted link, while
+/// the same name sitting in a path, a query, a userinfo field or a longer host
+/// addresses something else entirely. Scanning lowercased text lets a shouted
+/// scheme parse too; only the host is read, so nothing else cares.
+fn carries_hosted_link(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    lowered
+        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']'))
+        .filter_map(|token| {
+            let start = token.find("http")?;
+            let raw = token[start..].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+            reqwest::Url::parse(raw).ok()
+        })
+        .any(|url| url.host_str() == Some(HOSTED_LINK_HOST))
 }
 
 /// #2413 — the owner-facing text for a withheld reply. It names the
@@ -859,6 +876,14 @@ impl EventHandler for Handler {
             return;
         }
 
+        // #3491 (spec D3) — an owner message in an owner conversation runs
+        // in full mode; a relay or a yolo thread never does.
+        let full_mode = crate::interaction::full_mode_eligible(crate::interaction::FullModeFacts {
+            relayed,
+            owner_author: is_authorized(self.state.allowed_user_id, msg.author.id),
+            yolo_thread,
+            owner_conversation: is_dm || in_query_channel,
+        });
         let handler = Arc::clone(handler);
         let ctx_for_history = ctx.clone();
         let http = ctx.http.clone();
@@ -883,13 +908,13 @@ impl EventHandler for Handler {
             // see the prior exchange. Bounded by age + char cap inside the fn.
             // #2219 — everything this turn does runs under the yolo flag when
             // the message is in a yolo thread; the isolation checks key on it.
-            let history = crate::interaction::yolo_turn(yolo_thread, fetch_conversation_context(
+            let history = crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, fetch_conversation_context(
                 &ctx_for_history,
                 channel_id,
                 msg_id,
                 bot_user_id,
                 allowed_user_id,
-            ))
+            )))
             .await;
 
             // Download attachments to /tmp so the reasoner's Read tool can open
@@ -912,16 +937,25 @@ impl EventHandler for Handler {
             let mut downloaded_txts = download_text_files(&text_files, msg_id.get()).await;
             let signable_root = signable_root(wiki_root.as_deref(), allowed_user_id);
             let extracted_docs = extract_doc_attachments(&docs, msg_id.get(), signable_root).await;
-            downloaded_txts.extend(extracted_docs.text.iter().cloned());
-
-            // #2914 — the owner's own images are archived to S3 (a silent
-            // no-op without a bucket); yolo and relayed turns have none here.
+            // #2914/#995 — the owner's own files (images, text files and
+            // document originals, not the extractions) are archived to S3 and
+            // indexed (a silent no-op without a bucket); yolo and relayed
+            // turns have none here.
             let archived = if allowed_user_id.is_some() && !relayed && !yolo_thread {
                 let today = chrono::Utc::now().with_timezone(&crate::timeparse::owner_zone()).date_naive();
-                crate::owner_images::archive_turn_images(&downloaded_imgs, msg_id.get(), today).await
+                let conversation = channel_id.get().to_string();
+                let source = crate::owner_images::TurnSource {
+                    surface: "discord",
+                    conversation: &conversation,
+                    turn: msg_id.get(),
+                    date: today,
+                };
+                let files = owner_files(&downloaded_imgs, &downloaded_txts, &extracted_docs);
+                crate::owner_images::archive_owner_files(&source, &files).await
             } else {
                 Vec::new()
             };
+            downloaded_txts.extend(extracted_docs.text.iter().cloned());
             let mut current = build_owner_prompt(&user_text, &downloaded_imgs, &downloaded_txts, &archived);
             if yolo_thread && had_attachments {
                 current.push_str("\n[attachments are not available in a yolo thread]");
@@ -965,13 +999,15 @@ impl EventHandler for Handler {
                 channel_id: Some(channel_id),
                 owner_authorized: allowed_user_id.is_some(),
             };
-            let result = run_with_typing(
+            let followup = crate::interaction::ReplyFollowup::default();
+            let result = followup.scope(run_with_typing_progress(
                 &http,
                 channel_id,
-                crate::interaction::yolo_turn(yolo_thread, crate::interaction::owner_history(
+                full_mode && crate::interaction::full_mode_enabled(),
+                crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, crate::interaction::owner_history(
                     allowed_user_id.is_some() && (is_dm || in_query_channel),
-                    crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current)))),
-            ).await;
+                    crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current))))),
+            )).await;
             // Every message posted for a yolo turn starts with this line.
             // A reply to a relayed query says so on its first line.
             let yolo_tag = if yolo_thread {
@@ -1026,7 +1062,7 @@ impl EventHandler for Handler {
                         Some(tag) => crate::owner_text::tag_chunks(tag, chunks, DISCORD_MSG_LIMIT),
                         None => chunks,
                     };
-                    send_chunks_reply_chain(
+                    let delivered = send_chunks_reply_chain(
                         &http,
                         channel_id,
                         msg_id,
@@ -1035,6 +1071,7 @@ impl EventHandler for Handler {
                         "wiki answer chunk",
                     )
                     .await;
+                    followup.complete(delivered);
                     let final_spoken = handler.take_final_spoken(&audit_ctx.session_id);
                     // #2218 — an answer in a yolo thread is never spoken.
                     let yolo_thread = augmentagent_store::yolo_threads::closed_to_normal_turns(
@@ -1760,6 +1797,48 @@ impl EventHandler for Handler {
                             }
                         });
                     }
+                    Verb::ShowConversation => {
+                        // #3108 — read-only and owner-only (checked above):
+                        // the answer is ephemeral, never a channel post.
+                        if let Err(e) = defer_ephemeral(&ctx, &comp).await {
+                            warn!("failed to defer Show conversation: {e}");
+                            return;
+                        }
+                        let reader = self.state.conversations.clone();
+                        let action_id = cid.action_id.clone();
+                        let ctx_clone = ctx.clone();
+                        let comp_clone = comp.clone();
+                        tokio::spawn(async move {
+                            let text = show_conversation_text(reader.as_deref(), &action_id).await;
+                            if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
+                                show_conversation_followup(&text)).await
+                            {
+                                warn!(%action_id, "failed to send conversation view: {e}");
+                            }
+                        });
+                    }
+                    Verb::Rework => {
+                        // #3491 (spec D6) — owner-only (checked above); the
+                        // answer is ephemeral: a link to the rework thread.
+                        if let Err(e) = defer_ephemeral(&ctx, &comp).await {
+                            warn!("failed to defer Rework: {e}");
+                            return;
+                        }
+                        let store = self.state.store.clone();
+                        let query = self.state.query_channel_id;
+                        let state = self.state.query_handler.as_ref().and_then(|handler| handler.state_dir());
+                        let action_id = cid.action_id.clone();
+                        let ctx_clone = ctx.clone();
+                        let comp_clone = comp.clone();
+                        tokio::spawn(async move {
+                            let text = open_rework_thread(&ctx_clone.http, store.as_deref(), query, state, &action_id).await;
+                            if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
+                                show_conversation_followup(&text)).await
+                            {
+                                warn!(%action_id, "failed to answer Rework: {e}");
+                            }
+                        });
+                    }
                     Verb::ReviseModal | Verb::FillAskModal | Verb::ScheduleModal => {
                         debug!("unexpected modal verb on component interaction");
                     }
@@ -2090,6 +2169,56 @@ where
 
 const TYPING_REFRESH_SECS: u64 = 9;
 
+/// #3491 (spec D11) — `run_with_typing` for a full-mode turn: from five
+/// minutes in, one status message, edited every five minutes and deleted
+/// when the turn ends, so a long Claude Code session is visibly alive.
+async fn run_with_typing_progress<F, T>(http: &Http, channel_id: ChannelId, full_mode: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if !full_mode {
+        return run_with_typing(http, channel_id, fut).await;
+    }
+    let started = std::time::Instant::now();
+    let status: std::sync::Mutex<Option<MessageId>> = std::sync::Mutex::new(None);
+    let progress = async {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let elapsed = started.elapsed();
+            let Some(line) = crate::interaction::full_mode_progress(elapsed) else { continue };
+            if (elapsed.as_secs() / 60) % 5 != 0 {
+                continue;
+            }
+            let current = *status.lock().unwrap_or_else(|e| e.into_inner());
+            match current {
+                None => match channel_id.send_message(http, CreateMessage::new().content(line)).await {
+                    Ok(message) => *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.id),
+                    Err(e) => debug!("full-mode status post failed: {e}"),
+                },
+                Some(id) => {
+                    if let Err(e) = channel_id.edit_message(http, id, EditMessage::new().content(line)).await {
+                        debug!("full-mode status edit failed: {e}");
+                    }
+                }
+            }
+        }
+    };
+    let out = tokio::select! {
+        biased;
+        out = run_with_typing(http, channel_id, fut) => out,
+        _ = progress => unreachable!("the status loop runs until the answer completes"),
+    };
+    let posted = status.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(id) = posted {
+        if let Err(e) = channel_id.delete_message(http, id).await {
+            debug!("full-mode status delete failed: {e}");
+        }
+    }
+    out
+}
+
 // Private interaction replies are absent from gateway messages and REST history.
 struct OwnerMirrorKey;
 impl serenity::prelude::TypeMapKey for OwnerMirrorKey {
@@ -2320,6 +2449,39 @@ fn log_resolved(
         outcome = %outcome_kind(outcome),
         "discord card control resolved"
     );
+}
+
+/// #3108 — the text of the ephemeral "Show conversation" answer for
+/// `action_id`. Every failure is a short sentence for the owner, never an
+/// error surfaced in the channel.
+async fn show_conversation_text(
+    reader: Option<&dyn crate::conversation_card::ConversationReader>,
+    action_id: &str,
+) -> String {
+    let Some(reader) = reader else {
+        return "Conversation view is not available on this daemon.".into();
+    };
+    match reader.recent(action_id, crate::conversation_card::SHOW_LIMIT).await {
+        Ok(Some(snapshot)) => {
+            let link = crate::conversation_card::dashboard_public_base()
+                .map(|base| crate::conversation_card::conversation_url(&base, action_id));
+            crate::conversation_card::format_conversation(&snapshot, link.as_deref())
+        }
+        Ok(None) => "This approval no longer exists.".into(),
+        Err(e) => {
+            warn!(%action_id, "conversation view failed: {e}");
+            "Could not load the conversation. Try again, or open it in the dashboard.".into()
+        }
+    }
+}
+
+/// #3108 — the followup carrying the conversation: ephemeral, and with every
+/// mention disabled so a quoted `@everyone` stays text.
+fn show_conversation_followup(text: &str) -> CreateInteractionResponseFollowup {
+    CreateInteractionResponseFollowup::new()
+        .content(text)
+        .ephemeral(true)
+        .allowed_mentions(serenity::all::CreateAllowedMentions::new())
 }
 
 /// Non-deferred immediate ephemeral ack — used only for the authorization
@@ -2672,7 +2834,12 @@ fn classify_custom_id(raw: &str) -> Option<(String, SweptKind)> {
         | Verb::LoopDismiss
         // #1224 — an auto-accept notice records a completed RSVP; it is
         // informational and must survive restarts with its Decline button.
-        | Verb::CalendarDecline => return None,
+        | Verb::CalendarDecline
+        // #3108 — a read-only view control; the card's Approve button
+        // already classifies it.
+        | Verb::ShowConversation
+        // #3491 — opens a thread; the card's Approve button classifies it.
+        | Verb::Rework => return None,
     };
     Some((parsed.action_id, kind))
 }
@@ -3028,12 +3195,28 @@ fn original_doc_path(att: &Attachment, msg_id: u64) -> Option<PathBuf> {
 }
 
 fn original_doc_history_note(att: &Attachment, msg_id: u64) -> Option<String> {
+    original_doc_history_note_in(att, msg_id, crate::owner_images::archive_index())
+}
+
+/// #995 — once the `/tmp` original has expired, point at the archived copy
+/// when the index has one.
+fn original_doc_history_note_in(att: &Attachment, msg_id: u64, index: Option<&Path>) -> Option<String> {
     let path = original_doc_path(att, msg_id)?;
-    Some(if path.is_file() {
-        format!("Owner-supplied original {:?}: {} (Discord drop {msg_id}, attachment {}). Attach directly; prefer the newest drop for revisions.", att.filename, path.display(), att.id)
-    } else {
-        format!("Original {:?} from Discord drop {msg_id} unavailable or expired; request another upload, never silently reconstruct it.", att.filename)
+    if path.is_file() {
+        return Some(format!("Owner-supplied original {:?}: {} (Discord drop {msg_id}, attachment {}). Attach directly; prefer the newest drop for revisions.", att.filename, path.display(), att.id));
+    }
+    let archived = index.and_then(|index| crate::owner_images::find_archived(index, "discord", msg_id, &att.filename));
+    Some(match archived {
+        Some(uri) => format!("Owner-supplied original {:?} from Discord drop {msg_id} is archived at {uri}. Run `augmentagent uploads fetch {uri}` and use the printed path; prefer the newest drop for revisions.", att.filename),
+        None => format!("Original {:?} from Discord drop {msg_id} unavailable or expired; request another upload, never silently reconstruct it.", att.filename),
     })
+}
+
+/// #995 — a saved copy of an earlier image or text file, for the history.
+fn archived_history_note(att: &Attachment, msg_id: u64) -> Option<String> {
+    let index = crate::owner_images::archive_index()?;
+    let uri = crate::owner_images::find_archived(index, "discord", msg_id, &att.filename)?;
+    Some(format!("{:?} is archived at {uri} (`augmentagent uploads fetch {uri}` to open it again).", att.filename))
 }
 
 // The task owns one reference through the history window; an active answer owns
@@ -3190,7 +3373,29 @@ fn build_prompt(
     inbound::build_prompt(user_text, images, text_files)
 }
 
-/// #2914 — [`build_prompt`] plus an `ARCHIVED: s3://…` line after each archived image.
+/// #995 — this turn's owner files for the archive, each with the name the owner gave it.
+fn owner_files(
+    images: &[PathBuf],
+    text_files: &[DownloadedTextFile],
+    docs: &DownloadedDocs,
+) -> Vec<crate::owner_images::OwnerFile> {
+    use crate::owner_images::{FileKind, OwnerFile};
+    let named = |path: &Path, kind| OwnerFile {
+        path: path.to_path_buf(),
+        name: inbound::recorded_original_name(path).unwrap_or_else(|| {
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        }),
+        kind,
+    };
+    images
+        .iter()
+        .map(|p| named(p, FileKind::Image))
+        .chain(text_files.iter().map(|t| named(&t.path, FileKind::Text)))
+        .chain(docs.originals.iter().map(|o| named(&***o, FileKind::Document)))
+        .collect()
+}
+
+/// #2914/#995 — [`build_prompt`] plus an `ARCHIVED: s3://…` line for each archived file.
 fn build_owner_prompt(
     user_text: &str,
     images: &[PathBuf],
@@ -3263,6 +3468,83 @@ async fn fetch_conversation_context(
     }
 }
 
+/// #3491 (spec D6) — open (or link to) a card's rework thread: a public
+/// thread in the query channel, seeded from one message, with the card's
+/// context written to `<state>/rework/<action_id>.md`. Returns the text to
+/// show the owner.
+async fn open_rework_thread(
+    http: &Arc<Http>,
+    store: Option<&augmentagent_store::Store>,
+    query: Option<ChannelId>,
+    state: Option<std::path::PathBuf>,
+    action_id: &str,
+) -> String {
+    use serenity::all::{AutoArchiveDuration, CreateThread};
+    let Some(query) = query else {
+        return "Rework needs the query channel (DISCORD_QUERY_CHANNEL_ID).".into();
+    };
+    let Some(store) = store else {
+        return "Rework is unavailable: the store is not configured.".into();
+    };
+    let action = match store.get_action_with_email(action_id) {
+        Ok(Some(action)) => action,
+        Ok(None) => return "That card no longer exists.".into(),
+        Err(error) => return format!("Rework failed: {error}"),
+    };
+    if action.action.status != "pending" {
+        return format!("This card is already {}; there is nothing to rework.", action.action.status);
+    }
+    if let Ok(Some(thread)) = store.rework_thread(action_id) {
+        return format!("Rework thread: <#{thread}>");
+    }
+    let Some(state) = state else {
+        return "Rework failed: no state directory.".into();
+    };
+    let path = crate::rework::context_path(&state, action_id);
+    let draft = action.action.draft_body.clone().unwrap_or_default();
+    let context = crate::rework::context(action_id, &action.email.from, &action.email.subject, &action.email.body, &draft);
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = path.parent().expect("context path has a parent");
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+        file.write_all(context.as_bytes())
+    })();
+    if let Err(error) = written {
+        return format!("Rework failed: could not write the context file: {error}");
+    }
+    let seed = match query
+        .send_message(http, CreateMessage::new().content(crate::rework::seed_text(action_id, &action.email.subject)))
+        .await
+    {
+        Ok(seed) => seed,
+        Err(error) => return format!("Rework failed: could not post in the query channel: {error}"),
+    };
+    let name: String = format!("rework {}", action.email.subject).chars().take(90).collect();
+    let builder = CreateThread::new(name).auto_archive_duration(AutoArchiveDuration::OneWeek);
+    let thread = match query.create_thread_from_message(http, seed.id, builder).await {
+        Ok(thread) => thread,
+        Err(error) => {
+            warn!(%action_id, "rework thread creation failed: {error}");
+            return "Could not create the rework thread. Jarvis needs the Create Public Threads permission in the query channel.".into();
+        }
+    };
+    match store.record_rework_thread(action_id, thread.id.get()) {
+        Ok(recorded) if recorded == thread.id.get() => format!("Rework thread: <#{recorded}>"),
+        // Another press won the race: keep its thread.
+        Ok(recorded) => {
+            let _ = thread.id.delete(http).await;
+            format!("Rework thread: <#{recorded}>")
+        }
+        Err(error) => {
+            let _ = thread.id.delete(http).await;
+            format!("Rework failed: could not record the thread: {error}")
+        }
+    }
+}
+
 /// #2219 — create the yolo thread for a `/yolo` command and return the text
 /// to reply with in the parent channel. The thread is recorded in the
 /// registry before the intro is posted, so there is never a moment when a
@@ -3297,6 +3579,11 @@ async fn open_yolo_thread(http: &Arc<Http>, msg: &Message, intro: &str) -> Strin
 
 /// Shared bounded owner-only history for text and phone session bootstrap.
 /// Private setup controls and their replies use the same filter on both paths.
+/// #3491 — Jarvis's reply to a relayed question, by its first-line tag.
+fn is_relay_reply(role: &str, body: &str) -> bool {
+    role == "assistant" && body.starts_with(crate::relay::REPLY_TAG)
+}
+
 pub async fn fetch_owner_history(
     http: &serenity::http::Http,
     channel_id: ChannelId,
@@ -3355,7 +3642,9 @@ pub async fn fetch_owner_history(
             body.push_str(attachment_kind_label(&m.attachments));
             if role == "user" {
                 for attachment in &m.attachments {
-                    if let Some(note) = original_doc_history_note(attachment, m.id.get()) {
+                    let note = original_doc_history_note(attachment, m.id.get())
+                        .or_else(|| archived_history_note(attachment, m.id.get()));
+                    if let Some(note) = note {
                         body.push('\n');
                         body.push_str(&note);
                     }
@@ -3363,6 +3652,12 @@ pub async fn fetch_owner_history(
             }
         }
         if body.is_empty() {
+            continue;
+        }
+        // #3491 (spec D13) — a reply to a webhook relay answers text anyone
+        // holding the webhook URL wrote; it is never owner context for a
+        // full-mode turn.
+        if crate::interaction::is_full_mode_turn() && is_relay_reply(role, &body) {
             continue;
         }
         turns.push(HistoryTurn {
@@ -3435,7 +3730,7 @@ async fn send_chunks_reply_chain(
     chunks: Vec<String>,
     attachments: Vec<CreateAttachment>,
     label: &str,
-) {
+) -> bool {
     let total = chunks.len();
     let mut prev_msg_id: Option<MessageId> = None;
     let mut failed_count: usize = 0;
@@ -3479,6 +3774,8 @@ async fn send_chunks_reply_chain(
             warn!("failed to post {label} truncation notice: {e}");
         }
     }
+
+    total > 0 && failed_count == 0
 }
 
 /// Send a single chunk with one retry. Returns the sent message id on
@@ -3560,16 +3857,40 @@ pub fn chunk_for_discord(full: &str) -> Vec<String> {
 
 fn hard_split(s: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
-    let mut buf = String::with_capacity(max);
-    for c in s.chars() {
-        if buf.len() + c.len_utf8() > max {
-            out.push(std::mem::replace(&mut buf, String::with_capacity(max)));
+    let mut remaining = s;
+
+    while !remaining.is_empty() {
+        if remaining.len() <= max {
+            out.push(remaining.to_string());
+            break;
         }
-        buf.push(c);
+
+        let mut prefix_end = 0;
+        for (index, character) in remaining.char_indices() {
+            let end = index + character.len_utf8();
+            if end > max {
+                break;
+            }
+            prefix_end = end;
+        }
+
+        let prefix = &remaining[..prefix_end];
+        let newline = prefix.rfind('\n').filter(|&index| index > 0);
+        let whitespace = prefix
+            .char_indices()
+            .rev()
+            .find_map(|(index, character)| {
+                (index > 0 && character != '\n' && character.is_whitespace()).then_some(index)
+            });
+        if let Some(boundary) = newline.or(whitespace) {
+            out.push(remaining[..boundary].to_string());
+            remaining = remaining[boundary..].trim_start_matches(char::is_whitespace);
+        } else {
+            out.push(prefix.to_string());
+            remaining = &remaining[prefix_end..];
+        }
     }
-    if !buf.is_empty() {
-        out.push(buf);
-    }
+
     out
 }
 
@@ -3654,16 +3975,68 @@ mod tests {
         let deliver = handler.find("prepare_answer_delivery(").expect("answer delivery");
         assert!(gate < deliver, "the #2413 gate must precede answer delivery");
 
-        // The literal is duplicated from channel-core (the dep edge runs the
-        // other way); pin them together so neither can drift.
+        // The guard is duplicated from channel-core (the dep edge runs the
+        // other way); pin the host and the way it is matched so neither can
+        // drift.
+        let mirror = include_str!("../../augmentagent-channel-core/src/outbound_scrub.rs");
         assert!(
-            include_str!("../../augmentagent-channel-core/src/outbound_scrub.rs")
-                .contains(&format!("{HOSTED_LINK_URL:?}")),
-            "channel-core no longer classifies this hosted-link prefix"
+            mirror.contains(&format!("{HOSTED_LINK_HOST:?}")),
+            "channel-core no longer classifies this hosted-link host"
+        );
+        assert!(
+            mirror.contains("url.host_str() == Some(HOSTED_LINK_HOST)"),
+            "channel-core no longer matches the hosted link by parsed host"
         );
     }
 
+    /// #2641 — the gate reads the URL's *hostname*, so neither hostname case
+    /// nor an explicit port carries a hosted link past it.
+    #[test]
+    fn hosted_link_host_variants_are_refused() {
+        for answer in [
+            "Open https://SECURE.PLAID.COM/hl/session-token to connect your bank.",
+            "Open https://Secure.Plaid.Com/hl/session-token to connect your bank.",
+            "Open HTTPS://SECURE.PLAID.COM/hl/session-token to connect your bank.",
+            "Open https://secure.plaid.com:443/hl/session-token to connect your bank.",
+            "Open <https://SECURE.PLAID.COM:8443/hl/session-token> to connect.",
+        ] {
+            let classification = unsendable_reply_classification(answer)
+                .expect("a hosted-link host variant must be refused");
+            assert_eq!(classification, HOSTED_LINK_CLASSIFICATION, "{answer:?}");
+            let notice = withheld_reply_notice(classification);
+            assert!(
+                !notice.to_ascii_lowercase().contains(HOSTED_LINK_HOST),
+                "the notice echoed the URL: {notice}"
+            );
+            assert!(!notice.contains("session-token"), "the notice echoed the URL: {notice}");
+        }
+    }
+
+    /// A host that merely carries the protected hostname as text is a
+    /// different host, and defanged or truncated URL-like prose is not a link
+    /// at all: neither costs the reply.
+    #[test]
+    fn hosted_link_lookalikes_and_malformed_urls_still_send() {
+        for answer in [
+            "The docs live at https://secure.plaid.com.example.net/hl/overview.",
+            "The docs live at https://docs.example.com/secure.plaid.com/hl.",
+            "The docs live at https://example.com/?ref=secure.plaid.com.",
+            "The defanged form hxxps://secure.plaid.com/hl/session-token is not a link.",
+            "A bare https:// with nothing after it is not a link.",
+        ] {
+            assert_eq!(unsendable_reply_classification(answer), None, "{answer:?}");
+        }
+    }
+
     use augmentagent_docs::doc_command_for;
+
+    #[test]
+    fn relay_replies_are_recognised_by_their_tag() {
+        let tagged = format!("{}\nthe answer", crate::relay::REPLY_TAG);
+        assert!(is_relay_reply("assistant", &tagged));
+        assert!(!is_relay_reply("user", &tagged), "the owner's own text is never dropped");
+        assert!(!is_relay_reply("assistant", "an ordinary reply"));
+    }
 
     #[test]
     fn query_threads_are_separate_conversations_under_the_configured_channel() {
@@ -4349,6 +4722,48 @@ mod tests {
     }
 
     #[test]
+    fn chunk_long_list_splits_on_line_boundaries_without_breaking_urls() {
+        let evidence: Vec<_> = (0..100)
+            .map(|index| {
+                let uuid = format!("00000000-0000-4000-8000-{index:012}");
+                format!("- Item {index} https://example.com/evidence/{uuid}")
+            })
+            .collect();
+        let full = evidence.join("\n");
+        assert!(full.len() >= 6000);
+
+        let chunks = chunk_for_discord(&full);
+
+        for chunk in &chunks {
+            assert!(chunk.len() <= DISCORD_MSG_LIMIT);
+            assert!(chunk.lines().all(|line| evidence.iter().any(|item| item == line)));
+        }
+        for line in &evidence {
+            let url = line.split_whitespace().last().unwrap();
+            let uuid = url.rsplit('/').next().unwrap();
+            assert_eq!(chunks.iter().filter(|chunk| chunk.contains(url)).count(), 1);
+            assert_eq!(chunks.iter().filter(|chunk| chunk.contains(uuid)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn chunk_long_prose_splits_on_whitespace_and_keeps_all_words() {
+        let words: Vec<_> = (0..625).map(|index| format!("word{index:04}")).collect();
+        let full = words.join(" ");
+        assert!(full.len() >= 5000);
+
+        let chunks = chunk_for_discord(&full);
+
+        for chunk in &chunks {
+            assert!(chunk.len() <= DISCORD_MSG_LIMIT);
+        }
+        assert_eq!(
+            chunks.iter().flat_map(|chunk| chunk.split_whitespace()).collect::<Vec<_>>(),
+            words.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn transcript_empty_for_empty_input() {
         assert_eq!(format_transcript(&[], 10_000), "");
     }
@@ -4523,6 +4938,22 @@ mod tests {
         assert!(original_doc_history_note(&first, id.wrapping_add(2))
             .unwrap()
             .contains("unavailable or expired"));
+        // #995 — an expired original that was archived points at its S3 copy.
+        let index_dir = tempfile::tempdir().unwrap();
+        let index = index_dir.path().join("owner-uploads.jsonl");
+        crate::owner_images::append_records(&index, &[crate::owner_images::UploadRecord {
+            at: 1,
+            surface: "discord".into(),
+            conversation: "c".into(),
+            turn: id.wrapping_add(2).to_string(),
+            kind: crate::owner_images::FileKind::Document,
+            name: first.filename.clone(),
+            size: 1,
+            uri: "s3://owner-bucket/owner-uploads/discord/2026-11-29/x.pdf".into(),
+        }]);
+        let note = original_doc_history_note_in(&first, id.wrapping_add(2), Some(&index)).unwrap();
+        assert!(note.contains("archived at s3://owner-bucket/owner-uploads/discord/2026-11-29/x.pdf"), "{note}");
+        assert!(note.contains("augmentagent uploads fetch") && !note.contains("expired"), "{note}");
         assert!(old.text.is_empty());
         assert!(old
             .notices

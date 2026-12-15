@@ -9,6 +9,13 @@ Ubuntu archive mirrors. Signature, hash, lock and 404 failures are never
 retried, and the helper exits non-zero if any requested package cannot be
 installed.
 
+A third-party feed (any host outside the Ubuntu archives, typically the
+runner image's packages.microsoft.com) that refuses the update, including
+APT's follow-on "is no longer signed" for it, does not fail the job: its
+lists are simply unusable (insecure repositories stay disallowed), and the
+install still has to find every requested package on the signed Ubuntu
+sources. The same error from an Ubuntu host stays fatal.
+
 Temporary APT source options apply only to the fallback commands. Host source
 files, signature keys and system DNS configuration are never changed.
 """
@@ -34,6 +41,11 @@ TRANSIENT_REASON = re.compile(
     r'|Operation too slow|Network is unreachable|No route to host|Connection reset'
     r'|Undetermined Error|\s(?:429|50[0-4])\s', re.I)
 AGGREGATE_ERRORS = ('E: Some index files failed to download', 'E: Unable to fetch some archives')
+# Hosts whose failures are never "someone else's feed": the Ubuntu archives
+# and the signed fallback mirrors.
+UBUNTU_HOST = re.compile(r'(?:^|\.)(?:ubuntu\.com|kernel\.org)$', re.I)
+REAL_TRUST_FAILURE = re.compile(r'NO_PUBKEY|EXPKEYSIG|BADSIG|Hash Sum mismatch|Certificate verification failed', re.I)
+FAILED_URI = re.compile(r"^E: (?:Failed to fetch (\S+)|The repository '(\S+)[^']*' is no longer signed\.)")
 
 ATTEMPTS_MAX = 5
 DEFAULT_BACKOFF = (10, 30)
@@ -56,6 +68,24 @@ def transient_failure(output):
         elif line.startswith('E:') and not line.startswith(AGGREGATE_ERRORS):
             return False
     return bool(TRANSIENT_REASON.search(output))
+
+
+def third_party_only(output):
+    """True when every APT error comes from a feed outside the Ubuntu
+    archives, and nothing anywhere is a real signature, hash or key failure."""
+    if REAL_TRUST_FAILURE.search(output):
+        return False
+    hosts = []
+    for line in output.splitlines():
+        if not line.startswith('E:') or line.startswith(AGGREGATE_ERRORS):
+            continue
+        match = FAILED_URI.match(line)
+        if not match:
+            return False
+        uri = match.group(1) or match.group(2)
+        host = re.sub(r'^[a-z]+://', '', uri).split('/', 1)[0].split(':', 1)[0]
+        hosts.append(host)
+    return bool(hosts) and not any(UBUNTU_HOST.search(host) for host in hosts)
 
 
 def backoff_from_env(value):
@@ -179,7 +209,7 @@ def install(packages, *, run=subprocess.run, root=Path('/'), architecture=None, 
             update = apt(options, 'update')
             degraded = bool(update.returncode)
             if degraded:
-                if not transient_failure(update.stdout):
+                if not transient_failure(update.stdout) and not third_party_only(update.stdout):
                     return update.returncode, 'fatal'
                 # Some source (often security.ubuntu.com or Microsoft) was
                 # unreachable. Lists from the healthy sources were refreshed,

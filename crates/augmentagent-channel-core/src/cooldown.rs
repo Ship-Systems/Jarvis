@@ -17,7 +17,7 @@
 //! reads), writes are atomic (`tmp` + rename) so concurrent processes never
 //! observe a torn file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
@@ -62,6 +62,64 @@ pub struct BreakerState {
     /// doubles on every failed probe.
     #[serde(default)]
     pub cooldown_secs: i64,
+}
+
+/// A change in the active state of a provider cooldown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LatchTransition {
+    Engaged {
+        provider: String,
+        until: DateTime<Utc>,
+        reason: String,
+    },
+    Cleared {
+        provider: String,
+    },
+}
+
+/// Compare cooldown snapshots and report changes in active latch membership.
+pub fn latch_transitions(
+    prev: &BTreeMap<String, CooldownEntry>,
+    next: &BTreeMap<String, CooldownEntry>,
+    now: DateTime<Utc>,
+) -> Vec<LatchTransition> {
+    let providers: BTreeSet<_> = prev.keys().chain(next.keys()).collect();
+
+    providers
+        .into_iter()
+        .filter_map(|provider| {
+            let previous_active = prev.get(provider).is_some_and(|entry| entry.until > now);
+            let next_entry = next.get(provider).filter(|entry| entry.until > now);
+
+            match (previous_active, next_entry) {
+                (false, Some(entry)) => Some(LatchTransition::Engaged {
+                    provider: provider.clone(),
+                    until: entry.until,
+                    reason: entry.reason.clone(),
+                }),
+                (true, None) => Some(LatchTransition::Cleared {
+                    provider: provider.clone(),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Render an owner-facing notice for a cooldown latch transition.
+pub fn latch_notice(transition: &LatchTransition, next_provider: Option<&str>) -> String {
+    match transition {
+        LatchTransition::Engaged { provider, until, .. } => {
+            let fallback = next_provider
+                .map(|provider| format!("failing over to {provider}"))
+                .unwrap_or_else(|| "no fallback available".into());
+            format!(
+                "{provider} rate-limited until {} UTC; {fallback}",
+                until.format("%H:%M")
+            )
+        }
+        LatchTransition::Cleared { provider } => format!("{provider} back; primary restored"),
+    }
 }
 
 /// File-backed latch. Cheap to construct; holds no open handles.
@@ -262,6 +320,101 @@ impl CooldownLatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(until: DateTime<Utc>, reason: &str) -> CooldownEntry {
+        CooldownEntry {
+            until,
+            reason: reason.into(),
+            strikes: None,
+            breaker: None,
+        }
+    }
+
+    #[test]
+    fn transitions_report_engage_and_clear_once() {
+        let now = Utc::now();
+        let until = now + chrono::Duration::minutes(10);
+        let next = BTreeMap::from([("claude".into(), entry(until, "quota"))]);
+
+        assert_eq!(
+            latch_transitions(&BTreeMap::new(), &next, now),
+            vec![LatchTransition::Engaged {
+                provider: "claude".into(),
+                until,
+                reason: "quota".into(),
+            }]
+        );
+        assert_eq!(
+            latch_transitions(&next, &BTreeMap::new(), now),
+            vec![LatchTransition::Cleared {
+                provider: "claude".into(),
+            }]
+        );
+
+        let prev = BTreeMap::from([("codex".into(), entry(until, "quota"))]);
+        assert_eq!(
+            latch_transitions(&prev, &next, now),
+            vec![
+                LatchTransition::Engaged {
+                    provider: "claude".into(),
+                    until,
+                    reason: "quota".into(),
+                },
+                LatchTransition::Cleared {
+                    provider: "codex".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extended_or_strike_only_entries_are_not_transitions() {
+        let now = Utc::now();
+        let active = BTreeMap::from([(
+            "claude".into(),
+            entry(now + chrono::Duration::minutes(10), "quota"),
+        )]);
+        let extended = BTreeMap::from([(
+            "claude".into(),
+            entry(now + chrono::Duration::minutes(20), "later quota"),
+        )]);
+        let strike_only = BTreeMap::from([(
+            "codex".into(),
+            CooldownEntry {
+                until: now,
+                reason: "strike".into(),
+                strikes: Some(Strikes { count: 1, last: now }),
+                breaker: None,
+            },
+        )]);
+
+        assert!(latch_transitions(&active, &extended, now).is_empty());
+        assert!(latch_transitions(&BTreeMap::new(), &strike_only, now).is_empty());
+    }
+
+    #[test]
+    fn latch_notice_names_provider_reset_and_fallback() {
+        let until = "2026-12-09T09:30:00Z".parse().unwrap();
+        let engaged = LatchTransition::Engaged {
+            provider: "claude".into(),
+            until,
+            reason: "private quota detail".into(),
+        };
+        let cleared = LatchTransition::Cleared {
+            provider: "claude".into(),
+        };
+
+        assert_eq!(
+            latch_notice(&engaged, Some("codex")),
+            "claude rate-limited until 09:30 UTC; failing over to codex"
+        );
+        assert_eq!(
+            latch_notice(&engaged, None),
+            "claude rate-limited until 09:30 UTC; no fallback available"
+        );
+        assert_eq!(latch_notice(&cleared, Some("codex")), "claude back; primary restored");
+        assert!(!latch_notice(&engaged, Some("codex")).contains("private quota detail"));
+    }
 
     #[test]
     fn latch_persists_and_expires() {
