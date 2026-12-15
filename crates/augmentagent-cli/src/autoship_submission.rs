@@ -553,6 +553,12 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
             provider,
         };
         if admission.accepted {
+            // Never give up: an owner's run reopens a workflow the old
+            // close-out retired for a cap, and clears a stuck episode, with a
+            // fresh budget. Joining a terminal workflow would run nothing.
+            if registered && matches!(request.target, Target::Issue(_)) {
+                super::attempt_cap::clear_in(tx, &workflow, "owner_run", now)?;
+            }
             let inserted=tx.execute("INSERT INTO command_job(workflow,repository,target,until_milestone,provider,created_at)
                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(workflow) DO NOTHING",
                 params![workflow,request.repository,serde_json::to_string(&request.target)?,serde_json::to_string(&until)?,serde_json::to_string(&provider)?,now])?;
@@ -738,6 +744,23 @@ mod tests {
         assert_eq!(store.merge_allowance(300_101, 5).unwrap().available, 5);
     }
 
+    /// Never give up: `autopr run --issue N` on an issue the old close-out
+    /// retired for a cap reopens it with a fresh budget instead of joining a
+    /// terminal workflow where nothing runs.
+    #[test]
+    fn an_owner_run_reopens_an_issue_retired_for_a_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        let id = "owner/repo#2619";
+        store.register(id, "agent-fix/issue-2619", Binding { head: "a".repeat(40), contract: "c".into(), evidence_hash: "e".into() }, 1).unwrap();
+        super::super::attempt_cap::tests::retire_legacy(&mut store, id, super::super::attempt_cap::ATTEMPTS_REASON, true, 2);
+        let run = Request { repository: "Owner/Repo".into(), target: Target::Issue(2619), provider: None, until: Milestone::Merged };
+        let admission = store.submit_authorized("run-2619", "owner", &run, 10).unwrap();
+        assert!(admission.accepted && admission.joined, "{admission:?}");
+        let s = store.snapshot(id).unwrap().unwrap();
+        assert_eq!((s.checkpoint.stage, s.checkpoint.next.reason.as_str()), (Stage::Intake, super::super::attempt_cap::CLEARED_REASON));
+        assert!(store.give_up(id).unwrap().is_none());
+    }
     #[test]
     fn enqueue_survives_restart_and_retry_replays_original_result() {
         let dir = tempfile::tempdir().unwrap();
