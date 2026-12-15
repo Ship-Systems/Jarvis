@@ -5638,6 +5638,7 @@ mod ask_mode_social_card_allowlist_tests {
 /// mechanism the fault-injection rig uses, #666).
 #[cfg(test)]
 mod failover_error_tests {
+    use crate::test_env::test_env_lock;
     use super::*;
 
     fn dummy_opts() -> ReasonerOpts {
@@ -6080,7 +6081,7 @@ echo "{{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"reviewed\"}
 
     #[test]
     fn the_full_mode_timeout_override_applies_to_full_mode_only() {
-        let _guard = audit_env_guard();
+        let _env = test_env_lock();
         let (_repo, _wiki, full) = owner_full_fixture();
         let other = triage_opts(None);
         std::env::remove_var("AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS");
@@ -6155,7 +6156,7 @@ echo "{{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"reviewed\"}
 
     #[tokio::test]
     async fn owner_full_spawn_drops_the_api_key_and_bank_credentials() {
-        let _guard = audit_env_guard();
+        let _env = test_env_lock();
         let (_repo, _wiki, opts) = owner_full_fixture();
         let dir = tempfile::tempdir().unwrap();
         let env_path = dir.path().join("env.txt");
