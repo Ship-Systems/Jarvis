@@ -9,8 +9,8 @@
   <title><%= title %> · Jarvis</title>
   <link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
   <link rel="icon" href="/icon-192.png">
-  <link rel="stylesheet" href="/tailwind.css">
-  <script src="/people.js" defer></script>
+  <link rel="stylesheet" href="<%= (locals.asset || String)('/tailwind.css') %>">
+  <script src="<%= (locals.asset || String)('/people.js') %>" defer></script>
 </head>
 <body class="j-body j-people">
   <header class="j-head">
