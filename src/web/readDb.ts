@@ -4,6 +4,7 @@
 // daemon has migrated.
 
 import { INBOX_THREAD_ID } from "./inboxPush";
+import type { PendingApprovalRow } from "./approvalPush";
 import Database from "better-sqlite3";
 import type { OwnerAlertRow } from "./alerts.logic";
 import type { TurnStatus, WebThread } from "./daemonClient";
@@ -62,7 +63,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|owner_alerts)/.test(err.message);
+  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|owner_alerts|actions|emails)/.test(err.message);
 }
 
 export class ReadDb {
@@ -160,6 +161,27 @@ export class ReadDb {
            WHERE thread_id = ? AND role = 'jarvis' AND seq > ? ORDER BY seq LIMIT ?`,
         )
         .all(INBOX_THREAD_ID, seq, limit) as Array<{ seq: number; text: string }>,
+    );
+  }
+
+  /** The newest actions rowid; 0 before the table exists. */
+  approvalsMaxSeq(): number {
+    return this.read(0, () => {
+      const row = this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS seq FROM actions").get() as { seq: number };
+      return row.seq;
+    });
+  }
+
+  /** Cards still pending whose actions rowid is past `seq`, oldest first. */
+  pendingApprovalsAfter(seq: number, limit = 50): PendingApprovalRow[] {
+    return this.read([], () =>
+      this.db
+        .prepare(
+          `SELECT a.rowid AS seq, a.id, e.platform AS platform, a.subject, a.draftBody
+           FROM actions a LEFT JOIN emails e ON a.messageId = e.messageId
+           WHERE a.rowid > ? AND a.status = 'pending' ORDER BY a.rowid LIMIT ?`,
+        )
+        .all(seq, limit) as PendingApprovalRow[],
     );
   }
 
