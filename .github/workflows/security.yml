@@ -12,6 +12,9 @@
 # `pull_request_target`, read-only token, no secrets, actions pinned by SHA.
 name: security
 on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
   pull_request:
   push:
     branches: [main]

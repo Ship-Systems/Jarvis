@@ -21,7 +21,10 @@
 # ceilings leave a release build room (it peaks at several GB) while still
 # leaving the desktop ~5 GB on a 15 GB laptop. Override per host at install:
 #   AUGMENTAGENT_UNIT_MEMORY_HIGH (8G)  AUGMENTAGENT_UNIT_MEMORY_MAX (10G)
-#   AUGMENTAGENT_UNIT_TASKS_MAX (2048)  AUGMENTAGENT_UNIT_NOFILE (4096)
+#   AUGMENTAGENT_UNIT_TASKS_MAX (2048)  AUGMENTAGENT_UNIT_NOFILE (65536)
+# LimitNOFILE is 65536, not 4096: the gVisor build sandbox this daemon launches
+# serves every guest file under the daemon's open-file limit, and a parallel
+# cargo build exhausted 4096 (EMFILE; see docs/BUILD-VM.md).
 #
 # AUGMENTAGENT_AUTOSTART_DRY_RUN (false) — `serve --dry-run` value baked into
 # the unit/plist. Set to `true` to register the service without it ever
@@ -195,7 +198,7 @@ install_linux() {
   local MEMORY_HIGH="${AUGMENTAGENT_UNIT_MEMORY_HIGH:-8G}"
   local MEMORY_MAX="${AUGMENTAGENT_UNIT_MEMORY_MAX:-10G}"
   local TASKS_MAX="${AUGMENTAGENT_UNIT_TASKS_MAX:-2048}"
-  local NOFILE="${AUGMENTAGENT_UNIT_NOFILE:-4096}"
+  local NOFILE="${AUGMENTAGENT_UNIT_NOFILE:-65536}"
 
   # Phone: a socket unit owns the listener so a restart never refuses a
   # webhook (calls queue in the backlog; serve adopts the passed socket).
