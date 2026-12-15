@@ -243,6 +243,7 @@ async fn phone_tool_configuration_requires_authenticated_context_and_preserves_o
         ("wiki_migrate_opts", wiki_migrate_opts("Synthetic instructions".into(), wiki.clone())),
         ("ingest_opts", ingest_opts("Synthetic instructions".into(), wiki.clone())),
         ("resume_opts", resume_opts(wiki.clone())),
+        ("owner_full_opts", owner_full_opts(wiki.clone(), dir.path().into())),
         ("ask_opts", ask_opts(wiki, dir.path().into())),
         ("tone_summarize_opts", tone_summarize_opts()),
         ("social_adapter_opts", social_adapter_opts("Synthetic instructions".into())),
@@ -291,7 +292,7 @@ async fn phone_tool_configuration_requires_authenticated_context_and_preserves_o
         .allowed_tools
         .contains(&"mcp__phone__call_owner".into()));
     assert!(!opts.allowed_tools.contains(&"mcp__phone__speak".into()));
-    // #1557 AC5: end_call belongs to the fast layer only, never the native path.
+    // #1557 AC5: end_call is not a tool on any surface, least of all the native path.
     assert!(!opts.allowed_tools.iter().any(|tool| tool.contains("end_call")));
     let settings: serde_json::Value =
         serde_json::from_str(opts.settings_json.as_ref().unwrap()).unwrap();

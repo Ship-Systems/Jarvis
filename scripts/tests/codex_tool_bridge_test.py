@@ -603,6 +603,30 @@ class ToolPolicyTests(unittest.TestCase):
             with self.subTest(argv=argv),self.assertRaises(bridge.Denied):
                 policy.check_service_argv(argv)
 
+    def test_wiki_attach_is_admitted_only_for_a_wiki_writing_profile(self):
+        image=self.root/'owner-image.png'
+        image.write_bytes(b'synthetic')
+        command=f'augmentagent wiki attach {image} drivers-license'
+        wiki=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
+            'write_roots':[str(self.root)],
+            'allowed_tools':['Read','Write','Edit','Bash(augmentagent wiki attach *)']})
+        argv=wiki.command_argv(command)
+        self.assertEqual(argv,['augmentagent','wiki','attach',str(image),'drivers-license'])
+        wiki.check_service_argv(argv)
+        for refused in [
+            ['augmentagent','wiki','attach',str(self.outside),'drivers-license'],
+            ['augmentagent','wiki','attach','.env','drivers-license'],
+            ['augmentagent','wiki','attach'],
+            ['augmentagent','wiki','migrate','--to','v2'],
+            ['augmentagent','wiki','attach',str(image),'drivers-license','--wiki-dir',str(self.outside.parent)],
+        ]:
+            with self.subTest(argv=refused),self.assertRaises(bridge.Denied):
+                wiki.check_service_argv(refused)
+        reader=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
+            'write_roots':[],'allowed_tools':['Read','Bash(augmentagent gmail *)']})
+        with self.assertRaisesRegex(bridge.Denied,'not permitted by this profile'):
+            reader.command_argv(command)
+
     @requires_sandbox
     def test_build_command_uses_disposable_workspace_and_syncs_safe_source_changes(self):
         fakebin=Path(self.temp.name)/'bin';fakebin.mkdir()
@@ -3649,9 +3673,11 @@ class BuildScratchTests(unittest.TestCase):
 
             @staticmethod
             def run(runtime, workspace, argv, environment, timeout=120, node_workspaces=(),
-                    download_info=None, scratch_dir=None, build_cache=None, storage_lease=None, cleanup_receipt=None):
+                    download_info=None, scratch_dir=None, build_cache=None, storage_lease=None, cleanup_receipt=None,
+                    failure_evidence=None):
                 test.calls.append({'workspace': Path(workspace), 'argv': argv, 'environment': environment,
-                                   'timeout': timeout, 'scratch_dir': scratch_dir, 'build_cache': build_cache})
+                                   'timeout': timeout, 'scratch_dir': scratch_dir, 'build_cache': build_cache,
+                                   'failure_evidence': failure_evidence})
                 return {'exit_code': 0, 'stdout': '', 'stderr': ''}
         self.fake_vm = FakeVm
 
@@ -4100,6 +4126,24 @@ class BuildScratchTests(unittest.TestCase):
         self.assertNotIn('SYNTHETIC_PRIVATE', text)
         self.assertNotIn('Operation denied', text)
         self.assertNotIn('JARVIS_READINESS:', text)
+
+    @requires_build_cache
+    def test_supervisor_failure_evidence_outlives_the_session_and_stays_private(self):
+        """#3259: the log tail goes to a private directory under the scratch root."""
+        policy = self.policy(); seen = {}
+        def failed(*args, **kwargs):
+            seen['evidence'] = kwargs['failure_evidence']; seen['scratch'] = kwargs['scratch_dir']
+            raise self.fake_vm.ExecutionFailed('SYNTHETIC_PRIVATE_SUPERVISOR_DETAIL')
+        self.fake_vm.run = staticmethod(failed)
+        response = bridge.Server(policy).dispatch({'method': 'tools/call', 'params': {
+            'name': 'Bash', 'arguments': {'command': 'cargo test'}}})
+        text = response['content'][0]['text']
+        self.assertTrue(text.startswith('[runner=vm] JARVIS_EXECUTION:supervisor_failure '), text)
+        self.assertNotIn('SYNTHETIC_PRIVATE', text)
+        evidence = Path(seen['evidence'])
+        self.assertEqual(evidence, self.scratch / 'supervisor-failures')
+        self.assertFalse(self.under(evidence, policy._scratch.session), 'evidence would be deleted with the session')
+        self.assertNotIn('supervisor-failures', text, 'the public diagnostic does not name private evidence')
 
     @requires_build_cache
     def test_guest_error_text_cannot_impersonate_a_controller_supervisor_failure(self):

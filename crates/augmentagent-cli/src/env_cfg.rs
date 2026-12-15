@@ -468,6 +468,7 @@ ALSO_KEY=value
 
     #[test]
     fn resolve_precedence_config_over_env() {
+        let _lock = crate::test_env::test_env_lock();
         // sqlite config wins over process.env, both lose to nothing.
         let mut cfg = BTreeMap::new();
         cfg.insert("FOO_KEY".to_string(), "from-config".to_string());

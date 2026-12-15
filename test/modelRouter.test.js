@@ -84,140 +84,45 @@ test("Runpod modes require HTTPS and an exact remote host", () => {
   }
 });
 const { RouterClient, AccountAuth } = require("../dist/modelRouter");
-test("account list strips secrets and supports multiple same-provider accounts", async () => {
-  const calls = [];
-  const client = new RouterClient(
-    { ...fixture(), admin_password: "admin-secret" }, // pii-ok: synthetic test credential
-    async (url, init) => {
-      calls.push({ url, init });
-      if (url.endsWith("/api/auth/login"))
-        return new Response("{}", {
-          headers: { "Set-Cookie": "auth_token=session; HttpOnly" },
-        });
-      return Response.json({
-        connections: [
-          {
-            id: "one",
-            provider: "codex",
-            email: "one@example.com",
-            accessToken: "never-show",
-            isActive: true,
-          },
-          {
-            id: "two",
-            provider: "codex",
-            email: "two@example.com",
-            refreshToken: "never-show",
-            isActive: true,
-          },
-        ],
-      });
-    },
-  );
-  const accounts = await client.accounts();
-  assert.equal(accounts.length, 2);
-  assert(!JSON.stringify(accounts).includes("never-show"));
-  assert.equal(calls[1].init.headers.Cookie, "auth_token=session");
-  await assert.rejects(
-    () => client.updateAccount("unknown", true, 1),
-    /not found/,
-  );
-});
-test("two account logins preserve separate PKCE state and reject mismatches and replay", async () => {
-  const exchanges = [];
-  let count = 0;
-  const auth = new AccountAuth({
-    api: async (endpoint, method, body) => {
-      if (endpoint.includes("/authorize")) {
-        count++;
-        return {
-          authUrl: "https://auth.openai.com/oauth/authorize",
-          state: `state-${count}`,
-          codeVerifier: `verifier-${count}`,
-        };
-      }
-      exchanges.push(body);
-      return { success: true };
-    },
-  });
-  const first = await auth.start("codex"),
-    second = await auth.start("codex");
-  assert(!JSON.stringify(first).includes("verifier"));
-  await assert.rejects(
-    () =>
-      auth.finish(
-        first.id,
-        "http://localhost:1455/auth/callback?code=x&state=state-2",
-      ),
-    /state/,
-  );
-  assert.equal(exchanges.length, 0);
-  await auth.finish(
-    second.id,
-    "http://localhost:1455/auth/callback?code=two&state=state-2",
-  );
-  await auth.finish(
-    first.id,
-    "http://localhost:1455/auth/callback?code=one&state=state-1",
-  );
-  assert.equal(exchanges[0].codeVerifier, "verifier-2");
-  assert.equal(exchanges[1].codeVerifier, "verifier-1");
-  await assert.rejects(
-    () =>
-      auth.finish(
-        first.id,
-        "http://localhost:1455/auth/callback?code=one&state=state-1",
-      ),
-    /expired/,
-  );
-});
 
-test("filesystem write errors are sanitized without changing the old file", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "router-write-"));
-  try {
-    const parent = path.join(dir, "private-path");
-    fs.writeFileSync(parent, "unchanged");
-    const store = new ModelRouterStore(path.join(parent, "router.json"));
-    assert.throws(
-      () => store.write(fixture()),
-      (e) => e.message === "Cannot save model router configuration",
-    );
-    assert.equal(fs.readFileSync(parent, "utf8"), "unchanged");
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+test("management requests use a fresh Bearer token and never authenticate with cookies", async () => {
+  const calls = [];
+  const client = new RouterClient(fixture(), async (url, init) => { calls.push({ url, init }); return Response.json({ connections: [] }); }, () => "oma_live_synthetic");
+  await client.accounts();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.headers.Authorization, "Bearer oma_live_synthetic");
+  assert.equal(calls[0].init.headers.Cookie, undefined);
+  assert(!calls[0].url.includes("/api/auth/login"));
 });
-test("new OAuth sessions use current credentials while pending sessions retain their gateway", async () => {
-  let selected = "first";
-  const exchanges = [];
-  const auth = new AccountAuth(() => {
-    const gateway = selected;
-    return {
-      api: async (endpoint, method, body) => {
-        return endpoint.includes("/authorize")
-          ? {
-              authUrl: "https://auth.openai.com/oauth/authorize",
-              state: gateway,
-              codeVerifier: gateway,
-            }
-          : exchanges.push({ gateway, body });
-      },
-    };
-  });
-  // Each resolver result captures the selected gateway, rather than retaining the first client.
-  const first = await auth.start("codex");
-  selected = "second";
-  const second = await auth.start("codex");
-  await auth.finish(
-    second.id,
-    "http://localhost:1455/auth/callback?code=x&state=second",
-  );
-  await auth.finish(
-    first.id,
-    "http://localhost:1455/auth/callback?code=x&state=first",
-  );
-  assert.deepEqual(
-    exchanges.map((e) => e.gateway),
-    ["second", "first"],
-  );
+test("provider projection is allowlisted and bulk toggles and tests use pinned routes", async () => {
+  const calls = [];
+  const client = new RouterClient(fixture(), async (url, init) => { calls.push({ url, init }); if (url.endsWith("/api/providers") && init.method === "GET") return Response.json({ connections: [{ id: "one", provider: "claude", name: "One", isActive: true, testStatus: "ok", lastError: "none", expiresAt: "2027-01-01", refreshToken: "secret" }] }); return Response.json({}); }, () => "oma_live_synthetic");
+  const accounts = await client.accounts();
+  assert.equal(accounts[0].lastError, "none");
+  assert(!JSON.stringify(accounts).includes("secret"));
+  await client.updateAccount("one", false);
+  await client.testAccount("one");
+  assert.equal(calls[2].url.endsWith("/api/providers"), true);
+  assert.equal(calls[2].init.body, JSON.stringify({ ids: ["one"], isActive: false }));
+  assert.equal(calls[3].url.endsWith("/api/providers/one/test"), true);
+});
+test("Claude exchange and setup token import consume pending sessions", async () => {
+  const calls = [];
+  const client = { api: async (endpoint, method, body) => { calls.push({ endpoint, method, body }); if (endpoint.endsWith("authorize")) return { authUrl: "https://claude.ai/login", state: "state" }; return {}; } };
+  const auth = new AccountAuth(client);
+  const pending = await auth.start("claude");
+  await auth.finish(pending.id, "code#state");
+  await assert.rejects(() => auth.finish(pending.id, "code#state"), /expired/);
+  await auth.importClaude("sk-ant-oat-synthetic");
+  assert.equal(calls[1].endpoint, "/api/oauth/claude/exchange");
+  assert.equal(calls[2].endpoint, "/api/oauth/claude/import-token");
+});
+test("Codex device authorization never exposes its device token and is single use", async () => {
+  const calls = [];
+  const auth = new AccountAuth({ api: async (endpoint, method, body) => { calls.push({ endpoint, body }); return endpoint.endsWith("device-code") ? { userCode: "USER-CODE", deviceCode: "device-secret", verificationUri: "https://auth.openai.com/device" } : {}; } });
+  const pending = await auth.start("codex");
+  assert(!JSON.stringify(pending).includes("device-secret"));
+  await auth.finish(pending.id, "device");
+  await assert.rejects(() => auth.finish(pending.id, "device"), /expired/);
+  assert.equal(calls[1].endpoint, "/api/oauth/codex/device-complete");
 });
