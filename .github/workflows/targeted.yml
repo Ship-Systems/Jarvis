@@ -10,6 +10,9 @@ name: Targeted checks
 # See scripts/ci-targeted.py.
 
 on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
   pull_request:
 
 permissions:
@@ -47,7 +50,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: ''
       - name: Plan which crates this change can affect
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id targeted/targeted/3 --input-base \"${{ github.event.pull_request.base.sha }}\" --input-head \"${{ github.event.pull_request.head.sha }}\""
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id targeted/targeted/3 --input-base \"${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}\" --input-head \"${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}\""
       # Same prerequisites the full suites give these crates' tests: Deno for
       # Code Mode, the pinned PDF runtime and fonts for document rendering,
       # and disk headroom for the snapshot tests.
@@ -76,4 +79,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id targeted/targeted/11 --input-base \"${{ github.event.pull_request.base.sha }}\" --input-head \"${{ github.event.pull_request.head.sha }}\""
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id targeted/targeted/11 --input-base \"${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}\" --input-head \"${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}\""
