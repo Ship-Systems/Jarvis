@@ -3650,6 +3650,9 @@ def observe_composed_pre_hook(journal_path, guards_path, event):
         return 2
     try:
         HandoffJournal(journal_path).observe_hook(event)
+    except BrowserStuck:
+        print(BROWSER_STUCK_MESSAGE, file=sys.stderr)
+        return 2
     except CompletedOperation:
         print('External operation already completed for this request; use its prior result instead of repeating it.',
               file=sys.stderr)
