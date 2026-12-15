@@ -88,7 +88,11 @@ fn strip_tracking(url: &reqwest::Url) -> reqwest::Url {
             !(key == "igsh" || key == "si" || key == "fbclid" || key == "ref" || key.starts_with("utm_"))
         })
         .collect();
-    stripped.query_pairs_mut().clear().extend_pairs(pairs);
+    if pairs.is_empty() {
+        stripped.set_query(None);
+    } else {
+        stripped.query_pairs_mut().clear().extend_pairs(pairs);
+    }
     stripped
 }
 
