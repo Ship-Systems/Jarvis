@@ -65,7 +65,30 @@ async fn history_keeps_actual_sender_empty_events_and_cursor() {
 }
 
 #[tokio::test]
-async fn redirects_never_follow_or_expose_secrets() {
+async fn login_redirects_are_auth_expired_without_following_the_target() {
+    let server = MockServer::start().await;
+    let target = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", "https://www.linkedin.com/auth/login"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let reader = ArchiveReader::for_test(auth(), server.uri()).unwrap();
+    let error = reader
+        .conversations("PRIMARY_INBOX", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ArchiveError::Auth));
+    assert!(error.to_string().contains("augmentagent linkedin login"));
+    assert!(!error.to_string().contains("SYNTHETIC_SECRET"));
+    assert_eq!(target.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn non_auth_redirects_never_follow_or_expose_secrets() {
     let server = MockServer::start().await;
     let target = MockServer::start().await;
     Mock::given(method("GET"))
@@ -80,6 +103,7 @@ async fn redirects_never_follow_or_expose_secrets() {
         .unwrap_err();
     assert!(matches!(error, ArchiveError::Redirect));
     assert!(!error.to_string().contains("SYNTHETIC_SECRET"));
+    assert!(!error.to_string().contains(&target.uri()));
     assert_eq!(target.received_requests().await.unwrap().len(), 0);
 }
 

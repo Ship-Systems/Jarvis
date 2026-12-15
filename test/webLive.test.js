@@ -398,7 +398,7 @@ function loadWebLive(panel) {
     URL: { createObjectURL: (b) => { created.push(b); return `blob:fake/${++n}`; }, revokeObjectURL: (u) => revoked.push(u) },
     Blob, atob: (s) => Buffer.from(s, "base64").toString("latin1"), Uint8Array, JSON,
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {},
-    setInterval: (fn, ms) => { timers.push({ fn, ms, every: true }); return timers.length; },
+    setInterval: (fn, ms) => { timers.push({ fn, ms, every: true }); return timers.length; }, clearInterval() {},
   };
   context.window.htmx = { ajax: (method, url, opts) => ajax.push({ method, url, opts }) };
   const src = fs.readFileSync(path.join(root, "public", "web-live.js"), "utf8");
@@ -411,7 +411,7 @@ test("web-live.js shows frames through object URLs, revoking the previous one, w
   const w = loadWebLive(p.panel);
   assert.equal(w.sources.length, 1);
   assert.equal(w.sources[0].url, `/web/turns/${TURN}/live`);
-  assert.equal(p.badge.textContent, "Live · 2 fps");
+  assert.equal(p.badge.textContent, "Live · waiting for the browser");
   assert.equal(p.fig.hidden, true, "nothing shows before the first frame");
   const es = w.sources[0];
   es.emit("status", { seq: 1, state: "waiting" });
@@ -548,4 +548,17 @@ test("web-live.js hides a stream frame that fails to draw", () => {
   assert.equal(typeof p.img.onerror, "function");
   p.img.onerror();
   assert.equal(p.fig.hidden, true);
+});
+
+test("web-live.js says how fresh the live frame is", () => {
+  const p = fakePanel();
+  const w = loadWebLive(p.panel);
+  const badgeText = w.window.jarvisLive.badgeText;
+  assert.equal(typeof badgeText, "function");
+  assert.equal(badgeText(0, 1000), "Live · waiting for the browser");
+  assert.equal(badgeText(10_000, 11_500), "Live");
+  assert.equal(badgeText(10_000, 22_000), "Live · no change for 12s",
+    "TabAgent only sends a frame when the page changes");
+  assert.equal(badgeText(10_000, 140_000), "Live · no change for 2m");
+  assert.ok(w.timers.some((t) => t.every && t.ms === 1000), "the badge ticks every second");
 });
