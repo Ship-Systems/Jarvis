@@ -232,6 +232,58 @@ esac
         assert_eq!(calls(dir.path()).len(), 1);
     }
 
+    /// Main's merge queue refuses direct merges, so every production
+    /// `gh pr merge` must ask for auto-merge. Test code and test-only
+    /// modules (`#[cfg(test)] #[path = ..]`) are exempt.
+    #[test]
+    fn no_production_code_path_merges_without_auto() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        let mut stack = vec![crates.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if path.is_dir() {
+                    if !matches!(name.as_str(), "tests" | "target") && !name.starts_with('.') { stack.push(path); }
+                } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") && path.to_string_lossy().contains("/src/") {
+                    files.push(path);
+                }
+            }
+        }
+        let texts: Vec<(std::path::PathBuf, String)> =
+            files.into_iter().map(|p| { let t = std::fs::read_to_string(&p).unwrap(); (p, t) }).collect();
+        // Files mounted only under `#[cfg(test)]`.
+        let mut test_only = std::collections::BTreeSet::new();
+        for (path, text) in &texts {
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                if !line.trim_start().starts_with("#[cfg(test)]") { continue; }
+                for next in lines.iter().skip(i + 1).take(2) {
+                    if let Some(rest) = next.trim_start().strip_prefix("#[path") {
+                        if let Some(name) = rest.split('"').nth(1) { test_only.insert(path.parent().unwrap().join(name)); }
+                    }
+                }
+            }
+        }
+        let mut offenders = Vec::new();
+        for (path, text) in &texts {
+            if test_only.contains(path) { continue; }
+            let code: String = crate::notify::non_test_lines(text).into_iter()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+                .collect();
+            let mut from = 0;
+            while let Some(i) = code[from..].find(r#""pr","merge""#) {
+                let at = from + i;
+                let call = &code[at..at + code[at..].find(']').unwrap_or(code.len() - at)];
+                if !call.contains(r#""--auto""#) { offenders.push(format!("{}: {call}", path.display())); }
+                from = at + 1;
+            }
+        }
+        assert!(offenders.is_empty(), "direct merges bypass the merge queue: {offenders:#?}");
+    }
+
     #[tokio::test]
     async fn refused_enqueue_fails_softly_and_keeps_the_pr_ready() {
         let dir = tempfile::tempdir().unwrap();
