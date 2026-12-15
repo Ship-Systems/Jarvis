@@ -1733,6 +1733,15 @@ impl ClaudeCliReasoner {
                 // start another tool call in; the status that stop reaps is
                 // then read before the refusal is reported, since it still
                 // names a host stop our own SIGTERM cannot have caused.
+                // #2564 — a stop that landed before cleanup is already in the
+                // child's status, so read it without blocking first: once
+                // cleanup has run, its own SIGTERM (escalated to SIGKILL)
+                // makes that same status ambiguous and `stopped_through_cleanup`
+                // reads a host SIGKILL as our own.
+                if let Some(signal)=child.try_wait()?.as_ref().and_then(interrupted_by_signal) {
+                    warn!("claude stopped by signal {signal}");
+                    return Err(CallError::Other(interrupted_error("claude", signal)));
+                }
                 drop(process_group);
                 let reaped=tokio::time::timeout(HOST_STOP_WAIT,child.wait()).await.ok().and_then(Result::ok);
                 if let Some(signal) = reaped.as_ref().and_then(stopped_through_cleanup) {
@@ -6965,6 +6974,61 @@ exit 1
         opts.audit_logger = Some(logger);
         let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
         assert_host_stop(&reasoner.call(&opts, "x").await.unwrap_err());
+    }
+
+    /// #2564 — a readiness refusal whose CLI the host had already stopped
+    /// before cleanup ran. The refused tool result is left unterminated, so
+    /// the daemon reads it only at EOF, by which time `stop` has exited the
+    /// process holding the other end and its status is already reaped.
+    async fn refusal_after_host_stop(name: &str, stop: &str) -> anyhow::Error {
+        let dir = tempfile::tempdir().unwrap();
+        let use_event = serde_json::json!({"type":"assistant","message":{"content":[{
+            "type":"tool_use","id":"blocked-build","name":"mcp__jarvis__Bash","input":{"command":"cargo test"}}]}});
+        let result_event = serde_json::json!({"type":"user","message":{"content":[{
+            "type":"tool_result","tool_use_id":"blocked-build","is_error":true,
+            "content":"JARVIS_READINESS:build_scratch_space SYNTHETIC_DIAGNOSTIC"}]}});
+        let bin = stub_cli(&dir, name,
+            &format!("cat >/dev/null\nprintf '%s\\n' '{use_event}'\nprintf '%s' '{result_event}'\n{stop}\n"));
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let logger = Arc::new(AuditLogger::protected(
+            dir.path().join("logs/audit.jsonl"),
+            dir.path().join("anchors/anchor.json"),
+            &[],
+        ).unwrap());
+        let mut opts = dummy_opts();
+        opts.audit_logger = Some(logger);
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        reasoner.call(&opts, "x").await.unwrap_err()
+    }
+
+    /// #2564 — a deploy restart's cgroup kill takes the supervisor with the
+    /// CLI while a refused tool result is still on its way. Cleanup stops the
+    /// group with a SIGTERM it escalates to SIGKILL, so the status it reaps
+    /// afterwards can no longer name this stop: read the status the host
+    /// already left before cleanup, or the killed host is reported as our own
+    /// capacity refusal. The stub sleeps past the kill so the daemon reads
+    /// the refusal only once the supervisor has died of it.
+    #[tokio::test]
+    async fn a_host_sigkill_seen_before_refusal_cleanup_is_interrupted() {
+        let err = refusal_after_host_stop(
+            "fake-claude-refused-after-cgroup-kill",
+            "kill -KILL $PPID\nsleep 0.2",
+        ).await;
+        assert_host_stop(&err);
+    }
+
+    /// #2564 — the same rule for the stop cleanup does send: a CLI the host
+    /// SIGTERMed is forwarded as `128 + 15`, which only names a host stop
+    /// while it is read before our own cleanup could have caused it.
+    #[tokio::test]
+    async fn a_host_sigterm_seen_before_refusal_cleanup_is_interrupted() {
+        let err = refusal_after_host_stop("fake-claude-refused-then-termed", "kill -TERM $$").await;
+        let typed = ReasonerError::find_in(&err).expect("typed for the fallback chain");
+        assert!(
+            matches!(typed, ReasonerError::Interrupted { provider, signal: 15 } if provider == "claude"),
+            "{err:#}"
+        );
+        assert!(!typed.is_provider_side(), "a host stop never latches claude");
     }
 
     /// #1788 — the reported case through the chain the daemon actually calls:

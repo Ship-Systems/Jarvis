@@ -134,6 +134,8 @@ mod superseded_prs;
 mod superseded_prs_tests;
 #[path = "self_improve_attempt_cap.rs"]
 mod attempt_cap;
+#[path = "self_improve_pause_reminder.rs"]
+mod pause_reminder;
 #[path="self_improve_scope_policy.rs"]
 mod scope_policy;
 #[path = "self_improve_owner_requalification.rs"]
@@ -155,6 +157,12 @@ mod stale_loop;
 #[cfg(test)]
 #[path = "self_improve_stale_loop_tests.rs"]
 mod stale_loop_tests;
+
+#[path = "self_improve_resume_noop.rs"]
+mod resume_noop;
+#[cfg(test)]
+#[path = "self_improve_resume_noop_tests.rs"]
+mod resume_noop_tests;
 
 #[path = "self_improve_provider_readiness.rs"]
 pub(crate) mod provider_readiness;
@@ -1213,6 +1221,10 @@ async fn pick_issue(repo_root: &Path, dry_run: bool) -> Result<Option<Issue>> {
             info!(issue=iss.number,"skip: inside a deterministic-refusal backoff (#2610)");
             continue;
         }
+        if let Some(why)=resume_noop::hold(&workflow::path(),&repository,iss.number,chrono::Utc::now().timestamp_millis()) {
+            info!(issue=iss.number,%why,"skip: its workflow has nothing for resume to do (#3519)");
+            continue;
+        }
         // An open GitHub issue can outlive its completed workflow. Do not
         // spend another selection turn on work the claim gate cannot restart.
         match owner_controls.terminal(&repository,iss.number) {
@@ -1984,6 +1996,8 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
     let mut merged = adopted.unwrap_or_else(|error| { warn!("adopted merge reconciliation failed: {error:#}"); 0 });
 
     let mut examined = 0usize;
+    // Read once, and only if a PR gets as far as its hosted CI read.
+    let mut merge_queue = gh_budget::SweepQueue::new(&gh, &gh_budget::api_repository(&repository));
     // Start where the last tick left off, so a wall of ineligible drafts at
     // the front cannot hide an eligible one behind it forever.
     let mut ordered: Vec<&serde_json::Value> = rows.iter().collect();
@@ -2076,21 +2090,28 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
             info!("merge sweep skipped {why}");
             continue;
         }
+        // Ratebudget: a PR queued at this head needs no CI read; the queue
+        // runs CI itself, and the enqueue below would find it queued.
+        if merge_queue.holds(repo_root, pr, head_sha.as_deref()).await {
+            info!(pr, "merge sweep skipped: already in the merge queue at this head; no hosted CI read");
+            continue;
+        }
         // The two gates the fresh path computes from real state.
         let (issue_body, author) = issue_facts(repo_root, issue).await;
         let research_filed = is_research_filed(&issue_body);
         let gated = pr_gated_path(repo_root, pr).await;
+        // Ratebudget: an unchanged red PR is not re-read. Pending CI
+        // counts as enqueueable: the merge queue waits for it.
+        let ci = gh_budget::sweep_checks(pr, gh_budget::ci_fingerprint(row),
+            gh_budget::below_floor(gh_budget::remaining(repo_root).await, gh_budget::floor()),
+            || checks_enqueueable(repo_root, pr)).await;
         let candidate = SweepCandidate {
             pr,
             issue,
             ours,
             loop_authored,
             mergeable,
-            // Ratebudget: an unchanged red PR is not re-read. Pending CI
-            // counts as enqueueable: the merge queue waits for it.
-            checks_green: gh_budget::sweep_checks(pr, gh_budget::ci_fingerprint(row),
-                gh_budget::below_floor(gh_budget::remaining(repo_root).await, gh_budget::floor()),
-                || checks_enqueueable(repo_root, pr)).await,
+            checks_green: ci.verdict,
             review_approved: approval.reviewed,
             review_mode,
             policy: MergePolicy {
@@ -2128,9 +2149,12 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
         let candidate_head = head_sha.clone();
         // #2583: a red draft behind main gets judged as if green, but only so
         // it can take the main-update step below; it is never merged red.
+        // #3564: so does a head whose CI ran under an older CI contract, in
+        // any mode and merge state; nothing else would ever re-run its CI.
+        let stale_policy = finalize::refresh_stale_policy(ci);
         let heal = finalize::heal_by_main_update(
             review_mode == crate::autoship_review::ReviewMode::Nightly,
-            candidate.checks_green, finalize::merge_state(row));
+            candidate.checks_green, finalize::merge_state(row)) || stale_policy;
         let judged = if heal { SweepCandidate { checks_green: Some(true), ..candidate.clone() } } else { candidate.clone() };
         match sweep_verdict(&judged) {
             SweepVerdict::Skip(why) => {
@@ -2176,6 +2200,15 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 // heal; it is never enqueued red. Everything else goes to the
                 // merge queue, which integrates with main itself.
                 if heal {
+                    // #3564: once per head per retry interval, so a refused or
+                    // racing stale-policy update cannot loop every tick.
+                    if stale_policy {
+                        match sweep_lease.main_update_requested_at() {
+                            Ok(at) if finalize::stale_policy_update_due(at, chrono::Utc::now().timestamp_millis()) => {}
+                            Ok(_) => { info!(pr, "merge sweep: stale-CI-policy main update already requested at this head"); continue; }
+                            Err(error) => { warn!(pr, "merge sweep main update record unavailable: {error:#}"); continue; }
+                        }
+                    }
                     let main = match sweep_lease.validate_for_main_update(repo_root, pr, &head).await {
                         Ok(main) => main,
                         Err(error) => { warn!(pr, "merge sweep cannot update stale or unowned candidate: {error:#}"); continue; }
@@ -2187,7 +2220,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                         warn!(pr, "merge sweep main update unavailable: {error:#}"); continue;
                     }
                     match finalize::update_branch(repo_root, &repository, pr, &head).await {
-                        Ok(()) => info!(pr, issue, "merge sweep: merged main into the red head to heal it"),
+                        Ok(()) => info!(pr, issue, stale_policy, "merge sweep: merged main into the red head to heal it"),
                         Err(error) => warn!(pr, "merge sweep: update-branch refused: {error:#}"),
                     }
                     continue;
@@ -2219,15 +2252,6 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
         }
     }
     merged
-}
-
-async fn sweep_merged_exact(repo_root: &Path, pr: u64, expected: &str) -> bool {
-    match run(&gh_bin(), &["pr", "view", &pr.to_string(), "--json", "state,headRefOid"], repo_root).await {
-        Ok((true, out, _)) => serde_json::from_str::<serde_json::Value>(&out).ok().is_some_and(|v|
-            v.get("state").and_then(|s| s.as_str()) == Some("MERGED") &&
-            v.get("headRefOid").and_then(|s| s.as_str()) == Some(expected)),
-        _ => false,
-    }
 }
 
 /// Return whether this attempt changed a draft to ready. Unknown state or a
@@ -2270,9 +2294,16 @@ fn sweep_ci_enqueueable(state: &str, reason: &str) -> Option<bool> {
     }
 }
 
-async fn checks_enqueueable(repo_root: &Path, pr: u64) -> Option<bool> {
-    let evidence = hosted_ci::observe(repo_root, Some(pr), None).await.ok()?;
-    sweep_ci_enqueueable(&evidence.state, &evidence.reason)
+async fn checks_enqueueable(repo_root: &Path, pr: u64) -> gh_budget::SweepCi {
+    match hosted_ci::observe(repo_root, Some(pr), None).await {
+        Ok(evidence) => sweep_ci_read(&evidence.state, &evidence.reason),
+        Err(_) => gh_budget::SweepCi { verdict: None, stale_policy: false },
+    }
+}
+
+fn sweep_ci_read(state: &str, reason: &str) -> gh_budget::SweepCi {
+    gh_budget::SweepCi { verdict: sweep_ci_enqueueable(state, reason),
+        stale_policy: state == "unknown" && ci_repair::unknown_dependency(reason) == "hosted_ci_policy_stale" }
 }
 
 fn sweep_ci_verdict(state: &str, reason: &str) -> Option<bool> {
@@ -4499,6 +4530,10 @@ async fn find_resumable_draft(
         if held { info!(pr=candidate.pr, issue=?candidate.source_issue, "skip: draft inside a deterministic-refusal backoff"); }
         !held
     });
+    // #3519: a workflow waiting on the owner, an `--until pr` merge
+    // authorization or the merge sweep, or one whose last resume did
+    // nothing, is not handed out again until something changes.
+    resume_noop::retain_resumable(&workflow::path(), &mut adopted, now);
     // #3280: an approved head waiting on CI, or a red head already parked
     // with its one comment, is not handed out again until something changes.
     let main = resume_gate::local_main(repo_root).await;
@@ -5327,6 +5362,14 @@ fn fix_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
             "Bash(./scripts/cargo-managed.sh *)".into(),
             "Bash(scripts/cargo-managed.sh *)".into(),
             "Bash(npm *)".into(),
+            // The repository's own script test recipes. The tool bridge checks
+            // each token (no `-c`, no paths outside scripts/tests or
+            // scripts/test-*.py) and runs them only in the build VM.
+            "Bash(python3 scripts/tests/*)".into(),
+            "Bash(python3 scripts/test-*)".into(),
+            "Bash(python3 -m unittest *)".into(),
+            "Bash(python3 -m pytest *)".into(),
+            "Bash(bash scripts/tests/*)".into(),
             "Bash(git diff*)".into(),
             "Bash(git status*)".into(),
             "Bash(ls *)".into(),
@@ -5360,6 +5403,10 @@ would fail without it will be rejected by the QA review that follows you, \
 unless the behaviour is genuinely untestable (say so in your summary).\n\
 - Run the targeted tests for the crates you touched (cargo test -p <crate>) \
 before finishing — do NOT run workspace-wide test builds.\n\
+- Script tests run in the same isolated build sandbox: `python3 scripts/tests/<file>.py`, \
+`python3 scripts/test-<name>.py`, `python3 -m unittest scripts.tests.<module>[.<Case>]`, \
+`python3 -m unittest discover -s scripts/tests -p <pattern>`, `python3 -m pytest scripts/tests/<file>.py`, \
+and `bash scripts/tests/<name>.test.sh`. Other interpreter forms (`-c`, other paths) are refused.\n\
 - Follow the surrounding code's conventions: naming, error handling, logging, \
 comment density. Comments only where the code can't speak for itself.\n\
 - Review your own diff (git diff) before finishing: no unrelated edits, no \
@@ -13434,6 +13481,8 @@ impl AutoPrLoop {
                     // #2467: issues over their attempt or spend cap get one
                     // comment, the label and retirement. Model-free.
                     if let Err(error)=attempt_cap::sweep(root,&workflow::path()).await {warn!("give-up sweep deferred: {error:#}");}
+                    // Owner-paused workflows: one reminder a week, never an unpause.
+                    if let Err(error)=pause_reminder::sweep(&workflow::path()).await {warn!("owner-pause reminder deferred: {error:#}");}
                     // `autoship-working` follows the store, so a crash or an
                     // ending outside the builder cannot leave it on an issue.
                     if let Err(error)=agent_claims::sweep(root,&workflow::path()).await {warn!("autoship-working sweep deferred: {error:#}");}
@@ -13691,6 +13740,17 @@ impl AutoPrLoop {
                     }
                     _ => {}
                 }
+                // #3519: every resume pass records its outcome; a no-op backs
+                // the workflow off instead of being handed straight back.
+                if let Ok(report) = &outcome {
+                    if report.resumed {
+                        match workflow::canonical_repository(&self.repo_root).await {
+                            Ok(repository) => { resume_noop::settle(&self.workflow_path, &repository,
+                                stale_loop::current_issue(), report, (self.clock)().timestamp_millis()); }
+                            Err(error) => warn!("resume outcome not recorded: {error:#}"),
+                        }
+                    }
+                }
                 if let Ok(report) = &outcome {
                     if report.billed {
                         FairSched::update_persist(&self.fair_path, |fair| fair.record_billed(report.resumed));
@@ -13706,7 +13766,10 @@ impl AutoPrLoop {
                         info!(triaged,attempts_today=runs_today,"auto-PR: paid deferred turn yielded to eligible peers: {r}");
                         if triaged>=Self::MAX_TRIAGE_PER_TICK {break;}
                     }
-                    Ok(r) if r.is_idle() => break,
+                    Ok(r) if r.is_idle() => {
+                        if r.message != IDLE_MSG { info!("auto-PR held: {r}"); }
+                        break;
+                    }
                     Ok(r) if r.billed => {
                         info!(attempts_today=runs_today, merge_cap=self.daily_cap, "auto-PR: {r}");
                         break;
@@ -15335,6 +15398,22 @@ for tool, arguments in [
     }
 
     // ---- #692: shared gate target cache + stable worktree path ----
+
+    #[test]
+    fn builder_may_run_repository_test_recipes_but_no_broad_interpreter() {
+        // TEST-PROOF lines read "sandbox denied Python execution": the
+        // builder had cargo/npm grants only. The bridge checks these recipe
+        // grants token by token and runs them only in the build VM.
+        let opts = fix_opts(PathBuf::from("/tmp/wt"));
+        for grant in ["Bash(python3 scripts/tests/*)", "Bash(python3 scripts/test-*)",
+                      "Bash(python3 -m unittest *)", "Bash(python3 -m pytest *)", "Bash(bash scripts/tests/*)"] {
+            assert!(opts.allowed_tools.iter().any(|tool| tool == grant), "missing {grant}");
+        }
+        for broad in ["Bash", "Bash(python3 *)", "Bash(bash *)", "Bash(sh *)", "Bash(python *)"] {
+            assert!(!opts.allowed_tools.iter().any(|tool| tool == broad), "broad grant {broad}");
+        }
+        assert!(SELF_IMPROVE_SYSTEM.contains("python3 scripts/tests/"), "the builder is told the recipe forms");
+    }
 
     #[test]
     fn builder_env_contains_temp_files_inside_the_gate_cache() {
@@ -23574,5 +23653,18 @@ mod sweep_ci_verdict_tests {
         assert_eq!(sweep_ci_verdict("passed", ""), Some(true));
         assert_eq!(sweep_ci_verdict("pending", ""), Some(false));
         assert_eq!(sweep_ci_verdict("failed", stale), Some(false));
+    }
+
+    /// PR #3564: the sweep's read keeps the stale-policy reason next to the
+    /// verdict, so the sweep can update the head from main.
+    #[test]
+    fn the_sweep_read_marks_only_a_stale_policy_unknown() {
+        use super::{gh_budget::SweepCi, sweep_ci_read};
+        let stale = "CI policy changed; reviewed controller rollout required";
+        assert_eq!(sweep_ci_read("unknown", stale), SweepCi { verdict: Some(false), stale_policy: true });
+        assert_eq!(sweep_ci_read("unknown", "PR changed paths incomplete"), SweepCi { verdict: None, stale_policy: false });
+        assert_eq!(sweep_ci_read("pending", ""), SweepCi { verdict: Some(true), stale_policy: false });
+        assert_eq!(sweep_ci_read("failed", stale), SweepCi { verdict: Some(false), stale_policy: false });
+        assert_eq!(sweep_ci_read("passed", ""), SweepCi { verdict: Some(true), stale_policy: false });
     }
 }

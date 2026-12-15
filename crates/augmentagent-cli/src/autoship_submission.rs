@@ -471,6 +471,26 @@ impl WorkflowStore {
     }
 }
 
+/// A principal is stored verbatim in `command_request` and compared for
+/// replay, so its encoding is part of the idempotency key. A GitHub App acts
+/// as `<slug>[bot]`; its principal is `github:<slug>[bot]`, the same
+/// `github:<lowercased gh login>` form a user gets. Keeping the login intact
+/// (rather than renaming it to e.g. `github-app:<slug>`) leaves every existing
+/// row valid and keeps `github:`-prefix consumers (delivery, readoption) working.
+/// Brackets are accepted only as that exact suffix on a `github:` principal
+/// with a non-empty slug; the general charset is unchanged.
+pub(super) fn valid_principal(principal: &str) -> bool {
+    let plain = |s: &str| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:@".contains(&b))
+    };
+    let app = |s: &str| {
+        s.strip_suffix("[bot]")
+            .and_then(|login| login.strip_prefix("github:"))
+            .is_some_and(|slug| !slug.is_empty() && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    };
+    principal.len() <= 256 && (plain(principal) || app(principal))
+}
+
 /// Shared atomic admission body for CLI and authenticated transport ingress.
 pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principal:&str,request:&Request,now:i64)->Result<Admission> {
         ensure!(
@@ -481,14 +501,7 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
             "invalid request ID"
         );
-        ensure!(
-            !principal.is_empty()
-                && principal.len() <= 256
-                && principal
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:@".contains(&b)),
-            "invalid authorized principal"
-        );
+        ensure!(valid_principal(principal), "invalid authorized principal");
         let request = request.normalized()?;
         let payload = serde_json::to_string(&request)?;
         let prior: Option<(String, String, String)> = tx
@@ -532,10 +545,11 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
         } else {
             (request.until, request.provider)
         });
+        let upgrade = joined && until == Milestone::Pr && request.until == Milestone::Merged;
         let reason = if joined && request.provider.is_some() && request.provider != provider {
             "provider-change-required"
-        } else if joined && until == Milestone::Pr && request.until == Milestone::Merged {
-            "authorization-upgrade-required"
+        } else if upgrade {
+            upgrade_refusal(tx, &workflow, now)?.unwrap_or(UPGRADED)
         } else if joined {
             "joined"
         } else {
@@ -544,14 +558,17 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
         let admission = Admission {
             schema_version: 1,
             workflow: workflow.clone(),
-            accepted: matches!(reason, "queued" | "joined"),
+            accepted: matches!(reason, "queued" | "joined" | UPGRADED),
             complete: false,
             joined,
             reason: reason.into(),
             requested_until: request.until,
-            workflow_until: until,
+            workflow_until: if reason == UPGRADED { Milestone::Merged } else { until },
             provider,
         };
+        if reason == UPGRADED {
+            raise_to_merged(tx, request_id, principal, &workflow, now)?;
+        }
         if admission.accepted {
             // Never give up: an owner's run reopens a workflow the old
             // close-out retired for a cap, and clears a stuck episode, with a
@@ -573,6 +590,82 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
         tx.execute("INSERT INTO command_request(request_id,principal,payload,admission,created_at) VALUES(?1,?2,?3,?4,?5)",
             params![request_id,principal,payload,serde_json::to_string(&admission)?,now])?;
         Ok(admission)
+}
+
+const UPGRADED: &str = "merge-authorization-upgraded";
+
+/// Why a PR-only workflow cannot be raised to `merged` now, if it cannot.
+/// The rule: any principal the channel authorized for the repository (the
+/// original submitter, another owner login, or the GitHub App `[bot]`) may
+/// raise the ceiling; the receipt names both. Lowering it is never possible.
+fn upgrade_refusal(tx: &Transaction<'_>, workflow: &str, now: i64) -> Result<Option<&'static str>> {
+    if super::owner_control::read(tx, workflow)?.is_some_and(|c| c.paused) {
+        return Ok(Some("owner-paused"));
+    }
+    let row: Option<(String, i64)> = tx.query_row("SELECT checkpoint,lease_until FROM workflow WHERE id=?1",
+        [workflow], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((raw, leased)) = row else { return Ok(None) };
+    let cp: Checkpoint = serde_json::from_str(&raw)?;
+    if matches!(cp.stage, Stage::Retired | Stage::Merged) {
+        return Ok(Some("workflow-closed"));
+    }
+    // A lease holder's next checkpoint would overwrite the handoff below.
+    if parked_at_pr_milestone(&cp) && leased > now {
+        return Ok(Some("workflow-busy"));
+    }
+    Ok(None)
+}
+
+fn parked_at_pr_milestone(cp: &Checkpoint) -> bool {
+    cp.stage == Stage::AwaitChecks && cp.next.reason == "pr_milestone_reached"
+        && cp.next.action == "await_merge_authorization"
+}
+
+/// Record the upgrade and hand milestone-parked work to the merge sweep at the
+/// checkpoint merge-ceiling work waits in. Approval, head binding, required
+/// checks, manual routing and merge reservation all stay with the sweep.
+fn raise_to_merged(tx: &Transaction<'_>, request_id: &str, principal: &str, workflow: &str, now: i64) -> Result<()> {
+    let previous: String = tx.query_row(
+        "SELECT principal FROM command_request WHERE json_extract(admission,'$.workflow')=?1
+         AND json_extract(admission,'$.accepted') ORDER BY created_at,request_id LIMIT 1",
+        [workflow], |r| r.get(0)).optional()?.unwrap_or_else(|| "unknown".into());
+    let merged = serde_json::to_string(&Milestone::Merged)?;
+    tx.execute("UPDATE command_job SET until_milestone=?2 WHERE workflow=?1", params![workflow, merged])?;
+    tx.execute("INSERT INTO command_authority_upgrade(request_id,workflow,principal,previous_principal,from_milestone,to_milestone,upgraded_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![request_id, workflow, principal, previous, serde_json::to_string(&Milestone::Pr)?, merged, now])?;
+    let row: Option<(String, i64)> = tx.query_row("SELECT checkpoint,generation FROM workflow WHERE id=?1",
+        [workflow], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let payload = serde_json::json!({"request_id":request_id,"principal":principal,"previous_principal":previous}).to_string();
+    if let Some((raw, generation)) = row {
+        let mut cp: Checkpoint = serde_json::from_str(&raw)?;
+        if parked_at_pr_milestone(&cp) {
+            cp.next = NextAction { reason: "merge_authorization_upgraded".into(), action: "reconcile_checks".into(), eligible_at_ms: now };
+            let raw = serde_json::to_string(&cp)?;
+            tx.execute("UPDATE workflow SET checkpoint=?2,progress_at=?3 WHERE id=?1", params![workflow, raw, now])?;
+            super::event(tx, workflow, generation, "checkpoint", &raw, now)?;
+        }
+        super::event(tx, workflow, generation, "merge_authority_upgraded", &payload, now)?;
+    }
+    Ok(())
+}
+
+/// Read-only: the workflow a `merged` request would upgrade, with its PR.
+/// Lets an adapter refuse owner-routed (`autoship-manual`) work up front.
+impl WorkflowStore {
+    pub fn merge_upgrade_target(&self, request: &Request) -> Result<Option<(String, Option<u64>)>> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='command_job')", [], |r| r.get(0))?;
+        let request = request.normalized()?;
+        if !exists || request.until != Milestone::Merged { return Ok(None); }
+        let identity = request.identity()?;
+        let workflow = match request.target {
+            Target::Pr(n) => self.resolve_pr(&request.repository, n)?.unwrap_or(identity),
+            Target::Issue(_) => identity,
+        };
+        if policy(&self.conn, &workflow)?.is_none_or(|(until, _)| until != Milestone::Pr) { return Ok(None); }
+        Ok(Some((workflow.clone(), self.snapshot(&workflow)?.and_then(|s| s.pr))))
+    }
 }
 
 /// Check inside the merge admission transaction, before reserving or sending.
@@ -777,26 +870,122 @@ mod tests {
             .unwrap();
         assert_eq!(original, replay);
     }
+    /// A PR-only workflow parked at its milestone, as `published_pr_ready` leaves it.
+    fn parked_at_pr_milestone(store: &mut WorkflowStore, original: &str) -> String {
+        let id = store.submit_authorized("pr-only", original, &request(Milestone::Pr), 1).unwrap().workflow;
+        store.register(&id, "fix/pr", Binding { head: "a".repeat(40), contract: "contract".into(), evidence_hash: "evidence".into() }, 1).unwrap();
+        let lease = store.claim(&id, "worker", 2, 1000).unwrap().unwrap();
+        store.attach_pr_in_repo(&lease, "owner/repo", 42, 2).unwrap();
+        let mut cp = store.snapshot(&id).unwrap().unwrap().checkpoint;
+        cp.stage = Stage::AwaitChecks;
+        cp.next = NextAction { reason: "pr_milestone_reached".into(), action: "await_merge_authorization".into(), eligible_at_ms: 0 };
+        store.checkpoint(&lease, &cp, 3).unwrap();
+        store.release(&lease, 4).unwrap();
+        id
+    }
+    fn upgrades(store: &WorkflowStore, workflow: &str) -> Vec<(String, String, String, i64)> {
+        let mut q = store.conn.prepare(
+            "SELECT request_id,principal,previous_principal,upgraded_at FROM command_authority_upgrade WHERE workflow=?1 ORDER BY upgraded_at").unwrap();
+        q.query_map([workflow], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+    }
+
     #[test]
-    fn join_cannot_upgrade_merge_authority_or_change_builder() {
+    fn authorized_join_upgrades_pr_only_ceiling_durably_and_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut store = WorkflowStore::open(&path).unwrap();
+        let id = parked_at_pr_milestone(&mut store, "github:nolan-shipsystems");
+        assert!(store.claim_reconciliation(&id, "sweep", 10, 1000).unwrap().is_none(), "PR-only work is not sweepable");
+        let upgrade = store.submit_authorized("upgrade", "github:nolan-shipsystems", &request(Milestone::Merged), 20).unwrap();
+        assert!(upgrade.accepted && upgrade.joined && !upgrade.complete, "{upgrade:?}");
+        assert_eq!(upgrade.reason, "merge-authorization-upgraded");
+        assert_eq!((upgrade.requested_until, upgrade.workflow_until), (Milestone::Merged, Milestone::Merged));
+        assert_eq!(upgrade.provider, Some(Provider::Codex), "the builder pin is kept");
+        assert_eq!(policy(&store.conn, &id).unwrap().unwrap().0, Milestone::Merged);
+        assert_eq!(upgrades(&store, &id), vec![("upgrade".into(), "github:nolan-shipsystems".into(), "github:nolan-shipsystems".into(), 20)]);
+        // It lands where merge-ceiling work waits for the sweep, eligible now.
+        let cp = store.snapshot(&id).unwrap().unwrap().checkpoint;
+        assert_eq!((cp.stage, cp.next.reason.as_str(), cp.next.action.as_str(), cp.next.eligible_at_ms),
+            (Stage::AwaitChecks, "merge_authorization_upgraded", "reconcile_checks", 20));
+        assert_eq!(cp.binding.head, "a".repeat(40), "the approved head binding is unchanged");
+        drop(store);
+        // Durable across restart; same request id replays without a second receipt.
+        let mut store = WorkflowStore::open(&path).unwrap();
+        assert_eq!(store.submit_authorized("upgrade", "github:nolan-shipsystems", &request(Milestone::Merged), 30).unwrap(), upgrade);
+        assert_eq!(store.replay_authorized("upgrade", "github:nolan-shipsystems", &request(Milestone::Merged)).unwrap(), Some(upgrade));
+        assert_eq!(upgrades(&store, &id).len(), 1);
+        // A later merged request is an ordinary join, not another upgrade.
+        assert_eq!(store.submit_authorized("again", "github:nolan-shipsystems", &request(Milestone::Merged), 31).unwrap().reason, "joined");
+        assert_eq!(upgrades(&store, &id).len(), 1);
+        assert!(store.claim_reconciliation(&id, "sweep", 40, 1000).unwrap().is_some(), "upgraded work is sweepable");
+    }
+
+    #[test]
+    fn another_authorized_principal_may_upgrade_and_both_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        let id = parked_at_pr_milestone(&mut store, "github:nolan-shipsystems");
+        let bot = "github:ship-systems-autoship[bot]";
+        let upgrade = store.submit_authorized("bot-upgrade", bot, &request(Milestone::Merged), 20).unwrap();
+        assert!(upgrade.accepted, "{upgrade:?}");
+        assert_eq!(upgrades(&store, &id), vec![("bot-upgrade".into(), bot.into(), "github:nolan-shipsystems".into(), 20)]);
+        // The id belongs to the bot: another principal cannot replay it.
+        assert!(store.submit_authorized("bot-upgrade", "github:nolan-shipsystems", &request(Milestone::Merged), 21).is_err());
+    }
+
+    #[test]
+    fn upgrade_of_queued_work_raises_the_ceiling_before_any_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        let id = store.submit_authorized("pr-only", "owner", &request(Milestone::Pr), 1).unwrap().workflow;
+        let upgrade = store.submit_authorized("upgrade", "owner", &request(Milestone::Merged), 2).unwrap();
+        assert_eq!((upgrade.accepted, upgrade.reason.as_str()), (true, "merge-authorization-upgraded"));
+        assert_eq!(policy(&store.conn, &id).unwrap().unwrap().0, Milestone::Merged);
+        assert!(store.snapshot(&id).unwrap().is_none(), "no workflow is fabricated");
+    }
+
+    #[test]
+    fn paused_closed_or_busy_pr_only_work_refuses_upgrade_and_keeps_its_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        let id = parked_at_pr_milestone(&mut store, "owner");
+        store.set_owner_pause(&id, "owner", 0, true, 5).unwrap();
+        let paused = store.submit_authorized("paused", "owner", &request(Milestone::Merged), 6).unwrap();
+        assert_eq!((paused.accepted, paused.reason.as_str(), paused.workflow_until), (false, "owner-paused", Milestone::Pr));
+        let control = store.owner_control(&id).unwrap().unwrap();
+        store.set_owner_pause(&id, "owner", control.revision, false, 7).unwrap();
+        // A lease holder could overwrite the transition; refuse rather than race it.
+        let lease = store.claim(&id, "worker", 8, 1000).unwrap().unwrap();
+        let busy = store.submit_authorized("busy", "owner", &request(Milestone::Merged), 9).unwrap();
+        assert_eq!((busy.accepted, busy.reason.as_str()), (false, "workflow-busy"));
+        for stage in [Stage::Retired, Stage::Merged] {
+            let mut cp = store.snapshot(&id).unwrap().unwrap().checkpoint;
+            cp.stage = stage;
+            store.conn.execute("UPDATE workflow SET checkpoint=?2,lease_until=0 WHERE id=?1", params![id, serde_json::to_string(&cp).unwrap()]).unwrap();
+            let closed = store.submit_authorized(&format!("closed-{stage:?}"), "owner", &request(Milestone::Merged), 1100).unwrap();
+            assert_eq!((closed.accepted, closed.reason.as_str()), (false, "workflow-closed"), "{stage:?}");
+        }
+        let _ = lease;
+        assert_eq!(policy(&store.conn, &id).unwrap().unwrap().0, Milestone::Pr);
+        assert!(upgrades(&store, &id).is_empty());
+    }
+
+    #[test]
+    fn join_cannot_change_builder() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
         let original = store
             .submit_authorized("pr-only", "owner", &request(Milestone::Pr), 1)
             .unwrap();
         assert!(original.accepted);
-        let upgrade = store
-            .submit_authorized("join-merged", "owner", &request(Milestone::Merged), 2)
-            .unwrap();
-        assert!(!upgrade.accepted);
-        assert_eq!(upgrade.reason, "authorization-upgrade-required");
-        let mut changed = request(Milestone::Pr);
+        let mut changed = request(Milestone::Merged);
         changed.provider = Some(Provider::Claude);
         let changed = store
             .submit_authorized("join-provider", "owner", &changed, 3)
             .unwrap();
         assert!(!changed.accepted);
         assert_eq!(changed.reason, "provider-change-required");
+        assert_eq!(policy(&store.conn, &original.workflow).unwrap().unwrap().0, Milestone::Pr, "a refused change upgrades nothing");
         assert_eq!(
             store
                 .submit_authorized("pr-only", "owner", &request(Milestone::Pr), 4)
@@ -817,6 +1006,7 @@ mod tests {
         assert!(joined.accepted && joined.joined && !joined.complete);
         assert_eq!(joined.workflow_until, Milestone::Merged);
         assert_eq!(joined.requested_until, Milestone::Pr);
+        assert_eq!(policy(&store.conn, &joined.workflow).unwrap().unwrap().0, Milestone::Merged, "merged -> pr is never a downgrade");
     }
     #[test]
     fn request_id_payload_or_principal_conflicts_do_not_change_submission() {
@@ -975,6 +1165,51 @@ mod tests {
     }
 
     #[test]
+    fn github_app_bot_principal_is_admitted_and_replays_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        let bot = "github:ship-systems-autoship[bot]";
+        let original = store
+            .submit_authorized("bot-request", bot, &request(Milestone::Pr), 1)
+            .unwrap();
+        assert!(original.accepted);
+        let replay = store
+            .submit_authorized("bot-request", bot, &request(Milestone::Pr), 2)
+            .unwrap();
+        assert_eq!(original, replay);
+        assert_eq!(
+            store.replay_authorized("bot-request", bot, &request(Milestone::Pr)).unwrap(),
+            Some(original)
+        );
+        // The bracketed suffix is part of the identity, not decoration.
+        assert!(store
+            .submit_authorized("bot-request", "github:ship-systems-autoship", &request(Milestone::Pr), 3)
+            .is_err());
+    }
+
+    #[test]
+    fn malformed_bracketed_principals_are_refused_without_reserving_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        for principal in [
+            "github:a[bot]x", "github:[bot]", "[bot]", "github:a[bot][bot]", "github:a[b]",
+            "github:a]bot[", "github:a[bot", "github:abot]", "github:a [bot]", "github:a/b[bot]",
+            "github:a\"[bot]", "github:a[BOT]", "owner[bot]", "discord:1:2[bot]", "github:[bot]x",
+        ] {
+            assert!(
+                store.submit_authorized("bracketed", principal, &request(Milestone::Pr), 1).is_err(),
+                "{principal} must be refused"
+            );
+        }
+        for table in ["command_request", "command_job"] {
+            assert_eq!(
+                store.conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, u32>(0)).unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn invalid_target_does_not_create_a_job_or_reserve_request_id() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
@@ -1012,20 +1247,14 @@ mod tests {
     fn rejected_request_replays_original_result_after_policy_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
-        store
-            .submit_authorized("pr-only", "owner", &request(Milestone::Pr), 1)
-            .unwrap();
+        let id = parked_at_pr_milestone(&mut store, "owner");
+        store.set_owner_pause(&id, "owner", 0, true, 1).unwrap();
         let rejected = store
             .submit_authorized("join", "owner", &request(Milestone::Merged), 2)
             .unwrap();
         assert!(!rejected.accepted);
-        store
-            .conn
-            .execute(
-                "UPDATE command_job SET until_milestone=?1",
-                [serde_json::to_string(&Milestone::Merged).unwrap()],
-            )
-            .unwrap();
+        let control = store.owner_control(&id).unwrap().unwrap();
+        store.set_owner_pause(&id, "owner", control.revision, false, 3).unwrap();
         assert_eq!(
             store
                 .submit_authorized("join", "owner", &request(Milestone::Merged), 3)
