@@ -11372,7 +11372,48 @@ pub(crate) async fn readmit(
             }
         }
     }
+    let mut matched = matched;
+    for n in readmit_workflows(repo_root, wanted, dry_run).await? {
+        if !matched.contains(&n) {
+            matched.push(n);
+        }
+    }
     Ok(matched)
+}
+
+/// Never give up: `autopr readmit` also reopens workflows the old close-out
+/// retired for a cap (`--reason cap`, `attempts`, `attempt_cap_reached`, …),
+/// label or no label, and clears matching slow-repair episodes, each with a
+/// fresh budget so the picker selects it again.
+async fn readmit_workflows(repo_root: &Path, wanted: &str, dry_run: bool) -> Result<Vec<u64>> {
+    let path = workflow::path();
+    let matching = |reason: &str| reason == wanted || reason_matches(&attempt_cap::reason_code(reason), wanted);
+    let candidates: Vec<String> = {
+        let Some(store) = crate::autoship_workflow::WorkflowStore::open_read_only(&path)? else { return Ok(Vec::new()) };
+        let repository = match workflow::canonical_repository(repo_root).await {
+            Ok(repository) => repository,
+            Err(error) => {
+                warn!("workflow readmission skipped: {error:#}");
+                return Ok(Vec::new());
+            }
+        };
+        let mut ids: Vec<String> = store.retired_for_caps(&repository)?.into_iter()
+            .filter(|(_, reason)| matching(reason)).map(|(id, _)| id).collect();
+        ids.extend(store.clearable_give_ups(&repository)?.into_iter().filter(|g| matching(&g.reason)).map(|g| g.workflow));
+        ids
+    };
+    let mut readmitted = Vec::new();
+    let mut store = (!dry_run && !candidates.is_empty()).then(|| crate::autoship_workflow::WorkflowStore::open(&path)).transpose()?;
+    for id in candidates {
+        let Some(n) = crate::autoship_workflow::attempt_cap::issue_number(&id) else { continue };
+        if let Some(store) = store.as_mut() {
+            if !store.clear_give_up(&id, "owner_readmit", chrono::Utc::now().timestamp_millis())? {
+                continue;
+            }
+        }
+        readmitted.push(n);
+    }
+    Ok(readmitted)
 }
 
 /// #1214 — the health watchdog's breakdown; `None` when `gh` cannot say.
@@ -11460,7 +11501,83 @@ fn gave_up_note(reason: &str, detail: &str) -> String {
     note
 }
 
+/// Never give up (2026-12-15): the hidden marker of a stuck episode's one
+/// escalation comment.
+const STUCK_ESCALATION_MARKER_PREFIX: &str = "<!-- autoship-stuck-escalation reason=";
+
+/// Verdicts that used to label an issue out but now only mark it stuck: the
+/// attempt and spend caps, a repeated failure, a repeated refusal. The issue
+/// stays in the pool, paced by its backoff (the attempt ledger, the refusal
+/// backoff, the workflow's slow repair). Safety and routing verdicts (blast
+/// radius, untrusted author, owner holds) still label.
+fn never_gives_up(reason: &str) -> bool {
+    reason.starts_with("attempts") || reason.starts_with("stuck:") || reason.starts_with("cap:")
+        || reason == stale_loop::GIVE_UP_REPEATED_REFUSAL
+}
+
+fn stuck_escalation_note(reason: &str, detail: &str) -> String {
+    let mut note = format!(
+        "{STUCK_ESCALATION_MARKER_PREFIX}{reason} -->\nAutoship is stuck on this issue (`{reason}`) and needs an \
+         owner's look. It has not given up: the issue stays queued and is retried slowly, with a backoff of up to \
+         a day between tries. This is the only notice for this stuck episode. Add `{MANUAL_ENGINEERING_LABEL}`, \
+         pause it or close the issue to stop it."
+    );
+    if !detail.is_empty() {
+        note.push_str("\n\n");
+        note.push_str(detail);
+    }
+    note
+}
+
+/// The escalation comment, then the owner notice. Routing is re-observed
+/// first: a manually routed issue is a person's.
+async fn post_stuck_escalation(repo_root: &Path, issue: u64, reason: &str, automatic: bool, pr: Option<u64>, detail: &str) -> Result<()> {
+    anyhow::ensure!(manual_routing::terminal_allowed(repo_root, issue, pr, automatic).await,
+        "terminal controls or routing held before the stuck escalation");
+    let (ok, _, error) = run(&gh_bin(), &["issue", "comment", &issue.to_string(), "--body", &stuck_escalation_note(reason, detail)], repo_root).await?;
+    anyhow::ensure!(ok, "stuck escalation comment on #{issue} failed: {}", truncate(&error, 300));
+    notify_stuck(issue, reason).await;
+    Ok(())
+}
+
+/// The owner notice of a stuck episode, through the ordinary owner router
+/// (Discord DM / Slack). Best-effort; never from tests.
+async fn notify_stuck(issue: u64, reason: &str) {
+    if cfg!(test) {
+        return;
+    }
+    notify_review(&format!(
+        "Autoship is stuck on issue #{issue} (`{reason}`). It keeps retrying slowly (up to a day between tries); \
+         see the issue for what was tried. Add `{MANUAL_ENGINEERING_LABEL}` to take it over."
+    ))
+    .await;
+}
+
+/// A [`never_gives_up`] verdict: one escalation per stuck episode, and no
+/// label. The episode runs until the attempt count is reset (readmit, or a
+/// new episode after progress), so a later stuck verdict in the same
+/// episode only backs off.
+async fn escalate_stuck_once(repo_root: &Path, issue: u64, reason: &str, automatic: bool, pr: Option<u64>, note: GaveUpNote<'_>) -> Result<()> {
+    let detail = match note {
+        GaveUpNote::Reason => "",
+        GaveUpNote::Detailed(detail) => detail,
+        GaveUpNote::AlreadyPosted => return Ok(()),
+    };
+    if let Ok((true, comments, _)) = run(&gh_bin(), &["issue", "view", &issue.to_string(), "--json", "comments"], repo_root).await {
+        if after_last_reset(&comments).contains(STUCK_ESCALATION_MARKER_PREFIX) {
+            info!(issue, reason, "still stuck; already escalated this episode, backing off");
+            return Ok(());
+        }
+    }
+    post_stuck_escalation(repo_root, issue, reason, automatic, pr, detail).await?;
+    warn!(issue, reason, "autoship is stuck on the issue; escalated to the owner, slow repair continues");
+    Ok(())
+}
+
 async fn label_gave_up(repo_root: &Path, issue: u64, reason: &str, automatic:bool, pr:Option<u64>, note: GaveUpNote<'_>) -> Result<()> {
+    if never_gives_up(reason) {
+        return escalate_stuck_once(repo_root, issue, reason, automatic, pr, note).await;
+    }
     let gh = gh_bin();
     // #1214 — the reason first: a labelled issue always says why, and a
     // reason comment on an issue whose label then failed is harmless.
@@ -20466,11 +20583,18 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
             assert_eq!(t.n, 2, "the infra failure was not counted");
             assert!(t.exhausted());
             assert_eq!(t.reason(), format!("stuck:gate-red:{fp}"));
+            // Never give up: a stuck verdict escalates once (comment, no
+            // label) and the issue stays in the pool for slow repair.
             label_gave_up(&repo, 71002, t.reason(), false, None, GaveUpNote::Reason).await.unwrap();
             let log = calls();
-            assert!(log.contains("--add-label"), "{log}");
+            assert!(!log.contains("--add-label"), "a stuck verdict labelled the issue out: {log}");
             let comments = std::fs::read_to_string(root.join("comments-71002.json")).unwrap();
-            assert!(comments.contains(&format!("reason=stuck:gate-red:{fp}")), "{comments}");
+            assert!(comments.contains(&format!("<!-- autoship-stuck-escalation reason=stuck:gate-red:{fp} -->")), "{comments}");
+            // The next stuck verdict in the same episode does not escalate again.
+            label_gave_up(&repo, 71002, "attempts:gate-red", false, None, GaveUpNote::Reason).await.unwrap();
+            let comments = std::fs::read_to_string(root.join("comments-71002.json")).unwrap();
+            assert_eq!(comments.matches("<!-- autoship-stuck-escalation").count(), 1, "{comments}");
+            assert!(!calls().contains("--add-label"), "{}", calls());
         });
     }
 

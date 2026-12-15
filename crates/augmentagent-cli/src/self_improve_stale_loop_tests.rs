@@ -315,7 +315,10 @@ async fn worker_backs_off_refusing_ticks_and_parks_after_n() {
     assert_eq!(seen[0].until_ms - seen[0].last_at_ms, 30 * 60_000);
     assert!(entry.count >= stale_loop::PARK_AFTER, "{entry:?}");
     let log = std::fs::read_to_string(std::env::var("AUTOSHIP_STALE_GH_LOG").unwrap()).unwrap_or_default();
-    assert!(log.lines().any(|line| line.contains("--add-label") && line.contains(GAVE_UP_LABEL))
-        && log.lines().any(|line| line.contains(stale_loop::GIVE_UP_REPEATED_REFUSAL)),
-        "the third refusal parks the issue for its owner:\n{log}");
+    // Never give up: the third refusal escalates to the owner (a comment)
+    // and the issue stays queued on its backoff, never labelled out.
+    assert!(!log.lines().any(|line| line.contains("--add-label") && line.contains(GAVE_UP_LABEL)),
+        "a repeated refusal labelled the issue out:\n{log}");
+    assert!(log.lines().any(|line| line.contains("autoship-stuck-escalation") && line.contains(stale_loop::GIVE_UP_REPEATED_REFUSAL)),
+        "the third refusal escalates to the owner:\n{log}");
 }
