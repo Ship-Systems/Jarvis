@@ -1,6 +1,6 @@
 //! Private evidence receipts, kept separately from public tool notices (#1694).
 use crate::{
-    rusqlite::{params, Connection},
+    rusqlite::{params, params_from_iter, types::Value, Connection, Transaction},
     Store, StoreResult,
 };
 
@@ -14,6 +14,30 @@ pub(crate) fn migrate(conn: &Connection) -> StoreResult<()> {
         CREATE INDEX IF NOT EXISTS draft_context_receipts_message ON draft_context_receipts(message_id, created_at_ms);
         CREATE INDEX IF NOT EXISTS draft_context_receipts_action ON draft_context_receipts(action_id);")?;
     order::migrate(conn)?;
+    Ok(())
+}
+
+/// Hand the receipts of precisely the actions `superseded` within this
+/// transaction to `action_id`; rolls back with it. Metadata only — the
+/// receipt bodies and their append order are untouched.
+pub(crate) fn reassign(
+    tx: &Transaction<'_>,
+    superseded: &[String],
+    action_id: &str,
+) -> StoreResult<()> {
+    if superseded.is_empty() {
+        return Ok(());
+    }
+    let placeholders: String = (0..superseded.len())
+        .map(|i| format!("?{}", i + 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "UPDATE draft_context_receipts SET action_id=?1 WHERE action_id IN ({placeholders})"
+    );
+    let mut values: Vec<Value> = vec![action_id.to_string().into()];
+    values.extend(superseded.iter().map(|id| Value::from(id.clone())));
+    tx.execute(&sql, params_from_iter(values))?;
     Ok(())
 }
 
