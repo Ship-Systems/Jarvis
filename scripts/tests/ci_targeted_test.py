@@ -148,10 +148,33 @@ class Wait(unittest.TestCase):
         # state (env, cwd) no longer need --test-threads=1.
         commands = targeted.test_commands(['augmentagent-cli', 'augmentagent-store'])
         self.assertEqual(commands[0][-2:], ['-p', 'augmentagent-store'])
-        self.assertIn(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bins'], commands)
+        self.assertIn(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bin', 'augmentagent'], commands)
         self.assertFalse(any('--test-threads=1' in c for c in commands))
         self.assertIn(['--test', '*'], [c[-2:] for c in commands])
         self.assertEqual(targeted.test_commands([]), [])
+
+    def test_nextest_never_lists_a_harness_free_binary(self):
+        # nextest lists tests by running each selected binary with
+        # `--list --format terse`. A `harness = false` binary (autoship_case,
+        # autoship_sync_log_rotation) just runs its main() and prints its
+        # observation, so nextest fails to parse the list and the whole run
+        # errors (#3561 broke targeted this way). Select the CLI's test
+        # binaries by name, the same ones rust.yml's cli job runs.
+        import tomllib
+        manifest = tomllib.loads((ROOT / 'crates/augmentagent-cli/Cargo.toml').read_text())
+        harness_free = {b['name'] for b in manifest.get('bin', []) if b.get('harness', True) is False}
+        self.assertIn('autoship_case', harness_free)
+        every_bin = {b['name'] for b in manifest.get('bin', [])}
+        for command in targeted.test_commands(['augmentagent-cli']):
+            if command[1] != 'nextest':
+                continue
+            self.assertNotIn('--bins', command, command)
+            selected = {command[i + 1] for i, a in enumerate(command) if a == '--bin'}
+            self.assertTrue(selected, command)
+            self.assertEqual(selected & harness_free, set(), command)
+            self.assertLessEqual(selected, every_bin, command)
+        suite = CONTRACT['commands']['rust/cli/7']['body']
+        self.assertIn('cargo nextest run -p augmentagent-cli --bin augmentagent ', suite)
 
     def test_verdict_uses_latest_attempt_and_fails_closed(self):
         expected = {'w.yml': {'a', 'b'}}
