@@ -111,6 +111,19 @@ impl crate::WikiQuerier {
         // The audit id stays per turn; the Claude session (resume) comes from
         // the surface's native-session binding, not from this id.
         opts.session_id = Some(ctx.session_id.clone());
+        // #3407 and #404 apply here as in `answer`: the wiki primer from the
+        // owner's current message, then the deferred-filing turn rule, then
+        // the time line and owner rules.
+        let mut question = question;
+        if let Some(primer) =
+            crate::chat_primer::prime(&self.wiki_root, crate::chat_primer::Mode::from_env()).await
+        {
+            question = format!("{primer}{question}");
+        }
+        let defer_filing = ctx.owner_authorized && crate::deferred_filing::active();
+        if defer_filing {
+            question = format!("{}{question}", crate::deferred_filing::TURN_RULES);
+        }
         let prompt = crate::owner_prompt(&self.wiki_root, &question);
         // Claude only: an exact pin, with no provider chain behind it.
         let answer = augmentagent_channel_core::model_selection::SELECTED_PROFILE
@@ -128,6 +141,22 @@ impl crate::WikiQuerier {
             }
         }
         crate::sweep_imessage_attachments(&opts.env);
+        // #404 — file durable facts once the reply has been delivered.
+        if let (true, Ok(reply), Some(turn)) =
+            (defer_filing, answer.as_ref(), augmentagent_channel_core::chat_turn::current())
+        {
+            let reasoner = std::sync::Arc::clone(&self.reasoner);
+            let (wiki_root, repo_root) = (self.wiki_root.clone(), self.repo_root.clone());
+            let (current, reply) = (turn.current_message().to_string(), reply.clone());
+            augmentagent_approval_discord::interaction::after_reply(move || {
+                crate::deferred_filing::spawn(
+                    reasoner,
+                    crate::deferred_filing::opts(&wiki_root, &repo_root),
+                    current,
+                    reply,
+                );
+            });
+        }
         // A started turn may already have sent, posted or paid. Its failure is
         // the reply, so no surface fallback replays it elsewhere (spec D9).
         Ok(match answer {

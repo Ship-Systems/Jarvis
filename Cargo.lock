@@ -334,6 +334,7 @@ dependencies = [
  "augmentagent-heartbeat",
  "augmentagent-messages",
  "augmentagent-store",
+ "augmentagent-trust",
  "augmentagent-wiki",
  "chrono",
  "chrono-tz",
@@ -483,6 +484,7 @@ dependencies = [
  "augmentagent-phone",
  "augmentagent-store",
  "augmentagent-test-support",
+ "augmentagent-trust",
  "augmentagent-wiki",
  "base64 0.22.1",
  "chrono",
@@ -565,6 +567,7 @@ dependencies = [
  "augmentagent-channel-core",
  "augmentagent-store",
  "augmentagent-test-support",
+ "augmentagent-trust",
  "augmentagent-wiki",
  "base64 0.22.1",
  "chrono",
@@ -652,6 +655,7 @@ dependencies = [
  "augmentagent-channel-core",
  "augmentagent-channel-journal",
  "augmentagent-store",
+ "augmentagent-trust",
  "augmentagent-wiki",
  "chrono",
  "serde",
@@ -1077,6 +1081,7 @@ dependencies = [
  "augmentagent-sd-listen",
  "augmentagent-store",
  "augmentagent-test-support",
+ "augmentagent-trust",
  "augmentagent-wiki",
  "axum",
  "base64 0.22.1",
@@ -1227,6 +1232,7 @@ dependencies = [
  "anyhow",
  "augmentagent-messages",
  "augmentagent-store",
+ "augmentagent-trust",
  "chrono",
  "rusqlite",
  "serde",
@@ -1375,6 +1381,21 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "augmentagent-trust"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "augmentagent-messages",
+ "augmentagent-store",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]
