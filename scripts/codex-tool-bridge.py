@@ -1166,6 +1166,51 @@ TABAGENT_REPEATABLE = frozenset('mcp__tabagent__' + leaf for leaf in (
     # nolanmak/tabagent#61: a second solve after CAPTCHA_UNSOLVED, or a new
     # handoff after the owner cancelled one, is a new, intended action.
     'captcha_solve', 'auth_handoff'))
+# A wedged Chrome tab makes every TabAgent call run to its deadline (140-180 s
+# each). After this many such timeouts in a row in one request, the primary
+# hooks refuse further TabAgent calls for that request, so the model tells the
+# owner instead of retrying for many minutes. Any successful TabAgent call
+# resets the count; other errors leave it unchanged.
+BROWSER_STUCK_LIMIT = 2
+# TabAgent's own deadline ("TIMEOUT: act.type did not finish in 140s") and the
+# jarvis-tabagent proxy's ("TabAgent did not answer within 90 s"). A nav_wait
+# whose condition never appeared ("TIMEOUT: Timed out after 15000ms waiting
+# for ...") answered on time, so it is not a stuck tab; nor is PROMPT_TIMEOUT.
+BROWSER_STUCK_RESULT = re.compile(
+    r'(?:Error: )?(?:TIMEOUT: \S+ did not finish in \d+\s*m?s\b|TabAgent did not answer within \d+\s*s\b)')
+BROWSER_STUCK_MESSAGE = (
+    'TabAgent is stopped for the rest of this turn: two browser calls in a row timed out. '
+    'Do not call any TabAgent tool again in this turn. Stop and tell the owner: '
+    '"The browser tab stopped responding (two calls timed out). It may be waiting on a popup '
+    "or an approval in TabAgent's side panel on Legion.\"")
+# How long a count update waits for the journal lock before it is dropped.
+BROWSER_COUNT_WAIT = 2.0
+
+
+def browser_outcome(event):
+    """'stuck', 'ok' or None (no evidence either way) for a TabAgent result."""
+    name = event.get('tool_name')
+    if not isinstance(name, str) or not name.startswith('mcp__tabagent__') or event.get('is_interrupt'):
+        return None
+    phase = event.get('hook_event_name')
+    if phase == 'PostToolUseFailure':
+        text = event.get('error')
+    elif phase == 'PostToolUse':
+        response = event.get('tool_response')
+        if not (isinstance(response, dict) and response.get('isError')):
+            return 'ok'
+        content = response.get('content')
+        text = '\n'.join(block.get('text', '') for block in content if isinstance(block, dict)) \
+            if isinstance(content, list) else None
+    else:
+        return None
+    return 'stuck' if isinstance(text, str) and BROWSER_STUCK_RESULT.match(text) else None
+
+
+class BrowserStuck(Denied):
+    pass
+
+
 # A server's `toolTimeouts` may give named tools a longer wait than the 120 s
 # default cap (TabAgent's auth_handoff waits for a person). Codex's own
 # tool_timeout_sec for this bridge is raised to match (codex_tools.rs).
@@ -1469,6 +1514,44 @@ class HandoffJournal:
             return result
 
     def observe_hook(self, event):
+        name = event.get('tool_name')
+        if (event.get('hook_event_name') == 'PreToolUse' and isinstance(name, str)
+                and name.startswith('mcp__tabagent__') and self.browser_stuck()):
+            # Refused before any receipt is recorded: the call never runs.
+            raise BrowserStuck(BROWSER_STUCK_MESSAGE)
+        self._observe_operation(event)
+        self.count_browser_timeout(event)
+
+    def browser_stuck(self):
+        # Without the lock: save() replaces the file atomically, and parallel
+        # browser reads must not contend for it.
+        count = self.load().get('browser_timeouts', 0)
+        return isinstance(count, int) and count >= BROWSER_STUCK_LIMIT
+
+    def count_browser_timeout(self, event):
+        """Best effort: never blocks a tool or a receipt. If the lock stays
+        busy, the update is dropped and the count may run one short."""
+        outcome = browser_outcome(event)
+        if outcome is None or (outcome == 'ok' and not self.load().get('browser_timeouts')):
+            return  # nothing to reset: parallel successful reads take no lock
+        deadline = time.monotonic() + BROWSER_COUNT_WAIT
+        while True:
+            try:
+                with self.locked():
+                    state = self.load()
+                    count = state.get('browser_timeouts', 0)
+                    count = count if isinstance(count, int) and count >= 0 else 0
+                    updated = count + 1 if outcome == 'stuck' else 0
+                    if updated != count:
+                        state['browser_timeouts'] = updated
+                        self.save(state)
+                return
+            except (Denied, OSError):
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.02)
+
+    def _observe_operation(self, event):
         name = event.get('tool_name')
         arguments = event.get('tool_input')
         identifier = event.get('tool_use_id')
@@ -3556,6 +3639,9 @@ if __name__ == '__main__':
     elif len(sys.argv) == 3 and sys.argv[1] == '--handoff-hook':
         try:
             HandoffJournal(sys.argv[2]).observe_hook(json.load(sys.stdin))
+        except BrowserStuck:
+            print(BROWSER_STUCK_MESSAGE, file=sys.stderr)
+            sys.exit(2)
         except CompletedOperation:
             print('External operation already completed for this request; use its prior result instead of repeating it.', file=sys.stderr)
             sys.exit(2)
