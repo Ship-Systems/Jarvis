@@ -219,7 +219,7 @@ elif args[:2]==['pr','list']:print('[]')
 elif args[:1]==['api'] and '/git/ref/heads/main' in args[1]:print(os.environ['AUTOSHIP_STALE_HEAD'])
 elif args[:2] in (['issue','comment'],['issue','edit']):pass
 elif args[:1]==['api'] and args[1].startswith('rate_limit'):print('4000')
-elif args[:1]==['api'] and args[1].endswith('/issues/2590'):print(json.dumps(dict(number=2590,state='open',title='Synthetic',body='',labels=[],user={'login':'fixture-owner'},author_association='OWNER')))
+elif args[:1]==['api'] and args[1].rsplit('/',1)[-1] in ('2590','2642'):print(json.dumps(dict(number=int(args[1].rsplit('/',1)[-1]),state='open',title='Synthetic',body='',labels=[],user={'login':'fixture-owner'},author_association='OWNER')))
 elif args[:1]==['api'] and '/issues?' in args[1]:
  def issue(n):return dict(number=n,state='open',title='Synthetic %d'%n,body=red if (n==3 and os.environ['AUTOSHIP_STALE_CASE'].startswith('red-main')) else 'Synthetic requirement %d.'%n,labels=[],user={'login':'fixture-owner'},author_association='OWNER')
  print(json.dumps([issue(3),issue(2)] if args[1].endswith('page=1') else []))
@@ -318,4 +318,141 @@ async fn worker_backs_off_refusing_ticks_and_parks_after_n() {
     assert!(log.lines().any(|line| line.contains("--add-label") && line.contains(GAVE_UP_LABEL))
         && log.lines().any(|line| line.contains(stale_loop::GIVE_UP_REPEATED_REFUSAL)),
         "the third refusal parks the issue for its owner:\n{log}");
+}
+
+// ---------------------------------------------------------------------------
+// #2642 — a host-wide readiness block is not an issue's refusal, and a park
+// comments once
+// ---------------------------------------------------------------------------
+
+/// The exact shape `targeted::execution_preflight` returns when the
+/// builder's provider credentials have expired (#2642's 423 comments).
+fn readiness_blocked() -> anyhow::Error {
+    anyhow::anyhow!("workflow-role:builder:no-eligible-provider: claude: native-provider:claude:credential-expired; \
+        codex: native-provider:codex:credential-expired")
+        .context(targeted::CommandFailure { code: 3, reason: "execution-readiness-blocked" })
+}
+
+#[tokio::test]
+async fn readiness_block_is_not_counted_against_the_issue() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("backoff.json");
+    let t0 = 1_800_000_000_000_i64;
+    // Three identical failures: unknown text, so Retry, BackOff, BackOff -
+    // no park and therefore no `gh` call even before the fix.
+    for tick in 0..3 {
+        stale_loop::record_failed_tick(dir.path(), &store, 2642, &readiness_blocked(), t0 + tick * 30_000).await;
+    }
+    let state = stale_loop::load(&store);
+    assert!(state.entry(2642).is_none(), "a host-wide readiness block was recorded as #2642's refusal: {:?}", state.entry(2642));
+    assert!(!state.holds(2642, t0 + 120_000));
+}
+
+#[test]
+fn a_park_is_reported_once_until_the_refusal_changes() {
+    let mut state = Backoff::default();
+    let t0 = 1_800_000_000_000_i64;
+    let mut parks = 0;
+    // 425 ticks, 30 s apart: #2642's run.
+    for tick in 0..425_i64 {
+        match state.record(2642, UNPARSED, t0 + tick * 30_000) {
+            Decision::Park { .. } => parks += 1,
+            Decision::BackOff { .. } => {}
+            Decision::Retry => panic!("a known refusal is never a plain retry"),
+        }
+        assert!(tick < 1 || state.holds(2642, t0 + tick * 30_000 + 1), "the parked issue still backs off");
+    }
+    assert_eq!(parks, 1, "every refusal after the park asked for another give-up comment");
+    // A different refusal is a new reason for the owner, so it parks again.
+    assert!(matches!(state.record(2642, "recovered edits touch a guarded path", t0 + 426 * 30_000), Decision::Park { .. }));
+    assert!(!matches!(state.record(2642, "recovered edits touch a guarded path", t0 + 427 * 30_000), Decision::Park { .. }));
+    // A park whose comment could not be posted is retried on the next refusal.
+    state.unpark(2642);
+    assert!(matches!(state.record(2642, "recovered edits touch a guarded path", t0 + 428 * 30_000), Decision::Park { .. }));
+    // Progress forgets the park with the rest of the history.
+    assert!(state.clear(2642));
+    assert_eq!(state.record(2642, UNPARSED, t0 + 429 * 30_000), Decision::BackOff { until_ms: t0 + 429 * 30_000 + 30 * 60_000, count: 1 });
+}
+
+#[test]
+fn a_park_recorded_before_the_dedupe_field_existed_still_loads() {
+    let state: Backoff = serde_json::from_value(serde_json::json!({"issues": {"2642": {
+        "count": 4, "last_at_ms": 1, "until_ms": 2, "fingerprint": "f", "reason": "r"}}})).unwrap();
+    assert_eq!(state.entry(2642).unwrap().count, 4);
+}
+
+/// The worker, in a child: a tick that worked #2642 and a later tick that
+/// failed before committing to any issue. The later failure is not #2642's.
+#[tokio::test]
+async fn a_failure_before_selection_is_not_charged_to_the_previous_ticks_issue() {
+    const TEST: &str = "self_improve::stale_loop_tests::a_failure_before_selection_is_not_charged_to_the_previous_ticks_issue";
+    let Some((repo, _)) = in_child(TEST, "worker").await else { return };
+    crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+    let state = tempfile::tempdir_in(repo.parent().unwrap().canonicalize().unwrap()).unwrap();
+    let mut worker = AutoPrLoop::for_tests(repo.clone(), 5, state.path());
+    worker.interval = std::time::Duration::from_millis(20);
+    let backoff = worker.refusal_path.clone();
+    let ticks = Arc::new(Mutex::new(0_u32));
+    let observed = ticks.clone();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let done = stop.clone();
+    let run = worker.run_builds(stop, move || {
+        let ticks = observed.clone();
+        let done = done.clone();
+        async move {
+            let mut ticks = ticks.lock().unwrap();
+            *ticks += 1;
+            if *ticks == 1 {
+                // This tick committed to #2642, then failed transiently.
+                note_current_issue(2642);
+                return Err(anyhow::anyhow!("scripted transient failure"));
+            }
+            if *ticks == 2 + stale_loop::PARK_AFTER { done.cancel(); }
+            // These never reach selection: the same refusal, no issue.
+            Err(anyhow::anyhow!(UNPARSED))
+        }
+    });
+    tokio::select! {
+        result = run => result.unwrap(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => panic!("the worker stopped ticking"),
+    }
+    let entry = stale_loop::load(&backoff).entry(2642).cloned();
+    assert_eq!(entry.as_ref().map_or(0, |entry| entry.count), 0, "a later tick's failure was charged to #2642: {entry:?}");
+    let log = std::fs::read_to_string(std::env::var("AUTOSHIP_STALE_GH_LOG").unwrap()).unwrap_or_default();
+    assert!(!log.contains(stale_loop::GIVE_UP_REPEATED_REFUSAL), "#2642 was parked for another tick's failure:\n{log}");
+}
+
+/// The worker, in a child: #2642's run, an issue that keeps refusing on
+/// every tick after it is parked. One give-up comment, not one per tick.
+#[tokio::test]
+async fn worker_posts_one_give_up_comment_per_park() {
+    const TEST: &str = "self_improve::stale_loop_tests::worker_posts_one_give_up_comment_per_park";
+    let Some((repo, _)) = in_child(TEST, "worker").await else { return };
+    crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+    let state = tempfile::tempdir_in(repo.parent().unwrap().canonicalize().unwrap()).unwrap();
+    let mut worker = AutoPrLoop::for_tests(repo.clone(), 5, state.path());
+    worker.interval = std::time::Duration::from_millis(20);
+    let ticks = Arc::new(Mutex::new(0_u32));
+    let observed = ticks.clone();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let done = stop.clone();
+    let run = worker.run_builds(stop, move || {
+        let ticks = observed.clone();
+        let done = done.clone();
+        async move {
+            let mut ticks = ticks.lock().unwrap();
+            *ticks += 1;
+            if *ticks == stale_loop::PARK_AFTER + 4 { done.cancel(); }
+            note_current_issue(2642);
+            Err(anyhow::anyhow!(UNPARSED))
+        }
+    });
+    tokio::select! {
+        result = run => result.unwrap(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => panic!("the worker stopped ticking"),
+    }
+    let log = std::fs::read_to_string(std::env::var("AUTOSHIP_STALE_GH_LOG").unwrap()).unwrap_or_default();
+    let comments = log.lines().filter(|line| line.contains("\"comment\"") && line.contains(stale_loop::GIVE_UP_REPEATED_REFUSAL)).count();
+    let labels = log.lines().filter(|line| line.contains("--add-label") && line.contains(GAVE_UP_LABEL)).count();
+    assert_eq!((comments, labels), (1, 1), "a parked issue was re-parked on later refusals:\n{log}");
 }
