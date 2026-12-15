@@ -1291,3 +1291,26 @@ async fn full_mode_turns_keep_the_owner_tool_surface_and_tag_the_browser_run() {
         "the dashboard live view finds the run by this tag");
     assert_eq!(env(full, "TABAGENT_RUN_ID"), None, "Discord turns have no replay view");
 }
+
+/// #3406 — a web turn runs as a chat turn: its provider call leaves one
+/// timing row keyed to the claimed web surface turn.
+#[tokio::test]
+async fn a_web_turn_records_a_chat_timing_row() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::a_web_turn_records_a_chat_timing_row",
+        "WEB_TURN_CHAT_METRICS_ROOT",
+    ) else {
+        return;
+    };
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let (store, runner) = runner(&root, &provider);
+    let thread = store.web_create_thread(None).unwrap().id;
+    runner.submit(&thread, "t1", "what is on today").unwrap();
+    assert_eq!(terminal(&store, "t1").await.status, WebTurnStatus::Done);
+    let rows = store.chat_turn_metrics(0, None).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let keys = rows[0].metric.keys.clone().expect("web turn is claimed");
+    assert_eq!(keys.platform, "web");
+    assert_eq!(keys.turn_id, web_turn_ref(&thread, "t1").turn_id());
+    assert_eq!(rows[0].metric.outcome, "ok");
+}
