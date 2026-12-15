@@ -325,6 +325,22 @@ tokio::task_local! {
     static TEST_REASONER_TIMEOUT: std::time::Duration;
 }
 
+tokio::task_local! {
+    static EFFORT: Option<String>;
+}
+
+/// #3408 — run `future` with every Claude CLI call inside it passed
+/// `--effort <level>`. Only the `wiki ask --effort` eval path sets this; no
+/// preset does, so the daemon keeps the CLI's default effort.
+pub async fn effort_scope<F: std::future::Future>(level: Option<String>, future: F) -> F::Output {
+    EFFORT.scope(level, future).await
+}
+
+/// The effort level in scope, if any.
+pub fn current_effort() -> Option<String> {
+    EFFORT.try_with(Clone::clone).ok().flatten()
+}
+
 /// Watchdog timeout for one spawned reasoner CLI call (#656). Env-tunable
 /// without a rebuild; the default is deliberately generous because agentic
 /// presets (wiki-ask, auto-PR build) legitimately run many minutes. The
@@ -1459,6 +1475,10 @@ impl ClaudeCliReasoner {
             args.push("--model".into());
             args.push(m.clone());
         }
+        if let Some(level) = current_effort() {
+            args.push("--effort".into());
+            args.push(level);
+        }
 
         if claude_bridge.is_none() && !fresh_review {
             for dir in &opts.add_dirs {
@@ -1580,6 +1600,8 @@ impl ClaudeCliReasoner {
                 claude_bridge.as_ref().map(|bridge|&bridge.bridge), native_launch.as_ref())?)
         } else { None };
         if let (Some(vm),Some(lease))=(&native_vm,&native_lease) {vm.register_retirement(lease);}
+        crate::chat_turn::spawned();
+        if let Some(model) = &routed_model { crate::chat_turn::set_model(model); }
         let spawned = match &mut native_vm {
             Some(vm) => vm.spawn_admitted(clean, opts.handoff_path.as_deref()),
             None => crate::process_tree::spawn_admitted_with_policy(&cmd, clear_environment, clean, opts.handoff_path.as_deref(), false, run_policy.as_ref()),
@@ -1600,6 +1622,7 @@ impl ClaudeCliReasoner {
 
         process_group.admit_model("claude",launch_audit.as_ref()).await?;
         crate::phone_timing::spawned("claude");
+        crate::chat_turn::admitted();
 
         if let Some(mut stdin) = child.stdin.take() {
             // #1626 — from the first byte on, the CLI may have the turn.
@@ -1615,6 +1638,7 @@ impl ClaudeCliReasoner {
                 ));
             }
             if let Some(lease) = native_lease.as_ref() { lease.observe_native_submission(); }
+            crate::chat_turn::prompt_written();
         }
 
         let stdout = child
@@ -1690,6 +1714,7 @@ impl ClaudeCliReasoner {
                 }
             }
             crate::triage_capture::line(&audit_session,&line);
+            crate::chat_turn::stream_line(&line);
             if let Some(u) = crate::token_usage::parse_usage(&line) {
                 observed_usage = Some(u);
                 unfinished.observe_usage(u);
@@ -6303,6 +6328,60 @@ echo "{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"visible answ
         assert!(session.first_text_output_at_ms().unwrap() >=
             session.native_submitted_at_ms().unwrap());
         assert!(session.id().is_some());
+    }
+
+    /// #3406 — a Claude call inside a chat turn reports spawn, admission,
+    /// prompt write and the stream phases, in order, and groups the tool
+    /// calls of one API message even when the CLI emits one event per block.
+    #[tokio::test]
+    async fn claude_call_in_a_chat_turn_reports_every_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(dir.path().join("data.db")).unwrap());
+        let bin = stub_cli(&dir, "fake-claude-chat-metrics", r#"
+cat >/dev/null
+echo '{"type":"system","subtype":"init","session_id":"s","mcp_servers":[{"name":"memory","status":"connected"}]}'
+echo '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"t1","name":"Grep","input":{}}]}}'
+echo '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"t2","name":"Read","input":{}}]}}'
+echo '{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"visible answer"}]}}'
+echo '{"type":"result","result":"visible answer"}'
+"#);
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let turn = crate::chat_turn::ChatTurn::new("synthetic input", Some(Arc::clone(&store)));
+        let answer = turn.scope(crate::chat_turn::call_scope("claude", None, None,
+            reasoner.call(&dummy_opts(), "synthetic input"))).await.unwrap();
+        assert_eq!(answer, "visible answer");
+        let rows = store.chat_turn_metrics(0, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        let m = &rows[0].metric;
+        assert_eq!((m.tool_calls, m.parallel_messages), (2, 1));
+        assert_eq!(m.tool_names, vec![vec!["Grep".to_string(), "Read".to_string()]]);
+        assert_eq!(m.mcp_servers, vec!["memory:connected".to_string()]);
+        let phases = [m.spawn_at_ms, m.admitted_at_ms, m.prompt_written_at_ms, m.init_at_ms,
+            m.first_event_at_ms, m.first_text_at_ms, m.result_at_ms];
+        assert!(phases.iter().all(Option::is_some), "{phases:?}");
+        assert!(phases.windows(2).all(|w| w[0] <= w[1]), "{phases:?}");
+    }
+
+    /// #3408 — an effort scope reaches the Claude CLI as `--effort`; with no
+    /// scope no flag is passed, so every preset keeps the CLI's default.
+    #[tokio::test]
+    async fn an_effort_scope_reaches_the_claude_cli_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.txt");
+        let bin = stub_cli(&dir, "fake-claude-effort", &format!(r#"
+printf '%s\n' "$@" > '{}'
+cat >/dev/null
+echo '{{"type":"result","result":"ok"}}'
+"#, log.display()));
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        reasoner.call(&dummy_opts(), "plain").await.unwrap();
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(!args.lines().any(|a| a == "--effort"), "{args}");
+        assert_eq!(current_effort(), None);
+        effort_scope(Some("medium".into()), reasoner.call(&dummy_opts(), "scoped")).await.unwrap();
+        let args: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+        let at = args.iter().position(|a| a == "--effort").expect("--effort passed");
+        assert_eq!(args[at + 1], "medium");
     }
 
     /// 40 concurrent calls through a stub that sleeps must never have more
