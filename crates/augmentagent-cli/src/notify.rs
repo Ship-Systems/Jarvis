@@ -820,10 +820,15 @@ impl NotifyRouter {
     }
 
     /// The router `serve` and the one-shot commands use: routes from the
-    /// environment, Slack when `store` is given (its destination is resolved
-    /// on first use), Discord where its credentials are set.
+    /// environment, the dashboard inbox and Slack when `store` is given
+    /// (Slack's destination is resolved on first use), Discord where its
+    /// credentials are set. The inbox does not depend on any surface being
+    /// configured: a Discord-only deployment records every routed notice too.
     pub fn from_env(store: Option<Arc<Store>>) -> Self {
         let mut router = Self::new(Routes::from_env());
+        if let Some(store) = &store {
+            router = router.with_inbox(Arc::clone(store));
+        }
         if let Some(store) = store {
             let channel = SlackChannel::parse(std::env::var(SLACK_CHANNEL_ENV).ok().as_deref())
                 .unwrap_or_else(|word| {
@@ -838,7 +843,7 @@ impl NotifyRouter {
             {
                 pacing.late_after_ms = secs * 1000;
             }
-            router = router.with_inbox(Arc::clone(&store)).with_slack(Arc::new(SlackOwnerSink::lazy(
+            router = router.with_slack(Arc::new(SlackOwnerSink::lazy(
                 Arc::clone(&store),
                 channel,
                 pacing,

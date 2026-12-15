@@ -336,6 +336,16 @@ async fn one_routed_notify_call_writes_exactly_one_row() {
     );
 }
 
+#[tokio::test]
+async fn the_serve_router_records_routed_notices_without_any_surface_configured() {
+    let (_d, store) = store();
+    let router = NotifyRouter::from_env(Some(Arc::clone(&store)));
+    router
+        .deliver(Notice::new("email_digest", "Two new emails"), None)
+        .await;
+    assert_eq!(rows(&store), 1);
+}
+
 #[test]
 fn autoship_progress_updates_one_row_in_place() {
     let (_d, store) = store();
