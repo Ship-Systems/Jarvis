@@ -171,7 +171,7 @@ impl Store {
     ) -> StoreResult<Option<ScheduleNotice>> {
         let (platform, account, chat) = key(conversation);
         let raw = self.with_conn(|conn| {
-            Ok(conn
+            conn
                 .query_row(
                     &format!(
                         "SELECT {COLUMNS} FROM surface_schedule_notices n
@@ -181,7 +181,8 @@ impl Store {
                     params![platform, account, chat, action_id],
                     notice,
                 )
-                .optional()?)
+                .optional()
+                .map_err(Into::into)
         })?;
         raw.map(parse).transpose()
     }
