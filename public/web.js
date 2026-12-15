@@ -40,8 +40,21 @@
       noAnswer();
     }
   });
-  body.addEventListener("htmx:sendError", noAnswer);
-  body.addEventListener("htmx:timeout", noAnswer);
+  // An Access sign-in that expired while the page sat open turns every
+  // request into a cross-origin redirect the browser blocks: a network error,
+  // not an outage. One probe tells them apart; an expired sign-in reloads
+  // through the login instead of a toast that cannot help.
+  function networkFailure() {
+    if (typeof fetch !== "function") { noAnswer(); return; }
+    fetch("/web/alerts", { redirect: "manual", credentials: "same-origin", headers: { "HX-Request": "true" } })
+      .then(function (r) {
+        if (r.type === "opaqueredirect" || r.status === 401) location.reload();
+        else noAnswer();
+      })
+      .catch(noAnswer);
+  }
+  body.addEventListener("htmx:sendError", networkFailure);
+  body.addEventListener("htmx:timeout", networkFailure);
 
   // UUIDv7 (D12): 48-bit ms timestamp, version 7, RFC 4122 variant, random rest.
   function uuidv7() {
