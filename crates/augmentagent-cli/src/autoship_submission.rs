@@ -790,26 +790,122 @@ mod tests {
             .unwrap();
         assert_eq!(original, replay);
     }
+    /// A PR-only workflow parked at its milestone, as `published_pr_ready` leaves it.
+    fn parked_at_pr_milestone(store: &mut WorkflowStore, original: &str) -> String {
+        let id = store.submit_authorized("pr-only", original, &request(Milestone::Pr), 1).unwrap().workflow;
+        store.register(&id, "fix/pr", Binding { head: "a".repeat(40), contract: "contract".into(), evidence_hash: "evidence".into() }, 1).unwrap();
+        let lease = store.claim(&id, "worker", 2, 1000).unwrap().unwrap();
+        store.attach_pr_in_repo(&lease, "owner/repo", 42, 2).unwrap();
+        let mut cp = store.snapshot(&id).unwrap().unwrap().checkpoint;
+        cp.stage = Stage::AwaitChecks;
+        cp.next = NextAction { reason: "pr_milestone_reached".into(), action: "await_merge_authorization".into(), eligible_at_ms: 0 };
+        store.checkpoint(&lease, &cp, 3).unwrap();
+        store.release(&lease, 4).unwrap();
+        id
+    }
+    fn upgrades(store: &WorkflowStore, workflow: &str) -> Vec<(String, String, String, i64)> {
+        let mut q = store.conn.prepare(
+            "SELECT request_id,principal,previous_principal,upgraded_at FROM command_authority_upgrade WHERE workflow=?1 ORDER BY upgraded_at").unwrap();
+        q.query_map([workflow], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+    }
+
     #[test]
-    fn join_cannot_upgrade_merge_authority_or_change_builder() {
+    fn authorized_join_upgrades_pr_only_ceiling_durably_and_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mut store = WorkflowStore::open(&path).unwrap();
+        let id = parked_at_pr_milestone(&mut store, "github:nolan-shipsystems");
+        assert!(store.claim_reconciliation(&id, "sweep", 10, 1000).unwrap().is_none(), "PR-only work is not sweepable");
+        let upgrade = store.submit_authorized("upgrade", "github:nolan-shipsystems", &request(Milestone::Merged), 20).unwrap();
+        assert!(upgrade.accepted && upgrade.joined && !upgrade.complete, "{upgrade:?}");
+        assert_eq!(upgrade.reason, "merge-authorization-upgraded");
+        assert_eq!((upgrade.requested_until, upgrade.workflow_until), (Milestone::Merged, Milestone::Merged));
+        assert_eq!(upgrade.provider, Some(Provider::Codex), "the builder pin is kept");
+        assert_eq!(policy(&store.conn, &id).unwrap().unwrap().0, Milestone::Merged);
+        assert_eq!(upgrades(&store, &id), vec![("upgrade".into(), "github:nolan-shipsystems".into(), "github:nolan-shipsystems".into(), 20)]);
+        // It lands where merge-ceiling work waits for the sweep, eligible now.
+        let cp = store.snapshot(&id).unwrap().unwrap().checkpoint;
+        assert_eq!((cp.stage, cp.next.reason.as_str(), cp.next.action.as_str(), cp.next.eligible_at_ms),
+            (Stage::AwaitChecks, "merge_authorization_upgraded", "reconcile_checks", 20));
+        assert_eq!(cp.binding.head, "a".repeat(40), "the approved head binding is unchanged");
+        drop(store);
+        // Durable across restart; same request id replays without a second receipt.
+        let mut store = WorkflowStore::open(&path).unwrap();
+        assert_eq!(store.submit_authorized("upgrade", "github:nolan-shipsystems", &request(Milestone::Merged), 30).unwrap(), upgrade);
+        assert_eq!(store.replay_authorized("upgrade", "github:nolan-shipsystems", &request(Milestone::Merged)).unwrap(), Some(upgrade));
+        assert_eq!(upgrades(&store, &id).len(), 1);
+        // A later merged request is an ordinary join, not another upgrade.
+        assert_eq!(store.submit_authorized("again", "github:nolan-shipsystems", &request(Milestone::Merged), 31).unwrap().reason, "joined");
+        assert_eq!(upgrades(&store, &id).len(), 1);
+        assert!(store.claim_reconciliation(&id, "sweep", 40, 1000).unwrap().is_some(), "upgraded work is sweepable");
+    }
+
+    #[test]
+    fn another_authorized_principal_may_upgrade_and_both_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        let id = parked_at_pr_milestone(&mut store, "github:nolan-shipsystems");
+        let bot = "github:ship-systems-autoship[bot]";
+        let upgrade = store.submit_authorized("bot-upgrade", bot, &request(Milestone::Merged), 20).unwrap();
+        assert!(upgrade.accepted, "{upgrade:?}");
+        assert_eq!(upgrades(&store, &id), vec![("bot-upgrade".into(), bot.into(), "github:nolan-shipsystems".into(), 20)]);
+        // The id belongs to the bot: another principal cannot replay it.
+        assert!(store.submit_authorized("bot-upgrade", "github:nolan-shipsystems", &request(Milestone::Merged), 21).is_err());
+    }
+
+    #[test]
+    fn upgrade_of_queued_work_raises_the_ceiling_before_any_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        let id = store.submit_authorized("pr-only", "owner", &request(Milestone::Pr), 1).unwrap().workflow;
+        let upgrade = store.submit_authorized("upgrade", "owner", &request(Milestone::Merged), 2).unwrap();
+        assert_eq!((upgrade.accepted, upgrade.reason.as_str()), (true, "merge-authorization-upgraded"));
+        assert_eq!(policy(&store.conn, &id).unwrap().unwrap().0, Milestone::Merged);
+        assert!(store.snapshot(&id).unwrap().is_none(), "no workflow is fabricated");
+    }
+
+    #[test]
+    fn paused_closed_or_busy_pr_only_work_refuses_upgrade_and_keeps_its_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        let id = parked_at_pr_milestone(&mut store, "owner");
+        store.set_owner_pause(&id, "owner", 0, true, 5).unwrap();
+        let paused = store.submit_authorized("paused", "owner", &request(Milestone::Merged), 6).unwrap();
+        assert_eq!((paused.accepted, paused.reason.as_str(), paused.workflow_until), (false, "owner-paused", Milestone::Pr));
+        let control = store.owner_control(&id).unwrap().unwrap();
+        store.set_owner_pause(&id, "owner", control.revision, false, 7).unwrap();
+        // A lease holder could overwrite the transition; refuse rather than race it.
+        let lease = store.claim(&id, "worker", 8, 1000).unwrap().unwrap();
+        let busy = store.submit_authorized("busy", "owner", &request(Milestone::Merged), 9).unwrap();
+        assert_eq!((busy.accepted, busy.reason.as_str()), (false, "workflow-busy"));
+        for stage in [Stage::Retired, Stage::Merged] {
+            let mut cp = store.snapshot(&id).unwrap().unwrap().checkpoint;
+            cp.stage = stage;
+            store.conn.execute("UPDATE workflow SET checkpoint=?2,lease_until=0 WHERE id=?1", params![id, serde_json::to_string(&cp).unwrap()]).unwrap();
+            let closed = store.submit_authorized(&format!("closed-{stage:?}"), "owner", &request(Milestone::Merged), 1100).unwrap();
+            assert_eq!((closed.accepted, closed.reason.as_str()), (false, "workflow-closed"), "{stage:?}");
+        }
+        let _ = lease;
+        assert_eq!(policy(&store.conn, &id).unwrap().unwrap().0, Milestone::Pr);
+        assert!(upgrades(&store, &id).is_empty());
+    }
+
+    #[test]
+    fn join_cannot_change_builder() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
         let original = store
             .submit_authorized("pr-only", "owner", &request(Milestone::Pr), 1)
             .unwrap();
         assert!(original.accepted);
-        let upgrade = store
-            .submit_authorized("join-merged", "owner", &request(Milestone::Merged), 2)
-            .unwrap();
-        assert!(!upgrade.accepted);
-        assert_eq!(upgrade.reason, "authorization-upgrade-required");
-        let mut changed = request(Milestone::Pr);
+        let mut changed = request(Milestone::Merged);
         changed.provider = Some(Provider::Claude);
         let changed = store
             .submit_authorized("join-provider", "owner", &changed, 3)
             .unwrap();
         assert!(!changed.accepted);
         assert_eq!(changed.reason, "provider-change-required");
+        assert_eq!(policy(&store.conn, &original.workflow).unwrap().unwrap().0, Milestone::Pr, "a refused change upgrades nothing");
         assert_eq!(
             store
                 .submit_authorized("pr-only", "owner", &request(Milestone::Pr), 4)
@@ -830,6 +926,7 @@ mod tests {
         assert!(joined.accepted && joined.joined && !joined.complete);
         assert_eq!(joined.workflow_until, Milestone::Merged);
         assert_eq!(joined.requested_until, Milestone::Pr);
+        assert_eq!(policy(&store.conn, &joined.workflow).unwrap().unwrap().0, Milestone::Merged, "merged -> pr is never a downgrade");
     }
     #[test]
     fn request_id_payload_or_principal_conflicts_do_not_change_submission() {
@@ -1070,20 +1167,14 @@ mod tests {
     fn rejected_request_replays_original_result_after_policy_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
-        store
-            .submit_authorized("pr-only", "owner", &request(Milestone::Pr), 1)
-            .unwrap();
+        let id = parked_at_pr_milestone(&mut store, "owner");
+        store.set_owner_pause(&id, "owner", 0, true, 1).unwrap();
         let rejected = store
             .submit_authorized("join", "owner", &request(Milestone::Merged), 2)
             .unwrap();
         assert!(!rejected.accepted);
-        store
-            .conn
-            .execute(
-                "UPDATE command_job SET until_milestone=?1",
-                [serde_json::to_string(&Milestone::Merged).unwrap()],
-            )
-            .unwrap();
+        let control = store.owner_control(&id).unwrap().unwrap();
+        store.set_owner_pause(&id, "owner", control.revision, false, 3).unwrap();
         assert_eq!(
             store
                 .submit_authorized("join", "owner", &request(Milestone::Merged), 3)
