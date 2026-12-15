@@ -45,7 +45,7 @@ class ContractTests(unittest.TestCase):
   with patch.object(ci,'prerequisite_check',return_value=[]):
    plan=ci.plan(c,self.args(ROOT,changed_file=['scripts/ci-contract.json'],probe_prerequisites=True,vm_runtime=True))
   rows={row['command_id']:row for row in plan['checks'] if row.get('platform')=='linux' and 'command_id' in row}
-  for identifier in ['browser-sidecar/synthetic-page/2','browser-sidecar/synthetic-page/3','rust/pdf/5','rust/pdf/6','rust/pdf/10','rust/pdf/14','model-router/adapter-compose/1','model-router/codex-redirect/2','model-router/codex-redirect/4','computer-use/browser/6','platform/platform/36','privacy/privacy/5']:
+  for identifier in ['rust/pdf/5','rust/pdf/6','rust/pdf/10','rust/pdf/14','model-router/adapter-compose/1','model-router/codex-redirect/2','model-router/codex-redirect/4','computer-use/browser/6','platform/platform/36','privacy/privacy/5']:
    self.assertEqual(rows[identifier]['status'],'remote_required',identifier)
   for identifier in ['model-router/pinned-gateway/2','rust/pdf/7','rust/pdf/8','rust/pdf/9','model-router/codex-redirect/3','model-router/installer/3','computer-use/browser/8']:
    self.assertEqual(rows[identifier]['status'],'ready',identifier)
@@ -350,6 +350,14 @@ class ContractTests(unittest.TestCase):
    target=root/'.github/workflows/privacy.yml';target.write_text(target.read_text().rstrip()+'\n  extra-macos:\n    runs-on: macos-latest\n    steps:\n      - run: "true"\n')
    with self.assertRaisesRegex(ValueError,'macOS batching policy'):sync.generate(root)
 
+class RetiringBrowserSidecar(unittest.TestCase):
+ def test_browser_sidecar_is_not_pr_validation(self):
+  # #3513 deletes the workflow; ci-targeted unions the base contract, so the
+  # base must stop requiring it first or that PR waits forever.
+  c=json.loads((ROOT/'scripts/ci-contract.json').read_text())
+  self.assertEqual(c['workflows']['.github/workflows/browser-sidecar.yml']['role'],'excluded')
+  self.assertFalse([k for k in c['commands'] if k.startswith('browser-sidecar/')])
+
 def load_sync(name):
  syncspec=importlib.util.spec_from_file_location(name,ROOT/'scripts/ci-contract-sync.py');sync=importlib.util.module_from_spec(syncspec);syncspec.loader.exec_module(sync)
  return sync
@@ -364,7 +372,6 @@ MIRRORS={('.github/workflows/macos.yml','channels-macos'):[('.github/workflows/r
          ('.github/workflows/macos.yml','platform-macos'):[('.github/workflows/platform.yml','platform')],
          ('.github/workflows/dashboard-sessions.yml','sessions-macos'):[('.github/workflows/dashboard-sessions.yml','sessions')],
          ('.github/workflows/model-router.yml','installer-macos'):[('.github/workflows/model-router.yml','installer')],
-         ('.github/workflows/browser-sidecar.yml','synthetic-page-macos'):[('.github/workflows/browser-sidecar.yml','synthetic-page')],
          ('.github/workflows/computer-use.yml','browser-macos'):[('.github/workflows/computer-use.yml','browser')]}
 # macOS job -> the job-level condition it may carry: a Linux job of its own
 # workflow that decides from the pull request's diff whether the macOS leg

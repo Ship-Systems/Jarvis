@@ -65,10 +65,10 @@ jobs:
           cache: pip
           cache-dependency-path: sidecars/browser/requirements.txt
       - name: Install pinned browser runtime
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id browser-sidecar/synthetic-page/2"
+        run: bash sidecars/browser/setup.sh
 
       - name: Synthetic page and restart contract
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id browser-sidecar/synthetic-page/3"
+        run: sidecars/browser/.venv/bin/python -m unittest sidecars.browser.test_smoke -v
 
   synthetic-page-macos:
     # Mirrors `synthetic-page`; scripts/tests/ci_contract_test.py fails if
@@ -93,6 +93,6 @@ jobs:
           cache: pip
           cache-dependency-path: sidecars/browser/requirements.txt
       - name: Install pinned browser runtime
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id browser-sidecar/synthetic-page-macos/2"
+        run: bash sidecars/browser/setup.sh
       - name: Synthetic page and restart contract
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id browser-sidecar/synthetic-page-macos/3"
+        run: sidecars/browser/.venv/bin/python -m unittest sidecars.browser.test_smoke -v

@@ -42,34 +42,6 @@
       "body": "bash scripts/tests/agent-pr-verify-gate.test.sh\nbash scripts/tests/cargo-target-guard.test.sh\npython3 scripts/ci-contract.py verify\npython3 scripts/tests/ci_contract_test.py\npython3 scripts/tests/ci_apt_install_test.py\npython3 scripts/tests/ci_pinned_tools_test.py\npython3 scripts/tests/ci_targeted_test.py\npython3 scripts/tests/ci_hosted_space_test.py\n\npython3 scripts/tests/ci_build_vm_test.py\n",
       "shell": "bash"
     },
-    "browser-sidecar/synthetic-page-macos/2": {
-      "body": "bash sidecars/browser/setup.sh",
-      "shell": "bash",
-      "vm_provisioning": [
-        "python-browser-runtime"
-      ]
-    },
-    "browser-sidecar/synthetic-page-macos/3": {
-      "body": "sidecars/browser/.venv/bin/python -m unittest sidecars.browser.test_smoke -v",
-      "shell": "bash",
-      "vm_provisioning": [
-        "python-browser-runtime"
-      ]
-    },
-    "browser-sidecar/synthetic-page/2": {
-      "body": "bash sidecars/browser/setup.sh",
-      "shell": "bash",
-      "vm_provisioning": [
-        "python-browser-runtime"
-      ]
-    },
-    "browser-sidecar/synthetic-page/3": {
-      "body": "sidecars/browser/.venv/bin/python -m unittest sidecars.browser.test_smoke -v",
-      "shell": "bash",
-      "vm_provisioning": [
-        "python-browser-runtime"
-      ]
-    },
     "computer-use/browser-macos/2": {
       "body": "npm ci",
       "shell": "bash"
@@ -1226,127 +1198,9 @@
       "sha256": "26f54edc2167585d49c090cef230adcbe01b1446837b7774902aa27206f3c589"
     },
     ".github/workflows/browser-sidecar.yml": {
-      "defaults": {},
-      "env": {},
-      "events": {
-        "pull_request": {
-          "paths": [
-            "sidecars/browser/**",
-            "scripts/start-sidecar.py",
-            "crates/augmentagent-browser-client/**",
-            "crates/augmentagent-cli/src/installers.rs",
-            "systemd/augmentagent-browser-sidecar.service",
-            ".github/workflows/browser-sidecar.yml",
-            "scripts/ci-contract.py",
-            "scripts/ci-contract.json",
-            "scripts/ci-contract-sync.py",
-            "scripts/tests/ci_contract_test.py",
-            "scripts/ci-pinned-tools.py",
-            "scripts/tests/ci_pinned_tools_test.py"
-          ]
-        },
-        "push": {
-          "branches": [
-            "main"
-          ],
-          "paths": [
-            "sidecars/browser/**",
-            "scripts/start-sidecar.py",
-            "crates/augmentagent-browser-client/**",
-            "crates/augmentagent-cli/src/installers.rs",
-            "systemd/augmentagent-browser-sidecar.service",
-            ".github/workflows/browser-sidecar.yml",
-            "scripts/ci-contract.py",
-            "scripts/ci-contract.json",
-            "scripts/ci-contract-sync.py",
-            "scripts/tests/ci_contract_test.py",
-            "scripts/ci-pinned-tools.py",
-            "scripts/tests/ci_pinned_tools_test.py"
-          ]
-        },
-        "schedule": [
-          {
-            "cron": "33 9 * * *"
-          }
-        ]
-      },
-      "jobs": {
-        "synthetic-page": {
-          "name": "synthetic-page (${{ matrix.os }})",
-          "runs-on": "${{ matrix.os }}",
-          "steps": [
-            {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-              "with": {
-                "persist-credentials": false
-              }
-            },
-            {
-              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
-              "with": {
-                "cache": "pip",
-                "cache-dependency-path": "sidecars/browser/requirements.txt",
-                "python-version": "3.12"
-              }
-            },
-            {
-              "command_id": "browser-sidecar/synthetic-page/2",
-              "name": "Install pinned browser runtime"
-            },
-            {
-              "command_id": "browser-sidecar/synthetic-page/3",
-              "name": "Synthetic page and restart contract"
-            }
-          ],
-          "strategy": {
-            "fail-fast": false,
-            "matrix": {
-              "os": [
-                "ubuntu-latest"
-              ]
-            }
-          },
-          "timeout-minutes": 30
-        },
-        "synthetic-page-macos": {
-          "concurrency": {
-            "cancel-in-progress": false,
-            "group": "${{ github.workflow }}-synthetic-page-macos-${{ github.event.pull_request.number || github.ref }}"
-          },
-          "name": "synthetic-page (macos-latest)",
-          "needs": [
-            "synthetic-page"
-          ],
-          "runs-on": "macos-latest",
-          "steps": [
-            {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-              "with": {
-                "persist-credentials": false
-              }
-            },
-            {
-              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
-              "with": {
-                "cache": "pip",
-                "cache-dependency-path": "sidecars/browser/requirements.txt",
-                "python-version": "3.12"
-              }
-            },
-            {
-              "command_id": "browser-sidecar/synthetic-page-macos/2",
-              "name": "Install pinned browser runtime"
-            },
-            {
-              "command_id": "browser-sidecar/synthetic-page-macos/3",
-              "name": "Synthetic page and restart contract"
-            }
-          ],
-          "timeout-minutes": 30
-        }
-      },
-      "role": "validation",
-      "sha256": "8f1c8717480ba5755364e273c8c5bd0948891cad437a64ff60c109ced8cef629"
+      "reason": "retired Playwright browser sidecar, removed by #3513; no longer PR validation",
+      "role": "excluded",
+      "sha256": "9b20033ec879876219a2b37f2eddf76c52c2cc462d638928a90d5607a6820d4e"
     },
     ".github/workflows/claude-pr-review.yml": {
       "reason": "optional comment-only external review",
