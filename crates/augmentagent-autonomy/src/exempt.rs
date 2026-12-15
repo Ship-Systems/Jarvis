@@ -49,7 +49,7 @@ pub const EXEMPT_CARD_PATHS: &[(&str, &str, usize, Coverage)] = &[
     ("crates/augmentagent-autonomy/src/outreach.rs", PAN, 1, Coverage::Exempt("the proactive gate's own noted card for a held outreach compose")),
     // Channels: every one is handed serve's (wrapped) broker.
     ("crates/augmentagent-channel-discord-dm/src/channel.rs", PA, 2, W),
-    ("crates/augmentagent-channel-email/src/channel.rs", PA, 1, W),
+    ("crates/augmentagent-channel-email/src/channel.rs", PA, 2, W),
     ("crates/augmentagent-channel-email/src/scheduled.rs", PAC, 1, REPOST),
     ("crates/augmentagent-channel-github/src/channel.rs", PA, 1, W),
     ("crates/augmentagent-channel-imessage/src/reply.rs", PA, 1, W),
