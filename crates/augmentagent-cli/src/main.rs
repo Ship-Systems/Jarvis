@@ -3572,25 +3572,63 @@ const _: () = assert!(augmentagent_phone::runtime::SHUTDOWN_BUDGET.as_secs() < D
 /// the budget expires and the next start's orphan pass clears what was left. One budget covers
 /// the whole drain deliberately: it bounds the stop, which is what `TimeoutStopSec` measures —
 /// per-task budgets would multiply into a wait systemd would SIGKILL.
-async fn drain_daemon_tasks(
-    tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+async fn drain_daemon_tasks<T: Into<Tracked>>(
+    tasks: Vec<T>,
     shutdown: CancellationToken,
     budget: Duration,
 ) -> Result<()> {
+    let held = drain_and_name(tasks.into_iter().map(Into::into).collect(), shutdown, budget).await?;
+    if !held.is_empty() {
+        warn!(
+            still_running = %held.join(", "),
+            "shutdown drain timed out; the next start's orphan pass will clear any marker left"
+        );
+    }
+    Ok(())
+}
+
+/// A daemon task and where it was spawned, so a stop that hits the drain
+/// budget can name what held it open.
+struct Tracked {
+    at: &'static std::panic::Location<'static>,
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl From<tokio::task::JoinHandle<Result<()>>> for Tracked {
+    #[track_caller]
+    fn from(handle: tokio::task::JoinHandle<Result<()>>) -> Self {
+        Self { at: std::panic::Location::caller(), handle }
+    }
+}
+
+/// Keep a daemon task, remembering the line that spawned it.
+#[track_caller]
+fn track(tasks: &mut Vec<Tracked>, handle: tokio::task::JoinHandle<Result<()>>) {
+    tasks.push(Tracked { at: std::panic::Location::caller(), handle });
+}
+
+/// The drain itself: `Ok` with the spawn sites (`file:line`) of tasks still
+/// running when the budget expired, empty when everything stopped in time.
+async fn drain_and_name(tasks: Vec<Tracked>, shutdown: CancellationToken, budget: Duration) -> Result<Vec<String>> {
+    let sites: Vec<_> = tasks.iter().map(|t| (t.at, t.handle.abort_handle())).collect();
     let mut join = std::pin::pin!(async move {
-        for handle in tasks {
-            handle.await??;
+        for task in tasks {
+            task.handle.await??;
         }
         Ok(())
     });
     tokio::select! {
-        result = &mut join => return result,
+        result = &mut join => return result.map(|()| Vec::new()),
         _ = shutdown.cancelled() => {}
     }
-    tokio::time::timeout(budget, join).await.unwrap_or_else(|_| {
-        warn!("shutdown drain timed out; the next start's orphan pass will clear any marker left");
-        Ok(())
-    })
+    match tokio::time::timeout(budget, join).await {
+        Ok(result) => result.map(|()| Vec::new()),
+        Err(_) => Ok(sites
+            .iter()
+            .filter(|(_, handle)| !handle.is_finished())
+            .map(|(at, _)| format!("{}:{}", at.file(), at.line()))
+            .collect()),
+    }
 }
 
 /// How long the phone transport gets to stop once the other runners have drained: its own
@@ -3602,8 +3640,8 @@ const PHONE_STOP_BUDGET: Duration =
 /// drain can take `DRAIN_BUDGET` (20s): stopping the phone listener at SIGTERM left mid-deploy
 /// calls queued in the systemd socket past that timeout. Serving through the drain keeps the
 /// queue for the next process down to its own stop and start.
-async fn drain_then_stop_phone(
-    tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+async fn drain_then_stop_phone<T: Into<Tracked>>(
+    tasks: Vec<T>,
     shutdown: CancellationToken,
     budget: Duration,
     phone: Option<(tokio::task::JoinHandle<Result<()>>, CancellationToken)>,
@@ -4565,7 +4603,7 @@ async fn main() -> Result<()> {
                 }
             });
             // Collect the enabled channels' runners + optional digest scheduler.
-            let mut tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>> = Vec::new();
+            let mut tasks: Vec<Tracked> = Vec::new();
             // The phone transport is stopped last, after the other runners drain
             // (`drain_then_stop_phone`), so Twilio webhooks are answered during a stop.
             let mut phone_task = None;
@@ -4588,13 +4626,13 @@ async fn main() -> Result<()> {
             // nolanmak/tabagent#61: TabAgent's remote-handoff link → the owner's Discord.
             if !dry_run {
                 if let Some(webhook) = tabagent_handoff::start(shutdown.clone(), Arc::clone(&store)).await {
-                    tasks.push(webhook);
+                    track(&mut tasks, webhook);
                 }
             }
 
             if phone.is_none() {
                 if let Some(cleanup) = phone_runtime::cleanup_when_unavailable(store.clone(), dry_run) {
-                    tasks.push(cleanup);
+                    track(&mut tasks, cleanup);
                 }
             }
 
@@ -4623,7 +4661,7 @@ async fn main() -> Result<()> {
                     )) as Arc<dyn web_turn_runner::WebCommand>],
                     conversation_viewer.clone(),
                     shutdown.clone()) {
-                    tasks.push(worker);
+                    track(&mut tasks, worker);
                 }
             }
 
@@ -4634,7 +4672,7 @@ async fn main() -> Result<()> {
                     std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), store.clone(), false);
                 let _ = query.phone_tools.set(endpoint.tools.clone());
                 match local_phone::spawn(endpoint.clone(), store.clone(), Arc::new(query), wiki.clone(), socket.into(), shutdown.clone()) {
-                    Ok(worker) => tasks.push(worker),
+                    Ok(worker) => track(&mut tasks, worker),
                     Err(_) => warn!("local phone conversation unavailable: check private socket directory and explicit OS-owner link"),
                 }
             }
@@ -4642,7 +4680,7 @@ async fn main() -> Result<()> {
             let pending_discord = discord_phone_pending.lock().ok().and_then(|mut pending| pending.take());
             let _discord_phone_registration = match (phone.as_ref(), pending_discord) {
                 (Some(endpoint), Some(connection)) => match discord_phone::install(endpoint, connection, store.clone(), shutdown.clone()) {
-                    Ok((registration, worker)) => { tasks.push(worker); Some(registration) }
+                    Ok((registration, worker)) => { track(&mut tasks, worker); Some(registration) }
                     Err(_) => { warn!("Discord phone unavailable: check explicit owner link and control-chat binding"); None }
                 },
                 _ => None,
@@ -4660,7 +4698,7 @@ async fn main() -> Result<()> {
                         store.clone(), false,
                     );
                     let _ = query.phone_tools.set(endpoint.tools.clone());
-                    tasks.push(whatsapp_phone::spawn(
+                    track(&mut tasks, whatsapp_phone::spawn(
                         endpoint.clone(), store.clone(), Arc::new(query),
                         approver.clone().map(|handler| handler as Arc<dyn ApprovalActionHandler>),
                         wiki.clone(), augmentagent_channel_whatsapp::default_socket_path(),
@@ -4671,23 +4709,23 @@ async fn main() -> Result<()> {
 
             // #1412 — drop action bodies that only repeat the stored email,
             // shortly after start and hourly, in small batches.
-            tasks.push(tokio::spawn(db_compact::run_loop(Arc::clone(&store), shutdown.clone())));
+            track(&mut tasks, tokio::spawn(db_compact::run_loop(Arc::clone(&store), shutdown.clone())));
 
             // #2188 — finish Hosted Link sessions and import the newly linked
             // accounts without a CLI step. Each tick skips while a `finance`
             // command holds the lock, and costs nothing with no live session.
-            tasks.push(tokio::spawn(finance::worker_loop(
+            track(&mut tasks, tokio::spawn(finance::worker_loop(
                 db_path.clone(), cli.wiki_dir.clone(), shutdown.clone(),
             )));
 
             // #1434 — task leases recover at startup and at most 30 seconds
             // apart; retained compute artifacts expire after 24 hours.
-            tasks.push(tokio::spawn(augmentagent_channel_core::code_mode::compute::retention::run_sweep_loop(shutdown.clone())));
+            track(&mut tasks, tokio::spawn(augmentagent_channel_core::code_mode::compute::retention::run_sweep_loop(shutdown.clone())));
 
             // #1035 — reasoner handoff journals: remove finished ones idle past
             // the grace period, at start and hourly, on the blocking pool.
             // Never in-flight or uncertain ones; failures only log.
-            tasks.push(tokio::spawn(augmentagent_channel_core::handoff::run_sweep_loop(
+            track(&mut tasks, tokio::spawn(augmentagent_channel_core::handoff::run_sweep_loop(
                 augmentagent_channel_core::handoff::journal_root(),
                 augmentagent_channel_core::handoff::retention_from_env(),
                 augmentagent_channel_core::handoff::SWEEP_INTERVAL,
@@ -4707,7 +4745,7 @@ async fn main() -> Result<()> {
             // spawn keeps single-host setups simple.
             if let Some(vl) = build_voice_listener(&cli, Arc::clone(&store), dry_run) {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { vl.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { vl.run(sd).await }));
             }
             // Proactive CRM runner (#81): 30-min loop over wiki people pages.
             // Only when a wiki is configured (no wiki ⇒ nothing to scan).
@@ -4733,7 +4771,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { runner.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { runner.run(sd).await }));
             } else {
                 info!("proactive runner disabled: --wiki-dir not set");
             }
@@ -4756,7 +4794,7 @@ async fn main() -> Result<()> {
                         runner = runner.with_outreach(outreach);
                     }
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move { runner.run(sd).await }));
+                    track(&mut tasks, tokio::spawn(async move { runner.run(sd).await }));
                 }
                 Err(why) => info!("heartbeat disabled: {why}"),
             }
@@ -4788,7 +4826,7 @@ async fn main() -> Result<()> {
                     dry_run,
                 );
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { engine.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { engine.run(sd).await }));
             }
             // #500 — scheduled email send fire loop. Fires `scheduled`
             // actions when `scheduledAtMs` comes due: CAS claim → Composio
@@ -4832,7 +4870,7 @@ async fn main() -> Result<()> {
                             as Arc<dyn augmentagent_channel_email::ScheduledPlatformSender>);
                     }
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move { engine.run(sd).await }));
+                    track(&mut tasks, tokio::spawn(async move { engine.run(sd).await }));
                 }
                 None => warn!(
                     "COMPOSIO_API_KEY not set and no approver; scheduled sends will not fire"
@@ -4847,50 +4885,50 @@ async fn main() -> Result<()> {
             if let Some(gmail_ch) = gmail_ch {
                 let sd = shutdown.clone();
                 let gmail_arc = Arc::new(gmail_ch);
-                tasks.push(tokio::spawn(async move { gmail_arc.run_arc(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { gmail_arc.run_arc(sd).await }));
             }
             if let Some(li) = linkedin_ch {
                 let sd = shutdown.clone();
                 let li_arc = Arc::new(li);
-                tasks.push(tokio::spawn(async move { li_arc.run_arc(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { li_arc.run_arc(sd).await }));
             }
             if let Some(lf) = linkedin_feed {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { lf.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { lf.run(sd).await }));
             }
             if let Some(op) = own_post_engagement {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { op.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { op.run(sd).await }));
             }
             if let Some(ff) = friend_feed_engagement {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { ff.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { ff.run(sd).await }));
             }
             if let Some(ct) = connection_triage {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { ct.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { ct.run(sd).await }));
             }
             if let Some(sa) = socialapi_own_post {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { sa.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { sa.run(sd).await }));
             }
             if let Some(sdm) = socialapi_dm {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { sdm.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { sdm.run(sd).await }));
             }
             // #1103 — keep the structured message index current from the
             // trigger-fed queue. Pure SQLite work; no model calls.
             {
                 let store_mi = Arc::clone(&store);
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move {
+                track(&mut tasks, tokio::spawn(async move {
                     messages_cmd::drain_loop(store_mi, sd).await;
                     Ok(())
                 }));
                 // #3277 — tell the owner when a provider login is lost and
                 // retry it as soon as the credentials change.
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move {
+                track(&mut tasks, tokio::spawn(async move {
                     provider_auth_watch::watch_loop(sd).await;
                     Ok(())
                 }));
@@ -4899,7 +4937,7 @@ async fn main() -> Result<()> {
                 {
                     let store_e = Arc::clone(&store);
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move {
+                    track(&mut tasks, tokio::spawn(async move {
                         embeddings_cmd::worker_loop(store_e, sd).await;
                         Ok(())
                     }));
@@ -4908,7 +4946,7 @@ async fn main() -> Result<()> {
                 if let Some(wiki_root) = cli.wiki_dir.clone() {
                     let store_mp = Arc::clone(&store);
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move {
+                    track(&mut tasks, tokio::spawn(async move {
                         messages_cmd::people_loop(store_mp, wiki_root, sd).await;
                         Ok(())
                     }));
@@ -4920,7 +4958,7 @@ async fn main() -> Result<()> {
                 Ok(Some((client, my_user_id, config))) => {
                     let store_h = Arc::clone(&store);
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move {
+                    track(&mut tasks, tokio::spawn(async move {
                         discord_history_loop(client, store_h, my_user_id, config, sd).await;
                         Ok(())
                     }));
@@ -4933,7 +4971,7 @@ async fn main() -> Result<()> {
             }
             if let Some(dc) = discord_ch {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { dc.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { dc.run(sd).await }));
                 // Digest scheduler rides alongside the Discord channel when
                 // Discord is enabled. Skips cleanly when no Digest-mode subs.
                 let digest = augmentagent_channel_discord_dm::digest::DigestScheduler::new(
@@ -4943,7 +4981,7 @@ async fn main() -> Result<()> {
                     cli.wiki_dir.clone(),
                 );
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { digest.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { digest.run(sd).await }));
             }
             // #1296 — live Slack events of subscribed conversations go
             // through the same channel (one record, one triage).
@@ -4953,7 +4991,7 @@ async fn main() -> Result<()> {
             });
             if let Some(sc) = slack_ch {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { sc.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { sc.run(sd).await }));
                 // Slack workspace digest (#8). Rides alongside the Slack
                 // channel exactly like the Discord digest does — the shared
                 // scheduler is pinned to platform="slack" and skips cleanly
@@ -4965,7 +5003,7 @@ async fn main() -> Result<()> {
                     cli.wiki_dir.clone(),
                 );
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { slack_digest.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { slack_digest.run(sd).await }));
             }
             // #1287 — interactive Slack surface: Socket Mode listener, owner
             // gate and immediate turns. Independent of the Composio poll
@@ -4992,7 +5030,7 @@ async fn main() -> Result<()> {
                 let phone_service = phone.as_ref().map(|endpoint| endpoint.service.clone());
                 // Only a surface that got the approval handler takes clicks.
                 let slack_approvals = slack_approvals.filter(|_| approver.is_some());
-                tasks.push(slack_serve::spawn(
+                track(&mut tasks, slack_serve::spawn(
                     Arc::clone(&store),
                     slack_plan,
                     move |history, wake| -> Result<Arc<dyn augmentagent_channel_slack::interactive::SlackTurnHandler>> {
@@ -5025,15 +5063,15 @@ async fn main() -> Result<()> {
             }
             if let Some(gh) = github_ch {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { gh.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { gh.run(sd).await }));
             }
             if let Some(mc) = meetup_ch {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { mc.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { mc.run(sd).await }));
             }
             if let Some(gd) = gdrive_ch {
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move { gd.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { gd.run(sd).await }));
             }
             // #630 — the auto-PR loop runs only in `augmentagent
             // auto-pr-worker` (#2275), so daemon restarts never interrupt it.
@@ -5070,7 +5108,7 @@ async fn main() -> Result<()> {
                         },
                     );
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move { jc.run(sd).await }));
+                    track(&mut tasks, tokio::spawn(async move { jc.run(sd).await }));
                 }
                 Ok(None) => {
                     info!("shadownote journal channel disabled: SHADOWNOTE_* config not present");
@@ -5089,7 +5127,7 @@ async fn main() -> Result<()> {
                         .as_ref()
                         .and_then(|_| std::fs::read_to_string("schema/wiki-skill.md").ok());
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move {
+                    track(&mut tasks, tokio::spawn(async move {
                         whatsapp_history::run_loop(config, store_c, reasoner, bk, root, schema, sd)
                             .await
                     }));
@@ -5110,7 +5148,7 @@ async fn main() -> Result<()> {
                         .as_ref()
                         .and_then(|_| std::fs::read_to_string("schema/wiki-skill.md").ok());
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move {
+                    track(&mut tasks, tokio::spawn(async move {
                         apple_notes::run_loop(config, store_c, reasoner, root, schema, sd).await
                     }));
                 }
@@ -5132,7 +5170,7 @@ async fn main() -> Result<()> {
                         .as_ref()
                         .and_then(|_| std::fs::read_to_string("schema/wiki-skill.md").ok());
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move {
+                    track(&mut tasks, tokio::spawn(async move {
                         imessage_poll_loop(imcfg, store_c, reasoner, bk, wiki_root, wiki_schema, sd)
                             .await
                     }));
@@ -5148,7 +5186,7 @@ async fn main() -> Result<()> {
                 Ok(rc) => {
                     let rc = Arc::new(rc);
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move { rc.run(sd).await }));
+                    track(&mut tasks, tokio::spawn(async move { rc.run(sd).await }));
                 }
                 Err(e) => {
                     info!("reddit channel disabled: {e:#}");
@@ -5166,7 +5204,7 @@ async fn main() -> Result<()> {
                     let calibration_store=Arc::clone(&store);
                     let calibration_skill=cli.skill_dir.clone();
                     let calibration_shutdown=shutdown.clone();
-                    tasks.push(tokio::spawn(async move {
+                    track(&mut tasks, tokio::spawn(async move {
                         self_improve::triage_calibration::run_background(calibration_store,calibration_skill,calibration_shutdown).await;
                         Ok(())
                     }));
@@ -5174,7 +5212,7 @@ async fn main() -> Result<()> {
                     let assessment_reasoner=build_reasoner();
                     let assessment_wiki=cli.wiki_dir.clone();
                     let assessment_shutdown=shutdown.clone();
-                    tasks.push(tokio::spawn(async move {
+                    track(&mut tasks, tokio::spawn(async move {
                         augmentagent_channel_email::owner_alerts::run_backfill(assessment_store,assessment_reasoner,
                             assessment_wiki,assessment_shutdown).await;
                         Ok(())
@@ -5183,7 +5221,7 @@ async fn main() -> Result<()> {
                 let alert_store=Arc::clone(&store);
                 let alert_broker=Arc::clone(&broker);
                 let alert_shutdown=shutdown.clone();
-                tasks.push(tokio::spawn(async move {
+                track(&mut tasks, tokio::spawn(async move {
                     augmentagent_approval_discord::owner_alerts::run(alert_store,alert_broker,alert_shutdown).await;
                     Ok(())
                 }));
@@ -5199,7 +5237,7 @@ async fn main() -> Result<()> {
                 }
                 let sd = shutdown.clone();
                 let nudge_for_task = Arc::clone(&nudge);
-                tasks.push(tokio::spawn(async move { nudge_for_task.run(sd).await }));
+                track(&mut tasks, tokio::spawn(async move { nudge_for_task.run(sd).await }));
 
                 // #104 — /loop scheduled-task scheduler. Runs each due loop's
                 // stored prompt through the wiki-ask reasoner and posts the
@@ -5267,7 +5305,7 @@ async fn main() -> Result<()> {
                                 })),
                         );
                         let sd = shutdown.clone();
-                        tasks.push(tokio::spawn(async move { loops.run(sd).await }));
+                        track(&mut tasks, tokio::spawn(async move { loops.run(sd).await }));
                     }
                     _ => {
                         info!(
@@ -5290,7 +5328,7 @@ async fn main() -> Result<()> {
                 // the sweep first.
                 let sweep_store = Arc::clone(&store);
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move {
+                track(&mut tasks, tokio::spawn(async move {
                     run_stale_draft_sweep(sweep_store, sd).await
                 }));
 
@@ -5317,7 +5355,7 @@ async fn main() -> Result<()> {
                 if outbound_enabled && !no_email {
                     let obs_store = Arc::clone(&store);
                     let sd = shutdown.clone();
-                    tasks.push(tokio::spawn(async move {
+                    track(&mut tasks, tokio::spawn(async move {
                         run_outbound_observer(obs_store, sd).await
                     }));
                 } else if outbound_enabled && no_email {
@@ -5340,7 +5378,7 @@ async fn main() -> Result<()> {
                 let reconcile_store = Arc::clone(&store);
                 let reconcile_surfaces = card_surfaces.clone();
                 let sd = shutdown.clone();
-                tasks.push(tokio::spawn(async move {
+                track(&mut tasks, tokio::spawn(async move {
                     run_stale_approval_reconcile(reconcile_store, reconcile_surfaces, sd).await
                 }));
             }
@@ -26457,6 +26495,30 @@ mod identity_merge_tests {
 /// join waits on the wedged one forever, so the budget must expire and leave the rest to the
 /// next start's orphan pass.
 #[cfg(test)]
+/// Every deploy's stop waited the full 20 s budget and nothing said which task
+/// held it. A stop that hits the budget now names the spawn sites still running.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_stop_that_hits_the_budget_names_the_tasks_still_running() {
+    let mut tasks = Vec::new();
+    track(&mut tasks, tokio::spawn(async { Ok(()) }));
+    let wedged_line = line!() + 1;
+    track(&mut tasks, tokio::spawn(async { std::future::pending().await }));
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let held = drain_and_name(tasks, shutdown, DRAIN_BUDGET).await.unwrap();
+    assert_eq!(held, vec![format!("{}:{wedged_line}", file!())]);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_clean_stop_names_nothing() {
+    let mut tasks = Vec::new();
+    let shutdown = CancellationToken::new();
+    let sd = shutdown.clone();
+    track(&mut tasks, tokio::spawn(async move { sd.cancelled().await; Ok(()) }));
+    shutdown.cancel();
+    assert!(drain_and_name(tasks, shutdown, DRAIN_BUDGET).await.unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_wedged_runner_cannot_hold_the_stop_open_past_the_budget() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -26527,7 +26589,7 @@ async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
     // A phone transport that will not stop cannot hold the exit open past its own budget.
     let stop = tokio::time::Instant::now();
     let wedged_phone = tokio::spawn(async { std::future::pending().await });
-    drain_then_stop_phone(vec![], CancellationToken::new(), DRAIN_BUDGET,
+    drain_then_stop_phone(Vec::<Tracked>::new(), CancellationToken::new(), DRAIN_BUDGET,
         Some((wedged_phone, CancellationToken::new()))).await.unwrap();
     assert!(stop.elapsed() <= PHONE_STOP_BUDGET + Duration::from_secs(1));
     assert!(DRAIN_BUDGET + PHONE_STOP_BUDGET < Duration::from_secs(90),
