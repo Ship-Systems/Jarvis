@@ -598,8 +598,14 @@ fn structured_review_base(raw: &str, expected_head: &str) -> Option<String> {
 }
 
 /// Why the merge sweep's reconciliation claim was refused, for its log line.
-pub(super) fn sweep_decline_reason(_existing: Option<&durable::Snapshot>, _now: i64) -> &'static str {
-    "workflow busy (another holder owns the lease)"
+/// A refusal with no live lease is the claim gate (an `--until pr`
+/// milestone, owner pause, pending merge or retry not due), not a holder.
+pub(super) fn sweep_decline_reason(existing: Option<&durable::Snapshot>, now: i64) -> &'static str {
+    if existing.is_some_and(|snapshot| snapshot.lease_until_ms > now) {
+        "workflow busy (another holder owns the lease)"
+    } else {
+        "workflow not claimable for merge reconciliation (until=pr milestone, owner pause, pending merge, or retry not due)"
+    }
 }
 
 /// Free reconciliation shares the builder lease but never hashes the deploy
@@ -728,7 +734,7 @@ impl SweepGuard {
             LEASE_MS,
         )?
         else {
-            info!(pr, workflow = %id, "merge sweep lease declined: workflow busy (another holder owns the lease)");
+            info!(pr, workflow = %id, "merge sweep lease declined: {}", sweep_decline_reason(existing.as_ref(), now));
             return Ok(None);
         };
         // #2592: everything between the claim and the guard that owns it must

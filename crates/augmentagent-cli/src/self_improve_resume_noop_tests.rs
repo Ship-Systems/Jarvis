@@ -70,28 +70,6 @@ fn noop() -> RunReport {
     resumed(RunReport::held(format!("PR #{PR}: durable workflow is leased or deferred")))
 }
 
-#[derive(Clone, Default)]
-struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-impl std::io::Write for Buffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
-    let buffer = Buffer::default();
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_max_level(tracing::Level::INFO)
-        .with_writer(move || writer.clone()).finish();
-    let out = tracing::subscriber::with_default(subscriber, run);
-    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-    (out, text)
-}
-
 #[test]
 fn pr_milestone_workflow_is_not_handed_back_to_resume_every_tick() {
     let dir = tempfile::tempdir().unwrap();
@@ -181,10 +159,11 @@ fn noop_resume_logs_its_outcome_and_backs_off_exponentially_to_a_cap() {
     let path = dir.path().join("workflow.db");
     fixture(&path, None);
 
-    let (outcome, log) = logged(|| resume_noop::settle(&path, REPO, ISSUE, &noop(), T0));
+    let (outcome, log) = resume_noop::record(&path, REPO, ISSUE, &noop(), T0);
+    let log = log.expect("a no-op resume left no outcome line");
     assert_eq!(outcome, resume_noop::Outcome::NoOp { count: 1, until_ms: T0 + 30 * MIN });
     assert!(log.contains("resume outcome") && log.contains("no-op") && log.contains("durable workflow is leased or deferred")
-        && log.contains("issue=3519"), "no outcome line with a reason: {log}");
+        && log.contains("#3519"), "no outcome line with a reason: {log}");
 
     assert!(resume_noop::hold(&path, REPO, ISSUE, T0 + MIN).is_some_and(|why| why.contains("backoff")));
     let mut adopted = vec![candidate()];
@@ -219,8 +198,9 @@ fn head_change_or_progress_resets_the_backoff() {
         resume_noop::Outcome::NoOp { count: 1, until_ms: T0 + 22 + 30 * MIN });
 
     // Paid work is progress: the backoff is cleared.
-    let (outcome, log) = logged(|| resume_noop::settle(&path, REPO, ISSUE, &resumed(RunReport::built("PR #3564: revised".into())), T0 + 23));
+    let (outcome, log) = resume_noop::record(&path, REPO, ISSUE, &resumed(RunReport::built("PR #3564: revised".into())), T0 + 23);
     assert_eq!(outcome, resume_noop::Outcome::Progress);
+    let log = log.expect("progress left no outcome line");
     assert!(log.contains("resume outcome") && log.contains("progress"), "{log}");
     assert_eq!(resume_noop::hold(&path, REPO, ISSUE, T0 + 24), None);
     assert_eq!(resume_noop::settle(&path, REPO, ISSUE, &noop(), T0 + 25),
