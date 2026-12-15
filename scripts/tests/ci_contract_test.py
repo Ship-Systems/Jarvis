@@ -15,8 +15,9 @@ class ContractTests(unittest.TestCase):
    self.assertEqual(done.returncode,0,done.stderr)
    rows=[json.loads(line) for line in calls.read_text().splitlines()]
    self.assertEqual(len(rows),2,rows)
-   self.assertTrue(all(row[:3]==['test','-p','augmentagent-cli'] for row in rows))
-   self.assertIn('--bin',rows[0]);self.assertIn('--test-threads=1',rows[0])
+   self.assertEqual(rows[0][:4],['nextest','run','-p','augmentagent-cli'])
+   self.assertIn('--bin',rows[0]);self.assertNotIn('--test-threads=1',rows[0])
+   self.assertEqual(rows[1][:3],['test','-p','augmentagent-cli'])
    self.assertEqual({rows[1][i+1] for i,a in enumerate(rows[1]) if a=='--test'},
                     {'autoship_commands_cli','autoship_resolution_cli','autoship_submit_cli','env_key_snapshot_cli'})
  def fixture(self,root,body='printf ok',matrix=None):
