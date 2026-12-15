@@ -13,19 +13,33 @@ pub fn stale_time_lines(
 ) -> Vec<String> {
     let before = relative_dates::annotate(draft, drafted_at);
     let after = relative_dates::annotate(draft, now);
+    let today = now.date_naive();
     let pattern = Regex::new(r"(?i)(today|tonight|tomorrow|yesterday|(?:this|next)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|in\s+(?:[1-9]|[12][0-9]|30)\s+days)\s+\[=([0-9-]{10})\]").unwrap();
     pattern.captures_iter(&before).zip(pattern.captures_iter(&after)).filter_map(|(old, new)| {
         let old_date: NaiveDate = old[2].parse().ok()?;
         let new_date: NaiveDate = new[2].parse().ok()?;
         (old_date != new_date).then(|| format!(
-            "draft says \"{}\" (= {} {}); it is now {} {}",
-            &old[1],
+            "draft says \"{}\" (= {} {} when drafted); it is now {} {}, so it means {} {}",
+            sentence_case_off(&old[1]),
             old_date.format("%a"),
             old_date,
+            today.format("%a"),
+            today,
             new_date.format("%a"),
             new_date,
         ))
     }).collect()
+}
+
+/// Quote a phrase as a reader would say it mid-sentence: a capital that only
+/// marks the start of the draft's sentence ("Tomorrow works") is dropped,
+/// while weekday names keep theirs ("next Tuesday").
+fn sentence_case_off(phrase: &str) -> String {
+    let mut chars = phrase.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 fn timestamp_in_offset(ms: i64, offset: FixedOffset) -> Option<DateTime<FixedOffset>> {

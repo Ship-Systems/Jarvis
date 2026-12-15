@@ -1855,7 +1855,9 @@ mod tests {
         let warned = append_time_warning(draft, &[line.clone()]);
         let card = json(&approval_message("act-1", &email(), &warned, 0));
         assert!(card.contains("⏰ Time check"));
-        assert!(card.contains(&line));
+        // The card is compared as serialized JSON, where the quotes are escaped.
+        let encoded_line = serde_json::to_string(&line).unwrap();
+        assert!(card.contains(encoded_line.trim_matches('"')), "{card}");
         assert_eq!(crate::interaction::draft_revision(&warned), crate::interaction::draft_revision(draft));
         assert_eq!(strip_assumes_for_send(&warned), draft);
         assert_eq!(split_assumes(&warned).0, draft);
