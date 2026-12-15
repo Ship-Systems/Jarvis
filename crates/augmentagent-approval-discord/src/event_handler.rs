@@ -999,13 +999,15 @@ impl EventHandler for Handler {
                 channel_id: Some(channel_id),
                 owner_authorized: allowed_user_id.is_some(),
             };
-            let result = run_with_typing(
+            let followup = crate::interaction::ReplyFollowup::default();
+            let result = followup.scope(run_with_typing_progress(
                 &http,
                 channel_id,
+                full_mode && crate::interaction::full_mode_enabled(),
                 crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, crate::interaction::owner_history(
                     allowed_user_id.is_some() && (is_dm || in_query_channel),
                     crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current))))),
-            ).await;
+            )).await;
             // Every message posted for a yolo turn starts with this line.
             // A reply to a relayed query says so on its first line.
             let yolo_tag = if yolo_thread {
@@ -1060,7 +1062,7 @@ impl EventHandler for Handler {
                         Some(tag) => crate::owner_text::tag_chunks(tag, chunks, DISCORD_MSG_LIMIT),
                         None => chunks,
                     };
-                    send_chunks_reply_chain(
+                    let delivered = send_chunks_reply_chain(
                         &http,
                         channel_id,
                         msg_id,
@@ -1069,6 +1071,7 @@ impl EventHandler for Handler {
                         "wiki answer chunk",
                     )
                     .await;
+                    followup.complete(delivered);
                     let final_spoken = handler.take_final_spoken(&audit_ctx.session_id);
                     // #2218 — an answer in a yolo thread is never spoken.
                     let yolo_thread = augmentagent_store::yolo_threads::closed_to_normal_turns(
@@ -1814,6 +1817,28 @@ impl EventHandler for Handler {
                             }
                         });
                     }
+                    Verb::Rework => {
+                        // #3491 (spec D6) — owner-only (checked above); the
+                        // answer is ephemeral: a link to the rework thread.
+                        if let Err(e) = defer_ephemeral(&ctx, &comp).await {
+                            warn!("failed to defer Rework: {e}");
+                            return;
+                        }
+                        let store = self.state.store.clone();
+                        let query = self.state.query_channel_id;
+                        let state = self.state.query_handler.as_ref().and_then(|handler| handler.state_dir());
+                        let action_id = cid.action_id.clone();
+                        let ctx_clone = ctx.clone();
+                        let comp_clone = comp.clone();
+                        tokio::spawn(async move {
+                            let text = open_rework_thread(&ctx_clone.http, store.as_deref(), query, state, &action_id).await;
+                            if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
+                                show_conversation_followup(&text)).await
+                            {
+                                warn!(%action_id, "failed to answer Rework: {e}");
+                            }
+                        });
+                    }
                     Verb::ReviseModal | Verb::FillAskModal | Verb::ScheduleModal => {
                         debug!("unexpected modal verb on component interaction");
                     }
@@ -2143,6 +2168,56 @@ where
 }
 
 const TYPING_REFRESH_SECS: u64 = 9;
+
+/// #3491 (spec D11) — `run_with_typing` for a full-mode turn: from five
+/// minutes in, one status message, edited every five minutes and deleted
+/// when the turn ends, so a long Claude Code session is visibly alive.
+async fn run_with_typing_progress<F, T>(http: &Http, channel_id: ChannelId, full_mode: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if !full_mode {
+        return run_with_typing(http, channel_id, fut).await;
+    }
+    let started = std::time::Instant::now();
+    let status: std::sync::Mutex<Option<MessageId>> = std::sync::Mutex::new(None);
+    let progress = async {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let elapsed = started.elapsed();
+            let Some(line) = crate::interaction::full_mode_progress(elapsed) else { continue };
+            if (elapsed.as_secs() / 60) % 5 != 0 {
+                continue;
+            }
+            let current = *status.lock().unwrap_or_else(|e| e.into_inner());
+            match current {
+                None => match channel_id.send_message(http, CreateMessage::new().content(line)).await {
+                    Ok(message) => *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.id),
+                    Err(e) => debug!("full-mode status post failed: {e}"),
+                },
+                Some(id) => {
+                    if let Err(e) = channel_id.edit_message(http, id, EditMessage::new().content(line)).await {
+                        debug!("full-mode status edit failed: {e}");
+                    }
+                }
+            }
+        }
+    };
+    let out = tokio::select! {
+        biased;
+        out = run_with_typing(http, channel_id, fut) => out,
+        _ = progress => unreachable!("the status loop runs until the answer completes"),
+    };
+    let posted = status.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(id) = posted {
+        if let Err(e) = channel_id.delete_message(http, id).await {
+            debug!("full-mode status delete failed: {e}");
+        }
+    }
+    out
+}
 
 // Private interaction replies are absent from gateway messages and REST history.
 struct OwnerMirrorKey;
@@ -2762,7 +2837,9 @@ fn classify_custom_id(raw: &str) -> Option<(String, SweptKind)> {
         | Verb::CalendarDecline
         // #3108 — a read-only view control; the card's Approve button
         // already classifies it.
-        | Verb::ShowConversation => return None,
+        | Verb::ShowConversation
+        // #3491 — opens a thread; the card's Approve button classifies it.
+        | Verb::Rework => return None,
     };
     Some((parsed.action_id, kind))
 }
@@ -3391,6 +3468,83 @@ async fn fetch_conversation_context(
     }
 }
 
+/// #3491 (spec D6) — open (or link to) a card's rework thread: a public
+/// thread in the query channel, seeded from one message, with the card's
+/// context written to `<state>/rework/<action_id>.md`. Returns the text to
+/// show the owner.
+async fn open_rework_thread(
+    http: &Arc<Http>,
+    store: Option<&augmentagent_store::Store>,
+    query: Option<ChannelId>,
+    state: Option<std::path::PathBuf>,
+    action_id: &str,
+) -> String {
+    use serenity::all::{AutoArchiveDuration, CreateThread};
+    let Some(query) = query else {
+        return "Rework needs the query channel (DISCORD_QUERY_CHANNEL_ID).".into();
+    };
+    let Some(store) = store else {
+        return "Rework is unavailable: the store is not configured.".into();
+    };
+    let action = match store.get_action_with_email(action_id) {
+        Ok(Some(action)) => action,
+        Ok(None) => return "That card no longer exists.".into(),
+        Err(error) => return format!("Rework failed: {error}"),
+    };
+    if action.action.status != "pending" {
+        return format!("This card is already {}; there is nothing to rework.", action.action.status);
+    }
+    if let Ok(Some(thread)) = store.rework_thread(action_id) {
+        return format!("Rework thread: <#{thread}>");
+    }
+    let Some(state) = state else {
+        return "Rework failed: no state directory.".into();
+    };
+    let path = crate::rework::context_path(&state, action_id);
+    let draft = action.action.draft_body.clone().unwrap_or_default();
+    let context = crate::rework::context(action_id, &action.email.from, &action.email.subject, &action.email.body, &draft);
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = path.parent().expect("context path has a parent");
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+        file.write_all(context.as_bytes())
+    })();
+    if let Err(error) = written {
+        return format!("Rework failed: could not write the context file: {error}");
+    }
+    let seed = match query
+        .send_message(http, CreateMessage::new().content(crate::rework::seed_text(action_id, &action.email.subject)))
+        .await
+    {
+        Ok(seed) => seed,
+        Err(error) => return format!("Rework failed: could not post in the query channel: {error}"),
+    };
+    let name: String = format!("rework {}", action.email.subject).chars().take(90).collect();
+    let builder = CreateThread::new(name).auto_archive_duration(AutoArchiveDuration::OneWeek);
+    let thread = match query.create_thread_from_message(http, seed.id, builder).await {
+        Ok(thread) => thread,
+        Err(error) => {
+            warn!(%action_id, "rework thread creation failed: {error}");
+            return "Could not create the rework thread. Jarvis needs the Create Public Threads permission in the query channel.".into();
+        }
+    };
+    match store.record_rework_thread(action_id, thread.id.get()) {
+        Ok(recorded) if recorded == thread.id.get() => format!("Rework thread: <#{recorded}>"),
+        // Another press won the race: keep its thread.
+        Ok(recorded) => {
+            let _ = thread.id.delete(http).await;
+            format!("Rework thread: <#{recorded}>")
+        }
+        Err(error) => {
+            let _ = thread.id.delete(http).await;
+            format!("Rework failed: could not record the thread: {error}")
+        }
+    }
+}
+
 /// #2219 — create the yolo thread for a `/yolo` command and return the text
 /// to reply with in the parent channel. The thread is recorded in the
 /// registry before the intro is posted, so there is never a moment when a
@@ -3576,7 +3730,7 @@ async fn send_chunks_reply_chain(
     chunks: Vec<String>,
     attachments: Vec<CreateAttachment>,
     label: &str,
-) {
+) -> bool {
     let total = chunks.len();
     let mut prev_msg_id: Option<MessageId> = None;
     let mut failed_count: usize = 0;
@@ -3620,6 +3774,8 @@ async fn send_chunks_reply_chain(
             warn!("failed to post {label} truncation notice: {e}");
         }
     }
+
+    total > 0 && failed_count == 0
 }
 
 /// Send a single chunk with one retry. Returns the sent message id on

@@ -240,6 +240,18 @@ job is ever made required, do not require a job that can be skipped through
 `needs`; add one static job per workflow that runs with `if: always()` and
 fails unless the jobs it depends on succeeded, and require that.
 
+### Merge queue
+
+Main merges through a merge queue. Every validation workflow with a Linux
+job also triggers on `merge_group`, where GitHub applies no path filters,
+and `targeted` waits for the group's own runs (`event=merge_group`, head =
+the group commit, base = `merge_group.base_sha`). macOS legs skip merge
+groups (`if: github.event_name != 'merge_group'`; the model-router leg
+through `mac-paths`, which reports `macos=false` for a group): a group has
+a fresh ref, so it would not batch, and main's push run covers macOS after
+the merge. `scripts/tests/ci_contract_test.py` and
+`scripts/tests/ci_targeted_test.py` pin both rules.
+
 ## Where the goals are not met
 
 - **`macos.yml` and `check (macos-latest)` do not wait for Linux.**

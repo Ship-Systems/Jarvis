@@ -88,6 +88,23 @@ class ContractTests(unittest.TestCase):
    self.assertEqual((root/'scripts/ci-contract.json').read_bytes(),before)
    (root/'.github/workflows/undeclared.yml').write_text('on: workflow_dispatch\njobs: {}\n')
    with self.assertRaisesRegex(ValueError,'unclassified workflow'):sync.generate(root)
+ def test_sync_passes_pull_request_or_merge_group_shas(self):
+  sync=load_sync('sync_inputs')
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d);(root/'.github/workflows').mkdir(parents=True);(root/'scripts').mkdir()
+   policy=yaml_dump_concurrency(sync)
+   for name,expr in [('pr','${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}'),
+                     ('both','${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}..${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}')]:
+    (root/'.github/workflows'/(name+'.yml')).write_text('name: x\non:\n  pull_request:\n  merge_group:\n    types: [checks_requested]\n'+policy+'jobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: git log "'+expr+'"\n')
+   result=sync.generate(root)
+   for name in ['pr','both']:
+    self.assertEqual(result['commands'][name+'/check/0']['body'],'git log "${CI_CONTRACT_BASE}..${CI_CONTRACT_HEAD}"',name)
+    raw=(root/'.github/workflows'/(name+'.yml')).read_text()
+    self.assertIn('--input-base \\"${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}\\" --input-head \\"${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}\\"',raw,raw)
+    self.assertEqual(result['workflows']['.github/workflows/'+name+'.yml']['events']['merge_group'],{'types':['checks_requested']})
+   # Regeneration is stable.
+   before={n:(root/'.github/workflows'/(n+'.yml')).read_text() for n in ['pr','both']};sync.generate(root)
+   self.assertEqual({n:(root/'.github/workflows'/(n+'.yml')).read_text() for n in ['pr','both']},before)
  def test_paths_matrix_and_unsupported_platform_do_not_claim_pass(self):
   with tempfile.TemporaryDirectory() as d:
    root=Path(d);c=self.fixture(root,matrix=['ubuntu-latest','macos-latest']);p=ci.plan(c,self.args(root))
@@ -185,6 +202,24 @@ class ContractTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    root=Path(d);c=self.fixture(root);job=c['workflows']['.github/workflows/test.yml']['jobs']['check'];job['env']={'X':'${{ secrets.UNDECLARED }}'}
    self.assertEqual(ci.plan(c,self.args(root))['checks'][0]['status'],'remote_required')
+ def test_merge_queue_skip_is_pull_request_semantics_outside_github(self):
+  # The local controller and the PR runs it mirrors are never merge groups.
+  self.assertEqual(ci.MERGE_QUEUE_SKIP,"github.event_name != 'merge_group'")
+  for osname in ['linux','darwin']:self.assertTrue(ci.condition(ci.MERGE_QUEUE_SKIP,osname))
+  with self.assertRaises(ValueError):ci.condition("github.event_name == 'merge_group'",'linux')
+ def test_macos_legs_never_run_in_merge_groups(self):
+  # A merge group gets a fresh ref, so a macOS leg there would not batch, and
+  # main's own push run covers macOS after the merge. Every macOS job of a
+  # workflow that runs for merge groups skips them: directly, or through the
+  # model-router path gate, which reports no macOS change for a group.
+  c=json.loads((ROOT/'scripts/ci-contract.json').read_text());sync=load_sync('sync_merge_group');seen=set()
+  for path,w in c['workflows'].items():
+   if w['role']!='validation' or 'merge_group' not in w['events']:continue
+   for name in sync.macos_jobs(yaml_load(ROOT/path)):
+    seen.add(Path(path).name+':'+name);gate=MACOS_GATES.get((path,name))
+    self.assertEqual(w['jobs'][name].get('if'),gate[1] if gate else ci.MERGE_QUEUE_SKIP,path+':'+name)
+  self.assertEqual(seen,{'rust.yml:macos-check','dashboard-sessions.yml:sessions-macos','model-router.yml:installer-macos',
+   'browser-sidecar.yml:synthetic-page-macos','computer-use.yml:browser-macos'})
  def test_macos_jobs_mirror_their_linux_jobs(self):
   c=json.loads((ROOT/'scripts/ci-contract.json').read_text())
   self.assertEqual(mirror_drift(c),[])
@@ -228,10 +263,10 @@ class ContractTests(unittest.TestCase):
    repo=Path(d)/'repo';repo.mkdir();out=Path(d)/'out'
    git=lambda *a:subprocess.run(['git','-c','user.name=t','-c','user.email=t@example.invalid','-c','commit.gpgsign=false',*a],cwd=repo,check=True,capture_output=True,text=True).stdout.strip()
    git('init','-q');(repo/'README.md').write_text('x\n');git('add','.');git('commit','-qm','base');base=git('rev-parse','HEAD')
-   def decide(path,event_base):
+   def decide(path,event_base,event='pull_request'):
     git('checkout','-q','--detach',base);target=repo/path;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(path+'\n')
     git('add','.');git('commit','-qm',path);head=git('rev-parse','HEAD');out.write_text('')
-    env={'PATH':os.environ['PATH'],'GITHUB_OUTPUT':str(out),'MACOS_PATHS_BASE':base if event_base else '','MACOS_PATHS_HEAD':head if event_base else ''}
+    env={'PATH':os.environ['PATH'],'GITHUB_OUTPUT':str(out),'GITHUB_EVENT_NAME':event,'MACOS_PATHS_BASE':base if event_base else '','MACOS_PATHS_HEAD':head if event_base else ''}
     done=subprocess.run(['bash','--noprofile','--norc','-e','-o','pipefail','-c',body],cwd=repo,env=env,capture_output=True,text=True)
     self.assertEqual(done.returncode,0,done.stderr);return out.read_text()
    for path in ['docs/ci/macos-batching.md','README.md','scripts/ci-targeted.py','crates/augmentagent-cli/src/main.rs','scripts/tests/autoship_hosted_ci_test.py']:
@@ -241,6 +276,8 @@ class ContractTests(unittest.TestCase):
                 'scripts/tests/runpod-adapter-uninstall.test.sh','scripts/lib/install-launchd-plist.sh','docs/macos-parity-inventory.json',
                 'scripts/tests/model_router_retirement_test.py','.github/workflows/model-router.yml','scripts/ci-contract.json']:
     self.assertEqual(decide(path,True),'macos=true\n',path)
+    # A merge group has no pull_request shas; main's push run covers macOS.
+    self.assertEqual(decide(path,False,'merge_group'),'macos=false\n','merge group: '+path)
  def test_validation_rust_jobs_restore_the_warm_cache_without_writing(self):
   # rust-cache.yml is the only writer; a job only hits its cache when the key
   # inputs (runner label, toolchain, CARGO* env) match the warm job's.
@@ -361,6 +398,8 @@ class RetiredBrowserStack(unittest.TestCase):
 def load_sync(name):
  syncspec=importlib.util.spec_from_file_location(name,ROOT/'scripts/ci-contract-sync.py');sync=importlib.util.module_from_spec(syncspec);syncspec.loader.exec_module(sync)
  return sync
+def yaml_dump_concurrency(sync):
+ return 'concurrency:\n  group: '+json.dumps(sync.PR_CONCURRENCY['group'])+'\n  cancel-in-progress: '+json.dumps(sync.PR_CONCURRENCY['cancel-in-progress'])+'\n'
 def yaml_load(path):
  import yaml
  return yaml.safe_load(path.read_text())
@@ -401,7 +440,8 @@ def mirror_drift(contract):
   gate=MACOS_GATES.get((mac_path,mac_name))
   if gate and (gate[0] not in mac.get('needs',[]) or runner(workflows[mac_path]['jobs'].get(gate[0],{'runs-on':''}))!='ubuntu-latest'):
    drift.append(mac_name+': path gate must be a Linux job it needs: '+gate[0])
-  for job,os_name,allowed in [(mac,'macos-latest',gate[1] if gate else None)]+[(j,'ubuntu-latest',None) for j in linux]:
+  skip=ci.MERGE_QUEUE_SKIP if 'merge_group' in workflows[mac_path]['events'] else None
+  for job,os_name,allowed in [(mac,'macos-latest',gate[1] if gate else skip)]+[(j,'ubuntu-latest',None) for j in linux]:
    if job.get('if')!=allowed or runner(job)!=os_name:drift.append('job must run only on '+os_name+': '+str(job.get('name')))
   expected=[]
   for j in linux:

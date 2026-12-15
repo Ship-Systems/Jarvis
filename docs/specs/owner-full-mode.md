@@ -296,10 +296,10 @@ written from inbound content can carry instructions (prompt injection).
     - The intercom hooks will register each full-mode turn as an intercom session (OT6).
   - **What carries over from F8:**
     - Kept: memory MCP, through `--mcp-config`; the `AUGMENTAGENT_DB` env; and `approval_context::inject`.
-    - Dropped: newsletter, computer, model-switch, tabagent, composio-auth, compute, phone, voice and
-      approvals-history. Shell and the owner's MCP servers cover them.
+    - Also kept (amendment A8): newsletter, computer, model-switch, composio-auth, compute, phone and voice.
+      Approvals-history needs no grant: the shell covers it.
     - TabAgent comes from the owner's `~/.claude.json`, with its full tool set, not the guarded subset in
-      `docs/TABAGENT.md` (N7).
+      `docs/TABAGENT.md` (N7). A dashboard turn sets `TABAGENT_RUN_ID=web:<turn id>` (A8).
     - `audit_notifier` is off for full-mode turns, since the owner is in the conversation. The audit log is
       still written.
   - **Appended prompt.** A new prompt file `wiki-owner-full.md` sits beside `wiki-ask.md`. It keeps
@@ -636,3 +636,22 @@ not on missing intent. Each is a check at the start of its stage:
 - **A4. Dashboard auth.** Node records how `requireAuth` admitted each request and sends `full_mode` on
   `turn.submit` only for an Access login. The daemon socket trusts that field; the socket is owner-only, and
   under D1 a process that can reach it already has the daemon user's reach.
+- **A5. Progress line (Stage 3).** The Discord status message shows elapsed time and the `/stop` hint, not
+  the last tool started: that needs a progress channel from the stream parser (channel-core) to the
+  Discord handler (approval-discord), which share no dependency today. Deferred; trigger: the owner asks for
+  it.
+- **A6. Discord commands (Stage 3).** `/stop`, `/cancel` and `/reset` are handled in `owner_text_command`
+  using the existing running-turn registry and `reset_imessage_owner_conversation` (which already clears a
+  Discord binding from both tables). `cancel all` is not mapped on Discord. A degraded turn is the normal
+  `answer` run with the marker cleared, so it gets the normal preset and provider chain.
+- **A7. Rework (Stage 5).** The button shows on every pending card; without a query channel, pressing it
+  explains that one is needed (the card layout does not know the channel). `approvals set-text` replaces the
+  draft with `revise_pending_action` and posts a fresh card through the broker, as Revise does; the old card's
+  Approve goes stale through its draft fingerprint. Degraded turns cannot run it because `ask_opts` has no
+  grant for it. Rework threads are recorded in `rework_threads` (one per card; a second press links to it).
+- **A8. Tool parity (follow-up).** The first build dropped the per-turn Jarvis tools and left the owner's
+  TabAgent server untagged, so the dashboard's live browser preview and "Show work" had no run to follow.
+  `answer_full` now attaches the same per-turn tools as `answer` (newsletter, computer, model-switch,
+  composio-auth, compute, phone, voice), and sets `TABAGENT_RUN_ID=web:<turn id>` on dashboard turns; the
+  owner's stdio TabAgent server reads it (TabAgent RD12) and tags its browser session, which the live view
+  looks up by run.
