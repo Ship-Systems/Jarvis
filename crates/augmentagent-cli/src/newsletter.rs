@@ -2120,6 +2120,7 @@ mod tests {
             base: validated_url(&format!("http://{address}")).unwrap(),
             token: "test-secret".into(),
             client: Client::new(),
+            timeouts: (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
         };
 
         let task = api.call(Method::GET, "v1/tasks/synthetic", None, None).await.unwrap();
@@ -2263,6 +2264,7 @@ mod tests {
             base: validated_url(&format!("http://{address}")).unwrap(),
             token: "test-secret".into(),
             client: Client::new(),
+            timeouts: (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
         };
         let value = api
             .call(
