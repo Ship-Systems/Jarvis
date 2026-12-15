@@ -605,7 +605,17 @@ impl<L: LinkedInApi, R: Reasoner + 'static> LinkedInChannel<L, R> {
                     draft_prompt,
                     [email.body.as_str()],
                 );
-                let draft = match self.reasoner.call(&draft_opts, &draft_prompt).await {
+                let _ = &draft_opts;
+                // #3491 (spec D5) — research tools through the bridge, else the classic draft.
+                let draft = match augmentagent_channel_core::draft_research::research_draft(
+                    self.reasoner.as_ref(),
+                    std::fs::read_to_string(self.config.skill_dir.join("SKILL.md")).unwrap_or_default(),
+                    self.config.wiki_root.clone(),
+                    &email.message_id,
+                    &draft_prompt,
+                )
+                .await
+                {
                     Ok(s) => s.trim().to_string(),
                     Err(e) => {
                         error!(message_id = %email.message_id, "draft call failed: {e}");
@@ -1016,12 +1026,18 @@ impl<L: crate::api::LinkedInApi + 'static, R: Reasoner + 'static> LinkedInFeedEn
             draft_user_message(&email, "", "", "", "", ""),
             [email.body.as_str()],
         );
-        let draft = self
-            .reasoner
-            .call(&draft_opts, &draft_prompt)
-            .await?
-            .trim()
-            .to_string();
+        let _ = &draft_opts;
+        // #3491 (spec D5) — research tools through the bridge, else the classic draft.
+        let draft = augmentagent_channel_core::draft_research::research_draft(
+            self.reasoner.as_ref(),
+            std::fs::read_to_string(self.config.skill_dir.join("SKILL.md")).unwrap_or_default(),
+            self.config.wiki_root.clone(),
+            &email.message_id,
+            &draft_prompt,
+        )
+        .await?
+        .trim()
+        .to_string();
 
         if self.config.dry_run {
             self.store.log_action(
