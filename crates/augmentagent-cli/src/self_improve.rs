@@ -125,6 +125,11 @@ mod policy_hold;
 mod legacy_readmission;
 #[path = "self_improve_closed_targets.rs"]
 mod closed_targets;
+#[path = "self_improve_superseded_prs.rs"]
+mod superseded_prs;
+#[cfg(test)]
+#[path = "self_improve_superseded_prs_tests.rs"]
+mod superseded_prs_tests;
 #[path = "self_improve_attempt_cap.rs"]
 mod attempt_cap;
 #[path="self_improve_scope_policy.rs"]
