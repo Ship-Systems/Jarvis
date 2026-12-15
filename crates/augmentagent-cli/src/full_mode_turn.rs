@@ -40,6 +40,7 @@ impl crate::WikiQuerier {
         // CLI beside the owner's own; the allowlist entries they add are
         // moot under skip-permissions.
         crate::enable_newsletter_tools(&mut opts, ctx);
+        crate::set_origin_session(&mut opts, ctx);
         crate::computer_tool::configure(&mut opts, ctx, &self.repo_root);
         crate::model_tool::configure(
             &mut opts,

@@ -13253,6 +13253,8 @@ impl QueryHandler for WikiQuerier {
             }
         }
 
+        set_origin_session(&mut opts, ctx);
+
         // #1288 — per-turn environment from the surface running this turn
         // (Slack's inbound file directory, which the scope guard and the
         // Codex bridge grant read-only). Empty for Discord turns.
@@ -13672,6 +13674,18 @@ fn enable_newsletter_tools(
     ctx: &augmentagent_approval_discord::AuditCtx,
 ) {
     configure_newsletter_tools(opts, ctx, std::env::var("NEWSLETTERBUDDY_URL").ok().as_deref());
+}
+
+/// Dashboard approval links: a card created during a web turn records which
+/// turn made it (`action_origins`), so the session shows it with a link to
+/// the approvals rail. Set for every surface and in full mode too, so all
+/// turns keep one tool surface (surface conformance); the store records only
+/// `web:<thread>:<turn>` values.
+pub(crate) fn set_origin_session(
+    opts: &mut augmentagent_channel_core::reasoner::ReasonerOpts,
+    ctx: &augmentagent_approval_discord::AuditCtx,
+) {
+    opts.env.push(("AUGMENTAGENT_ORIGIN_SESSION".into(), ctx.session_id.clone()));
 }
 
 fn configure_newsletter_tools(

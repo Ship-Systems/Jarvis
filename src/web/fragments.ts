@@ -6,6 +6,7 @@
 import { inboxSeenSeq, markInboxSeen } from "../db";
 import { INBOX_THREAD_ID } from "./inboxPush";
 import { Router, type Request, type Response } from "express";
+import { getThreadApprovals, type ThreadApproval } from "../db";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
@@ -192,7 +193,30 @@ function logLocals(db: ReadDb, threadId: string) {
   const thread = db.getThread(threadId);
   const log = threadLog(db, threadId, {});
   const controls = db.loopControls([...new Set(log.messages.map((m) => m.turn_id))]);
-  return { thread, rows: logRows(log, controls), clockTime };
+  // Cards this thread's turns created, shown under the turn with a link
+  // that opens them in the approvals rail.
+  const approvalsByTurn = new Map<string, ThreadApproval[]>();
+  for (const a of getThreadApprovals(threadId)) {
+    const list = approvalsByTurn.get(a.turnId) ?? [];
+    list.push(a);
+    approvalsByTurn.set(a.turnId, list);
+  }
+  return { thread, rows: logRows(log, controls), clockTime, approvalsByTurn, platformLabel, approvalStatusLabel };
+}
+
+const APPROVAL_STATUS: Record<string, string> = {
+  pending: "Waiting for approval",
+  dry_run: "Waiting for approval",
+  sending: "Sending",
+  sent: "Sent",
+  scheduled: "Scheduled",
+  rejected: "Skipped",
+  skipped: "Skipped",
+  superseded: "Replaced by a newer draft",
+  error: "Failed",
+};
+export function approvalStatusLabel(status: string): string {
+  return APPROVAL_STATUS[status] ?? status.charAt(0).toUpperCase() + status.slice(1);
 }
 
 /**
