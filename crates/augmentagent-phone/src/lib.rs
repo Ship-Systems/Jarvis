@@ -196,10 +196,6 @@ impl PhoneConfig {
     }
     pub fn with_live(mut self, live: Option<live_config::LiveConfig>) -> Self {
         self.live = live;
-        if self.live.is_some() {
-            self.fast = None;
-            self.preemptive = false;
-        }
         self
     }
     pub fn with_inbound(mut self, inbound: Option<inbound::InboundConfig>) -> Result<Self, Error> {

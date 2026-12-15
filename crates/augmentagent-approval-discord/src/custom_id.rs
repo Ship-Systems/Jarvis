@@ -73,6 +73,10 @@ pub enum Verb {
     HeartbeatSnooze3d,
     /// Snooze a heartbeat item for one week.
     HeartbeatSnooze1w,
+    /// #3491 (spec D6) — "Rework in full mode" on a pending card: opens (or
+    /// links to) a Discord thread where the owner reworks the draft in a
+    /// full-mode turn. Owner-only; never changes the action itself.
+    Rework,
 }
 
 impl Verb {
@@ -98,6 +102,7 @@ impl Verb {
             Self::HeartbeatDone => "heartbeat_done",
             Self::HeartbeatSnooze3d => "heartbeat_snooze_3d",
             Self::HeartbeatSnooze1w => "heartbeat_snooze_1w",
+            Self::Rework => "rework",
         }
     }
 
@@ -123,6 +128,7 @@ impl Verb {
             "heartbeat_done" => Self::HeartbeatDone,
             "heartbeat_snooze_3d" => Self::HeartbeatSnooze3d,
             "heartbeat_snooze_1w" => Self::HeartbeatSnooze1w,
+            "rework" => Self::Rework,
             _ => return None,
         })
     }
@@ -220,5 +226,12 @@ mod tests {
     fn fits_under_discord_limit() {
         let cid = CustomId::new("550e8400-e29b-41d4-a716-446655440000", Verb::ReviseModal);
         assert!(cid.to_string().len() < 100);
+    }
+
+    #[test]
+    fn rework_round_trips() {
+        let id = CustomId::new("act-9", Verb::Rework).to_string();
+        assert_eq!(id, "aa:act-9:rework");
+        assert_eq!(CustomId::parse(&id).map(|c| c.verb), Some(Verb::Rework));
     }
 }

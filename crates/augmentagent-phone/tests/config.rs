@@ -1,5 +1,26 @@
-use augmentagent_phone::config::Settings;
+use async_trait::async_trait;
+use augmentagent_phone::{
+    config::Settings, Clock, DialRequest, ProviderError, Telephony,
+};
 use std::collections::HashMap;
+
+struct RollbackClock;
+impl Clock for RollbackClock {
+    fn now_ms(&self) -> i64 {
+        0
+    }
+}
+
+struct RollbackProvider;
+#[async_trait]
+impl Telephony for RollbackProvider {
+    async fn create(&self, _: DialRequest) -> Result<String, ProviderError> {
+        unreachable!("rollback configuration must not dial")
+    }
+    async fn hangup(&self, _: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
 fn values() -> HashMap<&'static str, String> {
     [
     ("AUGMENTAGENT_PHONE_ENABLED","1"),
@@ -519,6 +540,55 @@ fn live_backend_is_explicit_requires_its_own_key_and_keeps_legacy_flags_inert() 
         env.insert("AUGMENTAGENT_PHONE_VOICE_BACKEND",invalid.into());
         assert!(Settings::from_lookup(|k|env.get(k).cloned()).is_err());
     }
+}
+
+#[test]
+fn rollback_from_live_restores_configured_relay_fast_layer_without_enabling_it_on_live() {
+    use augmentagent_phone::{
+        fast::FastLayerConfig,
+        live_config::LiveConfig,
+        PhoneConfig,
+    };
+
+    let config = PhoneConfig::new(
+        true,
+        "https://phone.example.test",
+        "rollback-test-verification-secret-32",
+        vec![],
+    )
+    .unwrap()
+    .with_fast_layer(Some(FastLayerConfig::default()))
+    .with_preemptive(true)
+    .with_live(Some(LiveConfig::new("synthetic-live-key".into()).unwrap()));
+    let dir = tempfile::tempdir().unwrap();
+    let service = augmentagent_phone::PhoneService::new(
+        std::sync::Arc::new(augmentagent_store::Store::open(dir.path().join("db")).unwrap()),
+        std::sync::Arc::new(RollbackProvider),
+        std::sync::Arc::new(RollbackClock),
+        config,
+    );
+    assert!(service.fast_layer().is_none());
+    assert!(!service.preemptive());
+
+    let config = PhoneConfig::new(
+        true,
+        "https://phone.example.test",
+        "rollback-test-verification-secret-32",
+        vec![],
+    )
+    .unwrap()
+    .with_fast_layer(Some(FastLayerConfig::default()))
+    .with_preemptive(true)
+    .with_live(Some(LiveConfig::new("synthetic-live-key".into()).unwrap()))
+    .with_live(None);
+    let service = augmentagent_phone::PhoneService::new(
+        std::sync::Arc::new(augmentagent_store::Store::open(dir.path().join("rollback-db")).unwrap()),
+        std::sync::Arc::new(RollbackProvider),
+        std::sync::Arc::new(RollbackClock),
+        config,
+    );
+    assert!(service.fast_layer().is_some());
+    assert!(service.preemptive());
 }
 
 #[test]
