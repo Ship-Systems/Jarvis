@@ -251,7 +251,7 @@ elif a[:2]==['api','user']: print('fixture-owner')
 elif a[:2]==['api','repos/fixture-owner/project/issues/10']: print(json.dumps(dict(number=10,state='open',labels=[])))
 elif a[:2]==['pr','view']:
     if '--jq' in a or '-q' in a: print(s['head'])
-    else: print(json.dumps(dict(id='PR_fixture20',number=20,url='https://github.com/fixture-owner/project/pull/20',baseRefName='main',headRefName='agent-fix/issue-10',isCrossRepository=False,headRepositoryOwner=dict(login='fixture-owner'),author=dict(login='fixture-owner'),title='Fix synthetic addition',body='Automated self-improvement for #10.\n- complexity (scoping pass): medium',closingIssuesReferences=[],labels=[],mergeable='MERGEABLE',isDraft=s['draft'],state='MERGED' if (root/'merged').exists() else 'OPEN',headRefOid=s['head'])))
+    else: print(json.dumps(dict(id='PR_fixture20',number=20,url='https://github.com/fixture-owner/project/pull/20',baseRefName='main',headRefName='agent-fix/issue-10',isCrossRepository=False,headRepositoryOwner=dict(login='fixture-owner'),author=dict(login='fixture-owner'),title='Fix synthetic addition',body='Automated self-improvement for #10.\n- complexity (scoping pass): medium',closingIssuesReferences=[],labels=[],mergeable='MERGEABLE',isDraft=s['draft'],state='MERGED' if (root/'merged').exists() else 'OPEN',headRefOid=s['head'],mergeCommit=dict(oid='e'*40) if (root/'merged').exists() else None)))
 elif a[:2]==['issue','view']: print(json.dumps(dict(body='Fix synthetic addition',author=dict(login='fixture-owner'))))
 elif a[:2]==['pr','diff']: print('src/synthetic.rs')
 elif a[:2]==['pr','checks']:
@@ -266,6 +266,13 @@ elif a[:2]==['api','graphql']:
         sys.exit(0)
     if fields['query'].startswith('query AutoshipDirectMergePolicy'):
         print(json.dumps(dict(data=dict(repository=dict(mergeQueue=None)))))
+        sys.exit(0)
+    if fields['query'].startswith('query($owner'):
+        done=s['checks'] in ('SUCCESS','FAILURE')
+        check=dict(__typename='CheckRun',name='targeted',status='COMPLETED' if done else 'IN_PROGRESS',conclusion=s['checks'] if done else None)
+        print(json.dumps(dict(data=dict(repository=dict(pullRequest=dict(state='MERGED' if (root/'merged').exists() else 'OPEN',
+            isDraft=s['draft'],headRefOid=s['head'],isInMergeQueue=(root/'queued').exists(),autoMergeRequest=None,
+            commits=dict(nodes=[dict(commit=dict(statusCheckRollup=dict(contexts=dict(nodes=[check]))))])))))))
         sys.exit(0)
     assert fields['query'].startswith('mutation ')
     assert fields['head']==s['head']
@@ -313,9 +320,10 @@ elif a[:2]==['pr','edit']: time.sleep(30)
 elif a[:2]==['pr','ready']:
     assert s['draft'], 'already-ready PR must retain its original state'
 elif a[:2]==['pr','merge']:
-    assert a[a.index('--match-head-commit')+1]==s['head']
+    # Approved PRs go to the merge queue; the queue, not autoship, merges.
+    assert '--auto' in a and a[a.index('--match-head-commit')+1]==s['head']
     if s['fail_merge']: sys.exit(1)
-    (root/'merged').write_text(s['head'])
+    (root/'queued').write_text(s['head'])
 else: raise Exception('unexpected call '+repr(a))
 "#).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -450,55 +458,75 @@ else: raise Exception('unexpected call '+repr(a))
         let owner_index=std::fs::read(root.join(".git/index")).unwrap();
         let owner_head=run("git", &["rev-parse","HEAD"],&root).await.unwrap().1;
         std::fs::write(fixture_root.join("calls"),"").unwrap();
+        // A red required check is CI repair's: never enqueued.
+        scenario("FAILURE",false,false,&head);
+        assert!(targeted::work_once(&root,id).await.unwrap().is_idle());
+        assert!(!fixture_root.join("queued").exists());
+        // Pending is fine: the queue waits for the checks.
         scenario("PENDING",false,false,&head);
         assert!(targeted::work_once(&root,id).await.unwrap().is_idle());
+        assert!(fixture_root.join("queued").exists(),"approved pending PR was not enqueued");
         assert!(!fixture_root.join("merged").exists());
+        // Already queued: no second enqueue.
+        assert!(targeted::work_once(&root,id).await.unwrap().is_idle());
+        // The queue merges it once the checks pass.
         scenario("SUCCESS",false,false,&head);
+        std::fs::write(fixture_root.join("merged"),&head).unwrap();
         let report=if std::env::var("AUTOSHIP_TARGETED_SWEEP").as_deref() == Ok("background") {
             run_once(&root,false).await.unwrap()
         } else { targeted::work_once(&root,id).await.unwrap() };
-        assert!(!report.is_idle(),"approved command did not reconcile: {}",report.message);
+        assert!(!report.is_idle(),"queue merge was not reconciled: {}",report.message);
         let store=WorkflowStore::open_read_only(&workflow::path()).unwrap().unwrap();
         let state=store.snapshot(id).unwrap().unwrap();
         assert_eq!(state.checkpoint.stage,Stage::Merged);
         assert_eq!(state.model_calls,before_calls);
-        assert_eq!(store.merge_allowance(chrono::Utc::now().timestamp_millis(),5).unwrap().confirmed,1);
         drop(store);
         targeted::work_once(&root,id).await.unwrap();
         let calls=std::fs::read_to_string(fixture_root.join("calls")).unwrap();
         let calls:Vec<Vec<String>>=calls.lines().map(|s|serde_json::from_str(s).unwrap()).collect();
         assert!(!calls.iter().any(|a|a.starts_with(&["pr".into(),"list".into()])),"targeted execution swept repository inventory");
-        assert_eq!(calls.iter().filter(|a|a.iter().any(|s|s.starts_with("query=mutation "))).count(),1);
+        assert_eq!(calls.iter().filter(|a|a.iter().any(|s|s.starts_with("query=mutation "))).count(),0,"no direct merge past the queue");
+        assert_eq!(calls.iter().filter(|a|a.starts_with(&["pr".into(),"merge".into()])).count(),1,"enqueued exactly once");
         assert_eq!(std::fs::read_to_string(root.join("owner-note.txt")).unwrap(),"owner unsaved fixture");
         assert_eq!(std::fs::read(root.join(".git/index")).unwrap(),owner_index);
         assert_eq!(run("git", &["rev-parse","HEAD"],&root).await.unwrap().1,owner_head);
-        std::fs::write(fixture_root.join("reconciliation-verified"),b"selected approved PR merged once without models").unwrap();
+        std::fs::write(fixture_root.join("reconciliation-verified"),b"selected approved PR enqueued once and reconciled without models").unwrap();
         return;
     }
 
-    scenario("PENDING", false, false, &head);
+    let queued = || fixture_root.join("queued").exists();
+    let merge_calls = || std::fs::read_to_string(fixture_root.join("calls")).unwrap().lines()
+        .filter(|line| serde_json::from_str::<Vec<String>>(line).unwrap().starts_with(&["pr".into(),"merge".into()])).count();
+    // Red required check: CI repair's, never enqueued.
+    scenario("FAILURE", true, false, &head);
     assert_eq!(merge_sweep(&root, false).await, 0);
-    scenario("SUCCESS", false, true, &head);
+    assert!(!queued() && merge_calls() == 0);
+    // A refused enqueue readies the draft, fails softly and keeps it ready.
+    scenario("PENDING", true, true, &head);
     assert_eq!(merge_sweep(&root, false).await, 0);
-    scenario("SUCCESS", true, true, &head);
-    assert_eq!(merge_sweep(&root, false).await, 0);
+    assert!(!queued());
     let calls = std::fs::read_to_string(fixture_root.join("calls")).unwrap();
-    assert!(calls.lines().any(|line| line.contains("--undo")), "failed draft merge restores draft state");
+    assert!(calls.lines().any(|line| line.starts_with(r#"["pr", "ready""#) || line.starts_with(r#"["pr","ready""#)), "draft readied before enqueue");
+    assert!(!calls.lines().any(|line| line.contains("--undo")), "a failed enqueue must not re-draft the PR");
     assert_eq!(ready_for_merge(&root, 20, None,||panic!("unknown draft state cannot dispatch")).await, None);
-    scenario("SUCCESS", false, false, &"b".repeat(40));
+    // A head the approval does not cover is never enqueued.
+    scenario("PENDING", false, false, &"b".repeat(40));
     assert_eq!(merge_sweep(&root, false).await, 0);
-    scenario("SUCCESS", false, false, &head);
-    let mut advanced: serde_json::Value = serde_json::from_slice(&std::fs::read(fixture_root.join("scenario")).unwrap()).unwrap();
-    advanced["base"] = serde_json::json!("d".repeat(40));
-    std::fs::write(fixture_root.join("scenario"),serde_json::to_vec(&advanced).unwrap()).unwrap();
-    assert_eq!(merge_sweep(&root, false).await, 0, "approval cannot cover advanced remote main");
-    scenario("SUCCESS", false, false, &head);
+    assert!(!queued());
+    scenario("PENDING", false, false, &head);
     assert_eq!(merge_sweep(&root, true).await, 0);
-    assert!(!fixture_root.join("merged").exists());
+    assert!(!queued(), "dry run enqueues nothing");
     let started = std::time::Instant::now();
     assert!(!write_optional_pr_note(&root, "20", "Optional reviewer observation").await);
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    assert_eq!(merge_sweep(&root, false).await, 0, "uncertain merge requires explicit reconciliation before another mutation");
+    // Approved with pending checks: enqueued, retried after the refusal above.
+    let before = merge_calls();
+    assert_eq!(merge_sweep(&root, false).await, 0, "the queue merges, not the sweep");
+    assert!(queued(), "approved pending PR was not enqueued");
+    assert_eq!(merge_calls(), before + 1);
+    // Idempotent: an already-queued PR is not enqueued again.
+    assert_eq!(merge_sweep(&root, false).await, 0);
+    assert_eq!(merge_calls(), before + 1, "already-queued PR was re-enqueued");
     assert!(!fixture_root.join("merged").exists());
     let calls = std::fs::read_to_string(fixture_root.join("calls")).unwrap();
     let mutations = calls.lines().filter(|line| {
@@ -506,12 +534,10 @@ else: raise Exception('unexpected call '+repr(a))
         args.starts_with(&["api".into(),"graphql".into()])
             && args.iter().any(|argument|argument.starts_with("query=mutation "))
     }).count();
-    assert_eq!(mutations, 1, "all later sweeps must preserve the original pending mutation");
-    let allowance = merge_allowance_status().unwrap();
-    assert_eq!((allowance.confirmed, allowance.pending, allowance.remaining, allowance.available), (0, 1, 5, 4));
+    assert_eq!(mutations, 0, "no direct merge past the queue");
     assert!(recorded_approval(opened_pr_for(&opened_prs_path(), 10).as_ref(), 20, Some(&head)).reviewed,
-        "waiting for reconciliation must retain reviewed evidence");
-    std::fs::write(fixture_root.join("reconciliation-verified"), b"pending retained; no replay").unwrap();
+        "waiting for the queue must retain reviewed evidence");
+    std::fs::write(fixture_root.join("reconciliation-verified"), b"approved PR enqueued once; no direct merge").unwrap();
 }
 
 #[test]

@@ -21,7 +21,9 @@ pub mod codex_tools;
 mod native_tool_readiness;
 pub mod cooldown;
 pub mod conversation_view;
+pub mod crm_review;
 pub mod crm_ship_leads;
+pub mod crm_strength;
 pub mod crm_tags;
 pub mod decision;
 // #2422 — default-off, per-platform "a new DM arrived" owner-alert policy.
@@ -51,6 +53,7 @@ pub mod providers;
 pub mod public_report;
 pub mod reasoner;
 pub mod relative_dates;
+pub mod stale_time;
 pub mod resolve;
 pub mod run_resources;
 pub mod secret_loader;

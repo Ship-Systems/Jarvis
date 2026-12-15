@@ -14,12 +14,12 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="/favicon.ico" sizes="32x32">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="stylesheet" href="/tailwind.css">
+  <link rel="stylesheet" href="<%= (locals.asset || String)('/tailwind.css') %>">
   <script src="/vendor/htmx.min.js" integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"></script>
   <script src="/vendor/sse.min.js" integrity="sha384-A986SAtodyH8eg8x8irJnYUk7i9inVQqYigD6qZ9evobksGNIXfeFvDwLSHcp31N"></script>
   <script src="/vendor/tabagent-replay-player.js" integrity="sha384-CxMyPi3jF4SqNg8iWIleoN0Oq7Q0PxQbBygU3CDtAUBGdI/7Om/MBnfZa4/oIZf/" defer></script>
-  <script src="/web.js" defer></script>
-  <script src="/web-live.js" defer></script>
+  <script src="<%= (locals.asset || String)('/web.js') %>" defer></script>
+  <script src="<%= (locals.asset || String)('/web-live.js') %>" defer></script>
 </head>
 <body class="j-body" hx-ext="sse" sse-connect="/api/web/events" data-thread="<%= thread ? thread.id : '' %>" data-pane="<%= pane %>" data-rail="<%= pane === 'approvals' ? 'open' : 'auto' %>">
   <div id="sse-bus" hidden hx-trigger="sse:changed"></div>
@@ -41,6 +41,7 @@
         <%- include('icon', { name: 'search' }) %>
         <input id="thread-search" type="search" placeholder="Search threads" aria-label="Search threads" autocomplete="off" enterkeyhint="search">
       </div>
+      <%- include('inbox-link', inbox) %>
       <div class="j-scroll">
         <%- include('threads', locals) %>
       </div>
@@ -81,6 +82,8 @@
       <% } %>
     </main>
 
+    <%- include('inbox-pane', inbox) %>
+
     <div class="j-rail-backdrop" data-action="close-rail" aria-hidden="true"></div>
     <aside id="approvals-rail" class="j-pane j-rail" data-pane-name="approvals" aria-label="Approvals">
       <header class="j-head"><div class="j-head-title"><h1>Approvals <%- include('approvals-count', { id: 'approvals-count-head', count: actions.length, oob: false }) %></h1></div>
@@ -97,6 +100,7 @@
     <button type="button" data-pane-target="threads"><%- include('icon', { name: 'list' }) %><span>Threads</span></button>
     <button type="button" data-pane-target="chat"><%- include('icon', { name: 'chat' }) %><span>Chat</span></button>
     <button type="button" data-pane-target="approvals"><%- include('icon', { name: 'check' }) %><span>Approvals</span><%- include('approvals-count', { count: actions.length, oob: false }) %></button>
+    <button type="button" data-pane-target="inbox"><%- include('icon', { name: 'bell' }) %><span>Inbox</span><%- include('inbox-count', { count: inbox.unread, oob: false }) %></button>
   </nav>
 
   <div id="j-toast" class="j-toast" role="status" aria-live="polite"></div>

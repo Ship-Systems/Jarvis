@@ -288,6 +288,7 @@ pub static PRODUCERS: &[Producer] = &[
     // -- Approval surfaces (#1289) -------------------------------------------
     act(p("approval_broker", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 4, BROKER, "Discord approval broker: cards, flag notices, digests")),
     act(p("owner_alert_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, BROKER, "critical owner alerts with acknowledgment controls")),
+    p("owner_dm_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, Route::DiscordOnly("owner link DMs are delivered privately as Discord link buttons"), "private owner DM carrying a link button (#2414)"),
     p("imessage_owner_health_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, Route::DiscordOnly("delivery-health fallback is excluded from the failing iMessage mirror"), "owner iMessage delivery failure fallback"),
     p("imessage_owner_health_layout", "crates/augmentagent-approval-discord/src/imessage_owner.rs", "CreateMessage::new(", 1, Route::DiscordOnly("delivery-health footer prevents a recursive native failure notice"), "owner iMessage delivery-health message"),
     p("imessage_owner_echo_layout", "crates/augmentagent-approval-discord/src/imessage_owner.rs", "CreateMessage::new(", 1, Route::DiscordOnly("the 'Sent from iMessage' footer keeps the echo out of the iMessage mirror"), "owner iMessage conversation echoed to Discord"),
@@ -305,10 +306,15 @@ pub static PRODUCERS: &[Producer] = &[
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_digest(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_flag_notice(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_owner_alert(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
+    // #2873 — the dashboard inbox writes one row, then forwards unchanged.
+    p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_digest(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
+    p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_flag_notice(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
+    p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_owner_alert(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
     p("broker_fan_out", "crates/augmentagent-approval-discord/src/sync.rs", ".post_digest(", 1, BROKER, "MultiSurfaceBroker fan-out"),
     p("broker_fan_out", "crates/augmentagent-approval-discord/src/sync.rs", ".post_flag_notice(", 1, BROKER, "MultiSurfaceBroker fan-out"),
     p("broker_default_notice", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "ApprovalBroker default notice"),
     p("card_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 5, TRANSPORT, "Discord card builders"),
+    p("owner_dm_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 1, TRANSPORT, "owner-DM link button message builder (#2414)"),
     p("code_mode_failure", "crates/augmentagent-channel-core/src/code_mode/failure.rs", ".post_flag_notice(", 1, BROKER, "code-mode failure notice"),
     p("engagement", "crates/augmentagent-channel-core/src/engagement.rs", ".post_digest(", 1, BROKER, "engagement digest"),
     p("engagement", "crates/augmentagent-channel-core/src/engagement.rs", ".post_flag_notice(", 2, BROKER, "engagement notices"),
@@ -316,6 +322,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("subscription_digest", "crates/augmentagent-channel-discord-dm/src/digest.rs", ".post_digest(", 1, BROKER, "subscription digests (Discord DM and Slack channels)"),
     p("email_flags", "crates/augmentagent-channel-email/src/channel.rs", ".post_flag_notice(", 3, BROKER, "email triage flags"),
     p("email_retry_escalation", "crates/augmentagent-channel-email/src/channel.rs", ".post_flag_notice(", 1, BROKER, "email retry exhausted or repeated failure escalation"),
+    p("email_compose_terminal", "crates/augmentagent-channel-email/src/channel.rs", ".post_flag_notice(", 1, BROKER, "queued compose retry reached a terminal state (#2390)"),
     p("email_scheduled", "crates/augmentagent-channel-email/src/scheduled.rs", ".post_flag_notice(", 6, BROKER, "scheduled-send results"),
     p("gdrive_digest", "crates/augmentagent-channel-gdrive/src/channel.rs", ".post_digest(", 1, BROKER, "Drive digest"),
     p("github_flags", "crates/augmentagent-channel-github/src/channel.rs", ".post_flag_notice(", 1, BROKER, "GitHub flags"),
@@ -340,6 +347,7 @@ pub static PRODUCERS: &[Producer] = &[
     // -- Loops (#1292) --------------------------------------------------------
     act(p("loop_output_slack", "crates/augmentagent-channel-slack/src/commands/loops.rs", "impl LoopPoster for", 2, LOOP, "loop results and reminders on Slack")),
     act(p("loop_output_discord", CLI, "impl LoopPoster for", 1, LOOP, "loop results and reminders on Discord")),
+    act(p("loop_output_whatsapp", "crates/augmentagent-channel-whatsapp/src/loop_delivery.rs", "impl LoopPoster for", 2, LOOP, "loop results and reminders on WhatsApp")),
     // #2817: web loops post into the Jarvis Dashboard thread they came from.
     act(p("loop_output_web", "crates/augmentagent-approval-discord/src/web_loops.rs", "impl LoopPoster for", 1, LOOP, "loop results and reminders in Jarvis Dashboard threads")),
     // -- Replies, interaction responses and Discord-only posts ---------------
@@ -366,6 +374,9 @@ pub static PRODUCERS: &[Producer] = &[
     // nolanmak/tabagent#61: a one-time link that takes over one browser tab.
     p("tabagent_handoff_link", "crates/augmentagent-cli/src/tabagent_handoff.rs", "send_message(&", 1, Route::DiscordOnly("one-time tab takeover link: the owner's private Discord channel only, never Slack or a webhook"), "TabAgent remote-handoff link (ID check, passkey, payment step)"),
     p("tabagent_handoff_link", "crates/augmentagent-cli/src/tabagent_handoff.rs", "CreateMessage::new(", 1, Route::DiscordOnly("one-time tab takeover link: the owner's private Discord channel only, never Slack or a webhook"), "TabAgent remote-handoff message"),
+    // #3091: a Discord turn's browser, live, in the channel or thread it came from.
+    p("discord_live_status", "crates/augmentagent-cli/src/discord_live.rs", "send_message(&", 1, REPLY, "live TabAgent browser status of a Discord turn (JARVIS_DISCORD_LIVE=1), edited in place"),
+    p("discord_live_status", "crates/augmentagent-cli/src/discord_live.rs", "CreateMessage::new(", 1, REPLY, "live TabAgent browser status message"),
     p("cli_discord_posts", CLI, "CreateMessage::new(", 4, Route::DiscordOnly("explicit `--post` Discord commands and Discord loop output"), "one-shot Discord posts"),
 ];
 // producer-scan: on
@@ -765,6 +776,8 @@ pub struct NotifyRouter {
     slack: Option<Arc<dyn NotificationSink>>,
     whatsapp: Option<Arc<dyn NotificationSink>>,
     discord: BTreeMap<DiscordTarget, Arc<dyn NotificationSink>>,
+    /// #2873 — the dashboard inbox: every routed notice is written once.
+    inbox: Option<Arc<Store>>,
     clock: Clock,
 }
 
@@ -782,6 +795,7 @@ impl NotifyRouter {
             slack: None,
             whatsapp: None,
             discord: BTreeMap::new(),
+            inbox: None,
             clock: Arc::new(system_now_ms),
         }
     }
@@ -801,6 +815,11 @@ impl NotifyRouter {
         self
     }
 
+    pub fn with_inbox(mut self, store: Arc<Store>) -> Self {
+        self.inbox = Some(store);
+        self
+    }
+
     #[cfg(test)]
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
@@ -808,10 +827,15 @@ impl NotifyRouter {
     }
 
     /// The router `serve` and the one-shot commands use: routes from the
-    /// environment, Slack when `store` is given (its destination is resolved
-    /// on first use), Discord where its credentials are set.
+    /// environment, the dashboard inbox and Slack when `store` is given
+    /// (Slack's destination is resolved on first use), Discord where its
+    /// credentials are set. The inbox does not depend on any surface being
+    /// configured: a Discord-only deployment records every routed notice too.
     pub fn from_env(store: Option<Arc<Store>>) -> Self {
         let mut router = Self::new(Routes::from_env());
+        if let Some(store) = &store {
+            router = router.with_inbox(Arc::clone(store));
+        }
         if let Some(store) = store {
             let channel = SlackChannel::parse(std::env::var(SLACK_CHANNEL_ENV).ok().as_deref())
                 .unwrap_or_else(|word| {
@@ -896,6 +920,9 @@ impl NotifyRouter {
             body: notice.body,
             due_at_ms: notice.due_at_ms.unwrap_or(now),
         };
+        if let Some(store) = &self.inbox {
+            crate::web_inbox::record_routed(store, &resolved, now);
+        }
         let routing = self.routes.for_class(class);
         let discord = match target {
             DiscordTarget::Origin => origin,
