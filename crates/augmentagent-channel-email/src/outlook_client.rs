@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn parses_invalid_grant_error() {
-        assert_eq!(token_error(r#"{"error":"invalid_grant"}"#), Some("invalid_grant"));
+        assert_eq!(token_error(r#"{"error":"invalid_grant"}"#).as_deref(), Some("invalid_grant"));
     }
 
     #[tokio::test]
