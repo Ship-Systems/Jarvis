@@ -433,7 +433,6 @@ fn label_for(kind: &str) -> &'static str {
     }
 }
 
-/// Plain-text "heads up" card for triage-flagged emails. No buttons, no draft.
 /// Dedicated heartbeat card. Unlike a flag notice, each item carries controls
 /// targeted at the displayed short ref.
 pub fn heartbeat_notice_message(items: &[crate::HeartbeatNoticeItem]) -> CreateMessage {
@@ -453,6 +452,7 @@ pub fn heartbeat_notice_message(items: &[crate::HeartbeatNoticeItem]) -> CreateM
     CreateMessage::new().content(content).components(rows)
 }
 
+/// Plain-text "heads up" card for triage-flagged emails. No buttons, no draft.
 pub fn flag_notice_message(email: &Email, reason: &str) -> CreateMessage {
     let subject = truncate(&email.subject, 256);
     let from = truncate(&email.from, 200);

@@ -2853,7 +2853,11 @@ fn classify_custom_id(raw: &str) -> Option<(String, SweptKind)> {
         // already classifies it.
         | Verb::ShowConversation
         // #3491 — opens a thread; the card's Approve button classifies it.
-        | Verb::Rework => return None,
+        | Verb::Rework
+        // #2295 — heartbeat controls target heartbeat items, not actions.
+        | Verb::HeartbeatDone
+        | Verb::HeartbeatSnooze3d
+        | Verb::HeartbeatSnooze1w => return None,
     };
     Some((parsed.action_id, kind))
 }
