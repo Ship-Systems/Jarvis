@@ -1,3 +1,4 @@
+import { installGracefulShutdown } from "./gracefulShutdown";
 import { installAssetUrls } from "./web/assetVersion";
 import dotenv from "dotenv";
 dotenv.config();
@@ -91,7 +92,10 @@ function main(): void {
 
   // Adopt the port held by augmentagent-dashboard.socket when systemd passes
   // it (restarts then queue requests instead of refusing them); else bind.
-  listen(http.createServer(app), DASHBOARD_PORT, DASHBOARD_HOST).then(
+  const server = http.createServer(app);
+  // A deploy's SIGTERM lets requests in flight finish (a message being sent).
+  installGracefulShutdown(server);
+  listen(server, DASHBOARD_PORT, DASHBOARD_HOST).then(
     ({ activated }) => {
       console.log(
         `Dashboard running at http://${DASHBOARD_HOST}:${DASHBOARD_PORT}` +
