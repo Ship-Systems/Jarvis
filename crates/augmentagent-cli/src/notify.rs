@@ -320,6 +320,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("subscription_digest", "crates/augmentagent-channel-discord-dm/src/digest.rs", ".post_digest(", 1, BROKER, "subscription digests (Discord DM and Slack channels)"),
     p("email_flags", "crates/augmentagent-channel-email/src/channel.rs", ".post_flag_notice(", 3, BROKER, "email triage flags"),
     p("email_retry_escalation", "crates/augmentagent-channel-email/src/channel.rs", ".post_flag_notice(", 1, BROKER, "email retry exhausted or repeated failure escalation"),
+    p("email_compose_terminal", "crates/augmentagent-channel-email/src/channel.rs", ".post_flag_notice(", 1, BROKER, "queued compose retry reached a terminal state (#2390)"),
     p("email_scheduled", "crates/augmentagent-channel-email/src/scheduled.rs", ".post_flag_notice(", 6, BROKER, "scheduled-send results"),
     p("gdrive_digest", "crates/augmentagent-channel-gdrive/src/channel.rs", ".post_digest(", 1, BROKER, "Drive digest"),
     p("github_flags", "crates/augmentagent-channel-github/src/channel.rs", ".post_flag_notice(", 1, BROKER, "GitHub flags"),
@@ -370,6 +371,9 @@ pub static PRODUCERS: &[Producer] = &[
     // nolanmak/tabagent#61: a one-time link that takes over one browser tab.
     p("tabagent_handoff_link", "crates/augmentagent-cli/src/tabagent_handoff.rs", "send_message(&", 1, Route::DiscordOnly("one-time tab takeover link: the owner's private Discord channel only, never Slack or a webhook"), "TabAgent remote-handoff link (ID check, passkey, payment step)"),
     p("tabagent_handoff_link", "crates/augmentagent-cli/src/tabagent_handoff.rs", "CreateMessage::new(", 1, Route::DiscordOnly("one-time tab takeover link: the owner's private Discord channel only, never Slack or a webhook"), "TabAgent remote-handoff message"),
+    // #3091: a Discord turn's browser, live, in the channel or thread it came from.
+    p("discord_live_status", "crates/augmentagent-cli/src/discord_live.rs", "send_message(&", 1, REPLY, "live TabAgent browser status of a Discord turn (JARVIS_DISCORD_LIVE=1), edited in place"),
+    p("discord_live_status", "crates/augmentagent-cli/src/discord_live.rs", "CreateMessage::new(", 1, REPLY, "live TabAgent browser status message"),
     p("cli_discord_posts", CLI, "CreateMessage::new(", 4, Route::DiscordOnly("explicit `--post` Discord commands and Discord loop output"), "one-shot Discord posts"),
 ];
 // producer-scan: on

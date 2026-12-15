@@ -33,6 +33,7 @@ harness = false
 [dependencies]
 futures = { workspace = true }
 tempfile = "3"
+base64 = "0.22"
 syn = { version = "2.0.117", features = ["full", "visit"] }
 proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
 augmentagent-finance = { path = "../augmentagent-finance" }
@@ -147,4 +148,3 @@ tokio-tungstenite = "0.21"
 # Phone callback signatures in the offline daemon adapter test.
 hmac = "0.12"
 sha1 = "0.10"
-base64 = "0.22"

@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Autoship production rollout
 
 This is a procedure, not a deployment receipt. Do not infer completion from

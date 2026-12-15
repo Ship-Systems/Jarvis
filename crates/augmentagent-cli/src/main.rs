@@ -58,6 +58,7 @@ mod discord_phone;
 mod computer_tool;
 mod tabagent_handoff;
 mod tabagent_tool;
+mod discord_live;
 #[cfg(test)]
 mod provider_channel_tests;
 #[cfg(test)]
@@ -384,6 +385,11 @@ enum Cmd {
     Wiki {
         #[command(subcommand)]
         op: WikiOp,
+    },
+    /// Read-only guides for conversation recall.
+    Recall {
+        #[command(subcommand)]
+        op: RecallOp,
     },
     /// FlyOnTheWall meeting transcripts (#915).
     Transcripts {
@@ -3540,6 +3546,21 @@ enum WikiOp {
 }
 
 #[derive(Subcommand)]
+enum RecallOp {
+    /// Print the recall-tool selection and usage guide.
+    Guide,
+}
+
+fn recall_guide() -> &'static str {
+    include_str!("../../../schema/recall-guide.md")
+}
+
+fn print_recall_guide(mut writer: impl std::io::Write) -> Result<()> {
+    std::io::Write::write_all(&mut writer, recall_guide().as_bytes())?;
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum RatelimitOp {
     /// Dump rate_events for one account in `[since, until]`. The artifact
     /// you'd attach to a LinkedIn / X appeal. Defaults to the last 7 days
@@ -3685,6 +3706,9 @@ enum SessionOp {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Recall { op: RecallOp::Guide } = cli.cmd {
+        return print_recall_guide(std::io::stdout().lock());
+    }
     if let Cmd::Imessage { op: ImessageOp::Alerts { op: owner_alerts::Op::Calibrate { ref input } } } = cli.cmd {
         return owner_alerts::calibrate(input);
     }
@@ -5472,6 +5496,7 @@ async fn main() -> Result<()> {
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
+        Cmd::Recall { .. } => unreachable!("handled before database initialization"),
         Cmd::Digest {
             since,
             post_discord,
@@ -10994,6 +11019,21 @@ fn read_wiki_question(mut reader: impl std::io::Read) -> Result<String> {
 }
 
 #[cfg(test)]
+mod recall_guide_tests {
+    use super::*;
+
+    #[test]
+    fn recall_guide_parses_and_uses_compiled_schema() {
+        let cli = Cli::try_parse_from(["augmentagent", "recall", "guide"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Recall { op: RecallOp::Guide }));
+
+        let mut output = Vec::new();
+        print_recall_guide(&mut output).unwrap();
+        assert_eq!(output, include_str!("../../../schema/recall-guide.md").as_bytes());
+    }
+}
+
+#[cfg(test)]
 mod wiki_question_stdin_tests {
     use super::*;
 
@@ -13288,6 +13328,13 @@ impl QueryHandler for WikiQuerier {
         #[cfg(not(test))]
         let auth_bin = std::env::current_exe()?;
         tabagent_tool::configure(&mut opts, ctx, &auth_bin);
+        // #3091 — a Discord message turn's browser, live in its channel
+        // (JARVIS_DISCORD_LIVE=1). Dropped when this turn returns, however
+        // it ends, which edits the status to "Done".
+        let _discord_live = discord_live::start(
+            ctx,
+            opts.allowed_tools.iter().any(|tool| tool.starts_with("mcp__tabagent__")),
+        );
         composio_auth_tool::configure(
             &mut opts,
             ctx,
