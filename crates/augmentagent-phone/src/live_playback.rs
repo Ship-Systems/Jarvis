@@ -53,6 +53,14 @@ impl PlaybackTracker {
         self.evidence.played_bytes = self.evidence.played_bytes.saturating_add(bytes as u64);
         self.pending(pending);
     }
+    pub fn interrupted(&mut self) {
+        let elapsed = self.elapsed();
+        self.evidence.first_interruption_ms.get_or_insert(elapsed);
+        self.evidence.interruptions = self.evidence.interruptions.saturating_add(1);
+    }
+    pub fn backchannel(&mut self) {
+        self.evidence.backchannels = self.evidence.backchannels.saturating_add(1);
+    }
     pub fn clear_requested(&mut self, bytes: usize) {
         self.evidence.clear_requested_bytes = self
             .evidence

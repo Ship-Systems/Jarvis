@@ -42,6 +42,7 @@ mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
 pub mod register;
+pub mod rework;
 pub mod relay;
 mod status_bus;
 mod surface;
@@ -532,6 +533,16 @@ pub trait ApprovalActionHandler: Send + Sync {
 
     /// #1224 — "Decline" on a calendar auto-accept notice: replace the
     /// automatic answer with a decline. Default: unsupported.
+    /// #3491 (spec D6) — replace a pending card's draft with exactly `text`
+    /// and post the card again. Used by `augmentagent approvals set-text`
+    /// from a rework thread; not the Revise button's model redraft.
+    async fn set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        let _ = (action_id, text);
+        ApprovalActionOutcome::Failed {
+            message: "set-text is not supported by this handler".into(),
+        }
+    }
+
     async fn calendar_decline(&self, action_id: &str) -> ApprovalActionOutcome {
         let _ = action_id;
         ApprovalActionOutcome::Failed {
@@ -678,6 +689,9 @@ pub trait QueryHandler: Send + Sync {
 
     /// Model selected for a new scheduled loop in this conversation.
     async fn selected_model(&self, _channel_id: u64) -> Result<Option<String>, String> { Ok(None) }
+    /// #3491 — the daemon's state directory, from the shared resolver (this
+    /// crate cannot link it). `None` disables features that store files there.
+    fn state_dir(&self) -> Option<std::path::PathBuf> { None }
 }
 
 /// Per-request audit context handed to [`QueryHandler::answer`].

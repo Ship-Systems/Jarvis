@@ -308,9 +308,10 @@ func TestMediaAndQuoteMetadataReachTheWire(t *testing.T) {
 	s.registerConn(server)
 	defer s.unregisterConn(server)
 	chat, _ := types.ParseJID("15551234567@s.whatsapp.net")
+	alt, _ := types.ParseJID("15551234567@s.whatsapp.net")
 	event := &events.Message{
 		Info: types.MessageInfo{
-			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+			MessageSource: types.MessageSource{Chat: chat, Sender: chat, SenderAlt: alt},
 			ID:            "image-1", Timestamp: time.Unix(100, 0),
 		},
 		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
@@ -331,6 +332,9 @@ func TestMediaAndQuoteMetadataReachTheWire(t *testing.T) {
 	var frame map[string]interface{}
 	if err := json.Unmarshal(line, &frame); err != nil {
 		t.Fatal(err)
+	}
+	if frame["sender_alt"] != "15551234567@s.whatsapp.net" {
+		t.Fatalf("sender alternate identity lost: %+v", frame)
 	}
 	if frame["quoted_message_id"] != "quoted-1" || frame["text"] != "look at this" {
 		t.Fatalf("quote or caption lost: %+v", frame)

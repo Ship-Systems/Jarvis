@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-struct Recording { current: Mutex<String>, calls: AtomicUsize, fail: bool }
+struct Recording { current: Mutex<String>, calls: AtomicUsize, turns: AtomicUsize, fail: bool }
 #[async_trait]
 impl QueryHandler for Recording {
     async fn answer(&self, _: &AuditCtx, current: &str) -> anyhow::Result<String> {
@@ -14,6 +14,13 @@ impl QueryHandler for Recording {
         *self.current.lock().unwrap() = current.into();
         if self.fail { anyhow::bail!("fixture failure") }
         Ok("answer".into())
+    }
+
+    async fn answer_turn(&self, ctx: &AuditCtx, history: &str, current: &str) -> anyhow::Result<String> {
+        assert!(history.is_empty());
+        assert!(!ctx.session_id.is_empty());
+        self.turns.fetch_add(1, Ordering::SeqCst);
+        self.answer(ctx, current).await
     }
 }
 
@@ -50,7 +57,7 @@ async fn fixture(fail: bool, name: &str, mime: &str, text: &str) -> (Arc<Recordi
     });
     let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
     store.allow_whatsapp_outbound("12025550111@s.whatsapp.net").unwrap();
-    let handler = Arc::new(Recording { current: Mutex::new(String::new()), calls: AtomicUsize::new(0), fail });
+    let handler = Arc::new(Recording { current: Mutex::new(String::new()), calls: AtomicUsize::new(0), turns: AtomicUsize::new(0), fail });
     let control = WhatsappControlSurface::new(client, store, WhatsappControlConfig { control_chat_jid:"12025550111@s.whatsapp.net".into() }, None, Some(handler.clone()));
     // Keep the descriptor arguments exercised at each call site.
     let _ = (mime, text);
@@ -62,6 +69,7 @@ async fn caption_and_image_reach_the_query_as_a_built_prompt() {
     let (handler, _, dir, control) = fixture(false, "photo.png", "image/png", "describe this").await;
     control.handle_control_message(&message("photo.png", "image/png", "describe this")).await.unwrap();
     let current = handler.current.lock().unwrap().clone();
+    assert_eq!(handler.turns.load(Ordering::SeqCst), 1);
     assert!(current.contains("describe this") && current.contains("IMAGE:"));
     assert!(!dir.path().join("photo.png").exists());
 }

@@ -594,6 +594,102 @@ pub fn identity_summary(page: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Restore daemon-added list identities and top-level `sources` omitted by an
+/// owner-wins rebase. Scalars and the markdown body remain untouched.
+pub fn reconcile_rebased_page(base: Option<&str>, daemon: &str, rebased: &str) -> MergeResult {
+    // A malformed rebased page is deliberately left alone: repairing it here
+    // could rewrite owner content beyond the bounded list fields.
+    if split_frontmatter(rebased).is_none() {
+        return MergeResult {
+            content: rebased.to_string(),
+            changed: false,
+            created: false,
+            filled: Vec::new(),
+        };
+    }
+
+    let base_identities = base.map(identity_summary).unwrap_or_default();
+    let rebased_identities = identity_summary(rebased);
+    let mut patch = PersonPatch::new();
+    for (platform, value) in identity_summary(daemon) {
+        let in_base = base_identities.iter().any(|(p, v)| {
+            p == &platform && v.eq_ignore_ascii_case(&value)
+        });
+        let in_rebased = rebased_identities.iter().any(|(p, v)| {
+            p == &platform && v.eq_ignore_ascii_case(&value)
+        });
+        if !in_base && !in_rebased {
+            patch = patch.identity(platform, value);
+        }
+    }
+    let identities = merge_person_page(Some(rebased), &patch);
+
+    let base_sources = base.map(top_level_sources).unwrap_or_default();
+    let rebased_sources = top_level_sources(&identities.content);
+    let fresh_sources: Vec<String> = top_level_sources(daemon)
+        .into_iter()
+        .filter(|source| !base_sources.contains(source) && !rebased_sources.contains(source))
+        .collect();
+    let content = extend_top_level_sources(&identities.content, &fresh_sources);
+    let changed = content != rebased;
+    let mut filled = identities.filled;
+    if !fresh_sources.is_empty() && changed {
+        filled.push("sources".to_string());
+    }
+    MergeResult {
+        content,
+        changed,
+        created: false,
+        filled,
+    }
+}
+
+fn top_level_sources(page: &str) -> Vec<String> {
+    let Some((fm, _)) = split_frontmatter(page) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = fm.lines().collect();
+    let Some(index) = lines.iter().position(|line| line.starts_with("sources:")) else {
+        return Vec::new();
+    };
+    let rest = lines[index]["sources:".len()..].trim();
+    if !rest.is_empty() {
+        return if rest.starts_with('[') {
+            split_flow_list(rest)
+        } else {
+            vec![unquote(rest).to_string()]
+        };
+    }
+    let mut values = Vec::new();
+    for line in &lines[index + 1..] {
+        let Some(value) = line.trim_start().strip_prefix("- ") else {
+            break;
+        };
+        values.push(unquote(value).to_string());
+    }
+    values
+}
+
+fn extend_top_level_sources(page: &str, fresh: &[String]) -> String {
+    if fresh.is_empty() {
+        return page.to_string();
+    }
+    let Some((fm, close_off)) = split_frontmatter(page) else {
+        return page.to_string();
+    };
+    let fm_new = match extend_list_key(fm, "sources", fresh) {
+        Some(fm) => fm,
+        None => {
+            let mut fm = fm.to_string();
+            fm.push_str("sources: ");
+            fm.push_str(&flow_list(fresh));
+            fm.push('\n');
+            fm
+        }
+    };
+    format!("---\n{}{}", fm_new, &page[close_off..])
+}
+
 /// YAML-quote a scalar only when it could be misparsed (`:` `#` leading `-`,
 /// etc). Emails / urns / phone are safe bare in practice but we quote
 /// defensively when in doubt.
@@ -1109,6 +1205,36 @@ mod tests {
         assert_eq!(index.len(), 1, "page must parse:\n{}", more.content);
         assert!(index.lookup("whatsapp", "1234567890@s.whatsapp.net").is_some());
         assert!(index.lookup("whatsapp", "111222333444555@lid").is_some());
+    }
+
+    #[test]
+    fn reconcile_readds_a_daemon_identity_dropped_by_owner_wins_rebase() {
+        let base = "---\nkind: person\nsources: [base-source]\nidentities:\n  email: [a@x.example]\n---\n\n# Jane\n";
+        let daemon = "---\nkind: person\nsources: [base-source, daemon-source]\nidentities:\n  email: [a@x.example, b@z.example]\n---\n\n# Jane\n";
+        let rebased = "---\nkind: person\nsources: [base-source]\nidentities:\n  email: [a@y.example]\n---\n\n# Jane\n";
+
+        let result = reconcile_rebased_page(Some(base), daemon, rebased);
+        assert!(result.changed);
+        assert!(result.content.contains("a@y.example"));
+        assert!(result.content.contains("b@z.example"));
+        assert!(result.content.contains("daemon-source"));
+        assert!(!result.content.contains("a@x.example"));
+    }
+
+    #[test]
+    fn reconcile_keeps_owner_scalars_and_deletions_and_is_idempotent() {
+        let base = "---\nkind: person\nidentities:\n  phone: [\"+15550000001\"]\n  linkedin: owner-old\n---\n\n# Jane\n\nbody\n";
+        let daemon = "---\nkind: person\nidentities:\n  phone: [\"+15550000001\"]\n  email: [daemon@example.test]\n  linkedin: daemon-change\n---\n\n# Jane\n\nbody\n";
+        let rebased = "---\nkind: person\nidentities:\n  linkedin: owner-new\n---\n\n# Jane\n\nowner body\n";
+
+        let result = reconcile_rebased_page(Some(base), daemon, rebased);
+        assert!(result.changed);
+        assert!(result.content.contains("daemon@example.test"));
+        assert!(!result.content.contains("+15550000001"));
+        assert!(result.content.contains("linkedin: owner-new"));
+        assert!(result.content.ends_with("# Jane\n\nowner body\n"));
+        let again = reconcile_rebased_page(Some(base), daemon, &result.content);
+        assert!(!again.changed);
     }
 
     #[test]
