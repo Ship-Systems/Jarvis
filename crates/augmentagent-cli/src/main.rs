@@ -145,6 +145,34 @@ use augmentagent_store::email_guards::EmailGuard;
 use augmentagent_store::{ActionStatus, GmailRateRefusal, Store, TriageResult};
 use async_trait::async_trait;
 
+struct DiscordLatchNoticeSink {
+    broker: Arc<dyn ApprovalBroker>,
+}
+
+#[async_trait]
+impl latch_notices::NoticeSink for DiscordLatchNoticeSink {
+    async fn post(&self, text: &str) -> Result<()> {
+        let notice = augmentagent_store::Email {
+            attachments: Vec::new(),
+            to: String::new(),
+            cc: String::new(),
+            message_id: "reasoner-latch-notice".into(),
+            thread_id: None,
+            from: "reasoner".into(),
+            subject: "Reasoner availability changed".into(),
+            body: text.into(),
+            date: String::new(),
+            account_entity_id: None,
+            platform: "daemon".into(),
+            kind: "reasoner_latch_notice".into(),
+        };
+        self.broker
+            .post_flag_notice(&notice, text)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+}
+
 mod whatsapp_history;
 mod whatsapp_phone;
 mod socialapi_compose_identity;
@@ -160,6 +188,7 @@ mod imessage_owner;
 mod imessage_compose;
 mod whatsapp_compose;
 mod owner_alerts;
+mod latch_notices;
 mod autopr_eval;
 mod autopr_health;
 mod session_reap;
@@ -4657,6 +4686,15 @@ async fn main() -> Result<()> {
             });
             // Collect the enabled channels' runners + optional digest scheduler.
             let mut tasks: Vec<Tracked> = Vec::new();
+            if !dry_run {
+                let sink = Arc::new(DiscordLatchNoticeSink {
+                    broker: Arc::clone(&broker),
+                });
+                track(
+                    &mut tasks,
+                    tokio::spawn(latch_notices::LatchWatcher::system(sink).run(shutdown.clone())),
+                );
+            }
             // The phone transport is stopped last, after the other runners drain
             // (`drain_then_stop_phone`), so Twilio webhooks are answered during a stop.
             let mut phone_task = None;
