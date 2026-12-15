@@ -3820,6 +3820,9 @@ class BuildScratchTests(unittest.TestCase):
             class CleanupUnverified(Unavailable):
                 pass
 
+            class FdLimitTooLow(Unavailable):
+                limit = minimum = None
+
             class Runtime:
                 @staticmethod
                 def load(path):
@@ -4299,6 +4302,28 @@ class BuildScratchTests(unittest.TestCase):
         self.assertEqual(evidence, self.scratch / 'supervisor-failures')
         self.assertFalse(self.under(evidence, policy._scratch.session), 'evidence would be deleted with the session')
         self.assertNotIn('supervisor-failures', text, 'the public diagnostic does not name private evidence')
+
+    @requires_build_cache
+    def test_low_open_file_limit_is_a_fixed_readiness_category_not_a_supervisor_failure(self):
+        """A starved gVisor sandbox died as supervisor_failure; the controller now refuses first."""
+        policy = self.policy()
+        def starved(*args, **kwargs):
+            error = self.fake_vm.FdLimitTooLow('SYNTHETIC_PRIVATE open-file limit 4096 is below 16384')
+            error.limit, error.minimum = 4096, 16384
+            raise error
+        self.fake_vm.run = staticmethod(starved)
+        with self.assertRaises(bridge.Readiness) as raised:
+            policy.run_command('cargo build')
+        self.assertEqual(raised.exception.category, 'build_fd_limit')
+        response = bridge.Server(policy).dispatch({'method': 'tools/call', 'params': {
+            'name': 'Bash', 'arguments': {'command': 'cargo test'}}})
+        text = response['content'][0]['text']
+        self.assertTrue(response['isError'])
+        self.assertTrue(text.startswith('[runner=vm] JARVIS_READINESS:build_fd_limit '), text)
+        for hint in ('AUGMENTAGENT_UNIT_NOFILE', 'LimitNOFILE', '4096', '16384'):
+            self.assertIn(hint, text)
+        self.assertNotIn('SYNTHETIC_PRIVATE', text)
+        self.assertNotIn('supervisor_failure', text)
 
     @requires_build_cache
     def test_guest_error_text_cannot_impersonate_a_controller_supervisor_failure(self):
