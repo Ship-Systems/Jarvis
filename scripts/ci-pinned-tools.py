@@ -26,6 +26,9 @@ PINS = {
  'python39': ('3.9.25','3f3be0babc02c5c457df8546207c7bea3844c3eef21cb037485ef83c59118cbd',[
   'https://api.github.com/repos/actions/python-versions/releases/assets/311997504',
   'https://github.com/actions/python-versions/releases/download/3.9.25-19039189640/python-3.9.25-linux-24.04-x64.tar.gz']),
+ 'nextest': ('0.9.133','a9f992321e8759818400d93abb9477b4b11422d18d216e8d208505bd73454103',[
+  'https://api.github.com/repos/nextest-rs/nextest/releases/assets/396492307',
+  'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.133/cargo-nextest-0.9.133-x86_64-unknown-linux-gnu.tar.gz']),
  'gitleaks': ('8.30.1','551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb',[
   'https://api.github.com/repos/gitleaks/gitleaks/releases/assets/378332058',
   'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz']),
@@ -149,7 +152,11 @@ def provision(tool):
  runner_temp=Path(os.environ['RUNNER_TEMP'])
  if tool=='python39' and 'VERSION_ID="24.04"' not in Path('/etc/os-release').read_text():
   raise RuntimeError('Pinned Python artifact requires Ubuntu 24.04')
- if tool!='gitleaks':
+ if tool=='nextest':
+  # A single verified binary next to the toolchain's cargo, like gitleaks.
+  target=Path(os.environ.get('CARGO_HOME') or Path.home()/'.cargo')/'bin'/'cargo-nextest'
+  if target.exists():raise RuntimeError('Refusing to replace an existing test runner')
+ elif tool!='gitleaks':
   # setup-python prefers AGENT_TOOLSDIRECTORY; setup-deno uses RUNNER_TOOL_CACHE.
   cache=os.environ.get('AGENT_TOOLSDIRECTORY','').strip() if tool=='python39' else ''
   root=Path(cache or os.environ['RUNNER_TOOL_CACHE'])/('deno' if tool=='deno' else 'Python')/version
@@ -175,6 +182,18 @@ def provision(tool):
    finish_cache(tool,target,complete)
    return
   extracted=stage/'extracted'
+  if tool=='nextest':
+   with tarfile.open(archive) as source:
+    members=source.getmembers()
+    if len(members)!=1 or members[0].name!='cargo-nextest' or not members[0].isfile() or members[0].size>64*1024*1024:
+     raise ValueError('unexpected test runner archive')
+    with source.extractfile(members[0]) as binary, (stage/'cargo-nextest').open('wb') as output:shutil.copyfileobj(binary,output)
+   (stage/'cargo-nextest').chmod(0o755)
+   target.parent.mkdir(parents=True,exist_ok=True)
+   shutil.move(str(stage/'cargo-nextest'),target)
+   subprocess.run([str(target),'nextest','--version'],check=True,timeout=30)
+   print(f'Provisioned nextest {version} from SHA-256 verified release bytes',flush=True)
+   return
   if tool=='deno':extract_deno(archive,extracted)
   elif tool=='gitleaks':
    with tarfile.open(archive) as source:
