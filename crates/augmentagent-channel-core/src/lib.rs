@@ -50,6 +50,8 @@ pub mod public_net;
 pub mod providers;
 pub mod public_report;
 pub mod reasoner;
+pub mod relative_dates;
+pub mod stale_time;
 pub mod resolve;
 pub mod run_resources;
 pub mod secret_loader;
@@ -123,6 +125,8 @@ pub use trigger::{
 pub mod model_router;
 pub mod model_selection;
 pub mod yolo;
+pub mod draft_research;
+pub mod readonly_lookups;
 pub mod yolo_preset;
 pub mod native_session;
 pub mod native_vm;
@@ -131,6 +135,8 @@ pub mod native_vm;
 // fixtures.
 pub mod surface_conformance;
 pub mod surface_turn;
+// #3406 — chat-turn context and per-call timing.
+pub mod chat_turn;
 
 pub mod phone_agent;
 pub mod phone_attention;

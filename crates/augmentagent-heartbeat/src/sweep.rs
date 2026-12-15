@@ -13,7 +13,7 @@
 //! 3. Open promises in the owner's sent messages: follow-up.
 //! 4. Calendar invites never answered: follow-up (the store holds no
 //!    invites yet).
-//! 5. Relationship gaps: follow-up.
+//! 5. Relationship gaps.
 //! 6. Money (unpaid invoices, failed payments): follow-up.
 
 use std::collections::{HashMap, HashSet};
@@ -37,6 +37,8 @@ pub const UNANSWERED_LIMIT: usize = 15;
 pub const AUTOMATED_SCAN: i64 = 800;
 /// Skipped mails offered to the model per sweep.
 pub const AUTOMATED_LIMIT: usize = 60;
+/// Persisted promises read per sweep.
+pub const PROMISE_LIMIT: i64 = 60;
 /// A sender address with this many mails in [`BULK_WINDOW_MS`] is a bulk
 /// sender (newsletter, digest, notification stream).
 pub const BULK_ADDRESS_MIN: usize = 6;
@@ -101,6 +103,10 @@ pub enum Source {
     Unanswered,
     /// Automated mail triage skipped.
     Automated,
+    /// An important person has gone longer than their cadence without contact.
+    RelationshipGap,
+    /// An explicit owner commitment whose due date passed.
+    Promise,
 }
 
 impl Source {
@@ -109,6 +115,8 @@ impl Source {
             Source::Snoozed => "snoozed",
             Source::Unanswered => "unanswered",
             Source::Automated => "automated",
+            Source::RelationshipGap => "relationship-gap",
+            Source::Promise => "promise",
         }
     }
 }
@@ -369,6 +377,43 @@ pub fn automated(store: &Store, w: Window) -> Vec<Candidate> {
     out
 }
 
+/// Source 3: explicit owner commitments persisted during owner-message ingest.
+/// A promise needs two days of grace after its due time and is only read from
+/// the bounded unresolved index; the sweep never inspects sent-message bodies.
+pub fn promises(store: &Store, w: Window) -> Vec<Candidate> {
+    if !table_exists(store, "heartbeat_promises") {
+        return Vec::new();
+    }
+    let sql = format!(
+        "SELECT message_id, promise_text, due_at_ms \
+         FROM heartbeat_promises p \
+         WHERE p.resolved_at_ms IS NULL AND p.due_at_ms BETWEEN ?1 AND ?2 \
+           AND {blocked} \
+         ORDER BY p.due_at_ms DESC LIMIT ?4",
+        blocked = not_blocked("'promise:' || p.message_id", 3),
+    );
+    store
+        .with_conn(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![w.oldest_ms(), w.newest_ms(), w.now_ms, PROMISE_LIMIT],
+                |r| {
+                    Ok(Candidate {
+                        key: format!("promise:{}", r.get::<_, String>(0)?),
+                        source: Source::Promise,
+                        at_ms: r.get(2)?,
+                        channel: "sent".into(),
+                        who: "You".into(),
+                        title: "Overdue promise".into(),
+                        snippet: snippet(&r.get::<_, String>(1)?),
+                    })
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default()
+}
+
 /// Gmail volume per sender address and per domain since `since_ms`.
 fn sender_volume(store: &Store, since_ms: i64) -> (HashMap<String, usize>, HashMap<String, usize>) {
     let froms: Vec<String> = store
@@ -390,6 +435,36 @@ fn sender_volume(store: &Store, since_ms: i64) -> (HashMap<String, usize>, HashM
         *by_address.entry(address).or_insert(0) += 1;
     }
     (by_address, by_domain)
+}
+
+/// Source 5: locally verified important contacts whose indexed interaction is
+/// older than their configured cadence. The period in the key changes only
+/// once per cadence, so an earlier offer cannot suppress a later gap.
+pub fn relationship_gaps(store: &Store, w: Window, limit: usize) -> Vec<Candidate> {
+    use crate::store_ext::HeartbeatStore;
+
+    let rows = store
+        .overdue_warm_touches(w.now_ms, limit)
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|row| {
+            let period = w.now_ms / (row.cadence_days * DAY_MS);
+            let key = format!("gap:{}:{}", row.slug, period);
+            if store.find_items(&key).ok()?.is_empty() {
+                Some(Candidate {
+                    key,
+                    source: Source::RelationshipGap,
+                    at_ms: row.last_interaction_ms,
+                    channel: "relationship".into(),
+                    who: row.slug.clone(),
+                    title: format!("No recent interaction with {}", row.slug),
+                    snippet: format!("Contact cadence is {} days", row.cadence_days),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -428,5 +503,30 @@ mod tests {
         assert_eq!(item_ref("automated:m1"), item_ref("automated:m1"));
         assert_eq!(item_ref("automated:m1").len(), 6);
         assert_ne!(item_ref("automated:m1"), item_ref("automated:m2"));
+    }
+
+    #[test]
+    fn overdue_unresolved_unblocked_promise_is_a_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.db")).unwrap();
+        store.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO heartbeat_promises VALUES ('due', 1, 'I will send it', 100, NULL);\
+                 INSERT INTO heartbeat_promises VALUES ('recent', 1, 'I will send it', 801, NULL);\
+                 INSERT INTO heartbeat_promises VALUES ('resolved', 1, 'I will send it', 100, 200);\
+                 INSERT INTO heartbeat_promises VALUES ('offered', 1, 'I will send it', 100, NULL);\
+                 INSERT INTO heartbeat_items (item_key, ref, source, state, first_seen_ms, updated_ms) VALUES ('promise:offered', 'x', 'promise', 'offered', 1, 1);",
+            )
+        }).unwrap();
+
+        let candidates = promises(
+            &store,
+            Window {
+                now_ms: 2 * DAY_MS + 800,
+            },
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].key, "promise:due");
+        assert_eq!(candidates[0].source, Source::Promise);
     }
 }

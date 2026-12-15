@@ -160,7 +160,8 @@ pub async fn install(
             approvals,
             Some(query.clone()),
         )
-        .with_phone_tools(linked.clone(), endpoint.tools.clone())?,
+        .with_phone_tools(linked.clone(), endpoint.tools.clone())?
+        .with_answer_files(wiki.clone()),
     );
     let wake = Arc::new(Notify::new());
     let io = Arc::new(WhatsappPhoneIo::new(

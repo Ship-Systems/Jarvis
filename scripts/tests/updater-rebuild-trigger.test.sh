@@ -23,6 +23,7 @@ bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n     %s\n' "$1" "${2:-}"; }
 # A new include outside crates/ must be classified here or trigger a rebuild.
 TEST_ONLY_EMBEDS=(
   docs/fixtures/whatsapp/wire-v1.ndjson
+  docs/phone/adr/1592-live-transport.md
   docs/reasoner-capabilities.json
   eval/autopr-cases.json
   eval/last-run.json

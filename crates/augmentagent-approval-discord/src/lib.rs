@@ -42,6 +42,7 @@ mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
 pub mod register;
+pub mod rework;
 pub mod relay;
 mod status_bus;
 mod surface;
@@ -55,6 +56,7 @@ pub mod sync;
 // this crate, so the shared implementation must live on this side.
 pub mod timeparse;
 
+pub use attachments::{prepare_answer_delivery, prepare_answer_files, PreparedFile};
 pub use broker::{DiscordApprovalBroker, DiscordConfig};
 pub use conversation_card::{dashboard_public_base, ConversationReader, ConversationSnapshot};
 // #501 — `append_envelope_markers` is shared with the CLI's Back-to-queue
@@ -75,7 +77,7 @@ pub use layout::{
 pub use layout::{append_assumes_marker, split_assumes, strip_assumes_for_send, unwrap_code_fence, unwrap_fenced_draft};
 // #2014: the DM compose paths attach the register warning via
 // `register::attach_dm_register_warning`; the card renders it as "⚠️ Register".
-pub use layout::{append_register_warning, split_register};
+pub use layout::{append_register_warning, split_register, append_time_warning, split_time_warning};
 // #501 — scheduled-notice layout, for brokers/tests outside this crate.
 pub use layout::{scheduled_notice_message, schedule_modal, SCHEDULE_CUSTOM_VALUE};
 pub use layout::reminder_buttons;
@@ -108,6 +110,8 @@ pub use sync::{
     deciding, deciding_surface, ApprovalCardSurface, CardSurfaces, MultiSurfaceBroker,
     SyncingActionHandler,
 };
+// Shared owner-attachment policy is also consumed by WhatsApp.
+pub use augmentagent_docs::{extract_text, inbound};
 
 use async_trait::async_trait;
 use augmentagent_store::Email;
@@ -226,6 +230,13 @@ pub trait ApprovalBroker: Send + Sync {
     async fn post_owner_alert(&self, _notice: &augmentagent_store::alert_schedule::AlertNotice)
         -> Result<String,ApprovalError> {
         Err(ApprovalError::Discord("owner alerts are not supported by this broker".into()))
+    }
+    /// #2873 — redraw the owner alert card at `message_url` (returned by
+    /// [`Self::post_owner_alert`]) after a decision taken on another surface.
+    /// The default has no card to redraw.
+    async fn refresh_owner_alert(&self, _message_url: &str, _alert: &augmentagent_store::owner_alerts::OwnerAlert)
+        -> Result<(),ApprovalError> {
+        Ok(())
     }
     async fn post_approval(
         &self,
@@ -502,6 +513,16 @@ pub trait ApprovalActionHandler: Send + Sync {
 
     /// #1224 — "Decline" on a calendar auto-accept notice: replace the
     /// automatic answer with a decline. Default: unsupported.
+    /// #3491 (spec D6) — replace a pending card's draft with exactly `text`
+    /// and post the card again. Used by `augmentagent approvals set-text`
+    /// from a rework thread; not the Revise button's model redraft.
+    async fn set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        let _ = (action_id, text);
+        ApprovalActionOutcome::Failed {
+            message: "set-text is not supported by this handler".into(),
+        }
+    }
+
     async fn calendar_decline(&self, action_id: &str) -> ApprovalActionOutcome {
         let _ = action_id;
         ApprovalActionOutcome::Failed {
@@ -648,6 +669,9 @@ pub trait QueryHandler: Send + Sync {
 
     /// Model selected for a new scheduled loop in this conversation.
     async fn selected_model(&self, _channel_id: u64) -> Result<Option<String>, String> { Ok(None) }
+    /// #3491 — the daemon's state directory, from the shared resolver (this
+    /// crate cannot link it). `None` disables features that store files there.
+    fn state_dir(&self) -> Option<std::path::PathBuf> { None }
 }
 
 /// Per-request audit context handed to [`QueryHandler::answer`].
