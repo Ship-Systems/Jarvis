@@ -323,13 +323,13 @@ async fn revision_with_grounded_facts_appends_sources_block() {
         .edit("NEEDS_CONTEXT: the meeting link")
         .evidence(json!({
             "action":"ready",
-            "facts":[{"text":"join URL for Tue 10:00 sync","source_ids":["calendar:abc123"]}],
+            "facts":[{"text":"join URL for Tue 10:00 sync","source_ids":["m01"]}],
             "gaps":[]
         }))
         .full("Here is the link.");
     let draft = revise(&f, &agent, "include the meeting link", config()).await;
     let (_, sources) = augmentagent_approval_discord::split_sources(&draft);
-    assert!(sources.iter().any(|source| source.contains("calendar:abc123")), "{sources:?}");
+    assert!(sources.iter().any(|source| source.contains("m01 — join URL")), "{sources:?}");
 }
 
 #[tokio::test]
@@ -390,6 +390,17 @@ async fn needs_context_lookup_respects_revision_budget_and_names_the_need() {
         "{needs:?}"
     );
     assert_eq!(receipts(&f).pop().unwrap()["evidence_mode"], "timeout");
+}
+
+#[tokio::test]
+async fn unsourced_phone_number_from_edit_call_reaches_card_as_needs_input() {
+    let f = fixture();
+    let agent = Recorder::default().edit("Friday works. Call me at +1 555 0100.");
+    let draft = revise(&f, &agent, "add contact details", config()).await;
+    let (_, needs) = augmentagent_approval_discord::split_needs_input(&draft);
+    assert!(needs.iter().any(|gap| {
+        gap.kind == "unsourced" && gap.text.contains("+1 555 0100")
+    }), "{needs:?}");
 }
 
 #[tokio::test]
