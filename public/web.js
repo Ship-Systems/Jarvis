@@ -404,43 +404,56 @@
 
   // #3491 — the model chip in the thread header: the thread's model from the
   // server, refined with the exact model each turn reports.
+  // The header is re-sent out of band by other swaps (the SSE sidebar
+  // refresh), each time as an empty, hidden chip: refill it from the answer
+  // already in hand, and fetch only for a thread not yet asked about.
   var modelInfo = null;
+  var modelUrl = "";
+  var modelActual = "";
   function modelChip() { return document.getElementById("thread-model"); }
+  function paintModel(chip) {
+    if (!modelInfo) return;
+    chip.textContent = modelActual ? actualText(modelActual) : modelInfo.text;
+    chip.setAttribute("title", modelActual ? "Last turn ran on " + modelActual : (modelInfo.title || ""));
+    chip.hidden = false;
+  }
   function loadModel() {
     var chip = modelChip();
-    if (!chip || !chip.dataset.model || !window.fetch && typeof fetch !== "function") return;
+    if (!chip || !chip.dataset.model || typeof fetch !== "function") return;
     var url = chip.dataset.model;
+    if (url === modelUrl) { if (!chip.textContent) paintModel(chip); return; }
+    modelUrl = url;
+    modelInfo = null;
+    modelActual = "";
     fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (info) {
-        var now = modelChip();
-        if (!info || !now || now.dataset.model !== url) return;
+        if (!info || url !== modelUrl) return;
         modelInfo = info;
-        now.textContent = info.text;
-        if (info.title) now.setAttribute("title", info.title);
-        now.hidden = false;
+        var now = modelChip();
+        if (now && now.dataset.model === url) paintModel(now);
       })
-      .catch(function () {});
+      .catch(function () { if (url === modelUrl) modelUrl = ""; });
   }
   function prettyModel(id) {
     var name = String(id || "").trim().replace(/^claude-/, "").replace(/-\d{8}$/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-/g, " ");
     return name ? name.charAt(0).toUpperCase() + name.slice(1) : "";
   }
+  function actualText(id) {
+    var claude = /^claude-|^(opus|sonnet|haiku)/.test(id);
+    return (claude ? "Claude " : "") + prettyModel(id) + (modelInfo && modelInfo.fullMode && claude ? " · full mode" : "");
+  }
   function noteActual(id) {
     var chip = modelChip();
     if (!chip || !id) return;
-    var claude = /^claude-|^(opus|sonnet|haiku)/.test(id);
-    var name = (claude ? "Claude " : "") + prettyModel(id);
-    chip.textContent = name + (modelInfo && modelInfo.fullMode && claude ? " · full mode" : "");
+    modelActual = id;
+    chip.textContent = actualText(id);
     chip.setAttribute("title", "Last turn ran on " + id);
     chip.hidden = false;
   }
   window.jarvisModel = { load: loadModel, noteActual: noteActual };
   loadModel();
-  body.addEventListener("htmx:afterSettle", function (e) {
-    var target = e && e.detail && e.detail.target;
-    if (!target || target.id === "thread-header" || target.id === "main" || target.id === "log") loadModel();
-  });
+  body.addEventListener("htmx:afterSettle", loadModel);
 
   function seekReplay(el) {
     var d = el.closest("details.j-replay");
