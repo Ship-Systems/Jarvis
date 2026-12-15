@@ -79,7 +79,7 @@ class LogRotateInstallerTest(unittest.TestCase):
         result = self.run_script("uninstall")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.plist.exists())
-        self.assertIn(f"bootout gui/{LABEL}",
+        self.assertIn(f"bootout gui/{os.getuid()}/{LABEL}",
                       (self.root / "launchctl.log").read_text())
 
 
