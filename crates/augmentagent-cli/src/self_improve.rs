@@ -2080,17 +2080,18 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
         let (issue_body, author) = issue_facts(repo_root, issue).await;
         let research_filed = is_research_filed(&issue_body);
         let gated = pr_gated_path(repo_root, pr).await;
+        // Ratebudget: an unchanged red PR is not re-read. Pending CI
+        // counts as enqueueable: the merge queue waits for it.
+        let ci = gh_budget::sweep_checks(pr, gh_budget::ci_fingerprint(row),
+            gh_budget::below_floor(gh_budget::remaining(repo_root).await, gh_budget::floor()),
+            || checks_enqueueable(repo_root, pr)).await;
         let candidate = SweepCandidate {
             pr,
             issue,
             ours,
             loop_authored,
             mergeable,
-            // Ratebudget: an unchanged red PR is not re-read. Pending CI
-            // counts as enqueueable: the merge queue waits for it.
-            checks_green: gh_budget::sweep_checks(pr, gh_budget::ci_fingerprint(row),
-                gh_budget::below_floor(gh_budget::remaining(repo_root).await, gh_budget::floor()),
-                || checks_enqueueable(repo_root, pr)).await,
+            checks_green: ci.verdict,
             review_approved: approval.reviewed,
             review_mode,
             policy: MergePolicy {
@@ -2128,9 +2129,12 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
         let candidate_head = head_sha.clone();
         // #2583: a red draft behind main gets judged as if green, but only so
         // it can take the main-update step below; it is never merged red.
+        // #3564: so does a head whose CI ran under an older CI contract, in
+        // any mode and merge state; nothing else would ever re-run its CI.
+        let stale_policy = finalize::refresh_stale_policy(ci);
         let heal = finalize::heal_by_main_update(
             review_mode == crate::autoship_review::ReviewMode::Nightly,
-            candidate.checks_green, finalize::merge_state(row));
+            candidate.checks_green, finalize::merge_state(row)) || stale_policy;
         let judged = if heal { SweepCandidate { checks_green: Some(true), ..candidate.clone() } } else { candidate.clone() };
         match sweep_verdict(&judged) {
             SweepVerdict::Skip(why) => {
@@ -2176,6 +2180,15 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 // heal; it is never enqueued red. Everything else goes to the
                 // merge queue, which integrates with main itself.
                 if heal {
+                    // #3564: once per head per retry interval, so a refused or
+                    // racing stale-policy update cannot loop every tick.
+                    if stale_policy {
+                        match sweep_lease.main_update_requested_at() {
+                            Ok(at) if finalize::stale_policy_update_due(at, chrono::Utc::now().timestamp_millis()) => {}
+                            Ok(_) => { info!(pr, "merge sweep: stale-CI-policy main update already requested at this head"); continue; }
+                            Err(error) => { warn!(pr, "merge sweep main update record unavailable: {error:#}"); continue; }
+                        }
+                    }
                     let main = match sweep_lease.validate_for_main_update(repo_root, pr, &head).await {
                         Ok(main) => main,
                         Err(error) => { warn!(pr, "merge sweep cannot update stale or unowned candidate: {error:#}"); continue; }
@@ -2187,7 +2200,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                         warn!(pr, "merge sweep main update unavailable: {error:#}"); continue;
                     }
                     match finalize::update_branch(repo_root, &repository, pr, &head).await {
-                        Ok(()) => info!(pr, issue, "merge sweep: merged main into the red head to heal it"),
+                        Ok(()) => info!(pr, issue, stale_policy, "merge sweep: merged main into the red head to heal it"),
                         Err(error) => warn!(pr, "merge sweep: update-branch refused: {error:#}"),
                     }
                     continue;
@@ -2270,9 +2283,16 @@ fn sweep_ci_enqueueable(state: &str, reason: &str) -> Option<bool> {
     }
 }
 
-async fn checks_enqueueable(repo_root: &Path, pr: u64) -> Option<bool> {
-    let evidence = hosted_ci::observe(repo_root, Some(pr), None).await.ok()?;
-    sweep_ci_enqueueable(&evidence.state, &evidence.reason)
+async fn checks_enqueueable(repo_root: &Path, pr: u64) -> gh_budget::SweepCi {
+    match hosted_ci::observe(repo_root, Some(pr), None).await {
+        Ok(evidence) => sweep_ci_read(&evidence.state, &evidence.reason),
+        Err(_) => gh_budget::SweepCi { verdict: None, stale_policy: false },
+    }
+}
+
+fn sweep_ci_read(state: &str, reason: &str) -> gh_budget::SweepCi {
+    gh_budget::SweepCi { verdict: sweep_ci_enqueueable(state, reason),
+        stale_policy: state == "unknown" && ci_repair::unknown_dependency(reason) == "hosted_ci_policy_stale" }
 }
 
 fn sweep_ci_verdict(state: &str, reason: &str) -> Option<bool> {
@@ -23574,5 +23594,18 @@ mod sweep_ci_verdict_tests {
         assert_eq!(sweep_ci_verdict("passed", ""), Some(true));
         assert_eq!(sweep_ci_verdict("pending", ""), Some(false));
         assert_eq!(sweep_ci_verdict("failed", stale), Some(false));
+    }
+
+    /// PR #3564: the sweep's read keeps the stale-policy reason next to the
+    /// verdict, so the sweep can update the head from main.
+    #[test]
+    fn the_sweep_read_marks_only_a_stale_policy_unknown() {
+        use super::{gh_budget::SweepCi, sweep_ci_read};
+        let stale = "CI policy changed; reviewed controller rollout required";
+        assert_eq!(sweep_ci_read("unknown", stale), SweepCi { verdict: Some(false), stale_policy: true });
+        assert_eq!(sweep_ci_read("unknown", "PR changed paths incomplete"), SweepCi { verdict: None, stale_policy: false });
+        assert_eq!(sweep_ci_read("pending", ""), SweepCi { verdict: Some(true), stale_policy: false });
+        assert_eq!(sweep_ci_read("failed", stale), SweepCi { verdict: Some(false), stale_policy: false });
+        assert_eq!(sweep_ci_read("passed", ""), SweepCi { verdict: Some(true), stale_policy: false });
     }
 }

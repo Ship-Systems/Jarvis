@@ -471,6 +471,26 @@ impl WorkflowStore {
     }
 }
 
+/// A principal is stored verbatim in `command_request` and compared for
+/// replay, so its encoding is part of the idempotency key. A GitHub App acts
+/// as `<slug>[bot]`; its principal is `github:<slug>[bot]`, the same
+/// `github:<lowercased gh login>` form a user gets. Keeping the login intact
+/// (rather than renaming it to e.g. `github-app:<slug>`) leaves every existing
+/// row valid and keeps `github:`-prefix consumers (delivery, readoption) working.
+/// Brackets are accepted only as that exact suffix on a `github:` principal
+/// with a non-empty slug; the general charset is unchanged.
+pub(super) fn valid_principal(principal: &str) -> bool {
+    let plain = |s: &str| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:@".contains(&b))
+    };
+    let app = |s: &str| {
+        s.strip_suffix("[bot]")
+            .and_then(|login| login.strip_prefix("github:"))
+            .is_some_and(|slug| !slug.is_empty() && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    };
+    principal.len() <= 256 && (plain(principal) || app(principal))
+}
+
 /// Shared atomic admission body for CLI and authenticated transport ingress.
 pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principal:&str,request:&Request,now:i64)->Result<Admission> {
         ensure!(
@@ -481,14 +501,7 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
             "invalid request ID"
         );
-        ensure!(
-            !principal.is_empty()
-                && principal.len() <= 256
-                && principal
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:@".contains(&b)),
-            "invalid authorized principal"
-        );
+        ensure!(valid_principal(principal), "invalid authorized principal");
         let request = request.normalized()?;
         let payload = serde_json::to_string(&request)?;
         let prior: Option<(String, String, String)> = tx
@@ -972,6 +985,51 @@ mod tests {
             store.snapshot(&lease.workflow).unwrap().unwrap().generation,
             lease.generation
         );
+    }
+
+    #[test]
+    fn github_app_bot_principal_is_admitted_and_replays_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        let bot = "github:ship-systems-autoship[bot]";
+        let original = store
+            .submit_authorized("bot-request", bot, &request(Milestone::Pr), 1)
+            .unwrap();
+        assert!(original.accepted);
+        let replay = store
+            .submit_authorized("bot-request", bot, &request(Milestone::Pr), 2)
+            .unwrap();
+        assert_eq!(original, replay);
+        assert_eq!(
+            store.replay_authorized("bot-request", bot, &request(Milestone::Pr)).unwrap(),
+            Some(original)
+        );
+        // The bracketed suffix is part of the identity, not decoration.
+        assert!(store
+            .submit_authorized("bot-request", "github:ship-systems-autoship", &request(Milestone::Pr), 3)
+            .is_err());
+    }
+
+    #[test]
+    fn malformed_bracketed_principals_are_refused_without_reserving_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+        for principal in [
+            "github:a[bot]x", "github:[bot]", "[bot]", "github:a[bot][bot]", "github:a[b]",
+            "github:a]bot[", "github:a[bot", "github:abot]", "github:a [bot]", "github:a/b[bot]",
+            "github:a\"[bot]", "github:a[BOT]", "owner[bot]", "discord:1:2[bot]", "github:[bot]x",
+        ] {
+            assert!(
+                store.submit_authorized("bracketed", principal, &request(Milestone::Pr), 1).is_err(),
+                "{principal} must be refused"
+            );
+        }
+        for table in ["command_request", "command_job"] {
+            assert_eq!(
+                store.conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, u32>(0)).unwrap(),
+                0
+            );
+        }
     }
 
     #[test]
