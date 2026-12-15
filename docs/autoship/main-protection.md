@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Atomic integration protection for #1598
 
 This payload is prepared for deployment; adding it to the repository does not
