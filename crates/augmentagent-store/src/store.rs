@@ -7,6 +7,9 @@ pub use loop_options::{loop_delivery_footer, LoopOptions};
 #[path = "wiki_touches.rs"]
 mod wiki_touches;
 pub use wiki_touches::{WikiTouch, WIKI_TOUCH_KINDS, WIKI_TOUCH_RETENTION_MS};
+#[path = "crm_strength.rs"]
+mod crm_strength;
+pub use crm_strength::{CrmStrengthRow, NEVER_HEARD_DAYS};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1172,10 +1175,13 @@ impl Store {
         crate::chat_metrics::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
         crate::web_chat::migrate(conn)?;
+        // #2873 — the dashboard notifications inbox.
+        crate::web_notifications::migrate(conn)?;
         // #1287 — live listener health reported by interactive surfaces.
         crate::surface_health::migrate(conn)?;
         // #1289 — approval-card pointers per surface.
         crate::approval_cards::migrate(conn)?;
+        crate::schedule_notices::migrate(conn)?;
         crate::imessage_owner::migrate(conn)?;
         crate::approval_history::migrate(conn)?;
         crate::document_signatures::migrate(conn)?;
@@ -1416,6 +1422,8 @@ impl Store {
         crate::team_coverage::migrate(conn)?;
         // #1833 — trusted-contact autonomy state and D12 sender auth.
         crate::autonomy::migrate(conn)?;
+        // docs/INBOUND-TRUST.md stage 1 — needs email_sender_auth (above).
+        crate::inbound_trust::migrate(conn)?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS email_guard_observations (
             id INTEGER PRIMARY KEY, message_id TEXT NOT NULL, action_id TEXT NOT NULL,
             attempt_n INTEGER NOT NULL, guard TEXT NOT NULL, disposition TEXT NOT NULL,
@@ -1791,6 +1799,7 @@ impl Store {
         loop_memory::migrate(conn)?;
         loop_options::migrate(conn)?;
         wiki_touches::migrate(conn)?;
+        crm_strength::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
         // migrate cleanly with `None` (run forever until manually stopped).
         if !column_exists(conn, "user_loops", "expires_at_ms")? {
@@ -2353,6 +2362,23 @@ impl Store {
                  newest_entry  TEXT,\
                  updated_at_ms INTEGER NOT NULL\
              )",
+            [],
+        )?;
+
+        // Dashboard approval links: which web chat turn created a card, so the
+        // session shows it with a link to the approvals rail. Written by the
+        // card-creating process when it runs inside a web turn
+        // (`AUGMENTAGENT_ORIGIN_SESSION=web:<thread>:<turn>`).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS action_origins (\
+                 action_id  TEXT PRIMARY KEY,\
+                 session    TEXT NOT NULL,\
+                 created_at INTEGER NOT NULL\
+             )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_action_origins_session ON action_origins(session)",
             [],
         )?;
 
@@ -3630,6 +3656,7 @@ impl Store {
                 nz(bcc),
             ],
         )?;
+        record_action_origin(&tx, &id, now)?;
         crate::triage_calibration::attach(&tx,&id,message_id)?;
         tx.commit()?;
         Ok(id)
@@ -3702,6 +3729,7 @@ impl Store {
                 trace_json_param,
             ],
         )?;
+        record_action_origin(&tx, &id, now)?;
         crate::triage_calibration::attach(&tx,&id,message_id)?;
         tx.commit()?;
         Ok(id)
@@ -4693,6 +4721,8 @@ impl Store {
             "SELECT fromEmail, subject, triageResult \
              FROM emails \
              WHERE firstSeenAt >= ?1 \
+               AND NOT EXISTS (SELECT 1 FROM message_trust t WHERE t.message_id = emails.messageId \
+                               AND t.level IN ('junk', 'scam')) \
              ORDER BY firstSeenAt DESC \
              LIMIT ?2",
         )?;
@@ -5073,6 +5103,7 @@ impl Store {
         tx.execute("INSERT INTO actions(id,messageId,threadId,fromEmail,subject,originalBody,draftBody,status,createdAt,updatedAt,nudgeCount,nextNudgeAtMs)
             VALUES(?1,?2,?3,?4,?5,NULL,?6,'pending',?7,?7,1,?7+60000)",
             params![id,email.message_id,thread,email.from,email.subject,redact::mask(body).as_ref(),now])?;
+        record_action_origin(&tx, &id, now)?;
         tx.commit()?;
         Ok((id,superseded))
     }
@@ -13838,4 +13869,25 @@ fn close_discord_turn_interrupted(
         params![guild_id, channel_id, turn_id, SurfaceTurnResolution::Interrupted.as_str(), now],
     )?;
     Ok(true)
+}
+
+/// The web chat turn this process is running for, when a dashboard turn
+/// spawned it: `web:<thread>:<turn>`. Anything else is ignored.
+pub fn origin_session_from_env() -> Option<String> {
+    std::env::var("AUGMENTAGENT_ORIGIN_SESSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| v.starts_with("web:") && v.len() <= 200 && v.split(':').count() == 3)
+}
+
+/// Link a newly created card to the web turn that created it, in the same
+/// transaction as the insert. A no-op outside a web turn.
+fn record_action_origin(conn: &rusqlite::Connection, action_id: &str, now: i64) -> rusqlite::Result<()> {
+    if let Some(session) = origin_session_from_env() {
+        conn.execute(
+            "INSERT OR IGNORE INTO action_origins (action_id, session, created_at) VALUES (?1, ?2, ?3)",
+            params![action_id, session, now],
+        )?;
+    }
+    Ok(())
 }

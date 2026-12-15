@@ -6,7 +6,10 @@ every other applicable Linux CI job for the same head.
   test  `cargo test` for the affected crates; no-op unless mode is `targeted`
   wait  poll GitHub for every applicable Linux validation job on this PR head
         (scripts/ci-contract.json + workflow path filters, base and head
-        contracts) and fail if any fails, is cancelled/skipped, or never runs
+        contracts) and fail if any fails, is cancelled/skipped, or never runs.
+        In the merge queue (merge_group) the same jobs are required from the
+        group's own runs: every validation workflow with a Linux job also
+        triggers on merge_group, where GitHub applies no path filters.
 
 Modes:
   targeted  every changed path is a crate source/data file: inside a
@@ -137,9 +140,12 @@ def test_commands(affected):
     if crates:
         commands.append(['cargo', 'test', '--locked', '--no-fail-fast'] + [a for c in crates for a in ('-p', c)])
     if 'augmentagent-cli' in affected:
-        # The suites run the CLI binary's tests single-threaded and its
-        # integration tests normally.
-        commands.append(['cargo', 'test', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bins', '--', '--test-threads=1'])
+        # The suites run the CLI binary's tests in parallel under nextest
+        # (one process per test) and its integration tests normally. Only the
+        # `augmentagent` binary: nextest lists tests by running each binary
+        # with `--list`, and the `harness = false` observation binaries
+        # (autoship_case, ...) print their observation instead.
+        commands.append(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bin', 'augmentagent'])
         commands.append(['cargo', 'test', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--test', '*'])
     return commands
 
@@ -171,9 +177,17 @@ def expected_jobs(contract, changed, ci):
     return result
 
 
-def required_jobs(contracts, plan, ci):
+def deleted_workflows(changed, root):
+    """Workflow files the diff removes: changed, and absent from the head."""
+    return {path for path in changed
+            if path.startswith('.github/workflows/') and not (root / path).exists()}
+
+
+def required_jobs(contracts, plan, ci, deleted=()):
     """Union over the base and head contracts, so a PR cannot drop a check by
-    editing the inventory it is judged by."""
+    editing the inventory it is judged by. The one exception is a workflow the
+    PR deletes: it can never run, so waiting on it would block every PR that
+    retires a workflow. The deletion is in the diff for review to see."""
     expected = {}
     for contract in contracts:
         for path, names in expected_jobs(contract, plan['changed'], ci).items():
@@ -185,14 +199,29 @@ def required_jobs(contracts, plan, ci):
             for path in FULL_SUITE_WORKFLOWS:
                 if path in every:
                     expected.setdefault(path, set()).update(every[path])
+    for path in deleted:
+        expected.pop(path, None)
     return expected
 
 
-def latest_runs(expected, runs, pr_number):
+def trigger_event(environ):
+    """The event this check runs for: a pull request, or a merge-queue group
+    (whose runs carry no pull request and whose head is the group commit)."""
+    event = environ.get('GITHUB_EVENT_NAME') or 'pull_request'
+    if event not in ('pull_request', 'merge_group'):
+        raise ValueError('targeted checks run only for pull_request or merge_group, not ' + event)
+    return event
+
+
+def runs_url(api, event, head):
+    return api + '/actions/runs?event=' + event + '&per_page=100&head_sha=' + head
+
+
+def latest_runs(expected, runs, pr_number, event='pull_request'):
     latest = {}
     for run in runs:
         path = run.get('path', '').split('@')[0]
-        if run.get('event') != 'pull_request' or path not in expected:
+        if run.get('event') != event or path not in expected:
             continue
         numbers = [pr['number'] for pr in run.get('pull_requests') or []]
         if pr_number and numbers and pr_number not in numbers:
@@ -246,15 +275,16 @@ def wait(args, plan):
         contracts.append(json.loads(subprocess.check_output(['git', 'show', args.base + ':scripts/ci-contract.json'], cwd=ROOT, text=True)))
     except (subprocess.CalledProcessError, ValueError):
         pass
-    expected = required_jobs(contracts, plan, ci)
+    expected = required_jobs(contracts, plan, ci, deleted_workflows(plan['changed'], ROOT))
     print('requiring: ' + json.dumps({k: sorted(v) for k, v in sorted(expected.items())}, indent=1), flush=True)
-    pr_number = int(os.environ['PR_NUMBER']) if os.environ.get('PR_NUMBER') else None
+    event = trigger_event(os.environ)
+    pr_number = int(os.environ['PR_NUMBER']) if event == 'pull_request' and os.environ.get('PR_NUMBER') else None
     api = 'https://api.github.com/repos/' + repo
     started, deadline, finished = time.time(), time.time() + args.timeout_minutes * 60, {}
     while True:
         try:
-            runs = github(api + '/actions/runs?event=pull_request&per_page=100&head_sha=' + args.head, token)['workflow_runs']
-            latest = latest_runs(expected, runs, pr_number)
+            runs = github(runs_url(api, event, args.head), token)['workflow_runs']
+            latest = latest_runs(expected, runs, pr_number, event)
             for path, run in latest.items():
                 # Read jobs while the run is still going too: a workflow's
                 # Linux jobs often finish long before its macOS jobs (which

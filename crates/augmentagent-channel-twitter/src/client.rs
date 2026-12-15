@@ -65,9 +65,8 @@ fn is_truthy(s: &str) -> bool {
 /// through to the env check rather than failing closed loudly — the env path
 /// is the documented manual override.
 ///
-/// This mirrors how Instagram and WhatsApp gate their live sends (see
-/// `crates/augmentagent-channel-instagram/src/composer.rs::real_account_enabled`
-/// and `crates/augmentagent-channel-whatsapp/src/channel.rs::CONTROL_ENABLED_ENV`).
+/// This mirrors how WhatsApp gates its live sends (see
+/// `crates/augmentagent-channel-whatsapp/src/channel.rs::CONTROL_ENABLED_ENV`).
 pub fn twitter_armed(store: &Store) -> bool {
     use rusqlite::OptionalExtension;
     let from_sqlite: Option<String> = store

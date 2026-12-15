@@ -293,7 +293,13 @@ async fn prepare_at(
     .await?;
     // Every messaging drafter passes through here, so this is the one place
     // that reads links for all channels.
-    if let Some((channel, sender)) = email.channel_sender() {
+    // Inbound trust D13/G2: Jarvis opens links only from senders ranked
+    // bulk or above on the classified platforms, and (#2761) only from a
+    // sender that is a KnownContact in the address book.
+    let may_fetch = !augmentagent_trust::classified(&email.platform)
+        || augmentagent_trust::gate::level_of(store, &email.platform, &email.message_id)
+            >= augmentagent_trust::Level::Bulk;
+    if let Some((channel, sender)) = email.channel_sender().filter(|_| may_fetch) {
         if let crate::known_contact::ContactStatus::Known(contact) =
             crate::known_contact::known_contact(channel, &sender, store)
         {

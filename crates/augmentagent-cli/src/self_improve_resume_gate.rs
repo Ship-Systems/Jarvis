@@ -159,28 +159,57 @@ pub(super) async fn pr_row(root: &Path, pr: u64) -> Option<serde_json::Value> {
 /// How the resume treats its bound head's hosted checks once the existing
 /// CI-repair preparation produced no repair input.
 pub(super) enum Red {
-    /// No required check is red on the bound head: review as usual.
+    /// No required check is red on the PR's head: review as usual.
     Green,
     /// Repair the red check with the hosted diagnosis.
     Repair(super::ci_repair::RepairInput),
-    /// Red, but no diagnosis to repair from: park once.
-    Park,
+    /// Red, but no diagnosis to repair from: park the PR's `head` once.
+    Park { head: String },
 }
 
-/// `row` is the early [`pr_row`] read. A bound head that differs from the
-/// published head is a new candidate and is verified and reviewed normally.
-pub(super) async fn red_repair(worktree: &Path, pr: u64, bound_head: &str, row: Option<&serde_json::Value>) -> Red {
+/// Has the resume already posted its LGTM note for this head?
+pub(super) fn lgtm_posted(marker: Option<&Marker>, head: &str) -> bool {
+    marker.is_some_and(|m| !head.is_empty() && m.lgtm_head == head)
+}
+
+/// The routing behind [`red_repair`], from a fresh PR row and the hosted
+/// diagnosis of the PR's head.
+///
+/// PR #3383: a red head is not made green by merging the moved `main` into
+/// it. The resume does that merge locally before review, so its bound head
+/// differs from the PR's red head. Calling that a new candidate let QA approve
+/// it and post "Auto-resume: LGTM" before any CI ran on it, every tick. While
+/// the PR's current head (read after integration) is red, the bound head that
+/// descends from it inherits the red: repair it, or park the PR's head once.
+pub(super) fn route_red(
+    row: Option<&serde_json::Value>,
+    bound_head: &str,
+    observation: Option<&super::ci_repair::Observation>,
+) -> Red {
     let Some(row) = row else { return Red::Green };
     let published = row.get("headRefOid").and_then(|v| v.as_str()).unwrap_or("");
-    if published != bound_head || !row.get("statusCheckRollup").is_some_and(required_check_failed) {
+    if published.is_empty() || !row.get("statusCheckRollup").is_some_and(required_check_failed) {
         return Red::Green;
     }
-    match super::failed_ci_findings(worktree, pr).await {
-        Ok(observation) if observation.head == bound_head && !observation.failures.is_empty() => {
-            Red::Repair(super::ci_repair::unpaired_input(&observation))
+    match observation {
+        Some(observation) if observation.head == published && !observation.failures.is_empty() => {
+            // The diagnosis is of the PR's head; the repair round runs on the
+            // bound head (that head, plus any `main` merged into it).
+            let mut input = super::ci_repair::unpaired_input(observation);
+            input.head = bound_head.to_owned();
+            Red::Repair(input)
         }
-        _ => Red::Park,
+        _ => Red::Park { head: published.to_owned() },
     }
+}
+
+/// `row` must be read after integration (see [`route_red`]): a head this
+/// resume already published (a checkpointed push or a conflict resolution)
+/// is then the PR's head, pending CI, and is reviewed normally.
+pub(super) async fn red_repair(worktree: &Path, pr: u64, bound_head: &str, row: Option<&serde_json::Value>) -> Red {
+    let red = row.is_some_and(|row| row.get("statusCheckRollup").is_some_and(required_check_failed));
+    let observation = if red { super::failed_ci_findings(worktree, pr).await.ok() } else { None };
+    route_red(row, bound_head, observation.as_ref())
 }
 
 #[cfg(test)]

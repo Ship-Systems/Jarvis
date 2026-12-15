@@ -125,41 +125,6 @@ pub fn classify_body(status: u16, body: &str) -> Option<FailureKind> {
     None
 }
 
-/// Classify a DOM snapshot from the browser-posting path. `page_url` +
-/// visible `body_text` (innerText of the document) are scanned for the
-/// known interstitial fingerprints.
-pub fn classify_dom(page_url: &str, body_text: &str) -> Option<FailureKind> {
-    let url = page_url.to_ascii_lowercase();
-    let text = body_text.to_ascii_lowercase();
-
-    if url.contains("/challenge/") || url.contains("/accounts/suspended") {
-        return Some(FailureKind::Challenge);
-    }
-    if text.contains("recaptcha")
-        || text.contains("confirm you're a human")
-        || text.contains("confirm you are a human")
-    {
-        return Some(FailureKind::Captcha);
-    }
-    if text.contains("action blocked")
-        || text.contains("we restrict certain activity")
-        || text.contains("try again later")
-        || text.contains("we limit how often")
-    {
-        return Some(FailureKind::ActionBlocked);
-    }
-    if text.contains("allow the use of cookies")
-        || text.contains("allow all cookies")
-        || text.contains("accept cookies")
-    {
-        return Some(FailureKind::CookieBanner);
-    }
-    if text.contains("please wait a few minutes before you try again") {
-        return Some(FailureKind::RateLimit);
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,38 +205,6 @@ mod tests {
     #[test]
     fn body_clean_is_none() {
         assert_eq!(classify_body(500, r#"{"message":"server boom"}"#), None);
-    }
-
-    #[test]
-    fn dom_challenge_url() {
-        assert_eq!(
-            classify_dom("https://www.instagram.com/challenge/?next=/", "..."),
-            Some(FailureKind::Challenge)
-        );
-    }
-
-    #[test]
-    fn dom_captcha_text() {
-        assert_eq!(
-            classify_dom("https://instagram.com/", "Please confirm you're a human"),
-            Some(FailureKind::Captcha)
-        );
-    }
-
-    #[test]
-    fn dom_action_blocked_text() {
-        assert_eq!(
-            classify_dom("https://instagram.com/", "Action Blocked. Try again later"),
-            Some(FailureKind::ActionBlocked)
-        );
-    }
-
-    #[test]
-    fn dom_cookie_banner() {
-        assert_eq!(
-            classify_dom("https://instagram.com/", "Allow all cookies"),
-            Some(FailureKind::CookieBanner)
-        );
     }
 
     #[test]
