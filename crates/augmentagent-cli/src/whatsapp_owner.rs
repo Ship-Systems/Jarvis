@@ -11,7 +11,8 @@ pub(crate) fn whatsapp_loop_ref(conversation: &SurfaceConversationRef) -> String
 }
 
 pub(crate) fn parse_whatsapp_loop_ref(channel_ref: &str) -> Option<SurfaceConversationRef> {
-    let conversation = serde_json::from_str(channel_ref.strip_prefix("whatsapp:")?).ok()?;
+    let conversation: SurfaceConversationRef =
+        serde_json::from_str(channel_ref.strip_prefix("whatsapp:")?).ok()?;
     (conversation.account().platform().as_str() == "whatsapp").then_some(conversation)
 }
 
@@ -218,7 +219,7 @@ mod tests {
         let selections = SelectionStore::new(directory.path().join("selection.json"));
         let key = conversation().storage_key();
         run_command(&selections, &key, "model set codex", |_| Ok(())).unwrap();
-        assert_eq!(selections.selected(Some(&key)).unwrap().as_deref(), Some("codex"));
+        assert_eq!(selections.selected(Some(&key)).unwrap().map(|kind| kind.name()), Some("codex"));
         assert_eq!(selections.selected(Some("0")).unwrap(), None);
         run_command(&selections, &key, "model reset", |_| Ok(())).unwrap();
         assert_eq!(selections.selected(Some(&key)).unwrap(), None);
