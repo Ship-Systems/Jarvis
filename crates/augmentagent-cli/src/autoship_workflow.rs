@@ -826,6 +826,10 @@ impl WorkflowStore {
                 payload TEXT NOT NULL CHECK(length(payload)<=1024));
             CREATE TABLE IF NOT EXISTS command_lane_turn (
                 repository TEXT PRIMARY KEY, yield_normal INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS command_authority_upgrade (
+                request_id TEXT PRIMARY KEY, workflow TEXT NOT NULL REFERENCES command_job(workflow),
+                principal TEXT NOT NULL, previous_principal TEXT NOT NULL, from_milestone TEXT NOT NULL,
+                to_milestone TEXT NOT NULL, upgraded_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS command_client_intent (
                 request_id TEXT PRIMARY KEY, principal TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS command_request (

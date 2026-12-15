@@ -4515,7 +4515,7 @@ mod tests {
         assert!(run("git",&["remote","add","origin",remote.path().to_str().unwrap()],dir.path()).await.unwrap().0);
         let state=control_dir();let path=state.path().join("workflow.db");
         let request=|until|durable::submission::Request {repository:"owner/repo".into(),target:durable::submission::Target::Pr(42),provider:None,until};
-        let id=WorkflowStore::open(&path).unwrap().submit_authorized("pr-only","github:owner",&request(durable::submission::Milestone::Pr),millis()).unwrap().workflow;
+        WorkflowStore::open(&path).unwrap().submit_authorized("pr-only","github:owner",&request(durable::submission::Milestone::Pr),millis()).unwrap();
         let mut guard=WorkflowGuard::acquire_at(&path,Start {repo_root:dir.path(),worktree:dir.path(),repository:"owner/repo",
             source_issue:None,pr:Some(42),branch:"fix/pr",contract:"contract",environment:"rust"},millis()).await.unwrap().unwrap();
         let mut review=super::super::progress_tests::synthetic_aligned_review(&guard.binding.head,true);

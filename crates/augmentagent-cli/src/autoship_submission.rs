@@ -545,10 +545,11 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
         } else {
             (request.until, request.provider)
         });
+        let upgrade = joined && until == Milestone::Pr && request.until == Milestone::Merged;
         let reason = if joined && request.provider.is_some() && request.provider != provider {
             "provider-change-required"
-        } else if joined && until == Milestone::Pr && request.until == Milestone::Merged {
-            "authorization-upgrade-required"
+        } else if upgrade {
+            upgrade_refusal(tx, &workflow, now)?.unwrap_or(UPGRADED)
         } else if joined {
             "joined"
         } else {
@@ -557,14 +558,17 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
         let admission = Admission {
             schema_version: 1,
             workflow: workflow.clone(),
-            accepted: matches!(reason, "queued" | "joined"),
+            accepted: matches!(reason, "queued" | "joined" | UPGRADED),
             complete: false,
             joined,
             reason: reason.into(),
             requested_until: request.until,
-            workflow_until: until,
+            workflow_until: if reason == UPGRADED { Milestone::Merged } else { until },
             provider,
         };
+        if reason == UPGRADED {
+            raise_to_merged(tx, request_id, principal, &workflow, now)?;
+        }
         if admission.accepted {
             // Never give up: an owner's run reopens a workflow the old
             // close-out retired for a cap, and clears a stuck episode, with a
@@ -586,6 +590,82 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
         tx.execute("INSERT INTO command_request(request_id,principal,payload,admission,created_at) VALUES(?1,?2,?3,?4,?5)",
             params![request_id,principal,payload,serde_json::to_string(&admission)?,now])?;
         Ok(admission)
+}
+
+const UPGRADED: &str = "merge-authorization-upgraded";
+
+/// Why a PR-only workflow cannot be raised to `merged` now, if it cannot.
+/// The rule: any principal the channel authorized for the repository (the
+/// original submitter, another owner login, or the GitHub App `[bot]`) may
+/// raise the ceiling; the receipt names both. Lowering it is never possible.
+fn upgrade_refusal(tx: &Transaction<'_>, workflow: &str, now: i64) -> Result<Option<&'static str>> {
+    if super::owner_control::read(tx, workflow)?.is_some_and(|c| c.paused) {
+        return Ok(Some("owner-paused"));
+    }
+    let row: Option<(String, i64)> = tx.query_row("SELECT checkpoint,lease_until FROM workflow WHERE id=?1",
+        [workflow], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((raw, leased)) = row else { return Ok(None) };
+    let cp: Checkpoint = serde_json::from_str(&raw)?;
+    if matches!(cp.stage, Stage::Retired | Stage::Merged) {
+        return Ok(Some("workflow-closed"));
+    }
+    // A lease holder's next checkpoint would overwrite the handoff below.
+    if parked_at_pr_milestone(&cp) && leased > now {
+        return Ok(Some("workflow-busy"));
+    }
+    Ok(None)
+}
+
+fn parked_at_pr_milestone(cp: &Checkpoint) -> bool {
+    cp.stage == Stage::AwaitChecks && cp.next.reason == "pr_milestone_reached"
+        && cp.next.action == "await_merge_authorization"
+}
+
+/// Record the upgrade and hand milestone-parked work to the merge sweep at the
+/// checkpoint merge-ceiling work waits in. Approval, head binding, required
+/// checks, manual routing and merge reservation all stay with the sweep.
+fn raise_to_merged(tx: &Transaction<'_>, request_id: &str, principal: &str, workflow: &str, now: i64) -> Result<()> {
+    let previous: String = tx.query_row(
+        "SELECT principal FROM command_request WHERE json_extract(admission,'$.workflow')=?1
+         AND json_extract(admission,'$.accepted') ORDER BY created_at,request_id LIMIT 1",
+        [workflow], |r| r.get(0)).optional()?.unwrap_or_else(|| "unknown".into());
+    let merged = serde_json::to_string(&Milestone::Merged)?;
+    tx.execute("UPDATE command_job SET until_milestone=?2 WHERE workflow=?1", params![workflow, merged])?;
+    tx.execute("INSERT INTO command_authority_upgrade(request_id,workflow,principal,previous_principal,from_milestone,to_milestone,upgraded_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![request_id, workflow, principal, previous, serde_json::to_string(&Milestone::Pr)?, merged, now])?;
+    let row: Option<(String, i64)> = tx.query_row("SELECT checkpoint,generation FROM workflow WHERE id=?1",
+        [workflow], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let payload = serde_json::json!({"request_id":request_id,"principal":principal,"previous_principal":previous}).to_string();
+    if let Some((raw, generation)) = row {
+        let mut cp: Checkpoint = serde_json::from_str(&raw)?;
+        if parked_at_pr_milestone(&cp) {
+            cp.next = NextAction { reason: "merge_authorization_upgraded".into(), action: "reconcile_checks".into(), eligible_at_ms: now };
+            let raw = serde_json::to_string(&cp)?;
+            tx.execute("UPDATE workflow SET checkpoint=?2,progress_at=?3 WHERE id=?1", params![workflow, raw, now])?;
+            super::event(tx, workflow, generation, "checkpoint", &raw, now)?;
+        }
+        super::event(tx, workflow, generation, "merge_authority_upgraded", &payload, now)?;
+    }
+    Ok(())
+}
+
+/// Read-only: the workflow a `merged` request would upgrade, with its PR.
+/// Lets an adapter refuse owner-routed (`autoship-manual`) work up front.
+impl WorkflowStore {
+    pub fn merge_upgrade_target(&self, request: &Request) -> Result<Option<(String, Option<u64>)>> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='command_job')", [], |r| r.get(0))?;
+        let request = request.normalized()?;
+        if !exists || request.until != Milestone::Merged { return Ok(None); }
+        let identity = request.identity()?;
+        let workflow = match request.target {
+            Target::Pr(n) => self.resolve_pr(&request.repository, n)?.unwrap_or(identity),
+            Target::Issue(_) => identity,
+        };
+        if policy(&self.conn, &workflow)?.is_none_or(|(until, _)| until != Milestone::Pr) { return Ok(None); }
+        Ok(Some((workflow.clone(), self.snapshot(&workflow)?.and_then(|s| s.pr))))
+    }
 }
 
 /// Check inside the merge admission transaction, before reserving or sending.
