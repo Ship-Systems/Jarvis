@@ -63,6 +63,14 @@ pub enum Verb {
     /// receipt row (status `sent`), never a pending card, so it stays out
     /// of the nudge queue and the scrollback sweep.
     CalendarDecline,
+    /// "Show conversation" on a reply card (#3108): answers the owner alone
+    /// (ephemeral) with the latest messages of the thread the draft answers.
+    /// Read-only; never changes the action.
+    ShowConversation,
+    /// #3491 (spec D6) — "Rework in full mode" on a pending card: opens (or
+    /// links to) a Discord thread where the owner reworks the draft in a
+    /// full-mode turn. Owner-only; never changes the action itself.
+    Rework,
 }
 
 impl Verb {
@@ -84,6 +92,8 @@ impl Verb {
             Self::LoopAck => "loop_ack",
             Self::LoopDismiss => "loop_dismiss",
             Self::CalendarDecline => "cal_decline",
+            Self::ShowConversation => "show_conv",
+            Self::Rework => "rework",
         }
     }
 
@@ -105,6 +115,8 @@ impl Verb {
             "loop_ack" => Self::LoopAck,
             "loop_dismiss" => Self::LoopDismiss,
             "cal_decline" => Self::CalendarDecline,
+            "show_conv" => Self::ShowConversation,
+            "rework" => Self::Rework,
             _ => return None,
         })
     }
@@ -173,6 +185,7 @@ mod tests {
             Verb::LoopAck,
             Verb::LoopDismiss,
             Verb::CalendarDecline,
+            Verb::ShowConversation,
         ] {
             let cid = CustomId::new("550e8400-e29b-41d4-a716-446655440000", v);
             let s = cid.to_string();
@@ -195,5 +208,12 @@ mod tests {
     fn fits_under_discord_limit() {
         let cid = CustomId::new("550e8400-e29b-41d4-a716-446655440000", Verb::ReviseModal);
         assert!(cid.to_string().len() < 100);
+    }
+
+    #[test]
+    fn rework_round_trips() {
+        let id = CustomId::new("act-9", Verb::Rework).to_string();
+        assert_eq!(id, "aa:act-9:rework");
+        assert_eq!(CustomId::parse(&id).map(|c| c.verb), Some(Verb::Rework));
     }
 }

@@ -110,6 +110,11 @@ pub enum CapabilityClass {
 }
 
 pub fn classify(opts: &ReasonerOpts) -> CapabilityClass {
+    // #3491 — an owner full-mode turn has every tool, with no allowlist to
+    // derive the class from.
+    if opts.full_mode {
+        return CapabilityClass::FullAgentic;
+    }
     let agentic = opts.settings_json.is_some()
         || opts.restrict_env
         || opts
@@ -207,7 +212,7 @@ pub fn model_for(kind: ProviderKind, tier: ModelTier) -> String {
         // above). The fast cell serves `ReasonerOpts::pinned(Fast, ..)`; the
         // Haiku presets still pin their own id.
         (ProviderKind::Claude, ModelTier::Quality) => crate::reasoner::OPUS_MODEL.into(),
-        (ProviderKind::Claude, ModelTier::Fast) => "claude-haiku-4-5-20251001".into(),
+        (ProviderKind::Claude, ModelTier::Fast) => "haiku".into(),
         (ProviderKind::Codex, ModelTier::Quality) => "gpt-5.6-terra".into(),
         (ProviderKind::Codex, ModelTier::Fast) => "gpt-5.6-luna".into(),
         (ProviderKind::Gemini, ModelTier::Quality) => "gemini-3.1-pro-preview".into(),
@@ -300,6 +305,7 @@ mod tests {
             audit_notifier: None,
             session_id: None,
             handoff_path: None,
+            full_mode: false,
         }
     }
 
