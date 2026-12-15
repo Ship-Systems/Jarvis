@@ -8,6 +8,9 @@ name: Platform (Linux + macOS)
 # main, nightly, on demand, and PRs touching macOS-sensitive paths.
 
 on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
   # Crate-only PRs are covered by targeted.yml (owning crates + dependents);
   # every other change runs these full suites. Must equal FULL_SUITE_PATHS in
   # scripts/ci-targeted.py (ci_targeted_test.py checks it).

@@ -276,7 +276,8 @@
   .j-live-frame:fullscreen, .j-replay-stage:fullscreen { background: #000; display: flex; align-items: center; justify-content: center; }
   .j-live-frame:fullscreen img { width: 100vw; height: 100vh; object-fit: contain; cursor: zoom-out; }
   .j-replay-stage:fullscreen .j-replay-player { width: 100vw; height: 100vh; }
-  .j-replay-stage:fullscreen .j-replay-player img, .j-replay-stage:fullscreen .j-replay-player canvas { width: 100%; height: 100%; object-fit: contain; }
+  .j-replay-stage:fullscreen { overflow: auto; align-items: stretch; }
+  .j-replay-stage:fullscreen .j-replay-player { padding: 24px; box-sizing: border-box; }
   /* #3491 — the model chip in the thread header. */
   .j-model-chip { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; margin-top: 2px; border-radius: 999px;
     font-size: 11px; font-weight: 600; letter-spacing: .01em; background: rgb(var(--j-accent, 99 102 241) / .12); color: rgb(var(--j-accent, 99 102 241)); }
@@ -336,7 +337,8 @@
   .j-replay-thumb { flex: none; width: 96px; height: 60px; border-radius: 6px; overflow: hidden; border: 1px solid rgb(var(--j-line)); background: rgb(var(--j-elev)); }
   .j-replay-thumb img { width: 100%; height: 100%; object-fit: cover; object-position: top; }
   .j-replay-player { padding: 0 12px 10px; min-width: 0; }
-  .j-replay-player:empty { display: none; }
+  /* The player renders in a shadow root, which :empty ignores: hide it only until it mounts. */
+  .j-replay-player:not([data-mounted]) { display: none; }
   .j-replay-steps { max-height: 320px; overflow-y: auto; padding: 0 6px 8px; border-top: 1px solid rgb(var(--j-line)); }
   .j-replay-step { display: grid; grid-template-columns: 28px 1fr auto; column-gap: 8px; align-items: baseline; width: 100%; min-height: 36px;
     padding: 6px; border-radius: 8px; text-align: left; font-size: 13px; }
