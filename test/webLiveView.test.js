@@ -102,3 +102,33 @@ test("the live panel labels the polled frame honestly and offers full screen", (
   const replay = fs.readFileSync(path.join(root, "views/web/replay.ejs"), "utf8");
   assert.match(replay, /data-action="fullscreen"/);
 });
+
+test("a sidebar refresh that re-sends the header keeps the model chip filled, without refetching", async () => {
+  const first = makeElement("thread-model", { hidden: true });
+  first.dataset.model = "/api/web/threads/t1/model";
+  let byIdRef;
+  let calls = 0;
+  const w = loadWebJs({
+    setup: ({ byId }) => { byId["thread-model"] = first; byIdRef = byId; },
+    fetch: async () => { calls++; return { ok: true, json: async () => ({ text: "Claude Opus · full mode", title: "t", fullMode: true }) }; },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(first.textContent, "Claude Opus · full mode");
+  // The SSE sidebar refresh swaps #threads and re-sends a fresh, empty header out of band.
+  const fresh = makeElement("thread-model", { hidden: true });
+  fresh.dataset.model = "/api/web/threads/t1/model";
+  byIdRef["thread-model"] = fresh;
+  w.fire("htmx:afterSettle", { target: makeElement("threads") });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fresh.textContent, "Claude Opus · full mode");
+  assert.equal(fresh.hidden, false);
+  assert.equal(calls, 1, "the same thread reuses the answer it already has");
+  // Switching threads fetches the new thread's model.
+  const other = makeElement("thread-model", { hidden: true });
+  other.dataset.model = "/api/web/threads/t2/model";
+  byIdRef["thread-model"] = other;
+  w.fire("htmx:afterSettle", { target: makeElement("threads") });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 2);
+  assert.equal(other.hidden, false);
+});
