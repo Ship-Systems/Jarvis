@@ -37,6 +37,7 @@ mod phone_attention;
 mod phone_metrics;
 mod chat_metrics;
 mod chat_primer;
+mod deferred_filing;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
@@ -3428,6 +3429,10 @@ enum WikiOp {
         /// expansion off. Ignored with --daemon.
         #[arg(long, default_value_t = augmentagent_wiki::ask_context::DEFAULT_NEIGHBORS)]
         neighbors: usize,
+        /// Claude CLI effort level for this ask (#3408 effort eval). Omitted:
+        /// the CLI's default, as every daemon turn uses. Ignored with --daemon.
+        #[arg(long, value_parser = ["low", "medium", "high", "xhigh", "max"])]
+        effort: Option<String>,
     },
     /// Backfill v2 schema fields onto cold person pages via Haiku. See #78.
     ///
@@ -5379,13 +5384,16 @@ async fn main() -> Result<()> {
         },
         Cmd::Wiki { ref op } => match op {
             WikiOp::Lint { out } => run_wiki_lint(&cli, Arc::clone(&store), out.clone()).await,
-            WikiOp::Ask { question, stdin, post, daemon, neighbors } => {
+            WikiOp::Ask { question, stdin, post, daemon, neighbors, effort } => {
                 let question = if *stdin { read_wiki_question(std::io::stdin().lock())? }
                     else { question.clone().context("question or --stdin is required")? };
                 if *daemon {
                     println!("{}", local_phone::ask(question).await?);
                     Ok(())
-                } else { run_wiki_ask(&cli, &store, question, *post, *neighbors).await }
+                } else {
+                    augmentagent_channel_core::reasoner::effort_scope(effort.clone(),
+                        run_wiki_ask(&cli, &store, question, *post, *neighbors)).await
+                }
             },
             WikiOp::Migrate {
                 to,
@@ -10950,6 +10958,12 @@ mod wiki_question_stdin_tests {
     fn wiki_ask_accepts_exactly_one_question_source() {
         let cli = Cli::try_parse_from(["augmentagent", "wiki", "ask", "--stdin"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Wiki { op: WikiOp::Ask { question: None, stdin: true, .. } }));
+        // #3408 — `--effort` takes the CLI's levels only; omitted means none.
+        let with = Cli::try_parse_from(["augmentagent", "wiki", "ask", "--effort", "medium", "q"]).unwrap();
+        assert!(matches!(&with.cmd, Cmd::Wiki { op: WikiOp::Ask { effort: Some(level), .. } } if level == "medium"));
+        let without = Cli::try_parse_from(["augmentagent", "wiki", "ask", "q"]).unwrap();
+        assert!(matches!(&without.cmd, Cmd::Wiki { op: WikiOp::Ask { effort: None, .. } }));
+        assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask", "--effort", "extreme", "q"]).is_err());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask"]).is_err());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask", "private", "--stdin"]).is_err());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "ask", "--stdin", "--daemon"]).is_ok());
@@ -13282,6 +13296,16 @@ impl QueryHandler for WikiQuerier {
             }
             None => question,
         };
+        // #404 — a chat turn can leave the durable-facts pass to a call that
+        // runs after its reply is sent (AUGMENTAGENT_DEFERRED_FILING=on).
+        let defer_filing = ctx.owner_authorized && deferred_filing::active();
+        let with_turn_rules;
+        let question = if defer_filing {
+            with_turn_rules = format!("{}{question}", deferred_filing::TURN_RULES);
+            with_turn_rules.as_str()
+        } else {
+            question
+        };
         let prompt = owner_prompt(&self.wiki_root, question);
         // #446 — see `wiki ask`: the Discord reply must carry every text block
         // the model emitted, not just the trailing wiki-filing receipt.
@@ -13329,6 +13353,23 @@ impl QueryHandler for WikiQuerier {
             turn.finish().await.context("compute task cleanup could not be verified")?;
         }
         sweep_imessage_attachments(&opts.env);
+        if let (true, Ok(reply), Some(turn)) =
+            (defer_filing, answer.as_ref(), augmentagent_channel_core::chat_turn::current())
+        {
+            let reasoner = Arc::clone(&self.reasoner);
+            let wiki_root = self.wiki_root.clone();
+            let repo_root = self.repo_root.clone();
+            let current = turn.current_message().to_string();
+            let reply = reply.clone();
+            augmentagent_approval_discord::interaction::after_reply(move || {
+                deferred_filing::spawn(
+                    reasoner,
+                    deferred_filing::opts(&wiki_root, &repo_root),
+                    current,
+                    reply,
+                );
+            });
+        }
         answer
     }
 
