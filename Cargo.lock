@@ -1077,6 +1077,7 @@ dependencies = [
  "augmentagent-phone",
  "augmentagent-proactive",
  "augmentagent-renderer-client",
+ "augmentagent-sd-listen",
  "augmentagent-store",
  "augmentagent-test-support",
  "augmentagent-trust",
@@ -1327,6 +1328,15 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "augmentagent-sd-listen"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

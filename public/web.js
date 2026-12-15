@@ -40,8 +40,21 @@
       noAnswer();
     }
   });
-  body.addEventListener("htmx:sendError", noAnswer);
-  body.addEventListener("htmx:timeout", noAnswer);
+  // An Access sign-in that expired while the page sat open turns every
+  // request into a cross-origin redirect the browser blocks: a network error,
+  // not an outage. One probe tells them apart; an expired sign-in reloads
+  // through the login instead of a toast that cannot help.
+  function networkFailure() {
+    if (typeof fetch !== "function") { noAnswer(); return; }
+    fetch("/web/alerts", { redirect: "manual", credentials: "same-origin", headers: { "HX-Request": "true" } })
+      .then(function (r) {
+        if (r.type === "opaqueredirect" || r.status === 401) location.reload();
+        else noAnswer();
+      })
+      .catch(noAnswer);
+  }
+  body.addEventListener("htmx:sendError", networkFailure);
+  body.addEventListener("htmx:timeout", networkFailure);
 
   // UUIDv7 (D12): 48-bit ms timestamp, version 7, RFC 4122 variant, random rest.
   function uuidv7() {
@@ -159,7 +172,8 @@
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); composer.requestSubmit(); }
     });
     composer.addEventListener("htmx:confirm", function (e) {
-      if (!input.value.trim() || input.readOnly) e.preventDefault();
+      if ((!input.value.trim() && !attachedIds().length) || input.readOnly) return e.preventDefault();
+      if (pendingUploads) { e.preventDefault(); composerError("Wait for the files to finish uploading."); }
     });
     // Read-only rather than disabled while sending, so the focus and the
     // on-screen keyboard stay put.
@@ -167,6 +181,136 @@
     // Tapping Send keeps focus (and the keyboard) on the textarea.
     composer.querySelector(".j-send").addEventListener("mousedown", function (e) { e.preventDefault(); });
     if (!phone.matches && !document.querySelector(".j-msg")) input.focus();
+  }
+
+  // Attachments: a file uploads as soon as it is picked, pasted or dropped,
+  // and its chip carries a hidden `attachments` input with the staged id.
+  var attachList = document.getElementById("attach-list");
+  var attachInput = document.getElementById("attach-input");
+  var pendingUploads = 0;
+  var MAX_FILES = 10, MAX_BYTES = 20 * 1024 * 1024;
+  function svg(d) {
+    return '<svg class="j-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">' + d + "</svg>";
+  }
+  var FILE_ICON = svg('<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>');
+  var CLOSE_ICON = svg('<path d="M6 6l12 12M18 6 6 18"/>');
+  function fmtBytes(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B"; }
+  function attachedIds() {
+    if (!attachList) return [];
+    return Array.prototype.map.call(attachList.querySelectorAll("input[name=attachments]"), function (i) { return i.value; });
+  }
+  function composerError(message) {
+    var box = document.getElementById("composer-error");
+    box.innerHTML = '<div class="j-toast-msg" role="alert"><span></span><button type="button" class="j-toast-close" data-action="dismiss-toast" aria-label="Dismiss">×</button></div>';
+    box.querySelector("span").textContent = message;
+  }
+  function dropChip(chip) {
+    if (chip._abort) chip._abort.abort();
+    if (chip.dataset.id) fetch("/api/web/uploads/" + chip.dataset.id, { method: "DELETE", credentials: "same-origin" }).catch(function () {});
+    if (chip._url) URL.revokeObjectURL(chip._url);
+    chip.remove();
+  }
+  function clearAttachments() {
+    Array.prototype.forEach.call(attachList.querySelectorAll(".j-attach-chip"), function (chip) {
+      if (chip._url) URL.revokeObjectURL(chip._url);
+      chip.remove();
+    });
+  }
+  function addFile(file) {
+    if (attachList.children.length >= MAX_FILES) return composerError("At most " + MAX_FILES + " files per message.");
+    var name = file.name || "pasted-image." + ((file.type.split("/")[1] || "png").replace("jpeg", "jpg"));
+    var chip = document.createElement("div");
+    chip.className = "j-attach-chip is-uploading";
+    var thumb;
+    if (/^image\//.test(file.type)) {
+      thumb = document.createElement("img");
+      thumb.alt = "";
+      chip._url = thumb.src = URL.createObjectURL(file);
+    } else {
+      thumb = document.createElement("span");
+      thumb.innerHTML = FILE_ICON;
+    }
+    thumb.className = "j-attach-thumb";
+    var meta = document.createElement("div");
+    meta.className = "j-attach-meta";
+    var label = document.createElement("div");
+    label.className = "j-attach-name";
+    label.textContent = name;
+    label.title = name;
+    var sub = document.createElement("div");
+    sub.className = "j-attach-sub";
+    sub.textContent = "Uploading…";
+    meta.appendChild(label);
+    meta.appendChild(sub);
+    var remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "j-attach-remove";
+    remove.setAttribute("aria-label", "Remove " + name);
+    remove.innerHTML = CLOSE_ICON;
+    remove.addEventListener("click", function () { dropChip(chip); turnId.value = uuidv7(); input.focus(); });
+    chip.appendChild(thumb);
+    chip.appendChild(meta);
+    chip.appendChild(remove);
+    attachList.appendChild(chip);
+    turnId.value = uuidv7();
+    if (file.size > MAX_BYTES) {
+      chip.classList.remove("is-uploading");
+      chip.classList.add("is-error");
+      sub.textContent = "Over 20 MB";
+      return;
+    }
+    pendingUploads++;
+    chip._abort = new AbortController();
+    fetch("/api/web/uploads", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(name), "X-File-Type": file.type || "" },
+      body: file,
+      signal: chip._abort.signal,
+    })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (b) {
+          if (!res.ok) throw new Error(b.error || "Upload failed");
+          return b;
+        });
+      })
+      .then(function (b) {
+        chip.dataset.id = b.id;
+        var hidden = document.createElement("input");
+        hidden.type = "hidden";
+        hidden.name = "attachments";
+        hidden.value = b.id;
+        chip.appendChild(hidden);
+        sub.textContent = fmtBytes(b.size);
+        chip.classList.remove("is-uploading");
+      })
+      .catch(function (err) {
+        if (err.name === "AbortError") return;
+        chip.classList.remove("is-uploading");
+        chip.classList.add("is-error");
+        sub.textContent = err.message || "Upload failed";
+      })
+      .then(function () { pendingUploads--; chip._abort = null; });
+  }
+  function addFiles(list) { Array.prototype.forEach.call(list || [], addFile); }
+  if (composer && attachList) {
+    composer.querySelector("[data-action=attach]").addEventListener("click", function () { attachInput.click(); });
+    attachInput.addEventListener("change", function () { addFiles(attachInput.files); attachInput.value = ""; input.focus(); });
+    input.addEventListener("paste", function (e) {
+      var files = e.clipboardData && e.clipboardData.files;
+      if (files && files.length) { e.preventDefault(); addFiles(files); }
+    });
+    var dragDepth = 0;
+    composer.addEventListener("dragenter", function (e) {
+      if (e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types, "Files") >= 0) { dragDepth++; composer.classList.add("is-dragover"); }
+    });
+    composer.addEventListener("dragleave", function () { if (--dragDepth <= 0) { dragDepth = 0; composer.classList.remove("is-dragover"); } });
+    composer.addEventListener("dragover", function (e) { if (composer.classList.contains("is-dragover")) e.preventDefault(); });
+    composer.addEventListener("drop", function (e) {
+      dragDepth = 0;
+      composer.classList.remove("is-dragover");
+      if (e.dataTransfer && e.dataTransfer.files.length) { e.preventDefault(); addFiles(e.dataTransfer.files); input.focus(); }
+    });
   }
   function scrollToEnd() { if (chat) chat.scrollTop = chat.scrollHeight; }
   scrollToEnd();
@@ -178,11 +322,36 @@
     if (e.detail.target.id === "log" && stick) scrollToEnd();
   });
 
+  // A log refetch that returns the same HTML is not swapped: redrawing an
+  // unchanged log restarts its animations and reloads its lazy slots, which
+  // read as a flash. Registered before the replay handler below, which skips
+  // a cancelled swap.
+  var lastLog = null;
+  body.addEventListener("htmx:beforeSwap", function (e) {
+    if (e.detail.target.id !== "log" || !e.detail.shouldSwap || e.detail.isError) return;
+    var html = e.detail.serverResponse;
+    if (typeof html === "string" && html === lastLog && document.getElementById("log")) e.detail.shouldSwap = false;
+    lastLog = html;
+  });
+
+  // Rows already on screen do not fade in again when the log is redrawn.
+  var shownKeys = null;
+  body.addEventListener("htmx:beforeSwap", function (e) {
+    if (e.detail.target.id !== "log" || !e.detail.shouldSwap) return;
+    shownKeys = {};
+    document.querySelectorAll("#log [data-key]").forEach(function (n) { shownKeys[n.dataset.key] = true; });
+  });
+  body.addEventListener("htmx:afterSwap", function (e) {
+    if (!shownKeys || !document.getElementById("log")) return;
+    document.querySelectorAll("#log [data-key]").forEach(function (n) { if (shownKeys[n.dataset.key]) n.classList.add("j-still"); });
+    shownKeys = null;
+  });
+
   // Browser replay (#2845). A log refresh keeps only settled replay slots
   // (data-final; the slots in log.ejs are hx-preserve), so an open player
   // survives and the other slots load again.
   body.addEventListener("htmx:beforeSwap", function (e) {
-    if (e.detail.target.id !== "log") return;
+    if (e.detail.target.id !== "log" || !e.detail.shouldSwap) return;
     document.querySelectorAll(".j-replay-slot:not([data-final])").forEach(function (s) { s.removeAttribute("id"); });
   });
   // The player mounts when a replay is first opened.
@@ -207,6 +376,85 @@
     var d = e.target;
     if (d.classList && d.classList.contains("j-replay") && d.open) mountReplay(d);
   }, true);
+  // #3491 — the live browser and replays open full screen; again leaves it.
+  function toggleFullscreen(el) {
+    if (document.fullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      return;
+    }
+    var target = el.closest(".j-live-frame, .j-replay-stage");
+    if (!target) return;
+    var enter = target.requestFullscreen || target.webkitRequestFullscreen;
+    if (enter) {
+      var p = enter.call(target);
+      if (p && p.catch) p.catch(function () {});
+    }
+  }
+  // #3491 — the newest browser replay in a thread opens by itself, once, so a
+  // finished task's browser is one glance away. One the owner closed stays closed.
+  function openNewestReplay() {
+    var all = document.querySelectorAll("#log details.j-replay");
+    var newest = all[all.length - 1];
+    if (!newest || newest.dataset.autoOpened) return;
+    newest.dataset.autoOpened = "1";
+    newest.open = true;
+    mountReplay(newest);
+  }
+  body.addEventListener("htmx:afterSettle", openNewestReplay);
+
+  // #3491 — the model chip in the thread header: the thread's model from the
+  // server, refined with the exact model each turn reports.
+  // The header is re-sent out of band by other swaps (the SSE sidebar
+  // refresh), each time as an empty, hidden chip: refill it from the answer
+  // already in hand, and fetch only for a thread not yet asked about.
+  var modelInfo = null;
+  var modelUrl = "";
+  var modelActual = "";
+  function modelChip() { return document.getElementById("thread-model"); }
+  function paintModel(chip) {
+    if (!modelInfo) return;
+    chip.textContent = modelActual ? actualText(modelActual) : modelInfo.text;
+    chip.setAttribute("title", modelActual ? "Last turn ran on " + modelActual : (modelInfo.title || ""));
+    chip.hidden = false;
+  }
+  function loadModel() {
+    var chip = modelChip();
+    if (!chip || !chip.dataset.model || typeof fetch !== "function") return;
+    var url = chip.dataset.model;
+    if (url === modelUrl) { if (!chip.textContent) paintModel(chip); return; }
+    modelUrl = url;
+    modelInfo = null;
+    modelActual = "";
+    fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (info) {
+        if (!info || url !== modelUrl) return;
+        modelInfo = info;
+        var now = modelChip();
+        if (now && now.dataset.model === url) paintModel(now);
+      })
+      .catch(function () { if (url === modelUrl) modelUrl = ""; });
+  }
+  function prettyModel(id) {
+    var name = String(id || "").trim().replace(/^claude-/, "").replace(/-\d{8}$/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-/g, " ");
+    return name ? name.charAt(0).toUpperCase() + name.slice(1) : "";
+  }
+  function actualText(id) {
+    var claude = /^claude-|^(opus|sonnet|haiku)/.test(id);
+    return (claude ? "Claude " : "") + prettyModel(id) + (modelInfo && modelInfo.fullMode && claude ? " · full mode" : "");
+  }
+  function noteActual(id) {
+    var chip = modelChip();
+    if (!chip || !id) return;
+    modelActual = id;
+    chip.textContent = actualText(id);
+    chip.setAttribute("title", "Last turn ran on " + id);
+    chip.hidden = false;
+  }
+  window.jarvisModel = { load: loadModel, noteActual: noteActual };
+  loadModel();
+  body.addEventListener("htmx:afterSettle", loadModel);
+
   function seekReplay(el) {
     var d = el.closest("details.j-replay");
     var index = Number(el.dataset.index);
@@ -220,6 +468,226 @@
     });
   }
 
+  // Live activity (the loader while a turn runs, "Show work" after). Each
+  // panel polls its turn's /activity JSON and patches its step list in place,
+  // keyed by step id, so nothing already shown is redrawn. A new browser
+  // frame is decoded off-screen before it replaces the old one.
+  var GLYPHS = { browser: "◎", memory: "◇", file: "≡", shell: "›", web: "◍", mail: "✉", agent: "✦", tool: "◆" };
+  function fmtK(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1000 ? (n / 1000).toFixed(n >= 1e4 ? 0 : 1) + "k" : String(n); }
+  function fmtDur(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return s + "s";
+    return Math.floor(s / 60) + "m " + (s % 60 < 10 ? "0" : "") + (s % 60) + "s";
+  }
+  function stepMs(st, now) { return (st.endAt || now) - st.at; }
+  // Tool calls are often sub-second: tenths under 10 s ("0.4s"), else as fmtDur.
+  function fmtStep(ms) { return ms < 10000 ? (Math.max(0, ms) / 1000).toFixed(1) + "s" : fmtDur(ms); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function stepNode(st) {
+    var li = el("li", "j-step");
+    li.dataset.id = st.id;
+    li.appendChild(el("span", "j-step-icon")).setAttribute("aria-hidden", "true");
+    var main = li.appendChild(el("div", "j-step-main"));
+    var line = main.appendChild(el("div", "j-step-line"));
+    line.appendChild(el("span", "j-step-title"));
+    line.appendChild(el("span", "j-step-time"));
+    main.appendChild(el("div", "j-step-detail"));
+    var res = main.appendChild(el("details", "j-step-result"));
+    res.appendChild(el("summary", null, "Result"));
+    res.appendChild(el("pre"));
+    return li;
+  }
+  function patchStep(li, st, now) {
+    li.className = "j-step j-step-" + st.kind + " is-" + st.status;
+    li.dataset.group = st.group || st.kind;
+    li.dataset.at = st.at;
+    li.dataset.end = st.endAt || "";
+    li.querySelector(".j-step-icon").textContent =
+      st.kind === "thought" ? "…" : st.kind === "note" ? "“" : GLYPHS[st.group] || GLYPHS.tool;
+    li.querySelector(".j-step-title").textContent = st.kind === "note" ? "" : st.title;
+    li.querySelector(".j-step-time").textContent = st.kind === "tool" ? fmtStep(stepMs(st, now)) : "";
+    var detail = li.querySelector(".j-step-detail");
+    detail.textContent = st.detail || "";
+    detail.hidden = !st.detail;
+    var res = li.querySelector(".j-step-result");
+    res.hidden = !st.result;
+    if (st.result && res.lastChild.textContent !== st.result) res.lastChild.textContent = st.result;
+  }
+  function chip(text, title) {
+    var c = el("span", "j-live-chip", text);
+    if (title) c.title = title;
+    return c;
+  }
+  function renderActivity(panel, a) {
+    var now = Date.now();
+    var list = panel.querySelector(".j-steps");
+    var byId = {};
+    Array.prototype.forEach.call(list.children, function (li) { byId[li.dataset.id] = li; });
+    var grew = false;
+    a.steps.forEach(function (st) {
+      var li = byId[st.id];
+      if (!li) { li = stepNode(st); list.appendChild(li); grew = true; }
+      patchStep(li, st, now);
+    });
+    var phaseEl = panel.querySelector(".j-live-phase");
+    var live = a.status === "queued" || a.status === "running";
+    if (phaseEl) phaseEl.textContent = a.phase;
+    var tools = a.steps.filter(function (s) { return s.kind === "tool"; });
+    var stats = panel.querySelector(".j-live-stats");
+    stats.textContent = "";
+    if (a.model) stats.appendChild(chip(a.model.replace(/^claude-/, ""), "Model"));
+    if (a.model && window.jarvisModel) window.jarvisModel.noteActual(a.model);
+    if (tools.length) stats.appendChild(chip(tools.length + " tool call" + (tools.length === 1 ? "" : "s")));
+    var failed = tools.filter(function (s) { return s.status === "error"; }).length;
+    if (failed) stats.appendChild(chip(failed + " failed")).classList.add("is-error");
+    if (a.usage) {
+      stats.appendChild(chip(fmtK(a.usage.output) + " tokens out", a.usage.calls + " model calls"));
+      if (a.usage.context) stats.appendChild(chip(fmtK(a.usage.context) + " context", "Prompt size of the latest model call"));
+    }
+    if (!live && a.finishedAt) stats.appendChild(chip("took " + fmtDur(a.finishedAt - a.createdAt)));
+    if (!a.steps.length && !live) stats.appendChild(chip("No activity recorded for this turn"));
+    // The browser, as of its latest frame. Left to the live stream while it
+    // shows frames, and once it has ended, to the replay that takes its place,
+    // so the two never show side by side.
+    var fig = panel.querySelector(".j-live-screen");
+    var b = a.browser;
+    var streamOwns = panel.querySelector(".j-stream.is-streaming") ||
+      panel.querySelector(".j-stream[data-live-ended]") || panel.querySelector(".j-replay-slot");
+    if (fig && b && b.frameUrl && !streamOwns) {
+      var img = fig.querySelector("img");
+      // A frame that fails to draw hides the panel instead of a broken image.
+      if (!img.onerror) img.onerror = function () { fig.hidden = true; };
+      if (img.dataset.src !== b.frameUrl) {
+        var next = new Image();
+        next.onload = function () {
+          if (img.dataset.src === b.frameUrl) { img.src = b.frameUrl; fig.hidden = false; }
+        };
+        next.src = b.frameUrl;
+        img.dataset.src = b.frameUrl;
+      }
+      var cap = fig.querySelector(".j-live-caption");
+      cap.textContent = [b.label, b.where].filter(Boolean).join(" · ");
+      fig.classList.toggle("is-live", live && b.recording);
+    } else if (fig) {
+      fig.hidden = true;
+      delete fig.querySelector("img").dataset.src;
+    }
+    if (live) readyStream(panel, a);
+    if (!live) {
+      var meta = panel.closest(".j-trace");
+      meta = meta && meta.querySelector(".j-trace-meta");
+      if (meta) {
+        var parts = [];
+        if (a.finishedAt) parts.push(fmtDur(a.finishedAt - a.createdAt));
+        if (tools.length) parts.push(tools.length + " tool" + (tools.length === 1 ? "" : "s"));
+        if (b && b.steps) parts.push("browser");
+        meta.textContent = parts.join(" · ");
+      }
+    }
+    return grew;
+  }
+  // The browser Live panel (#3210) stays hidden with no stream open until the
+  // turn uses the browser: a browser step, or a TabAgent recording.
+  function readyStream(panel, a) {
+    var stream = panel.querySelector(".j-stream");
+    if (!stream) return;
+    if (a.browser) stream.dataset.liveRecorded = "1";
+    if (stream.dataset.liveReady) return;
+    if (!a.browser && !a.steps.some(function (s) { return s.group === "browser"; })) return;
+    stream.dataset.liveReady = "1";
+    stream.hidden = false;
+    if (window.jarvisLive) window.jarvisLive.attach(stream);
+  }
+  function loadActivity(panel) {
+    var controller = new AbortController();
+    var timeout = setTimeout(function () { controller.abort(); }, 10000);
+    return fetch(panel.dataset.activity, {
+      credentials: "same-origin", headers: { Accept: "application/json" }, signal: controller.signal
+    }).then(function (r) {
+      if (r.status === 401) { location.reload(); return null; }
+      return r.ok ? r.json() : null;
+    }).catch(function () { return null; })
+      .finally(function () { clearTimeout(timeout); });
+  }
+  var POLL_MS = 1500;
+  var turnLabels = { queued: "Queued", running: "Working", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+  function syncTurnStatus(panel, status) {
+    var row = panel.closest(".j-turn");
+    if (!row || row.dataset.status === status) return;
+    var pill = row.querySelector(".j-pill");
+    pill.classList.remove("j-pill-" + row.dataset.status);
+    pill.classList.add("j-pill-" + status);
+    pill.querySelector("[data-turn-label]").textContent = turnLabels[status];
+    row.dataset.status = status;
+    if (status !== "queued" && status !== "running") {
+      row.querySelectorAll("[data-turn-cancel], .j-turn-clock").forEach(function (el) { el.remove(); });
+      panel.querySelector(".j-live-phase").classList.remove("j-shimmer");
+    }
+  }
+  function pollLive(panel) {
+    if (panel.dataset.polling) return;
+    panel.dataset.polling = "1";
+    var misses = 0;
+    function settle(status) {
+      if (!panel.isConnected) return;
+      syncTurnStatus(panel, status);
+      refresh("#log");
+      // A missed SSE event or failed fragment refresh must not strand the reply.
+      setTimeout(function () { settle(status); }, 5000);
+    }
+    (function tick() {
+      if (!panel.isConnected) return;
+      var wasStuck = chat && chat.scrollHeight - chat.scrollTop - chat.clientHeight < 80;
+      loadActivity(panel).then(function (a) {
+        if (!panel.isConnected) return;
+        if (!a) {
+          misses++;
+          if (misses >= 2) panel.querySelector(".j-live-phase").textContent = "Reconnecting to Jarvis";
+          setTimeout(tick, Math.min(POLL_MS * Math.pow(2, misses), 15000));
+          return;
+        }
+        misses = 0;
+        syncTurnStatus(panel, a.status);
+        if (renderActivity(panel, a) && wasStuck) scrollToEnd();
+        if (a.status === "queued" || a.status === "running") setTimeout(tick, document.hidden ? POLL_MS * 4 : POLL_MS);
+        else settle(a.status);
+      });
+    })();
+  }
+  function startLive() { document.querySelectorAll("[data-live]").forEach(pollLive); }
+  startLive();
+  body.addEventListener("htmx:afterSwap", function (e) { if (e.detail.target.id === "log") startLive(); });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) refresh("#log"); });
+  document.addEventListener("toggle", function (e) {
+    var d = e.target;
+    if (!d.classList || !d.classList.contains("j-trace") || !d.open || d.dataset.loaded) return;
+    d.dataset.loaded = "1";
+    var panel = d.querySelector(".j-live");
+    panel.dataset.activity = d.dataset.activity;
+    loadActivity(panel).then(function (a) {
+      if (a) renderActivity(panel, a);
+      else { delete d.dataset.loaded; d.querySelector(".j-trace-meta").textContent = "could not load"; }
+    });
+  }, true);
+  // One clock for every running timer: the turn's elapsed time and each running tool's.
+  function tickClocks() {
+    var now = Date.now();
+    document.querySelectorAll(".j-turn-clock[data-since]").forEach(function (c) {
+      c.textContent = fmtDur(now - Number(c.dataset.since));
+    });
+    document.querySelectorAll(".j-live .j-step.is-running").forEach(function (li) {
+      li.querySelector(".j-step-time").textContent = fmtStep(now - Number(li.dataset.at));
+    });
+  }
+  tickClocks();
+  setInterval(tickClocks, 1000);
+  body.addEventListener("htmx:afterSettle", function (e) { if (e.detail.target.id === "log") tickClocks(); });
+
   body.addEventListener("htmx:afterRequest", function (e) {
     var xhr = e.detail.xhr;
     if (composer && e.detail.elt === composer) {
@@ -227,6 +695,7 @@
       input.readOnly = false;
       if (e.detail.successful) {
         input.value = "";
+        if (attachList) clearAttachments();
         grow();
         document.getElementById("composer-error").innerHTML = "";
         stick = true;
@@ -359,6 +828,47 @@
     document.getElementById("new-thread").click();
   }
 
+  // #3232: subscribe this device to web push so Inbox notices reach it.
+  function toast(message) {
+    var box = document.getElementById("j-toast");
+    box.innerHTML = '<div class="j-toast-msg" role="status"><span></span><button type="button" class="j-toast-close" data-action="dismiss-toast" aria-label="Dismiss">×</button></div>';
+    box.querySelector("span").textContent = message;
+    toastLater();
+  }
+  function keyBytes(base64url) {
+    var raw = window.atob(base64url.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((base64url.length + 3) % 4));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  async function enablePush() {
+    if (!navigator.serviceWorker || !window.PushManager || !window.Notification) {
+      return toast("This browser can’t show notifications. On iPhone, add Jarvis to your Home Screen and open it from there.");
+    }
+    try {
+      var permission = await window.Notification.requestPermission();
+      if (permission !== "granted") {
+        return toast("Notifications are blocked for Jarvis. Allow them in this browser’s site settings, then try again.");
+      }
+      var reg = await navigator.serviceWorker.register("/sw.js");
+      reg = (await navigator.serviceWorker.ready) || reg;
+      var key = (await (await fetch("/api/push/vapid", { credentials: "same-origin" })).json()).publicKey;
+      if (!key) return toast("Notifications are not set up on the server yet.");
+      var sub = (await reg.pushManager.getSubscription()) ||
+        (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(key) }));
+      var res = await fetch("/api/push/subscribe", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sub.toJSON ? sub.toJSON() : sub),
+      });
+      if (!res.ok) throw new Error("subscribe " + res.status);
+      toast("Notifications are on for this device.");
+    } catch (err) {
+      toast("Jarvis couldn’t turn on notifications. Try again.");
+    }
+  }
+
   // Clicks on data-action buttons, pane tabs, and closing open menus.
   document.addEventListener("click", function (e) {
     var el = e.target.closest("[data-action], [data-pane-target]");
@@ -370,6 +880,7 @@
     switch (el.dataset.action) {
       case "palette": return openPalette();
       case "new-thread": return newThread();
+      case "enable-push": enablePush(); return;
       case "toggle-rail": {
         var opening = !railVisible();
         setRail(opening ? "open" : "closed");
@@ -393,6 +904,7 @@
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
       case "replay-seek": return seekReplay(el);
+      case "fullscreen": return toggleFullscreen(el);
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
         el.closest("form").querySelector(".j-schedule").hidden = true;

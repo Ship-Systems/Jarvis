@@ -6,6 +6,9 @@ name: Codex bridge suites
 # JARVIS_TEST_VM_CONFIG) skip here; see docs/TESTING.md.
 
 on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
   pull_request:
   push:
     branches: [main]
