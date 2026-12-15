@@ -54,6 +54,7 @@ use augmentagent_store::{
     Email, Store, SurfaceAccountRef, SurfaceConversationRef, SurfaceMessageRef, SurfacePlatform,
 };
 use augmentagent_store::approval_cards::ApprovalCardState;
+use augmentagent_store::schedule_notices::{ScheduleNotice, ScheduleNoticeState};
 use augmentagent_approval_discord::sync::ApprovalCardSurface;
 use sha2::{Digest, Sha256};
 
@@ -467,7 +468,114 @@ impl WhatsappControlSurface {
         for action_id in &action_ids {
             self.redraw_own(action_id, "reconcile").await;
         }
-        action_ids.len()
+        action_ids.len() + self.reconcile_schedule_notices().await
+    }
+
+    /// The control chat as a notice conversation (same identity the card
+    /// pointers use).
+    fn notice_conversation(&self) -> Option<SurfaceConversationRef> {
+        let account = SurfaceAccountRef::new(Self::platform(), "control").ok()?;
+        SurfaceConversationRef::new(account, self.config.control_chat_jid.clone(), None).ok()
+    }
+
+    /// The newest card shown for `action_id` in the control chat, which the
+    /// notice quotes so the owner sees which draft is scheduled.
+    fn draft_card_message(&self, action_id: &str) -> Option<String> {
+        self.store
+            .approval_cards_for_action(&Self::platform(), action_id)
+            .ok()?
+            .into_iter()
+            .filter(|card| {
+                card.state != ApprovalCardState::Replaced
+                    && card.message.conversation().conversation_id() == self.config.control_chat_jid
+            })
+            .max_by_key(|card| card.posted_at_ms)
+            .map(|card| card.message.message_id().to_string())
+    }
+
+    /// One keyed send to the control chat. The delivery key makes a retried
+    /// post idempotent at the sidecar; `reply_to` quotes an earlier message.
+    async fn send_keyed(&self, key: &str, text: &str, reply_to: Option<&str>) -> Result<String, ApprovalError> {
+        let jid = self.config.control_chat_jid.clone();
+        self.check_send_gate(&jid).map_err(ApprovalError::Discord)?;
+        let sent = match reply_to {
+            Some(quoted) => self.client.send_text_reply(&jid, &jid, key, text, quoted).await,
+            None => self.client.send_text_with_key(&jid, &jid, key, text).await,
+        };
+        let id = sent.map_err(|e| ApprovalError::Discord(format!("wa send_text: {e}")))?;
+        if id.trim().is_empty() {
+            return Err(ApprovalError::Discord("wa send_text returned an empty message ID".into()));
+        }
+        Ok(id)
+    }
+
+    /// Post the notice `notice` owes and record its pointer. A failure leaves
+    /// it owed for the next sweep.
+    async fn post_owed_notice(&self, notice: &ScheduleNotice) -> Result<(), ApprovalError> {
+        let text = render_scheduled_notice(&notice.action_id, &notice.to_display, &notice.sends_at_local);
+        let key = format!(
+            "notice:{}:{}",
+            notice.action_id,
+            &Self::draft_digest(&notice.sends_at_local)[..16]
+        );
+        let quoted = self.draft_card_message(&notice.action_id);
+        let message_id = self.send_keyed(&key, &text, quoted.as_deref()).await?;
+        self.store
+            .mark_schedule_notice_posted(&notice.conversation, &notice.action_id, &message_id)
+            .map_err(|e| ApprovalError::Discord(format!("wa scheduled notice record: {e}")))
+    }
+
+    /// Post owed notices and tell the owner, once, when a scheduled action
+    /// left `scheduled`. Returns how many notices changed.
+    pub async fn reconcile_schedule_notices(&self) -> usize {
+        let open = match self.store.open_schedule_notices(&Self::platform()) {
+            Ok(open) => open,
+            Err(e) => {
+                warn!("whatsapp scheduled notices: could not read notices: {e}");
+                return 0;
+            }
+        };
+        let mut changed = 0;
+        for open in open {
+            let notice = open.notice;
+            if notice.conversation.conversation_id() != self.config.control_chat_jid {
+                continue;
+            }
+            let status = open.action_status.unwrap_or_else(|| "gone".into());
+            match (notice.state, status.as_str()) {
+                (ScheduleNoticeState::Pending, "scheduled") => match self.post_owed_notice(&notice).await {
+                    Ok(()) => changed += 1,
+                    Err(e) => warn!(action_id = %notice.action_id, "whatsapp scheduled notice still owed: {e}"),
+                },
+                // Never posted and no longer scheduled: there is nothing to
+                // correct in the chat.
+                (ScheduleNoticeState::Pending, _) => {
+                    if let Err(e) = self.store.mark_schedule_notice_shown(
+                        &notice.conversation, &notice.action_id, &status, ScheduleNoticeState::Settled,
+                    ) {
+                        warn!(action_id = %notice.action_id, "whatsapp scheduled notice: could not settle: {e}");
+                    }
+                }
+                // `sending` is in flight: wait for where it lands.
+                (_, "sending") | (ScheduleNoticeState::Live, "scheduled") | (ScheduleNoticeState::Settled, _) => {}
+                (ScheduleNoticeState::Live, _) => {
+                    let key = format!("notice-status:{}:{status}", notice.action_id);
+                    let text = render_schedule_status(&notice.action_id, &status);
+                    match self.send_keyed(&key, &text, notice.message_id.as_deref()).await {
+                        Ok(_) => {
+                            changed += 1;
+                            if let Err(e) = self.store.mark_schedule_notice_shown(
+                                &notice.conversation, &notice.action_id, &status, ScheduleNoticeState::Settled,
+                            ) {
+                                warn!(action_id = %notice.action_id, "whatsapp scheduled notice: could not mark status: {e}");
+                            }
+                        }
+                        Err(e) => warn!(action_id = %notice.action_id, "whatsapp scheduled notice update failed: {e}"),
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Handle one inbound message from the control chat. No-op (returns
@@ -1000,6 +1108,28 @@ impl ApprovalBroker for WhatsappControlSurface {
         self.post_card(action_id, email, draft).await
     }
 
+    /// Records the notice before sending, so a failed post is repaired by
+    /// the next reconcile. The pointer lives in the notice table, not in the
+    /// action's Discord notice columns, so `None` is returned.
+    async fn post_scheduled_notice(
+        &self,
+        action_id: &str,
+        _email: &Email,
+        sends_at_local: &str,
+        _sends_at_ms: i64,
+        to_display: &str,
+    ) -> Result<Option<(u64, u64)>, ApprovalError> {
+        let conversation = self.notice_conversation()
+            .ok_or_else(|| ApprovalError::Discord("wa scheduled notice: invalid control chat".into()))?;
+        let notice = self.store
+            .arm_schedule_notice(&conversation, action_id, sends_at_local, to_display)
+            .map_err(|e| ApprovalError::Discord(format!("wa scheduled notice record: {e}")))?;
+        if notice.state == ScheduleNoticeState::Pending {
+            self.post_owed_notice(&notice).await?;
+        }
+        Ok(None)
+    }
+
     async fn post_flag_notice(
         &self,
         email: &Email,
@@ -1022,6 +1152,7 @@ impl ApprovalCardSurface for WhatsappControlSurface {
 
     async fn redraw_cards(&self, action_id: &str, origin: &str) {
         self.redraw_own(action_id, origin).await;
+        self.reconcile_schedule_notices().await;
     }
 }
 
@@ -1083,6 +1214,29 @@ pub fn chunk_for_whatsapp(s: &str) -> Vec<String> {
         out.push(buf);
     }
     out
+}
+
+fn render_scheduled_notice(action_id: &str, to_display: &str, sends_at_local: &str) -> String {
+    let reference: String = action_id.chars().take(6).collect();
+    format!(
+        "*Scheduled send* — to {}\nSends {}.\n\
+         sendnow {reference} · requeue {reference} · cancel {reference} · reschedule {reference} <when>",
+        truncate(to_display, 120),
+        truncate(sends_at_local, 120),
+    )
+}
+
+fn render_schedule_status(action_id: &str, status: &str) -> String {
+    let reference: String = action_id.chars().take(6).collect();
+    let outcome = match status {
+        "sent" => "sent",
+        "pending" => "back in the queue, not scheduled",
+        "rejected" => "cancelled, nothing was sent",
+        "error" => "failed to send",
+        "gone" => "no longer exists",
+        other => other,
+    };
+    format!("> *Scheduled send status* — #{reference}: {outcome}.")
 }
 
 fn render_card(email: &Email, draft: &str) -> String {
