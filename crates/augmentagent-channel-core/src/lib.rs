@@ -21,6 +21,7 @@ pub mod codex_tools;
 mod native_tool_readiness;
 pub mod cooldown;
 pub mod conversation_view;
+pub mod crm_review;
 pub mod crm_ship_leads;
 pub mod crm_tags;
 pub mod decision;

@@ -125,6 +125,11 @@ mod policy_hold;
 mod legacy_readmission;
 #[path = "self_improve_closed_targets.rs"]
 mod closed_targets;
+#[path = "self_improve_superseded_prs.rs"]
+mod superseded_prs;
+#[cfg(test)]
+#[path = "self_improve_superseded_prs_tests.rs"]
+mod superseded_prs_tests;
 #[path = "self_improve_attempt_cap.rs"]
 mod attempt_cap;
 #[path="self_improve_scope_policy.rs"]
@@ -13628,6 +13633,10 @@ impl AutoPrLoop {
                 let reservation = DailyCounter::update(&counter_path,
                     |counter| Ok(counter.begin_attempt(started_day)))?;
                 let _ = std::fs::write(&tick_stamp, b"");
+                // #2642: a failure is only this tick's issue's once this tick
+                // commits to one. A run that fails before selection (the
+                // execution preflight) must not inherit the previous tick's.
+                note_current_issue(0);
                 let outcome = {
                     let run = async {
                         match &points {
