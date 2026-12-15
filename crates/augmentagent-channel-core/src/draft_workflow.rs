@@ -292,15 +292,20 @@ async fn prepare_at(
     // Every messaging drafter passes through here, so this is the one place
     // that reads links for all channels.
     // Inbound trust D13/G2: Jarvis opens links only from senders ranked
-    // bulk or above on the classified platforms.
+    // bulk or above on the classified platforms, and (#2761) only from a
+    // sender that is a KnownContact in the address book.
     let may_fetch = !augmentagent_trust::classified(&email.platform)
         || augmentagent_trust::gate::level_of(store, &email.platform, &email.message_id)
             >= augmentagent_trust::Level::Bulk;
-    context.linked_pages = if may_fetch {
-        crate::link_context::prompt_block(&email.body).await
-    } else {
-        String::new()
-    };
+    if let Some((channel, sender)) = email.channel_sender().filter(|_| may_fetch) {
+        if let crate::known_contact::ContactStatus::Known(contact) =
+            crate::known_contact::known_contact(channel, &sender, store)
+        {
+            context.linked_pages = crate::link_context::read(&contact, &email.body, &email.message_id)
+                .await
+                .excerpt_block;
+        }
+    }
     if context.enabled {
         context.receipt_id = store.save_draft_context_receipt(
             &email.message_id,
