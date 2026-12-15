@@ -78,11 +78,9 @@ impl Policy {
     }
 }
 
-/// Where the macOS scheduled-sync jobs write (`scripts/*/schedule.py`); nothing
-/// rotated these until #1431, and one reached 112 MB. On Linux the same jobs
-/// log into the state dir, which this command already covers. Giving launchd
-/// its own equivalent of the housekeeping timer that calls this command is the
-/// separate parity gap #1406; this pass covers the dir whenever it runs.
+/// Where the macOS scheduled-sync jobs write (`scripts/*/schedule.py`). The
+/// daily `scripts/install-log-rotate.sh` LaunchAgent invokes this command to
+/// rotate these logs. On Linux the housekeeping timer already invokes it.
 pub fn sync_log_dir() -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
