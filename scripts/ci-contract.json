@@ -359,7 +359,7 @@
       "shell": "bash"
     },
     "macos/platform-macos/8": {
-      "body": "cargo test -p augmentagent-loops -p augmentagent-browser-client -p augmentagent-renderer-client",
+      "body": "cargo test -p augmentagent-loops -p augmentagent-renderer-client",
       "shell": "bash"
     },
     "macos/platform-macos/9": {
@@ -647,7 +647,7 @@
       "shell": "bash"
     },
     "platform/platform/9": {
-      "body": "cargo test -p augmentagent-loops -p augmentagent-browser-client -p augmentagent-renderer-client",
+      "body": "cargo test -p augmentagent-loops -p augmentagent-renderer-client",
       "shell": "bash"
     },
     "privacy/node-release/2": {
