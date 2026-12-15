@@ -484,7 +484,7 @@ mod tests {
         let source = b"synthetic report bytes";
         fs::write(dir.path().join("report.md"), source).unwrap();
         let answer =
-            "register: standard (she capitalizes), mirroring\n```\nhello casey\n```\nATTACH: report.md\nATTACH: ../outside.md";
+            "register: standard (she capitalizes), mirroring\n```\nhey casey, thanks for checking in. i'll send the proposal tonight.\n```\nATTACH: report.md\nATTACH: ../outside.md";
 
         let (prepared_text, prepared_files) =
             prepare_answer_files(answer, Some(dir.path())).await;
@@ -497,7 +497,8 @@ mod tests {
             prepared_text,
             delivery_text
                 .split_once("\n⚠️ register mismatch")
-                .expect("Discord warning")[0]
+                .expect("Discord warning")
+                .0
         );
         assert_eq!(prepared_files.len(), 1);
         assert_eq!(prepared_files[0].name, "report.md");
