@@ -13385,6 +13385,8 @@ impl QueryHandler for WikiQuerier {
             }
         }
 
+        set_origin_session(&mut opts, ctx);
+
         // Inbound trust D9/D10 — the agent's tools know its session and
         // whether the owner is in the turn; the hook checks outbound links.
         augmentagent_channel_core::reasoner::install_trust_guard(
@@ -13821,6 +13823,18 @@ fn enable_newsletter_tools(
     ctx: &augmentagent_approval_discord::AuditCtx,
 ) {
     configure_newsletter_tools(opts, ctx, std::env::var("NEWSLETTERBUDDY_URL").ok().as_deref());
+}
+
+/// Dashboard approval links: a card created during a web turn records which
+/// turn made it (`action_origins`), so the session shows it with a link to
+/// the approvals rail. Set for every surface and in full mode too, so all
+/// turns keep one tool surface (surface conformance); the store records only
+/// `web:<thread>:<turn>` values.
+pub(crate) fn set_origin_session(
+    opts: &mut augmentagent_channel_core::reasoner::ReasonerOpts,
+    ctx: &augmentagent_approval_discord::AuditCtx,
+) {
+    opts.env.push(("AUGMENTAGENT_ORIGIN_SESSION".into(), ctx.session_id.clone()));
 }
 
 fn configure_newsletter_tools(
