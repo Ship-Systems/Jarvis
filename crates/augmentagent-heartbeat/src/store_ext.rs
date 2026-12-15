@@ -184,8 +184,9 @@ impl HeartbeatStore for Store {
             let tx = c.unchecked_transaction()?;
             let snoozes: HashMap<String, Option<i64>> = {
                 let mut stmt = tx.prepare("SELECT wiki_slug, snoozed_until_ms FROM warm_touch_state")?;
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                rows
             };
             tx.execute("DELETE FROM warm_touch_state", [])?;
             let mut latest = tx.prepare(
