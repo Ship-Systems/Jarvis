@@ -14,8 +14,15 @@ use augmentagent_store::Store;
 
 use crate::web_turn_runner::WebCommand;
 
-const AUTOSHIP_UNAVAILABLE: &str =
-    "Autoship is unavailable in the dashboard because verified owner identity is unavailable.";
+/// `!autoship` from a login that is not the verified owner (no Cloudflare
+/// Access identity, #3491). Nothing is started or queued.
+pub const AUTOSHIP_NEEDS_VERIFIED_OWNER: &str =
+    "Autoship needs the verified owner login (Cloudflare Access). Nothing was started.";
+/// `!autoship` from the verified owner. Autoship workflows acknowledge and
+/// report progress only in the owner's Discord DM today; there is no app
+/// delivery path yet, so the command is not started here.
+pub const AUTOSHIP_OWNER_USE_DISCORD: &str =
+    "Autoship can't report progress to the app yet, so it wasn't started here. Send the same command in your Jarvis Discord DM.";
 
 /// Shown when `!journal done` finds nothing earlier in the thread.
 pub const JOURNAL_NO_HISTORY: &str = "I couldn't read any recent conversation to compose from — \
@@ -112,12 +119,19 @@ impl WebOwnerCommands {
 #[async_trait::async_trait]
 impl WebCommand for WebOwnerCommands {
     async fn reply(&self, thread_id: &str, text: &str) -> Option<String> {
+        self.reply_as(thread_id, text, false).await
+    }
+
+    async fn reply_as(&self, thread_id: &str, text: &str, verified_owner: bool) -> Option<String> {
         let trimmed = text.trim();
         if let Some(reply) = self.yolo(thread_id, trimmed) {
             return Some(reply);
         }
-        if trimmed == "!autoship" || trimmed.starts_with("!autoship ") {
-            return Some(AUTOSHIP_UNAVAILABLE.to_string());
+        if augmentagent_approval_discord::autoship::recognizes(trimmed) {
+            return Some(
+                if verified_owner { AUTOSHIP_OWNER_USE_DISCORD } else { AUTOSHIP_NEEDS_VERIFIED_OWNER }
+                    .to_string(),
+            );
         }
         if let Some(cmd) = parse_journal_command(trimmed) {
             return Some(self.journal(thread_id, text, cmd).await);

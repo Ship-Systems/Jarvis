@@ -74,7 +74,13 @@ fn web_with_uploads(root: &Path, uploads: PathBuf) -> Web {
 impl Web {
     /// Submit `text` as a turn and return its reply once it is `done`.
     async fn say(&self, turn_id: &str, text: &str) -> String {
-        self.runner.submit(&self.thread, turn_id, text).unwrap();
+        self.say_as(turn_id, text, false).await
+    }
+
+    /// `say` from a login of the given kind: `full_mode` is set only for a
+    /// Cloudflare Access login, the app's verified owner (#3491).
+    async fn say_as(&self, turn_id: &str, text: &str, full_mode: bool) -> String {
+        self.runner.submit_full(&self.thread, turn_id, text, &[], full_mode).unwrap();
         for _ in 0..1000 {
             let turn = self.store.web_turn(turn_id).unwrap();
             if !matches!(turn.status, WebTurnStatus::Queued | WebTurnStatus::Running) {
@@ -211,7 +217,13 @@ async fn web_yolo_opens_an_isolated_thread_without_a_model_call() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert_eq!(web.provider.calls().len(), 1);
+    // A prompt in the yolo thread takes the yolo path, never the thread's
+    // normal provider. Yolo is unconfigured here, so the yolo path answers
+    // with its readiness refusal; the normal provider must see nothing.
+    let yolo_reply: String = web.store.with_conn(|c| c.query_row(
+        "SELECT text FROM web_chat_messages WHERE turn_id = 'yolo-prompt' AND role = 'jarvis'", [], |r| r.get(0))).unwrap();
+    assert!(yolo_reply.contains(augmentagent_channel_core::yolo::NotReady::Disabled.sentence()), "{yolo_reply}");
+    web.no_model_call();
     assert!(!web.store.web_fallback_history(&web.thread, "").unwrap().contains("isolated prompt"));
 }
 
@@ -234,19 +246,32 @@ async fn web_journal_and_crm_are_dashboard_commands_without_a_model_call() {
 }
 
 #[tokio::test]
-async fn web_autoship_is_rejected_without_a_model_call() {
+async fn web_autoship_is_refused_for_a_login_that_is_not_a_verified_owner() {
     let Some(root) = isolated(
-        "web_command_tests::web_autoship_is_rejected_without_a_model_call",
+        "web_command_tests::web_autoship_is_refused_for_a_login_that_is_not_a_verified_owner",
         "WEB_COMMAND_AUTOSHIP_ROOT",
     ) else {
         return;
     };
     let web = web(&root);
-    let reply = web.say("autoship", "!autoship").await;
-    assert_eq!(
-        reply,
-        "Autoship is unavailable in the dashboard because verified owner identity is unavailable."
-    );
+    for (turn, text) in [("bare", "!autoship"), ("pr", "!autoship https://github.com/o/r/pull/1")] {
+        assert_eq!(web.say_as(turn, text, false).await, crate::web_owner_commands::AUTOSHIP_NEEDS_VERIFIED_OWNER);
+    }
+    web.no_model_call();
+}
+
+#[tokio::test]
+async fn web_autoship_from_a_verified_owner_is_not_refused_for_identity() {
+    let Some(root) = isolated(
+        "web_command_tests::web_autoship_from_a_verified_owner_is_not_refused_for_identity",
+        "WEB_COMMAND_AUTOSHIP_OWNER_ROOT",
+    ) else {
+        return;
+    };
+    let web = web(&root);
+    let reply = web.say_as("owner", "!autoship https://github.com/o/r/pull/1", true).await;
+    assert_ne!(reply, crate::web_owner_commands::AUTOSHIP_NEEDS_VERIFIED_OWNER);
+    assert_eq!(reply, crate::web_owner_commands::AUTOSHIP_OWNER_USE_DISCORD);
     web.no_model_call();
 }
 
@@ -267,11 +292,14 @@ async fn web_autoship_with_an_attachment_is_rejected_without_a_model_call() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    std::fs::write(
-        uploads.path().join(format!("{id}.json")),
-        r#"{"name":"note.txt","mime":"text/plain","size":20}"#,
-    )
-    .unwrap();
+    let meta = uploads.path().join(format!("{id}.json"));
+    std::fs::write(&meta, r#"{"name":"note.txt","mime":"text/plain","size":20}"#).unwrap();
+    // Staged uploads (data and metadata) are private to the daemon user.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let web = web_with_uploads(&root, uploads.path().to_path_buf());
     web.runner
         .submit_with(&web.thread, "autoship-attachment", "!autoship", &[id.to_string()])
@@ -298,7 +326,7 @@ async fn web_autoship_with_an_attachment_is_rejected_without_a_model_call() {
         .unwrap();
     assert_eq!(
         reply,
-        "Autoship is unavailable in the dashboard because verified owner identity is unavailable."
+        crate::web_owner_commands::AUTOSHIP_NEEDS_VERIFIED_OWNER
     );
     assert!(!file.exists());
     assert!(!uploads.path().join(format!("{id}.json")).exists());

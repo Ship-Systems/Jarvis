@@ -99,6 +99,12 @@ pub fn web_thread_scope() -> Option<String> {
 pub trait WebCommand: Send + Sync {
     /// The reply to `text` in thread `thread_id`, or `None` for the model.
     async fn reply(&self, thread_id: &str, text: &str) -> Option<String>;
+    /// `reply` for a turn whose login is (`verified_owner`) or is not the
+    /// verified owner — a Cloudflare Access login (#3491). Commands that do
+    /// not depend on identity keep the default.
+    async fn reply_as(&self, thread_id: &str, text: &str, _verified_owner: bool) -> Option<String> {
+        self.reply(thread_id, text).await
+    }
 }
 
 /// End the turn's TabAgent session once the turn is over, so its browser
@@ -247,9 +253,9 @@ impl WebTurnRunner {
         self.cancels.lock().expect("web cancel registry poisoned")
     }
 
-    async fn command_reply(&self, thread_id: &str, text: &str) -> Option<String> {
+    async fn command_reply(&self, thread_id: &str, text: &str, verified_owner: bool) -> Option<String> {
         for command in &self.commands {
-            if let Some(reply) = command.reply(thread_id, text).await {
+            if let Some(reply) = command.reply_as(thread_id, text, verified_owner).await {
                 return Some(reply);
             }
         }
@@ -287,7 +293,7 @@ impl WebTurnRunner {
         }
         // #2874 — an owner command is answered without a model call, after
         // the same claim, so a cancelled turn runs no command.
-        if let Some(reply) = self.command_reply(thread_id, text).await {
+        if let Some(reply) = self.command_reply(thread_id, text, full_mode).await {
             self.discard_command_attachments(&attachments).await;
             return self.answer_command(turn_id, &reply);
         }

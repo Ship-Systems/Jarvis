@@ -131,6 +131,26 @@ fn model(querier: &crate::WikiQuerier, thread_id: &str, scope: &str, text: &str)
 }
 
 /// The commands this surface answers, described by the shared registry.
+fn help() -> String {
+    let mut lines = vec!["Commands in this thread:".to_string()];
+    for (usage, name) in WEB_COMMANDS {
+        let description = OWNER_COMMANDS
+            .iter()
+            .find(|command| command.name == *name)
+            .map_or_else(
+                || match *name {
+                    "crm" => "Look up, list or tag your contacts.",
+                    "yolo" => "Open or inspect an isolated yolo thread.",
+                    "autoship" => "Needs the verified owner login; starting from the app is not wired yet.",
+                    _ => "",
+                },
+                |command| command.description,
+            );
+        lines.push(format!("• `{usage}` — {description}"));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_command;
@@ -150,24 +170,4 @@ mod tests {
             assert!(!is_command(text), "{text}");
         }
     }
-}
-
-fn help() -> String {
-    let mut lines = vec!["Commands in this thread:".to_string()];
-    for (usage, name) in WEB_COMMANDS {
-        let description = OWNER_COMMANDS
-            .iter()
-            .find(|command| command.name == *name)
-            .map_or_else(
-                || match *name {
-                    "crm" => "Look up, list or tag your contacts.",
-                    "yolo" => "Open or inspect an isolated yolo thread.",
-                    "autoship" => "Unavailable until verified owner identity is supported.",
-                    _ => "",
-                },
-                |command| command.description,
-            );
-        lines.push(format!("• `{usage}` — {description}"));
-    }
-    lines.join("\n")
 }
