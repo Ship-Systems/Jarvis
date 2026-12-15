@@ -654,6 +654,10 @@ fn card_embed_and_rows(
         CreateButton::new(CustomId::new(action_id, Verb::Skip).to_string())
             .label("Skip")
             .style(ButtonStyle::Secondary),
+        // #3491 (spec D6) — rework the draft with the owner in a full-mode thread.
+        CreateButton::new(CustomId::new(action_id, Verb::Rework).to_string())
+            .label("Rework in full mode")
+            .style(ButtonStyle::Secondary),
     ];
     buttons.extend(conversation_buttons(action_id, email, public_base));
 
@@ -715,22 +719,22 @@ fn conversation_buttons(action_id: &str, email: &Email, public_base: Option<&str
     buttons
 }
 
-/// #501 — can this card's action ride the scheduled-send pipeline? Only the
-/// Gmail fallthrough path in `run_approve` can: platform `gmail` and not a
-/// LinkedIn-entity row (LinkedIn reuses platform `gmail` on legacy rows and
-/// is identified by its `linkedin:` account-entity prefix — kept as a local
-/// literal because the dep edge to `augmentagent-channel-linkedin` runs the
-/// other way, mirroring `ACCOUNT_PREFIX` there).
+/// Whether this card's action can ride the scheduled-send pipeline.
 fn is_schedulable(email: &Email) -> bool {
+    let linkedin = email.platform == "linkedin"
+        || email
+            .account_entity_id
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("linkedin:");
+
     // #1640 — iMessage cards too: the engine queues them for the Mac sender
     // when due.
     email.platform == "imessage"
-        || email.platform == "gmail"
-            && !email
-                .account_entity_id
-                .as_deref()
-                .unwrap_or("")
-                .starts_with("linkedin:")
+        || email.platform == "gmail" && !linkedin
+        || email.platform == "socialapi"
+            && matches!(email.kind.as_str(), "dm" | "own_post_comment")
+        || linkedin && matches!(email.kind.as_str(), "dm" | "post_engagement")
 }
 
 /// One bullet per unresolved ask for the card field.
@@ -1036,6 +1040,12 @@ pub(crate) fn discord_body(email_body: &str) -> String {
     if let Some(part) = mime_display_part(email_body) {
         return part;
     }
+    if split_mime_headers(email_body).is_some_and(|(headers, _)| {
+        mime_headers_indicate_attachment(headers)
+            || headers.to_ascii_lowercase().contains("multipart/")
+    }) {
+        return String::new();
+    }
     if looks_like_html(email_body) {
         return html_display_text(email_body);
     }
@@ -1047,6 +1057,9 @@ pub(crate) fn discord_body(email_body: &str) -> String {
 /// `None` for anything that is not a container, which is the passthrough.
 fn mime_display_part(body: &str) -> Option<String> {
     let (headers, _) = split_mime_headers(body)?;
+    if mime_headers_indicate_attachment(headers) {
+        return None;
+    }
     let lowered = headers.to_ascii_lowercase();
     if !lowered.contains("multipart/") {
         return None;
@@ -1057,6 +1070,9 @@ fn mime_display_part(body: &str) -> Option<String> {
         let Some((part_headers, part_body)) = split_mime_headers(part) else {
             continue;
         };
+        if mime_headers_indicate_attachment(part_headers) {
+            continue;
+        }
         let part_type = part_headers.to_ascii_lowercase();
         if part_type.contains("multipart/") {
             if let Some(nested) = mime_display_part(part) {
@@ -1069,6 +1085,52 @@ fn mime_display_part(body: &str) -> Option<String> {
         }
     }
     html
+}
+
+/// Whether MIME metadata identifies this entity as an attachment rather than
+/// message content.
+fn mime_headers_indicate_attachment(headers: &str) -> bool {
+    let mut unfolded = String::new();
+
+    for line in headers.lines() {
+        if line.starts_with([' ', '\t']) {
+            unfolded.push(' ');
+            unfolded.push_str(line.trim());
+            continue;
+        }
+        if mime_header_indicates_attachment(&unfolded) {
+            return true;
+        }
+        unfolded.clear();
+        unfolded.push_str(line);
+    }
+
+    mime_header_indicates_attachment(&unfolded)
+}
+
+fn mime_header_indicates_attachment(header: &str) -> bool {
+    let Some((header_name, value)) = header.split_once(':') else {
+        return false;
+    };
+    let header_name = header_name.trim();
+    let relevant = header_name.eq_ignore_ascii_case("content-disposition")
+        || header_name.eq_ignore_ascii_case("content-type");
+    if !relevant {
+        return false;
+    }
+
+    let mut values = value.split(';');
+    (header_name.eq_ignore_ascii_case("content-disposition")
+        && values
+            .next()
+            .is_some_and(|disposition| disposition.trim().eq_ignore_ascii_case("attachment")))
+        || values.any(|parameter| {
+            let Some((name, _)) = parameter.split_once('=') else {
+                return false;
+            };
+            let name = name.trim();
+            name.eq_ignore_ascii_case("filename") || name.eq_ignore_ascii_case("name")
+        })
 }
 
 /// Split a MIME entity into its header block and its body at the first blank
@@ -1092,17 +1154,53 @@ fn mime_boundary(headers: &str, lowered: &str) -> Option<String> {
     (!boundary.is_empty()).then(|| boundary.to_string())
 }
 
+/// Common elements that identify an HTML body when they appear as complete tags.
+const HTML_TAGS: &[&str] = &[
+    "html", "body", "head", "title", "script", "style", "div", "table", "tr", "td", "p",
+    "br", "span", "a", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "strong",
+    "em", "b", "i", "img", "hr", "font", "center", "blockquote",
+];
+
 /// Does this body look like an HTML document rather than plain text?
 fn looks_like_html(body: &str) -> bool {
-    let head = body.chars().take(4000).collect::<String>().to_ascii_lowercase();
-    ["<html", "<body", "<div", "<table", "<p>", "<p ", "<br", "<span", "</a>"]
-        .iter()
-        .any(|tag| head.contains(tag))
+    let head = body.chars().take(4000).collect::<String>();
+    head.match_indices('<')
+        .any(|(at, _)| is_html_tag(&head[at + 1..]))
+}
+
+fn is_html_tag(tag: &str) -> bool {
+    let (tag, closing) = match tag.strip_prefix('/') {
+        Some(tag) => (tag, true),
+        None => (tag, false),
+    };
+    HTML_TAGS.iter().any(|name| {
+        let Some(rest) = tag.get(name.len()..) else {
+            return false;
+        };
+        if !tag[..name.len()].eq_ignore_ascii_case(name) {
+            return false;
+        }
+        let Some(boundary) = rest.as_bytes().first() else {
+            return false;
+        };
+        if *boundary != b'>' && *boundary != b'/' && !boundary.is_ascii_whitespace() {
+            return false;
+        }
+        if *boundary == b'/' && !rest[1..].starts_with('>') {
+            return false;
+        }
+        let Some(end) = rest.find('>') else {
+            return false;
+        };
+        !rest[..end].contains('<')
+            && (!closing || rest[..end].bytes().all(|byte| byte.is_ascii_whitespace()))
+    })
 }
 
 /// Block-level tags whose boundary is a line break in the rendered text.
-const HTML_BLOCK_TAGS: [&str; 11] = [
-    "br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "table", "blockquote",
+const HTML_BLOCK_TAGS: [&str; 15] = [
+    "br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol",
+    "blockquote",
 ];
 
 /// Visible text of an HTML document: tags removed, `<head>`/`<title>`/
@@ -1478,6 +1576,66 @@ mod tests {
     }
 
     #[test]
+    fn discord_body_normalizes_list_heading_and_anchor_fragments() {
+        let list = discord_body("<ul><li>One</li><li>Two</li></ul>");
+        assert_eq!(list, "One\nTwo\n");
+        assert!(!list.contains('<'));
+
+        let heading = discord_body("<h5>Title</h5>");
+        assert_eq!(heading, "Title\n");
+        assert!(!heading.contains('<'));
+
+        let anchor = discord_body("<a href=\"https://x.test\">Link</a>");
+        assert_eq!(anchor, "Link (https://x.test)\n");
+        assert!(!anchor.contains('<'));
+    }
+
+    #[test]
+    fn discord_body_leaves_plain_text_with_angle_brackets() {
+        let plain = "a < b and <3 from <john@example.com>";
+        assert_eq!(discord_body(plain), plain);
+    }
+
+    #[test]
+    fn looks_like_html_requires_a_supported_tag_boundary() {
+        for tag in [
+            "<a href=\"https://x.test\">",
+            "</ul>",
+            "<ol>",
+            "<li>",
+            "<h1>",
+            "<h2>",
+            "<h3>",
+            "<h4>",
+            "<h5>",
+            "<H6>",
+            "<strong>",
+            "<em>",
+            "<b>",
+            "<i>",
+            "<img src=\"image.test\">",
+            "<hr>",
+            "<font>",
+            "<center>",
+            "<td>",
+        ] {
+            assert!(looks_like_html(tag), "did not recognize {tag}");
+        }
+
+        for text in [
+            "<article>",
+            "<stronger>",
+            "<a",
+            "<a/invalid>",
+            "<3>",
+            "<john@example.com>",
+            "a < b",
+        ] {
+            assert!(!looks_like_html(text), "mistook {text} for HTML");
+        }
+    }
+
+    #[test]
     fn truncate_respects_char_boundary() {
         let s = "aéb"; // é = 2 bytes, total 4 bytes
         let t = truncate(s, 3);
@@ -1515,6 +1673,80 @@ mod tests {
 
     fn json(m: &CreateMessage) -> String {
         serde_json::to_string(m).expect("CreateMessage serializes")
+    }
+
+    #[test]
+    fn discord_body_skips_a_text_plain_attachment() {
+        let body = concat!(
+            "Content-Type: multipart/mixed; boundary=\"boundary\"\r\n\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<p>Hello team</p>\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n",
+            "SECRET-ATTACHMENT\r\n",
+            "--boundary--\r\n",
+        );
+
+        let displayed = discord_body(body);
+
+        assert!(displayed.contains("Hello team"));
+        assert!(!displayed.contains("SECRET-ATTACHMENT"));
+    }
+
+    #[test]
+    fn discord_body_keeps_an_inline_text_plain_part() {
+        let body = concat!(
+            "Content-Type: multipart/alternative; boundary=\"boundary\"\r\n\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<p>HTML fallback</p>\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/plain\r\n",
+            "Content-Disposition: inline\r\n\r\n",
+            "Plain text preferred\r\n",
+            "--boundary--\r\n",
+        );
+
+        assert_eq!(discord_body(body), "Plain text preferred");
+    }
+
+    #[test]
+    fn discord_body_skips_an_attached_nested_multipart() {
+        let body = concat!(
+            "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n",
+            "--outer\r\n",
+            "Content-Type: multipart/alternative; boundary=\"inner\"; name=\"archive.eml\"\r\n",
+            "Content-Disposition: attachment; filename=\"archive.eml\"\r\n\r\n",
+            "--inner\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "SECRET-NESTED-ATTACHMENT\r\n",
+            "--inner--\r\n",
+            "--outer\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<p>Visible message</p>\r\n",
+            "--outer--\r\n",
+        );
+
+        let displayed = discord_body(body);
+
+        assert!(displayed.contains("Visible message"));
+        assert!(!displayed.contains("SECRET-NESTED-ATTACHMENT"));
+    }
+
+    #[test]
+    fn discord_body_hides_a_multipart_with_only_attachments() {
+        let body = concat!(
+            "Content-Type: multipart/mixed; boundary=\"boundary\"\r\n\r\n",
+            "--boundary\r\n",
+            "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+            "Content-Disposition: inline\r\n\r\n",
+            "SECRET-NAMED-ATTACHMENT\r\n",
+            "--boundary--\r\n",
+        );
+
+        assert_eq!(discord_body(body), "");
     }
 
     #[test]
@@ -1656,6 +1888,13 @@ mod tests {
         // Row-1 verbs untouched — the annotation is display-only.
         assert!(v.contains("aa:act-a1:approve"));
         assert!(v.contains("aa:act-a1:revise"));
+    }
+
+    #[test]
+    fn a_pending_card_offers_rework_in_full_mode() {
+        let v = json(&approval_message("act-r1", &email(), "Hi", 0));
+        assert!(v.contains("aa:act-r1:rework"), "missing rework button: {v}");
+        assert!(v.contains("Rework in full mode"));
     }
 
     #[test]
@@ -1845,7 +2084,12 @@ mod tests {
         let v = json(&approval_message("act-m1", &e, "evidence", 0));
         assert!(v.contains("aa:act-m1:approve") && v.contains("Approve & Merge"));
         assert!(v.contains("aa:act-m1:skip") && !v.contains(":revise"), "nothing to redraft");
-        assert_eq!(row_count(&approval_message("a", &email(), "d", 0)), 3, "other kinds unchanged");
+        // #3491: a merge card has no Rework. A reply card gets it: with no
+        // public dashboard URL its five buttons fit one row; with one, the
+        // conversation link pushes the controls onto a second row.
+        assert!(!v.contains(":rework"), "nothing to rework on a merge");
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, None).1.len(), 3, "other kinds");
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, Some("https://jarvis.example")).1.len(), 4);
     }
 
     /// #2039 — a reschedule card is a provider write with nothing to
@@ -1875,19 +2119,49 @@ mod tests {
             // The rest of the card is untouched.
             assert!(v.contains("aa:act-s6:approve"));
         }
-        // LinkedIn rides platform "gmail" on legacy rows — the entity prefix
-        // is the tell.
-        let mut e = email();
-        e.account_entity_id = Some("linkedin:urn123".into());
-        let v = json(&approval_message("act-s6", &e, "d", 0));
-        assert!(!v.contains("schedule_pick"), "linkedin-entity card gated");
-        // #1375 — an operator-composed LinkedIn card has no entity id at all;
-        // the platform column is the only tell, and it must gate too.
-        let mut e = email();
-        e.platform = "linkedin".into();
-        e.account_entity_id = None;
-        let v = json(&approval_message("act-s6", &e, "d", 0));
-        assert!(!v.contains("schedule_pick"), "linkedin-platform card gated");
+        for (platform, kind) in [
+            ("socialapi", "connection_request"),
+            ("socialapi", "post_engagement"),
+            ("linkedin", "connection_request"),
+            ("linkedin", "own_post_comment"),
+        ] {
+            let mut e = email();
+            e.platform = platform.into();
+            e.kind = kind.into();
+            let v = json(&approval_message("act-s6", &e, "d", 0));
+            assert!(
+                !v.contains("schedule_pick"),
+                "{platform} {kind} card must not carry the schedule row"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_row_present_on_socialapi_dm_and_comment_cards() {
+        for kind in ["dm", "own_post_comment"] {
+            let mut e = email();
+            e.platform = "socialapi".into();
+            e.kind = kind.into();
+            let v = json(&approval_message("act-social", &e, "d", 0));
+            assert!(v.contains("schedule_pick"), "socialapi {kind} card offers Schedule");
+        }
+    }
+
+    #[test]
+    fn schedule_row_present_on_linkedin_dm_and_comment_cards() {
+        for (platform, account_entity_id, kind) in [
+            ("linkedin", None, "dm"),
+            ("linkedin", None, "post_engagement"),
+            ("gmail", Some("linkedin:urn123"), "dm"),
+            ("gmail", Some("linkedin:urn123"), "post_engagement"),
+        ] {
+            let mut e = email();
+            e.platform = platform.into();
+            e.account_entity_id = account_entity_id.map(str::to_owned);
+            e.kind = kind.into();
+            let v = json(&approval_message("act-linkedin", &e, "d", 0));
+            assert!(v.contains("schedule_pick"), "linkedin {kind} card offers Schedule");
+        }
     }
 
     /// #1640 — iMessage cards (replies and composes) offer Schedule: the
@@ -1907,19 +2181,29 @@ mod tests {
     #[test]
     fn worst_case_card_is_four_rows_with_schedule_last() {
         // needs-input + under-cap: buttons + FillAsk + QuickRefine + Schedule
-        // = 4 of Discord's 5 rows — the documented worst case.
+        // = 4 rows; with a public dashboard URL the #3491 Rework button and
+        // the conversation controls take a second button row, so all 5
+        // Discord rows, the documented worst case. A new row on this card
+        // must replace an existing one.
         let marked = append_needs_input_marker(
             "draft",
             &[("share_doc".into(), "the deck".into())],
         );
         let msg = approval_message("act-s2", &email(), &marked, 0);
-        assert_eq!(row_count(&msg), 4);
+        assert_eq!(card_embed_and_rows("act-s2", &email(), &marked, 0, None).1.len(), 4);
+        assert_eq!(
+            card_embed_and_rows("act-s2", &email(), &marked, 0, Some("https://jarvis.example")).1.len(),
+            5,
+            "with a public URL this card uses every Discord row"
+        );
         let v = json(&msg);
         assert!(v.contains("aa:act-s2:schedule_pick"));
         assert!(v.contains("aa:act-s2:fill_ask"));
         assert!(v.contains("quick_refine"));
-        // Plain fresh card: buttons + QuickRefine + Schedule = 3 rows.
-        assert_eq!(row_count(&approval_message("a", &email(), "d", 0)), 3);
+        // Plain fresh card: buttons + QuickRefine + Schedule, plus a second
+        // button row when the conversation link is shown.
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, None).1.len(), 3);
+        assert_eq!(card_embed_and_rows("a", &email(), "d", 0, Some("https://jarvis.example")).1.len(), 4);
     }
 
     #[test]
@@ -2533,12 +2817,15 @@ mod tests {
     #[test]
     fn reply_card_links_the_conversation_when_a_public_url_is_set() {
         let rows = card_rows(&email(), "Sounds good.", Some("https://jarvis.example"));
-        let first = buttons(&rows[0]);
+        // #3491: with Rework, the verbs and conversation controls are six
+        // buttons, five on the first row and the rest on the next.
+        let first: Vec<_> = buttons(&rows[0]).into_iter().chain(buttons(&rows[1])).collect();
         let link = first.iter().find(|b| b["label"] == "View conversation").expect("link button");
         assert_eq!(link["style"], 5, "link style");
         assert_eq!(link["url"], "https://jarvis.example/web?pane=approvals&action=act-c&view=conversation");
         assert!(first.iter().any(|b| b["custom_id"] == "aa:act-c:show_conv"));
-        assert_eq!(first.len(), 5);
+        assert_eq!(buttons(&rows[0]).len(), 5);
+        assert_eq!(first.len(), 6);
     }
 
     #[test]

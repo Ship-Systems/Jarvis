@@ -20,11 +20,14 @@
 pub mod api;
 pub mod auth;
 pub mod channel;
+pub mod contact;
 pub mod control;
 pub mod harness;
 mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
+pub mod parity;
+pub mod owner;
 pub mod types;
 
 pub use api::{default_socket_path, WaClient, WaError};
@@ -33,14 +36,16 @@ pub use channel::{
     control_enabled, message_to_work_item, PollOutcome, WhatsappChannel,
     WhatsappChannelConfig, WhatsappInbound, CONTROL_ENABLED_ENV, DEFAULT_POLL_SECS,
 };
+pub use contact::{send_contact_message, ContactClaim, WaContactSender};
 pub use control::{
     chunk_for_whatsapp, parse_control_command, ControlCommand, WhatsappControlConfig,
     WhatsappControlSurface,
 };
 pub use harness::{
-    Admission, ProviderSelection, TurnReply, WhatsappConversationHarness, WhatsappTurn,
+    ProviderSelection, TurnReply, WhatsappConversationHarness, WhatsappTurn,
     FINISHED_BEFORE_RESTART_REPLY, INTERRUPTED_REPLY, SESSION_UNCERTAIN_REPLY,
 };
+pub use owner::{admit, admit_and_record, Admission, RejectReason};
 pub use types::{
     extract_device_phone, extract_sender_jid, is_whatsapp_email, Jid, WaContact, WaEvent,
     WaMessage, ACCOUNT_PREFIX,

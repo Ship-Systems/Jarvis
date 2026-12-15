@@ -1,6 +1,9 @@
 <header id="thread-header" class="j-head"<% if (thread) { %> data-title="<%= thread.title %>"<% } %><% if (locals.oob) { %> hx-swap-oob="true"<% } %>>
   <div class="j-head-title">
     <h1 id="thread-title"><%= thread ? thread.title : (missing ? 'Thread not found' : 'Jarvis') %></h1>
+    <% if (thread) { %><%# #3491 — the model this thread runs on, filled by web.js. %>
+    <span id="thread-model" class="j-model-chip" data-model="/api/web/threads/<%= encodeURIComponent(thread.id) %>/model" hidden></span>
+    <% } %>
     <% if (thread && (thread.pinned || thread.archived)) { %>
     <p class="j-head-meta"><%= [thread.pinned && 'Pinned', thread.archived && 'Archived'].filter(Boolean).join(' · ') %></p>
     <% } %>
