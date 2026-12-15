@@ -236,3 +236,62 @@ fn owner_contact_defaults_enable_cards_but_denials_still_block_approval() {
     assert!(store.list_imessage_outbox(10).unwrap().is_empty());
     ok(cmd(root).args(["imessage", "skip", id]).output().unwrap());
 }
+
+/// #3485 — revising a posted compose replaces the card, and the receipt the
+/// owner attached to the first one is readable on the replacement. Nothing is
+/// approved or sent along the way.
+#[test]
+fn revised_compose_carries_its_context_receipt_to_the_replacement_card() {
+    let dir = fixture();
+    let root = dir.path();
+    let post = |body: &str| -> serde_json::Value {
+        serde_json::from_str(&ok(cmd(root)
+            .args([
+                "imessage", "compose", "--to", "Synthetic Jane", "--body", body, "--post",
+                "--json",
+            ])
+            .output()
+            .unwrap()))
+        .unwrap()
+    };
+    let first = post("running late");
+    let first_id = first["action_id"].as_str().unwrap();
+    let store = Store::open(root.join("agent.db")).unwrap();
+    let source = store
+        .get_action_with_email(first_id)
+        .unwrap()
+        .unwrap()
+        .email
+        .message_id;
+    let receipt = store
+        .save_draft_context_receipt(&source, &serde_json::json!({"version": 1}))
+        .unwrap();
+    ok(cmd(root)
+        .args([
+            "messages",
+            "context-attach",
+            "--receipt-id",
+            &receipt,
+            "--action-id",
+            first_id,
+        ])
+        .output()
+        .unwrap());
+
+    let replacement = post("running ten minutes late");
+    let replacement_id = replacement["action_id"].as_str().unwrap();
+    assert_eq!(replacement["superseded"], serde_json::json!([first_id]));
+    let receipts: serde_json::Value = serde_json::from_str(&ok(cmd(root)
+        .args(["messages", "context-receipts", "--action-id", replacement_id])
+        .output()
+        .unwrap()))
+    .unwrap();
+
+    assert_eq!(
+        receipts,
+        serde_json::json!([{"version": 1}]),
+        "the replacement card carries the receipt"
+    );
+    assert!(store.draft_context_receipts(first_id).unwrap().is_empty());
+    assert!(store.list_imessage_outbox(10).unwrap().is_empty());
+}
