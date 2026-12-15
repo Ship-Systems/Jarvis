@@ -15601,11 +15601,13 @@ impl ReplyApprover {
     async fn delete_notice_pair(&self, action_id: &str, notice: Option<(String, String)>) {
         let Some((chan, msg)) = notice else { return };
         let Some(broker) = self.broker_handle() else { return };
-        if let Err(e) = broker.delete_notice_pointer(&chan, &msg).await {
-            tracing::debug!(
-                action_id,
-                "notice delete failed (may already be gone): {e}"
-            );
+        if let (Ok(c), Ok(m)) = (chan.parse::<u64>(), msg.parse::<u64>()) {
+            if let Err(e) = broker.delete_message(c, m).await {
+                tracing::debug!(
+                    action_id,
+                    "notice delete failed (may already be gone): {e}"
+                );
+            }
         }
     }
 
@@ -17834,7 +17836,7 @@ impl ReplyApprover {
         match self.broker_handle() {
             Some(broker) => {
                 match broker
-                    .post_scheduled_notice_pointer(action_id, &action.email, &local, at_ms, &to_display)
+                    .post_scheduled_notice(action_id, &action.email, &local, at_ms, &to_display)
                     .await
                 {
                     Ok(Some((channel_id, message_id))) => {
@@ -18029,7 +18031,7 @@ impl ReplyApprover {
             .unwrap_or_else(|| action.email.from.clone());
         if let Some(broker) = self.broker_handle() {
             match broker
-                .post_scheduled_notice_pointer(action_id, &action.email, &local, at_ms, &to_display)
+                .post_scheduled_notice(action_id, &action.email, &local, at_ms, &to_display)
                 .await
             {
                 Ok(Some((c, m))) => {

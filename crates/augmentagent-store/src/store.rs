@@ -1175,6 +1175,7 @@ impl Store {
         crate::surface_health::migrate(conn)?;
         // #1289 — approval-card pointers per surface.
         crate::approval_cards::migrate(conn)?;
+        crate::schedule_notices::migrate(conn)?;
         crate::imessage_owner::migrate(conn)?;
         crate::approval_history::migrate(conn)?;
         crate::document_signatures::migrate(conn)?;
