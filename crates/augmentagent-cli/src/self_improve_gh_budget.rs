@@ -1,7 +1,7 @@
 //! #2444 — GitHub request budget for the auto-ship worker.
 //!
-//! The worker shares one 5,000/hour REST core budget with the merge train and
-//! every other agent. Reads that do not change within a tick are made once per
+//! The worker shares one REST core budget (the App installation's, 5,400 an
+//! hour on 2026-12-15) with the merge train and every other agent. Reads that do not change within a tick are made once per
 //! tick (and expire after [`TICK_TTL`]); the repository identity is read once
 //! per process. Any GitHub write clears the tick's reads, so a decision made
 //! after a mutation always sees fresh state. Mutation-time routing and control
@@ -68,6 +68,7 @@ pub(super) fn is_read(args: &[&str]) -> bool {
         | ["repo", "view", ..]
         | ["label", "list", ..]
         | ["auth", "status" | "token", ..] => true,
+        ["api", "graphql", rest @ ..] => graphql_query(rest),
         ["api", rest @ ..] => {
             let mut rest = rest.iter();
             while let Some(arg) = rest.next() {
@@ -91,6 +92,28 @@ pub(super) fn is_read(args: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+/// A GraphQL query sent with `-f query=` (and variables): a read. A document
+/// that mentions a mutation, a raw body or a method is not.
+fn graphql_query(args: &[&str]) -> bool {
+    let mut query = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            "-f" | "-F" | "--field" | "--raw-field" => match args.next() {
+                Some(field) => if let Some(document) = field.strip_prefix("query=") {
+                    if document.contains("mutation") { return false; }
+                    query = true;
+                },
+                None => return false,
+            },
+            "-X" | "--method" | "--input" => return false,
+            _ if arg.starts_with("--") && arg.contains('=') || arg.starts_with("-X") => return false,
+            _ => {}
+        }
+    }
+    query
 }
 
 /// Called by the command runner after every GitHub command.
@@ -139,10 +162,26 @@ pub(super) fn api_repository(canonical: &str) -> String {
 /// #2929: what the worker may spend on hosted CI evidence. The counter takes
 /// every `gh` command the worker runs and every request the evidence reader
 /// reports; the limits gate evidence reads, which are nearly all of the
-/// volume. One login's 5,000 requests an hour are shared with the merge
-/// train and every other agent, so the worker stops at half of it.
-pub(super) const DEFAULT_HOUR_BUDGET: u64 = 2_500;
+/// volume.
+///
+/// The hour cap is a share of the real REST core limit (`rate_limit`), since
+/// the same App installation also serves the Mac mini's autoship runner and
+/// the merge queue. A fixed 2,500 stopped the worker at under half of the
+/// installation's 5,400 (2026-12-15). Unreadable, the cap is this default.
+pub(super) const DEFAULT_HOUR_BUDGET: u64 = 3_500;
+const DEFAULT_HOUR_PERCENT: u64 = 70;
+/// An explicit cap; wins over the share.
 const HOUR_BUDGET_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_HOUR_BUDGET";
+/// The share of the real limit, 1 to 100.
+const HOUR_PERCENT_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_HOUR_BUDGET_PERCENT";
+
+/// The worker's hour cap: an explicit cap, else a share of the real limit,
+/// else the default. The remaining-quota floors apply on top of it.
+pub(super) fn hour_cap(cap: Option<u64>, percent: Option<u64>, limit: Option<u64>) -> u64 {
+    if let Some(cap) = cap { return cap; }
+    let percent = percent.filter(|p| (1..=100).contains(p)).unwrap_or(DEFAULT_HOUR_PERCENT);
+    limit.map_or(DEFAULT_HOUR_BUDGET, |limit| limit.saturating_mul(percent) / 100)
+}
 /// One tick (a builder tick or one reconciliation sweep).
 pub(super) const DEFAULT_TICK_BUDGET: u64 = 300;
 const TICK_BUDGET_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_TICK_BUDGET";
@@ -161,12 +200,14 @@ pub(super) struct Limits {
 }
 
 impl Limits {
-    fn from_env() -> Self {
-        let setting = |key: &str, default: u64| std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+    /// `limit`: the REST core limit last read from `rate_limit`, if any.
+    fn from_env(limit: Option<u64>) -> Self {
+        let read = |key: &str| std::env::var(key).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let setting = |key: &str, default: u64| read(key).unwrap_or(default);
         // Unit tests share one process and thousands of scripted commands.
         let unlimited = |default: u64| if cfg!(test) { u64::MAX } else { default };
         Self {
-            hour: setting(HOUR_BUDGET_ENV, unlimited(DEFAULT_HOUR_BUDGET)),
+            hour: read(HOUR_BUDGET_ENV).unwrap_or_else(|| unlimited(hour_cap(None, read(HOUR_PERCENT_ENV), limit))),
             tick: setting(TICK_BUDGET_ENV, unlimited(DEFAULT_TICK_BUDGET)),
             floor: setting(EVIDENCE_FLOOR_ENV, DEFAULT_EVIDENCE_FLOOR),
         }
@@ -275,7 +316,7 @@ pub(super) fn count_command(cmd: &str, args: &[&str]) {
 /// `Some(reason)` when hosted CI evidence must not be read now.
 pub(super) fn evidence_refusal(remaining: Option<u64>) -> Option<String> {
     let tick = TICK.try_with(|tick| tick.spent.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
-    with_spend(|spend| spend.refusal(Limits::from_env(), remaining, tick, chrono::Utc::now().timestamp_millis(), in_tick()))
+    with_spend(|spend| spend.refusal(Limits::from_env(core_limit()), remaining, tick, chrono::Utc::now().timestamp_millis(), in_tick()))
 }
 
 /// Source-issue labels for routing, from one open-issue inventory per tick.
@@ -322,22 +363,35 @@ pub(super) fn floor() -> u64 {
     std::env::var(FLOOR_ENV).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_FLOOR)
 }
 
-static REMAINING: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+/// When read, remaining REST core requests, and the core limit.
+static REMAINING: Mutex<Option<(Instant, Option<u64>, Option<u64>)>> = Mutex::new(None);
+
+/// `remaining limit` as the `rate_limit` read prints it. A lone number is
+/// the remaining count (the limit unknown); anything else is unknown.
+fn parse_core(out: &str) -> (Option<u64>, Option<u64>) {
+    let mut fields = out.split_whitespace().map(|field| field.parse::<u64>().ok());
+    (fields.next().flatten(), fields.next().flatten())
+}
 
 /// Remaining REST core requests, from `gh api rate_limit` at most once a
 /// minute. That endpoint does not count against the limit. Unknown is `None`.
 async fn core_remaining(root: &Path) -> Option<u64> {
-    if let Some((at, remaining)) = *REMAINING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+    if let Some((at, remaining, _)) = *REMAINING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
         if at.elapsed() < RATE_LIMIT_TTL {
             return remaining;
         }
     }
-    let remaining = match run(&gh_bin(), &["api", "rate_limit", "--jq", ".resources.core.remaining"], root).await {
-        Ok((true, out, _)) => out.trim().parse().ok(),
-        _ => None,
+    let (remaining, limit) = match run(&gh_bin(), &["api", "rate_limit", "--jq", r#".resources.core | "\(.remaining) \(.limit)""#], root).await {
+        Ok((true, out, _)) => parse_core(&out),
+        _ => (None, None),
     };
-    *REMAINING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((Instant::now(), remaining));
+    *REMAINING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((Instant::now(), remaining, limit));
     remaining
+}
+
+/// The REST core limit from the last `rate_limit` read; no request.
+fn core_limit() -> Option<u64> {
+    REMAINING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).and_then(|(_, _, limit)| limit)
 }
 
 /// Ratebudget: requests kept back for the merge path (the sweep's hosted CI
@@ -450,6 +504,56 @@ where
     verdict
 }
 
+/// The PRs (and their heads) in the merge queue for main. The merge sweep
+/// makes no hosted CI read for a queued PR: the queue runs CI itself, and
+/// the sweep would only find it already queued.
+pub(super) struct MergeQueue(std::collections::HashSet<(u64, String)>);
+
+const MERGE_QUEUE_QUERY: &str = "query AutoshipMergeQueue($owner:String!,$name:String!){repository(owner:$owner,name:$name){mergeQueue(branch:\"main\"){entries(first:100){nodes{pullRequest{number headRefOid}}}}}}";
+
+impl MergeQueue {
+    /// `None` unless the response names the repository. No queue is empty.
+    pub(super) fn from_response(response: &serde_json::Value) -> Option<Self> {
+        let repository = response.get("data")?.get("repository")?.as_object()?;
+        let entries = repository.get("mergeQueue").and_then(|queue| queue["entries"]["nodes"].as_array());
+        Some(Self(entries.into_iter().flatten().filter_map(|entry| {
+            let pr = &entry["pullRequest"];
+            Some((pr["number"].as_u64()?, pr["headRefOid"].as_str()?.to_owned()))
+        }).collect()))
+    }
+    /// Queued at exactly this head.
+    pub(super) fn holds(&self, pr: u64, head: Option<&str>) -> bool {
+        head.is_some_and(|head| self.0.contains(&(pr, head.to_owned())))
+    }
+}
+
+/// One sweep's view of the merge queue: read once, when a PR first reaches
+/// the hosted CI read. An unreadable queue holds nothing.
+pub(super) struct SweepQueue {
+    gh: String,
+    repository: String,
+    queue: Option<Option<MergeQueue>>,
+}
+
+impl SweepQueue {
+    pub(super) fn new(gh: &str, repository: &str) -> Self {
+        Self { gh: gh.to_owned(), repository: repository.to_owned(), queue: None }
+    }
+    pub(super) async fn holds(&mut self, root: &Path, pr: u64, head: Option<&str>) -> bool {
+        if self.queue.is_none() {
+            let read = match self.repository.split_once('/') {
+                Some((owner, name)) => run(&self.gh, &["api", "graphql", "-f", &format!("query={MERGE_QUEUE_QUERY}"),
+                    "-F", &format!("owner={owner}"), "-F", &format!("name={name}")], root).await.ok(),
+                None => None,
+            };
+            self.queue = Some(read.filter(|(ok, ..)| *ok)
+                .and_then(|(_, out, _)| serde_json::from_str(&out).ok())
+                .and_then(|response| MergeQueue::from_response(&response)));
+        }
+        self.queue.as_ref().and_then(Option::as_ref).is_some_and(|queue| queue.holds(pr, head))
+    }
+}
+
 pub(super) fn below_floor(remaining: Option<u64>, floor: u64) -> bool {
     remaining.is_some_and(|remaining| remaining < floor)
 }
@@ -489,6 +593,90 @@ mod tests {
         ] {
             assert!(!is_read(write), "{write:?}");
         }
+    }
+
+    /// 2026-12-15: the worker stopped at 2,500 requests an hour while the
+    /// App installation it runs as had 5,400. The cap follows the real limit
+    /// (a share of it, since the Mac mini's runner uses the same one) and
+    /// falls back to a safe default when the limit cannot be read.
+    #[test]
+    fn the_hour_cap_follows_the_real_limit_with_headroom() {
+        assert_eq!(hour_cap(None, None, Some(5_400)), 3_780, "70% of the App installation's limit");
+        assert_eq!(hour_cap(None, None, Some(5_000)), 3_500);
+        assert_eq!(hour_cap(None, None, Some(15_000)), 10_500);
+        assert_eq!(hour_cap(None, None, None), 3_500, "an unreadable limit uses the safe default");
+        assert_eq!(hour_cap(None, Some(50), Some(5_400)), 2_700, "the share is configurable");
+        assert_eq!(hour_cap(None, Some(0), Some(5_400)), 3_780, "a share outside 1..=100 is ignored");
+        assert_eq!(hour_cap(None, Some(150), Some(5_400)), 3_780);
+        assert_eq!(hour_cap(Some(1_000), Some(50), Some(5_400)), 1_000, "an explicit cap wins");
+        assert!(hour_cap(None, None, Some(5_400)) > 2_653, "the live 2026-12-15 hour would not have deferred");
+    }
+
+    #[test]
+    fn rate_limit_reading_carries_remaining_and_limit() {
+        assert_eq!(parse_core("3100 5400\n"), (Some(3_100), Some(5_400)));
+        assert_eq!(parse_core("4999\n"), (Some(4_999), None), "remaining alone still reads");
+        assert_eq!(parse_core("null null"), (None, None));
+        assert_eq!(parse_core(""), (None, None));
+        // The floors still apply first: a known-low remaining refuses even
+        // with the larger cap.
+        let limits = Limits { hour: hour_cap(None, None, Some(5_400)), tick: 300, floor: 150 };
+        let mut spend = Spend::open(None);
+        assert!(spend.refusal(limits, Some(149), 0, 1_800_000_000_000, false).unwrap().contains("floor 150"));
+        spend.add(2_653, 1_800_000_000_000, false);
+        assert_eq!(spend.refusal(limits, Some(2_000), 0, 1_800_000_000_001, false), None);
+    }
+
+    /// GraphQL queries are reads; only a mutation (or a raw body) is a write.
+    #[test]
+    fn graphql_queries_keep_tick_reads() {
+        assert!(is_read(&["api", "graphql", "-f", "query=query Q($owner:String!){repository(owner:$owner){id}}", "-F", "owner=o"]));
+        assert!(is_read(&["api", "graphql", "-f", "query={viewer{login}}", "--jq", ".data"]));
+        assert!(!is_read(&["api", "graphql", "-f", "query=mutation M{enqueuePullRequest(input:{}){clientMutationId}}"]));
+        assert!(!is_read(&["api", "graphql", "-f", "query=query A{x} mutation B{y}"]));
+        assert!(!is_read(&["api", "graphql", "--input", "-"]));
+        assert!(!is_read(&["api", "graphql", "-F", "owner=o"]), "no query, no read");
+    }
+
+    #[test]
+    fn merge_queue_entries_match_pr_and_head() {
+        let head = "a".repeat(40);
+        let queue = MergeQueue::from_response(&serde_json::json!({"data": {"repository": {"mergeQueue": {"entries": {"nodes": [
+            {"pullRequest": {"number": 7, "headRefOid": head}}, {"pullRequest": null}]}}}}})).unwrap();
+        assert!(queue.holds(7, Some(&head)));
+        assert!(!queue.holds(7, Some(&"b".repeat(40))), "a moved head is not the queued one");
+        assert!(!queue.holds(7, None));
+        assert!(!queue.holds(8, Some(&head)));
+        let empty = MergeQueue::from_response(&serde_json::json!({"data": {"repository": {"mergeQueue": null}}})).unwrap();
+        assert!(!empty.holds(7, Some(&head)), "no merge queue holds nothing");
+        assert!(MergeQueue::from_response(&serde_json::json!({"errors": [{"message": "x"}]})).is_none());
+        assert!(MergeQueue::from_response(&serde_json::json!({"data": {"repository": null}})).is_none());
+    }
+
+    /// The merge sweep reads the queue at most once, and only once a PR
+    /// reaches the hosted CI read; an unreadable queue skips nothing.
+    #[tokio::test]
+    async fn the_sweep_reads_the_merge_queue_once_and_lazily() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let gh = dir.path().join("gh");
+        std::fs::write(&gh, format!("#!/bin/sh\necho \"$@\" >> {log:?}\n[ -f {fail:?} ] && exit 1\necho '{{\"data\":{{\"repository\":{{\"mergeQueue\":{{\"entries\":{{\"nodes\":[{{\"pullRequest\":{{\"number\":7,\"headRefOid\":\"{head}\"}}}}]}}}}}}}}}}'\n",
+            fail = dir.path().join("fail"), head = "a".repeat(40))).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let gh = gh.to_str().unwrap();
+        let calls = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+        let mut queue = SweepQueue::new(gh, "owner/repo");
+        assert_eq!(calls(), 0, "nothing is read before a PR needs it");
+        assert!(queue.holds(dir.path(), 7, Some(&"a".repeat(40))).await);
+        assert!(!queue.holds(dir.path(), 8, Some(&"c".repeat(40))).await);
+        assert!(!queue.holds(dir.path(), 7, Some(&"b".repeat(40))).await);
+        assert_eq!(calls(), 1, "one queue read serves the whole sweep");
+        std::fs::write(dir.path().join("fail"), "").unwrap();
+        let mut unreadable = SweepQueue::new(gh, "owner/repo");
+        assert!(!unreadable.holds(dir.path(), 7, Some(&"a".repeat(40))).await, "an unreadable queue skips nothing");
+        assert!(!unreadable.holds(dir.path(), 7, Some(&"a".repeat(40))).await);
+        assert_eq!(calls(), 2, "a failed read is not retried within the sweep");
     }
 
     /// #2929: the hour allowance survives a restart and ends with the hour.
