@@ -60,19 +60,32 @@ pub fn snapshot_read_only(store: &Store, report: LoadReport) -> TrustSnapshot {
 /// Inbound trust D4 — publish the active trusted contacts' handles and
 /// names so the classifier can rank their messages `trusted` and detect
 /// display-name spoofs. Writes only when the set changed.
-fn publish_trusted(store: &Store, active: &[crate::config::TrustedContact], people_dir: Option<&std::path::Path>) {
+fn publish_trusted(
+    store: &Store,
+    active: &[crate::config::TrustedContact],
+    people_dir: Option<&std::path::Path>,
+) {
     let rows: Vec<(String, String, String)> = active
         .iter()
         .flat_map(|contact| {
             let name = people_dir
-                .and_then(|dir| std::fs::read_to_string(dir.join(format!("{}.md", contact.slug))).ok())
-                .and_then(|page| page.lines().find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_string())))
+                .and_then(|dir| {
+                    std::fs::read_to_string(dir.join(format!("{}.md", contact.slug))).ok()
+                })
+                .and_then(|page| {
+                    page.lines()
+                        .find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_string()))
+                })
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| contact.slug.clone());
             contact.handles.iter().map(move |handle| {
                 let shown = handle.to_string();
                 let value = shown.split_once(':').map(|(_, v)| v).unwrap_or(&shown);
-                (augmentagent_trust::handle::sender_handle("gmail", value), contact.slug.clone(), name.clone())
+                (
+                    augmentagent_trust::handle::sender_handle("gmail", value),
+                    contact.slug.clone(),
+                    name.clone(),
+                )
             })
         })
         .collect();
