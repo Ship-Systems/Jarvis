@@ -3,6 +3,8 @@
 // The handler functions are exported so the HTML fragment routes can reuse them;
 // they throw DaemonError for every failure, and errors.ts maps it to HTTP.
 
+import { threadModelInfo } from "./modelLabel";
+import { authKindOf } from "../security";
 import { Router, type Request, type Response } from "express";
 import { getActions, getDb, getScheduledActions, listAutoRsvps, type AutoRsvpRecord } from "../db";
 import type { ActionRecord, ScheduledActionRecord } from "../types";
@@ -108,8 +110,30 @@ export function threadLog(db: ReadDb, threadId: string, query: { before?: unknow
   return db.threadLog(threadId, { before, limit: limit === undefined ? undefined : Math.min(limit, MAX_MESSAGE_LIMIT) });
 }
 
+/** #3491 — whether this request's turn runs in owner full mode: only when
+ *  `requireAuth` admitted it by a Cloudflare Access login (spec D3). */
+export function fullModeFor(req: object): boolean {
+  return authKindOf(req) === "access";
+}
+
+/** The `turn.submit` arguments. Old daemons refuse unknown fields, so
+ *  `attachments` and `full_mode` are sent only when set. */
+export function turnSubmitArgs(
+  threadId: string,
+  turnId: string,
+  text: string,
+  attachments: string[],
+  fullMode: boolean,
+): { thread_id: string; turn_id: string; text: string; attachments?: string[]; full_mode?: boolean } {
+  const args: { thread_id: string; turn_id: string; text: string; attachments?: string[]; full_mode?: boolean } =
+    { thread_id: threadId, turn_id: turnId, text };
+  if (attachments.length) args.attachments = attachments;
+  if (fullMode) args.full_mode = true;
+  return args;
+}
+
 /** Validates in Node first (413 before the socket), then turn.submit. A message may be only attachments. */
-export function submitTurn(threadId: string, body: unknown): Promise<daemon.TurnResult> {
+export function submitTurn(threadId: string, body: unknown, fullMode = false): Promise<daemon.TurnResult> {
   const b = asBody(body);
   const turnId = b.turn_id;
   const text = b.text;
@@ -120,10 +144,7 @@ export function submitTurn(threadId: string, body: unknown): Promise<daemon.Turn
   }
   const attachments = parseAttachments(b.attachments);
   if (!text.trim() && attachments.length === 0) throw badRequest("Message is empty");
-  // Old daemons refuse unknown fields, so `attachments` is sent only when set.
-  return daemon.turnSubmit(
-    attachments.length ? { thread_id: threadId, turn_id: turnId, text, attachments } : { thread_id: threadId, turn_id: turnId, text },
-  );
+  return daemon.turnSubmit(turnSubmitArgs(threadId, turnId, text, attachments, fullMode));
 }
 
 export function cancelTurn(turnId: string): Promise<daemon.TurnResult> {
@@ -279,7 +300,9 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
     "/api/web/threads/:id/messages",
     json(200, (req) => threadLog(db(), id(req), req.query as { before?: unknown; limit?: unknown })),
   );
-  router.post("/api/web/threads/:id/turns", json(202, (req) => submitTurn(id(req), req.body)));
+  router.post("/api/web/threads/:id/turns", json(202, (req) => submitTurn(id(req), req.body, fullModeFor(req))));
+  // #3491 — the model chip in the thread header.
+  router.get("/api/web/threads/:id/model", json(200, (req) => threadModelInfo(id(req), fullModeFor(req))));
   router.use(createUploadRoutes());
   router.post("/api/web/turns/:id/cancel", json(200, (req) => cancelTurn(id(req))));
   router.post("/api/web/approvals/:id/fill", json(200, (req) => fillApproval(id(req), req.body)));

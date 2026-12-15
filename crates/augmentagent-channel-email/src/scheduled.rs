@@ -1579,6 +1579,7 @@ mod tests {
             cc: String::new(),
             subject: String::new(),
             body: "hi".into(),
+            date: String::new(),
             account_entity_id: Some("linkedin:synthetic".into()),
             platform: "gmail".into(),
             kind: "dm".into(),
