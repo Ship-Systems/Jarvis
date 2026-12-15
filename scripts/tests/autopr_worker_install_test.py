@@ -193,6 +193,11 @@ if 'show' in sys.argv:
             self.assertIn('enable augmentagent-liveness.timer',(base/'calls').read_text())
             self.assertIn('CPUQuota=400%',worker)
             self.assertIn('CPUQuota=400%',(units/'augmentagent-runtime.slice').read_text())
+            # The build sandbox shares the worker's open-file limit; the
+            # daemon's old 4096 starved gVisor builds (EMFILE), so an inherited
+            # value below the build floor is raised, never copied.
+            self.assertIn('LimitNOFILE=65536',worker.splitlines())
+            self.assertNotIn('LimitNOFILE=4096',worker)
             dropin = units/'augmentagent.service.d/autoship-worker.conf'
             # #2275: the daemon never hosts auto-ship, so the drop-in no
             # longer selects a mode with the deprecated flag.
@@ -368,7 +373,8 @@ if 'show' in sys.argv:
                  CALLS=str(base/'calls'),DAEMON_QUERIED=str(base/'daemon-queried'),
                  AUGMENTAGENT_AUTOSTART_DRY_RUN='false')
         for name in ('AUGMENTAGENT_AUTOSHIP_PIN','AUGMENTAGENT_NATIVE_VM_POLICY','AUGMENTAGENT_UNIT_MEMORY_HIGH',
-                     'AUGMENTAGENT_UNIT_MEMORY_MAX','AUGMENTAGENT_UNIT_TASKS_MAX','AUGMENTAGENT_UNIT_CPU_QUOTA'):
+                     'AUGMENTAGENT_UNIT_MEMORY_MAX','AUGMENTAGENT_UNIT_TASKS_MAX','AUGMENTAGENT_UNIT_CPU_QUOTA',
+                     'AUGMENTAGENT_UNIT_NOFILE'):
             env.pop(name,None)
         return repo,env,config/'systemd/user',worker_env,pin_root
 
@@ -377,7 +383,8 @@ if 'show' in sys.argv:
             base=Path(temporary)
             repo,env,units,worker_env,pin_root=self.worker_only_fixture(base)
             env.update(AUGMENTAGENT_UNIT_MEMORY_HIGH='6G',AUGMENTAGENT_UNIT_MEMORY_MAX='7G',
-                       AUGMENTAGENT_UNIT_TASKS_MAX='1024',AUGMENTAGENT_UNIT_CPU_QUOTA='300%')
+                       AUGMENTAGENT_UNIT_TASKS_MAX='1024',AUGMENTAGENT_UNIT_CPU_QUOTA='300%',
+                       AUGMENTAGENT_UNIT_NOFILE='131072')
             result=subprocess.run(['bash',str(repo/'scripts/ensure-autopr-worker.sh')],env=env,capture_output=True,text=True)
             self.assertFalse((base/'daemon-queried').exists(),'worker-only must never query augmentagent.service')
             self.assertEqual(result.returncode,0,result.stderr)
@@ -390,7 +397,7 @@ if 'show' in sys.argv:
             self.assertIn('autoship-native.env',files[-1],'the shared selection follows the worker env')
             self.assertEqual(len(files),2)
             self.assertNotIn('Environment="SYNTHETIC',worker)
-            for line in ('MemoryHigh=6G','MemoryMax=7G','TasksMax=1024','CPUQuota=300%',
+            for line in ('MemoryHigh=6G','MemoryMax=7G','TasksMax=1024','CPUQuota=300%','LimitNOFILE=131072',
                          'Delegate=cpu memory pids','DelegateSubgroup=daemon','Slice=augmentagent-runtime.slice'):
                 self.assertIn(line,lines)
             slice_unit=(units/'augmentagent-runtime.slice').read_text()
@@ -401,11 +408,12 @@ if 'show' in sys.argv:
             self.assertIn('enable augmentagent-autopr.service',calls)
             self.assertNotIn('liveness',calls)
             # Defaults without explicit limits; no CPU quota unless asked.
-            for name in ('AUGMENTAGENT_UNIT_MEMORY_HIGH','AUGMENTAGENT_UNIT_MEMORY_MAX','AUGMENTAGENT_UNIT_TASKS_MAX','AUGMENTAGENT_UNIT_CPU_QUOTA'):
+            for name in ('AUGMENTAGENT_UNIT_MEMORY_HIGH','AUGMENTAGENT_UNIT_MEMORY_MAX','AUGMENTAGENT_UNIT_TASKS_MAX','AUGMENTAGENT_UNIT_CPU_QUOTA',
+                         'AUGMENTAGENT_UNIT_NOFILE'):
                 env.pop(name)
             subprocess.run(['bash',str(repo/'scripts/ensure-autopr-worker.sh')],env=env,check=True,capture_output=True)
             lines=(units/'augmentagent-autopr.service').read_text().splitlines()
-            for line in ('MemoryHigh=8G','MemoryMax=10G','TasksMax=2048','Delegate=cpu memory pids'):
+            for line in ('MemoryHigh=8G','MemoryMax=10G','TasksMax=2048','Delegate=cpu memory pids','LimitNOFILE=65536'):
                 self.assertIn(line,lines)
             self.assertFalse([line for line in lines if line.startswith('CPUQuota=')])
             self.assertFalse((base/'daemon-queried').exists())
