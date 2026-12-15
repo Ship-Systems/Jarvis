@@ -23,6 +23,7 @@ pub mod channel;
 pub mod contact;
 pub mod control;
 pub mod conversation_view;
+pub mod harness;
 mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
@@ -41,6 +42,10 @@ pub use contact::{send_contact_message, ContactClaim, WaContactSender};
 pub use control::{
     chunk_for_whatsapp, parse_control_command, ControlCommand, WhatsappControlConfig,
     WhatsappControlSurface,
+};
+pub use harness::{
+    ProviderSelection, TurnReply, WhatsappConversationHarness, WhatsappTurn,
+    FINISHED_BEFORE_RESTART_REPLY, INTERRUPTED_REPLY, SESSION_UNCERTAIN_REPLY,
 };
 pub use owner::{admit, admit_and_record, Admission, RejectReason};
 pub use types::{

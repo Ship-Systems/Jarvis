@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Automatic retained-session count semantics
 
 Part of #1918 / #1917 / #1703. This closes one proposed sizing decision;
