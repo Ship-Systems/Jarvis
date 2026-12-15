@@ -1170,6 +1170,7 @@ impl Store {
         // #2284 — owner messages for channels that never index them.
         crate::owner_reply::migrate(conn)?;
         crate::phone::migrate(conn)?;
+        crate::address_book::migrate(conn)?;
         // #3406 — per-call timing for chat turns.
         crate::chat_metrics::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
@@ -2991,6 +2992,7 @@ impl Store {
         crate::owner_alerts::migrate(conn)?;
         crate::alert_schedule::migrate(conn)?;
         crate::slack_contact::migrate(conn)?;
+        crate::address_book::migrate(conn)?;
         // #1296 — one record per Slack message across live/poll/catch-up.
         crate::slack_ingest::migrate(conn)?;
         conn.execute_batch(include_str!("linkedin_archive.sql"))?;

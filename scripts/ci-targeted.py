@@ -42,7 +42,7 @@ FULL_SUFFIXES = ('/build.rs', '.py', '.sh')
 # notification producer registry, Slack parity matrix, autonomy card-site
 # exemptions). Any crate change
 # re-runs them. ci_targeted_test.py fails if another crate starts doing so.
-WORKSPACE_SCANNERS = {'augmentagent-channel-core', 'augmentagent-cli', 'augmentagent-channel-slack', 'augmentagent-autonomy'}
+WORKSPACE_SCANNERS = {'augmentagent-channel-core', 'augmentagent-cli', 'augmentagent-channel-slack', 'augmentagent-autonomy', 'augmentagent-store'}
 # Literal references from one crate's sources to another crate's files.
 FILE_REFERENCE = re.compile(r'(?:include_(?:str|bytes)!|include!)\(\s*"([^"]+)"|#\[path\s*=\s*"([^"]+)"\]|"(crates/augmentagent-[a-z0-9-]+)')
 # The environment the full suites give these tests.
