@@ -178,8 +178,8 @@ fn source_emitted_pairs() -> Result<BTreeSet<(String, String)>, String> {
             .join("../augmentagent-cli/src/autoship_workflow.rs"),
     )
     .map_err(|error| error.to_string())?;
-    let mut pairs = emitted_pairs(&source, "TERMINAL_PARK_RECOVERY_REASONS")?;
-    pairs.extend(emitted_pairs(&source, "INITIAL_INPUT_WAITS")?);
+    let mut pairs = emitted_pairs(&source, "const TERMINAL_PARK_RECOVERY_REASONS")?;
+    pairs.extend(emitted_pairs(&source, "const INITIAL_INPUT_WAITS")?);
     Ok(pairs)
 }
 
@@ -238,7 +238,7 @@ fn registry_rejects_unregistered_pair_duplicate_owner_and_malformed_rows() {
     assert!(validate(&table_rows(&duplicate_owner).unwrap(), &stages).is_err());
     assert!(table_rows("| Reason | Action | Stage | Owner | Automatic exit | Backoff | Spend limit |\n| --- | --- | --- | --- | --- | --- |\n| broken |").is_err());
 
-    let original_stage_table = "| From | Legal next stages |\n| --- | --- |\n| intake | scope, held, retired |\n| scope | build, held, retired |\n| held | intake, scope, retired |\n| retired | retired |";
+    let original_stage_table = "| From | Legal next stages |\n| --- | --- |\n| intake | scope, held, retired |\n| scope | held, retired |\n| held | intake, scope, retired |\n| retired | retired |";
     assert!(registered_stages(original_stage_table).is_ok());
     assert!(registered_stages(&original_stage_table.replace("scope, held, retired", "scope, unregistered")).is_err());
     assert!(registered_stages(&format!("{original_stage_table}\n| scope | held |")).is_err());
