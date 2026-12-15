@@ -604,7 +604,7 @@ mod tests {
     fn owner_replied_on_thread_detects_an_owner_reply_before_a_later_message() {
         let mut older_owner = mk_email("older", Some("thread"), "account");
         older_owner.from = "owner@example.com".into();
-        older_owner.date = "1714000000100".into();
+        older_owner.date = "1714000000250".into();
         let mut newer_other = mk_email("other", Some("thread"), "account");
         newer_other.from = "other@example.com".into();
         newer_other.date = "1714000000300".into();
@@ -618,7 +618,7 @@ mod tests {
                 &["owner@example.com".into()],
                 1_714_000_000_200,
             ),
-            Some(1_714_000_000_100),
+            Some(1_714_000_000_250),
         );
     }
 
