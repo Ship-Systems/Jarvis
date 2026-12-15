@@ -361,7 +361,7 @@
     var data = null;
     try { data = JSON.parse(d.dataset.replay || "null"); } catch (err) {}
     if (!el || !data || !window.TabAgentReplay) {
-      if (el) el.textContent = "The replay player is not available.";
+      if (el) { el.textContent = "The replay player is not available."; el.dataset.mounted = "1"; }
       return (d.replayPlayer = Promise.resolve(null));
     }
     var base = d.dataset.replayBase;
@@ -369,7 +369,7 @@
       manifest: data.manifest,
       steps: data.steps,
       frameUrl: function (name) { return base + name.slice("frames/".length); },
-    }).catch(function () { return null; });
+    }).then(function (player) { el.dataset.mounted = "1"; return player; }, function () { el.dataset.mounted = "1"; return null; });
     return d.replayPlayer;
   }
   document.addEventListener("toggle", function (e) {
