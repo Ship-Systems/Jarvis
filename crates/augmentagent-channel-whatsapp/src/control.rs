@@ -854,8 +854,18 @@ impl WhatsappControlSurface {
                 };
                 let answer = async {
                     match &trusted {
+                        // Owner turns run through the shared surface turn
+                        // runner: durable claim, native-session continuation,
+                        // and an honest reply when a redelivered turn was
+                        // interrupted by a restart.
                         Some((origin, _)) => augmentagent_phone::context::scope(origin.clone(), None,
-                            augmentagent_approval_discord::interaction::owner_history(true, qh.answer_turn(&audit_ctx, "", &query))).await,
+                            augmentagent_approval_discord::interaction::owner_history(true, async {
+                                let turn = crate::harness::WhatsappTurn::new(origin.conversation.clone(), msg, query.clone())?;
+                                crate::harness::WhatsappConversationHarness::new(self.store.clone(), qh.clone())
+                                    .with_owner_authorized(audit_ctx.owner_authorized)
+                                    .run(turn)
+                                    .await
+                            })).await,
                         None => augmentagent_approval_discord::interaction::owner_history(!chat_jid.ends_with("@g.us"), qh.answer_turn(&audit_ctx, "", &query)).await,
                     }
                 };
