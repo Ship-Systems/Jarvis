@@ -29,6 +29,7 @@ import {
   resolveLoopReminder,
   resetSession,
   submitTurn,
+  fullModeFor,
   threadLog,
   updateThread,
   webReadDb,
@@ -270,7 +271,7 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   router.post("/web/threads/:id/turns", async (req, res) => {
     const threadId = String(req.params.id);
     try {
-      await submitTurn(threadId, req.body);
+      await submitTurn(threadId, req.body, fullModeFor(req));
     } catch (err) {
       renderError(res, err, "#composer-error");
       return;
