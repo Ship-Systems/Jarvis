@@ -1,0 +1,12 @@
+{
+  "description": "#3408 schema example with one synthetic case. The real cases are the owner's own questions and live outside this public repository (the private wiki repo, evals/ask-effort.json); scripts/eval_ask_effort.py refuses a case file inside this checkout.",
+  "cases": [
+    {
+      "id": "synthetic-1",
+      "question": "When is the Harbor migration cutover?",
+      "expected_facts": ["June 9"],
+      "accepted_paraphrases": {"June 9": ["9 June", "6/9"]},
+      "must_not": ["July"]
+    }
+  ]
+}
