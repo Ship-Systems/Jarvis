@@ -65,6 +65,32 @@ fn unwrap_list<T: serde::de::DeserializeOwned>(
     Ok(env.data.unwrap_or_default())
 }
 
+/// One page of a cursor-paged list (#3273).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// The cursor for the next page; `None` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// [`unwrap_list`] keeping the provider's cursor. A bare array, a page that
+/// says it is the last, and a page with an empty cursor all end the walk.
+fn unwrap_page<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<Page<T>, serde_json::Error> {
+    if v.is_array() {
+        return Ok(Page { items: serde_json::from_value(v)?, next_cursor: None });
+    }
+    let env: Envelope<Vec<T>> = serde_json::from_value(v)?;
+    let next_cursor = env
+        .pagination
+        .filter(|p| p.has_more)
+        .and_then(|p| p.next_cursor)
+        .filter(|c| !c.trim().is_empty());
+    Ok(Page { items: env.data.unwrap_or_default(), next_cursor })
+}
+
+/// Rows asked for per page by the paged list calls.
+const PAGE_LIMIT: &str = "100";
+
 /// Thin SocialAPI.ai REST client. Cheap to clone (wraps a `reqwest::Client`,
 /// which is itself an `Arc` internally).
 #[derive(Debug, Clone)]
@@ -228,6 +254,31 @@ impl SocialApiClient {
             .await?)
     }
 
+    /// One page of `GET /inbox/conversations` (#3273). `cursor` is the
+    /// previous page's [`Page::next_cursor`]; `None` reads the first page.
+    pub async fn list_conversations_page(
+        &self,
+        account_id: Option<&str>,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Page<Conversation>> {
+        let mut query = vec![("limit", PAGE_LIMIT)];
+        query.extend(account_id.map(|a| ("account_id", a)));
+        query.extend(cursor.map(|c| ("cursor", c)));
+        Ok(unwrap_page(self.get_value("inbox/conversations", &query).await?)?)
+    }
+
+    /// One page of a DM thread's messages, newest first (#3273).
+    pub async fn list_messages_page(
+        &self,
+        conversation_id: &str,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Page<DmMessage>> {
+        let mut query = vec![("limit", PAGE_LIMIT)];
+        query.extend(cursor.map(|c| ("cursor", c)));
+        let path = format!("inbox/conversations/{conversation_id}/messages");
+        Ok(unwrap_page(self.get_value(&path, &query).await?)?)
+    }
+
     /// `GET /inbox/conversations` — list DM threads (newest activity first),
     /// optionally scoped to one account. First page only.
     pub async fn list_conversations(
@@ -304,6 +355,54 @@ mod tests {
 
     fn client(server: &MockServer) -> SocialApiClient {
         SocialApiClient::with_base_url(SocialApiAuth::new("sk_test_key"), server.uri())
+    }
+
+    /// #3273 — the paged calls send the cursor and report the next one; the
+    /// last page reports none, even when the provider leaves a stale cursor.
+    #[tokio::test]
+    async fn paged_lists_follow_the_providers_cursor() {
+        use wiremock::matchers::{query_param, query_param_is_missing};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/inbox/conversations"))
+            .and(query_param("account_id", "acc_1"))
+            .and(query_param("limit", "100"))
+            .and(query_param_is_missing("cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "c1"}],
+                "pagination": {"has_more": true, "next_cursor": "page2"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/inbox/conversations"))
+            .and(query_param("cursor", "page2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "c2"}],
+                "pagination": {"has_more": false, "next_cursor": "stale"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/inbox/conversations/c1/messages"))
+            .and(query_param("cursor", "m2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "m9", "direction": "outgoing"}],
+                "pagination": {"has_more": false, "next_cursor": ""}
+            })))
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        let first = c.list_conversations_page(Some("acc_1"), None).await.unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id, "c1");
+        assert_eq!(first.next_cursor.as_deref(), Some("page2"));
+        let second = c.list_conversations_page(Some("acc_1"), Some("page2")).await.unwrap();
+        assert_eq!(second.items[0].id, "c2");
+        assert_eq!(second.next_cursor, None);
+        let messages = c.list_messages_page("c1", Some("m2")).await.unwrap();
+        assert_eq!(messages.items[0].id, "m9");
+        assert_eq!(messages.next_cursor, None);
     }
 
     /// create_post: assert the bearer header and the exact JSON request body

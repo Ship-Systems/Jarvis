@@ -74,6 +74,26 @@ fn default_ratelimit_cooldown() -> chrono::Duration {
 /// hard no-service window, so one transient non-zero exit must cost ~a
 /// minute of fast-fails, not five — real outages just re-latch on the next
 /// probe, which still caps spawn pressure at ~1/min instead of every call.
+/// Whether a cooldown latch's recorded reason is a lost or refused login
+/// (#3277) rather than an outage.
+pub fn is_auth_latch(reason: &str) -> bool {
+    crate::turn_failure::classify(reason, false) == crate::turn_failure::FailureClass::Auth
+}
+
+/// How long a provider whose login was refused stays latched (#3277). A
+/// lost login does not heal on its own, so re-probing on the outage default
+/// only spawns a call that fails. `AUGMENTAGENT_COOLDOWN_AUTH_SECS`, default
+/// ten minutes; the daemon's login watch clears the latch as soon as the
+/// provider's credentials change.
+fn auth_cooldown() -> chrono::Duration {
+    let secs = std::env::var("AUGMENTAGENT_COOLDOWN_AUTH_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(600);
+    chrono::Duration::seconds(secs)
+}
+
 fn default_unavailable_cooldown() -> chrono::Duration {
     let secs = std::env::var("AUGMENTAGENT_COOLDOWN_UNAVAILABLE_SECS")
         .ok()
@@ -462,6 +482,20 @@ impl FallbackReasoner {
         Ok(self.builder_pin.or(crate::model_selection::current()?))
     }
 
+    /// The one provider a call is confined to, if any. A selected profile
+    /// confines the call to itself, with one exception: a conversation's
+    /// Claude selection (`model_selection::scope_preference`) while no model
+    /// gateway is in use. Claude is the chain's own primary, so that call
+    /// keeps the chain an unselected turn has and an unavailable Claude is
+    /// answered by the next ready provider. A builder pin always confines.
+    fn confined_to(&self, selected: Option<ProviderKind>, routed: bool) -> Option<ProviderKind> {
+        let keeps_chain = selected == Some(ProviderKind::Claude)
+            && !routed
+            && self.builder_pin.is_none()
+            && crate::model_selection::is_preference();
+        if keeps_chain { None } else { selected }
+    }
+
     /// Claude-only composite — behaviorally identical to the pre-#655
     /// `ClaudeCliReasoner` construction it replaces.
     pub fn claude_only() -> Self {
@@ -540,12 +574,13 @@ impl FallbackReasoner {
         let Ok(config) = crate::model_router::current() else { return vec![]; };
         let required=self.workflow_native_only || self.workflow_audit.lock().ok().and_then(|logger|logger.clone()).is_some_and(|logger|logger.run_resources_required());
         let Ok(routing) = crate::model_router::select_profile_for_workflow(config, selected, required) else { return vec![]; };
+        let confined = self.confined_to(selected, routing.as_ref().is_some_and(|r| r.enabled()));
         let mut providers = Vec::new();
         for entry in &self.entries {
-            if selected.is_some_and(|profile| entry.kind != profile) { continue; }
+            if confined.is_some_and(|profile| entry.kind != profile) { continue; }
             if !(self.profile_enabled)(entry.kind) { continue; }
             if routing.as_ref().is_some_and(|r| !r.allows(entry.kind))
-                || (selected.is_none() && !routing.as_ref().is_some_and(|r| r.enabled()) && self.gateway_only.contains(&entry.kind)) {
+                || (confined.is_none() && !routing.as_ref().is_some_and(|r| r.enabled()) && self.gateway_only.contains(&entry.kind)) {
                 continue;
             }
             if required && (self.workflow_native_only || entry.reasoner.defers_model_admission())
@@ -565,6 +600,11 @@ impl FallbackReasoner {
         self.lane_provider_availability(crate::providers::CapabilityClass::FullAgentic)
             .iter()
             .any(|(provider, until)| *provider == kind && until.is_none())
+    }
+
+    /// #3491 — when one provider's latch lifts, if it is latched.
+    pub fn provider_latched_until(&self, kind: ProviderKind) -> Option<chrono::DateTime<Utc>> {
+        self.latch.latched_until(kind.name())
     }
 
     pub fn provider_names(&self) -> Vec<&'static str> {
@@ -796,13 +836,17 @@ impl FallbackReasoner {
                 }
             }
         }
+        let routed_call = routing.as_ref().is_some_and(|r| r.enabled());
+        let confined = self.confined_to(selected, routed_call);
         let mut dispatch_entries: Vec<_> = self.entries.iter().collect();
-        if routing.as_ref().is_some_and(|r| r.enabled()) {
+        if routed_call || confined != selected {
+            // A conversation's Claude selection keeps the chain, Claude first.
             dispatch_entries.sort_by_key(|e| if e.kind == ProviderKind::Claude { 0 } else { 1 });
-        } else if selected.is_none() {
+        }
+        if !routed_call && confined.is_none() {
             dispatch_entries.retain(|e| !self.gateway_only.contains(&e.kind));
         }
-        if let Some(profile) = selected {
+        if let Some(profile) = confined {
             dispatch_entries.retain(|entry| entry.kind == profile);
         }
         // No other turn ever reaches Yolo, in any routing mode.
@@ -890,11 +934,15 @@ impl FallbackReasoner {
                 if let Some(logger) = &opts.audit_logger { logger.model_call_admitted(name)?; }
             }
             self.note_call(name);
-            let res = if transcript {
-                entry.reasoner.call_transcript(opts, &resumed_message).await
-            } else {
-                entry.reasoner.call(opts, &resumed_message).await
-            };
+            // #3406 — inside a chat turn, each attempt is one timing row.
+            let effort = crate::reasoner::current_effort();
+            let res = crate::chat_turn::call_scope(name, opts.model.as_deref(), effort.as_deref(), async {
+                if transcript {
+                    entry.reasoner.call_transcript(opts, &resumed_message).await
+                } else {
+                    entry.reasoner.call(opts, &resumed_message).await
+                }
+            }).await;
             // Only a call that went through the gateway says anything about
             // it; the breaker logs the open and close transitions itself.
             if routed {
@@ -946,6 +994,7 @@ impl FallbackReasoner {
                                 ReasonerError::RateLimited { .. } => {
                                     Utc::now() + default_ratelimit_cooldown()
                                 }
+                                _ if is_auth_latch(&re.to_string()) => Utc::now() + auth_cooldown(),
                                 _ => Utc::now() + default_unavailable_cooldown(),
                             };
                             warn!(
@@ -1064,6 +1113,15 @@ impl FallbackReasoner {
 
 #[async_trait]
 impl Reasoner for FallbackReasoner {
+    fn chain_latched_until(&self) -> Option<chrono::DateTime<Utc>> {
+        self.entries
+            .iter()
+            .map(|entry| self.latch.latched_until(entry.kind.name()))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .min()
+    }
+
     async fn call_calibrated(&self,opts:&ReasonerOpts,user_message:&str,supplement:&str,serving_model:&str)->anyhow::Result<String>{
         crate::triage_capture::with_supplement(supplement,serving_model,self.dispatch(opts,user_message,false,None)).await
     }
@@ -1294,6 +1352,173 @@ mod tests {
                 chain.dispatch_snapshot(&text_only_opts(), "question", false, None))).await;
         assert!(paused.unwrap_err().to_string().contains("paused by the operator"));
         assert_eq!((yolo.count(), claude.count()), (1, 0));
+    }
+
+    /// #3277 — a lost login does not heal in a minute. It is latched for
+    /// the auth cooldown, so the daemon stops spawning a CLI call that can
+    /// only fail every time the outage default lapses; any other
+    /// provider-side failure keeps the outage default.
+    #[tokio::test]
+    async fn an_auth_failure_latches_for_the_auth_cooldown_not_the_outage_default() {
+        for (message, auth) in [
+            ("Failed to authenticate: OAuth session expired and could not be refreshed", true),
+            ("connection reset by peer", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let claude = Scripted::err(move || anyhow::Error::new(ReasonerError::Unavailable {
+                provider: "claude".into(), message: message.into(),
+            }));
+            let codex = Scripted::ok("codex answer");
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+            ], latch_in(&dir));
+            let answer = crate::model_router::without_router(chain.call(&text_only_opts(), "question")).await;
+            assert_eq!(answer.unwrap(), "codex answer");
+            let (until, reason) = chain.latch.latched_entry("claude").expect("claude is latched");
+            let secs = until - Utc::now().timestamp();
+            assert_eq!(is_auth_latch(&reason), auth, "{reason}");
+            if auth {
+                assert!(secs > 5 * 60, "an auth failure must outlast the outage default: {secs}s");
+            } else {
+                assert!(secs <= 2 * 60, "other outages keep the short default: {secs}s");
+            }
+        }
+    }
+
+
+    // ---- A conversation's Claude selection is a preference, not a pin ----
+
+    fn claude_unavailable() -> anyhow::Error {
+        anyhow::Error::new(ReasonerError::Unavailable {
+            provider: "claude".into(),
+            message: "synthetic expired login".into(),
+        })
+    }
+
+    /// A Discord channel set to Claude must still be answered when Claude is
+    /// down: skipped while latched, and failed over when the call itself
+    /// fails provider-side.
+    #[tokio::test]
+    async fn conversation_claude_selection_falls_back_when_claude_is_latched_or_fails() {
+        for latched in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let latch = latch_in(&dir);
+            if latched {
+                latch.latch("claude", Utc::now() + chrono::Duration::minutes(5), "synthetic expired login");
+            }
+            let claude = Scripted::err(claude_unavailable);
+            let codex = Scripted::ok("codex answer");
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+            ], latch);
+            let opts = crate::reasoner::ask_opts(dir.path().into(), dir.path().into());
+            assert_eq!(classify(&opts), crate::providers::CapabilityClass::FullAgentic);
+            let (ready, answer) = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+                crate::model_router::without_router(async {
+                    (chain.provider_ready(ProviderKind::Codex), chain.call(&opts, "synthetic turn").await)
+                })).await;
+            assert!(ready, "codex must count as ready for the conversation (latched={latched})");
+            assert_eq!(answer.unwrap(), "codex answer", "latched={latched}");
+            assert_eq!(claude.count(), usize::from(!latched), "latched={latched}");
+            assert_eq!(codex.count(), 1, "latched={latched}");
+        }
+    }
+
+    /// The selection still means something: Claude is tried first wherever
+    /// the chain lists it.
+    #[tokio::test]
+    async fn conversation_claude_selection_runs_claude_first_when_it_is_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = Scripted::ok("claude answer");
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Codex, codex.clone()), (ProviderKind::Claude, claude.clone()),
+        ], latch_in(&dir));
+        let answer = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert_eq!(answer.unwrap(), "claude answer");
+        assert_eq!((claude.count(), codex.count()), (1, 0));
+    }
+
+    /// The fallback never widens what a turn may reach: Yolo and
+    /// gateway-only adapters stay out, exactly as for an unselected turn.
+    #[tokio::test]
+    async fn conversation_claude_selection_never_reaches_yolo_or_gateway_only_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        latch.latch("claude", Utc::now() + chrono::Duration::minutes(5), "synthetic expired login");
+        let claude = Scripted::ok("must not spawn");
+        let yolo = Scripted::ok("yolo answer");
+        let qwen = Scripted::ok("gateway-only answer");
+        let codex = Scripted::ok("codex answer");
+        let mut chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Yolo, yolo.clone()),
+            (ProviderKind::Qwen, qwen.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch);
+        chain.gateway_only = vec![ProviderKind::Qwen];
+        let answer = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert_eq!(answer.unwrap(), "codex answer");
+        assert_eq!((claude.count(), yolo.count(), qwen.count(), codex.count()), (0, 0, 0, 1));
+    }
+
+    /// Only a conversation's Claude selection keeps the chain. A bare
+    /// selected profile, a builder pin and any other conversation selection
+    /// still run on that provider alone.
+    #[tokio::test]
+    async fn pins_and_other_conversation_selections_still_never_fall_back() {
+        let chain_with = |dir: &tempfile::TempDir, down: &'static str| {
+            let latch = latch_in(dir);
+            latch.latch(down, Utc::now() + chrono::Duration::minutes(5), "synthetic outage");
+            let claude = Scripted::ok("claude answer");
+            let codex = Scripted::ok("codex answer");
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+            ], latch);
+            (chain, claude, codex)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (chain, claude, codex) = chain_with(&dir, "claude");
+        let bare = crate::model_selection::SELECTED_PROFILE.scope(Some(ProviderKind::Claude),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert!(bare.is_err(), "a bare Claude pin fell back");
+        assert_eq!((claude.count(), codex.count()), (0, 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut chain, claude, codex) = chain_with(&dir, "claude");
+        chain.builder_pin = Some(ProviderKind::Claude);
+        let builder = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert!(builder.is_err(), "a builder pinned to Claude fell back");
+        assert_eq!((claude.count(), codex.count()), (0, 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (chain, claude, codex) = chain_with(&dir, "codex");
+        let other = crate::model_selection::scope_preference(Some(ProviderKind::Codex),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question"))).await;
+        assert!(other.is_err(), "a conversation set to Codex was answered by Claude");
+        assert_eq!((claude.count(), codex.count()), (0, 0));
+    }
+
+    /// Known limit: with the model gateway enabled, a conversation set to
+    /// Claude is routed to the gateway's Claude accounts and does not fall
+    /// back to another provider.
+    #[tokio::test]
+    async fn conversation_claude_selection_stays_on_claude_under_an_enabled_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = Scripted::err(claude_unavailable);
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch_in(&dir));
+        let mut config = crate::model_router::parse(&crate::model_router::tests::fixture().to_string()).unwrap();
+        config.mode = "claude".into();
+        let result = crate::model_selection::scope_preference(Some(ProviderKind::Claude),
+            crate::model_router::SNAPSHOT.scope(Some(config),
+                chain.dispatch_snapshot(&text_only_opts(), "question", false, None))).await;
+        assert!(result.is_err());
+        assert_eq!((claude.count(), codex.count()), (1, 0));
     }
 
     #[test]
@@ -1672,6 +1897,7 @@ mod tests {
             audit_notifier: None,
             session_id: None,
             handoff_path: None,
+            full_mode: false,
         }
     }
 
@@ -1683,8 +1909,79 @@ mod tests {
         })
     }
 
+    /// #3406 — inside a chat turn each provider attempt is one timing row,
+    /// numbered in order, with its provider and outcome.
+    #[tokio::test]
+    async fn each_attempt_in_a_chat_turn_records_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(dir.path().join("data.db")).unwrap());
+        let claude = Scripted::err(rate_limited);
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch_in(&dir));
+        let turn = crate::chat_turn::ChatTurn::new("question", Some(Arc::clone(&store)));
+        let answer = turn.scope(crate::model_router::without_router(
+            chain.call(&text_only_opts(), "question"))).await.unwrap();
+        assert_eq!(answer, "codex answer");
+        let rows = store.chat_turn_metrics(0, None).unwrap();
+        let seen: Vec<_> = rows.iter()
+            .map(|r| (r.metric.call_seq, r.metric.provider.clone(), r.metric.outcome.clone()))
+            .collect();
+        assert_eq!(seen, vec![(0, "claude".to_string(), "error".to_string()),
+            (1, "codex".to_string(), "ok".to_string())]);
+    }
+
+    /// #3408 — the effort an attempt ran at is on its timing row.
+    #[tokio::test]
+    async fn a_chat_turn_row_records_the_effort_in_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(dir.path().join("data.db")).unwrap());
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, Scripted::ok("answer")),
+        ], latch_in(&dir));
+        let turn = crate::chat_turn::ChatTurn::new("question", Some(Arc::clone(&store)));
+        turn.scope(crate::reasoner::effort_scope(Some("low".into()),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question")))).await.unwrap();
+        let rows = store.chat_turn_metrics(0, None).unwrap();
+        assert_eq!(rows[0].metric.effort.as_deref(), Some("low"));
+    }
+
     fn latch_in(dir: &tempfile::TempDir) -> CooldownLatch {
         CooldownLatch::at(dir.path().join("cooldowns.json"))
+    }
+
+    #[test]
+    fn provider_latched_until_reports_one_providers_latch() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        let reset = Utc::now() + chrono::Duration::hours(2);
+        latch.latch("claude", reset, "synthetic quota");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, Scripted::ok("claude")),
+            (ProviderKind::Codex, Scripted::ok("codex")),
+        ], latch.clone());
+        let until = chain.provider_latched_until(ProviderKind::Claude).expect("claude is latched");
+        assert!((until - reset).num_seconds().abs() <= 1);
+        assert_eq!(chain.provider_latched_until(ProviderKind::Codex), None);
+    }
+
+    #[test]
+    fn chain_latched_until_reports_earliest_reset_only_when_every_provider_latched() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        let earlier = Utc::now() + chrono::Duration::minutes(2);
+        let later = earlier + chrono::Duration::minutes(1);
+        latch.latch("claude", later, "synthetic outage");
+        latch.latch("codex", earlier, "synthetic outage");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, Scripted::ok("claude")),
+            (ProviderKind::Codex, Scripted::ok("codex")),
+        ], latch.clone());
+
+        assert_eq!(chain.chain_latched_until(), Some(earlier));
+        latch.clear("codex");
+        assert_eq!(chain.chain_latched_until(), None);
     }
 
     #[tokio::test]

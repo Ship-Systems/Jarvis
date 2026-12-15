@@ -8,6 +8,8 @@ pub const BUILD_VM_CONFIG_ENV: &str = "AUGMENTAGENT_BUILD_VM_CONFIG";
 pub const BUILD_VM_MODE_ENV: &str = "AUGMENTAGENT_BUILD_VM";
 /// Default runtime configuration, relative to `$HOME`.
 pub const BUILD_VM_DEFAULT_CONFIG: &str = ".local/share/augmentagent/build-vm/runtime.json";
+pub const BUILD_VM_UNAVAILABLE_REASON: &str =
+    "the isolated build VM needs Linux KVM; no build backend exists on this host yet (#1253)";
 
 /// Which runner executes Codex `cargo`/`npm`/`npx` commands (#1041).
 ///
@@ -36,8 +38,11 @@ impl BuildRunner {
     }
 }
 
-fn configured_build_runner(override_path: Option<std::ffi::OsString>, mode: Option<std::ffi::OsString>,
+fn configured_build_runner(os: &str, override_path: Option<std::ffi::OsString>, mode: Option<std::ffi::OsString>,
                            home: Option<std::ffi::OsString>) -> BuildRunner {
+    if os != "linux" {
+        return BuildRunner::Unavailable { reason: BUILD_VM_UNAVAILABLE_REASON };
+    }
     if let Some(path) = override_path.filter(|p| !p.is_empty()) {
         // A broken explicit override must fail, never silently select another runtime.
         return BuildRunner::Vm(PathBuf::from(path));
@@ -74,8 +79,8 @@ fn is_build_tool_pattern(tool: &str) -> bool {
 /// The daemon's build runner, from the daemon's own environment. Task or
 /// profile environment (`ReasonerOpts::env`) can never select it.
 pub fn build_runner() -> BuildRunner {
-    configured_build_runner(std::env::var_os(BUILD_VM_CONFIG_ENV), std::env::var_os(BUILD_VM_MODE_ENV),
-                            std::env::var_os("HOME"))
+    configured_build_runner(std::env::consts::OS, std::env::var_os(BUILD_VM_CONFIG_ENV),
+                            std::env::var_os(BUILD_VM_MODE_ENV), std::env::var_os("HOME"))
 }
 
 /// Only the required native guest + VM-build route can release host build
@@ -445,6 +450,7 @@ impl BridgeLaunch {
         // scope marker above: it selects the bridge's workspace-shell mode
         // and is not itself passed on to commands.
         let workspace_shell = environment.remove(WORKSPACE_SHELL_ENV).as_deref() == Some("1");
+        environment.remove(CLAUDE_BRIDGE_ENV);
         let runner = build_runner();
         let scratch = crate::build_scratch::policy_scratch_dir(crate::build_scratch::scratch_dir(), &write_roots);
         if let BuildRunner::Unavailable { reason } = &runner {
@@ -496,6 +502,8 @@ impl BridgeLaunch {
         private_file(&server_path, include_bytes!("../../../scripts/codex-tool-bridge.py"))?;
         private_file(&directory.join("codex-command-sandbox.py"), include_bytes!("../../../scripts/codex-command-sandbox.py"))?;
         private_file(&directory.join("codex-build-vm.py"), include_bytes!("../../../scripts/codex-build-vm.py"))?;
+        private_file(&directory.join("sandbox_backend.py"), include_bytes!("../../../scripts/sandbox_backend.py"))?;
+        private_file(&directory.join("gvisor-wrapper.py"), include_bytes!("../../../scripts/gvisor-wrapper.py"))?;
         private_file(&directory.join("build-dependency-proxy.py"), include_bytes!("../../../scripts/build-dependency-proxy.py"))?;
         private_file(&directory.join("provider-supervisor.py"), include_bytes!("../../../scripts/provider-supervisor.py"))?;
         let native_cwd = directory.join("native-workspace");
@@ -562,12 +570,19 @@ pub fn bridge_tool_timeout_secs(settings: &serde_json::Value) -> u64 {
     BRIDGE_TOOL_TIMEOUT_SECS.max(longest + 60)
 }
 
+/// #3491 — a marker in a preset's environment that runs Claude with its tools
+/// served by this bridge outside autoship (reply drafting, spec D5). Like
+/// [`WORKSPACE_SHELL_ENV`], it selects the launch and never reaches a command.
+pub const CLAUDE_BRIDGE_ENV: &str = "JARVIS_CLAUDE_BRIDGE";
+
 /// Native Claude retains provider transport, but every model-visible tool is
 /// served by the same constrained bridge as Codex. Lifetime owns private policy.
 pub struct ClaudeBridgeLaunch {
     pub bridge: BridgeLaunch,
     pub config_path: PathBuf,
     pub allowed_tools: Vec<String>,
+    /// #3491 — native tools a drafting launch keeps (web search and fetch).
+    pub native_tools: Vec<String>,
     _directory: tempfile::TempDir,
 }
 impl ClaudeBridgeLaunch {
@@ -575,33 +590,60 @@ impl ClaudeBridgeLaunch {
         use std::collections::BTreeSet;
         use std::os::unix::fs::OpenOptionsExt;
         use std::io::Write;
+        // #3491 — reply drafting (spec D5) also keeps native web search and
+        // fetch, and the daemon's read-only memory server. Autoship keeps
+        // exactly the bridge.
+        let drafting = opts.env.iter().any(|(key, value)| key == CLAUDE_BRIDGE_ENV && value == "1");
         let mut tools = BTreeSet::new();
+        let mut native_tools = Vec::new();
+        let mut memory_tools = BTreeSet::new();
         for tool in &opts.allowed_tools {
             let name = if tool.starts_with("Bash(") && tool.ends_with(')') { "Bash" } else { tool.as_str() };
+            if drafting && matches!(name, "WebSearch" | "WebFetch") {
+                native_tools.push(name.to_string());
+                continue;
+            }
+            if drafting && name.starts_with("mcp__memory__") {
+                memory_tools.insert(name.to_string());
+                continue;
+            }
             anyhow::ensure!(matches!(name, "Read" | "Write" | "Edit" | "Glob" | "Grep" | "Bash"),
                 "autoship Claude tool has no guarded bridge implementation: {name}");
             tools.insert(format!("mcp__jarvis__{name}"));
         }
         // Profile hooks remain enforced inside the bridge, never in the native
-        // CLI. Additional MCP services cannot smuggle a second tool transport.
+        // CLI. Additional MCP services cannot smuggle a second tool transport;
+        // a drafting launch may add only the daemon's own memory server.
+        let mut memory_server = None;
         if let Some(raw) = &opts.settings_json {
             let settings: serde_json::Value = serde_json::from_str(raw)?;
-            anyhow::ensure!(settings.get("mcpServers").is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
-                "autoship Claude accepts only its daemon-owned tool bridge");
+            let servers = settings.get("mcpServers").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+            for (name, server) in servers {
+                let daemon_memory = drafting && name == "memory" && server.get("command").and_then(|c| c.as_str())
+                    .is_some_and(|c| c.ends_with("/target/release/augmentagent-mcp-memory"));
+                anyhow::ensure!(daemon_memory, "autoship Claude accepts only its daemon-owned tool bridge");
+                memory_server = Some(server);
+            }
         }
+
         let directory = tempfile::Builder::new().prefix("autoship-claude-bridge-").tempdir()?;
         let bridge = BridgeLaunch::prepare_with_write_mode(opts, directory.path(), true)?;
         let config_path = bridge.policy_path.parent().expect("private policy directory").join("claude-mcp.json");
-        let config = serde_json::json!({"mcpServers":{"jarvis":{
+        let mut config = serde_json::json!({"mcpServers":{"jarvis":{
             "command":"/usr/bin/python3", "args":["-I",directory.path().join("tool-bridge.py"),bridge.policy_path]
         }}});
+        if let Some(server) = memory_server {
+            config["mcpServers"]["memory"] = server;
+        }
+        tools.extend(memory_tools);
+        tools.extend(native_tools.iter().cloned());
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&config_path)?;
         file.write_all(&serde_json::to_vec(&config)?)?;
         file.sync_all()?;
-        Ok(Self { bridge, config_path, allowed_tools: tools.into_iter().collect(), _directory: directory })
+        Ok(Self { bridge, config_path, allowed_tools: tools.into_iter().collect(), native_tools, _directory: directory })
     }
     pub fn args(&self) -> Vec<String> {
-        vec!["--tools".into(), "".into(), "--allowedTools".into(), self.allowed_tools.join(" "),
+        vec!["--tools".into(), self.native_tools.join(","), "--allowedTools".into(), self.allowed_tools.join(" "),
             "--strict-mcp-config".into(), "--mcp-config".into(), self.config_path.to_string_lossy().into_owned(),
             "--setting-sources".into(), "".into(), "--disable-slash-commands".into()]
     }
@@ -734,9 +776,9 @@ mod tests {
         let default = home.path().join(".local/share/augmentagent/build-vm/runtime.json");
         std::fs::create_dir_all(default.parent().unwrap()).unwrap();
         std::fs::write(&default, "{}").unwrap();
-        assert_eq!(configured_build_runner(None, None, home_arg.clone()), BuildRunner::Vm(default));
+        assert_eq!(configured_build_runner("linux", None, None, home_arg.clone()), BuildRunner::Vm(default));
         let explicit = home.path().join("missing-explicit.json");
-        assert_eq!(configured_build_runner(Some(explicit.as_os_str().to_owned()), Some("host".into()), home_arg),
+        assert_eq!(configured_build_runner("linux", Some(explicit.as_os_str().to_owned()), Some("host".into()), home_arg),
                    BuildRunner::Vm(explicit), "an explicit configuration beats the opt-out");
     }
 
@@ -744,15 +786,45 @@ mod tests {
     fn missing_vm_configuration_is_unavailable_not_a_silent_host_runner() {
         let home = tempfile::tempdir().unwrap();
         let home_arg = Some(home.path().as_os_str().to_owned());
-        let runner = configured_build_runner(None, None, home_arg.clone());
+        let runner = configured_build_runner("linux", None, None, home_arg.clone());
         assert!(matches!(runner, BuildRunner::Unavailable { .. }), "{runner:?}");
         assert_eq!(runner.label(), "unavailable");
         assert!(runner.vm_config().is_none());
-        assert!(matches!(configured_build_runner(None, None, None), BuildRunner::Unavailable { .. }));
-        assert!(matches!(configured_build_runner(Some("".into()), Some("vm".into()), home_arg.clone()),
+        assert!(matches!(configured_build_runner("linux", None, None, None), BuildRunner::Unavailable { .. }));
+        assert!(matches!(configured_build_runner("linux", Some("".into()), Some("vm".into()), home_arg.clone()),
                          BuildRunner::Unavailable { .. }), "only `host` opts out");
-        assert_eq!(configured_build_runner(None, Some("host".into()), home_arg), BuildRunner::Host);
+        assert_eq!(configured_build_runner("linux", None, Some("host".into()), home_arg), BuildRunner::Host);
         assert_eq!(BuildRunner::Host.label(), "host");
+    }
+
+    #[test]
+    fn build_runner_is_unavailable_on_a_non_linux_host() {
+        let home = tempfile::tempdir().unwrap();
+        let home_arg = Some(home.path().as_os_str().to_owned());
+        let explicit = home.path().join("runtime.json");
+        let expected = BuildRunner::Unavailable {
+            reason: "the isolated build VM needs Linux KVM; no build backend exists on this host yet (#1253)",
+        };
+
+        for (override_path, mode) in [
+            (None, None),
+            (Some(explicit.as_os_str().to_owned()), None),
+            (None, Some("host".into())),
+        ] {
+            assert_eq!(
+                configured_build_runner("macos", override_path, mode, home_arg.clone()),
+                expected,
+            );
+        }
+
+        assert_eq!(
+            configured_build_runner("linux", Some(explicit.as_os_str().to_owned()), None, home_arg.clone()),
+            BuildRunner::Vm(explicit),
+        );
+        assert_eq!(
+            configured_build_runner("linux", None, Some("host".into()), home_arg),
+            BuildRunner::Host,
+        );
     }
 
     #[test]
@@ -796,7 +868,7 @@ mod tests {
             serde_json::json!(crate::build_scratch::BuildScratchLimits::from_env())
         );
         assert_ne!(policy["build_scratch_limits"]["headroom_bytes"], serde_json::json!(1024u64 * 1024 * 1024));
-        for helper in ["codex-build-vm.py", "build-dependency-proxy.py", "provider-supervisor.py"] {
+        for helper in ["codex-build-vm.py", "sandbox_backend.py", "gvisor-wrapper.py", "build-dependency-proxy.py", "provider-supervisor.py"] {
             assert_eq!(std::fs::metadata(launch_dir.join(helper)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert_eq!(policy["write_roots"], serde_json::json!([wiki]));
