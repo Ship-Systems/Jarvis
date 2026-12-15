@@ -1,5 +1,5 @@
 {
-  "comment": "Integration commands the yolo preset may run (#2216). Every entry must be read-only under the bridge's read_only_operation. Both the Rust preset test and the bridge test read this file.",
+  "comment": "Integration commands the yolo preset may run (#2216). Every entry must be read-only under the bridge read_only_operation. Both the Rust presets (readonly_lookups.rs) and the bridge test read this file. yolo_only names augmentagent entries that only the yolo preset gets; reply drafting (#3491) gets the rest.",
   "augmentagent": [
     "gmail search *",
     "gmail accounts",
@@ -23,5 +23,13 @@
   "aa-gh": [
     "issue list *",
     "issue view *"
+  ],
+  "yolo_only": [
+    "finance status",
+    "finance status *",
+    "finance transactions",
+    "finance transactions *",
+    "finance summary",
+    "finance summary *"
   ]
 }
