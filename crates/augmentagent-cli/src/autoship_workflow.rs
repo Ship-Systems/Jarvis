@@ -1162,6 +1162,12 @@ impl WorkflowStore {
         self.claim_inner(workflow, owner, now_ms, ttl_ms, ClaimPurpose::MergeReconciliation, None, None)
     }
 
+    /// Why a productive claim would be refused for something no resume pass
+    /// can provide. Read-only.
+    pub(crate) fn productive_wait(&self, _workflow: &str) -> Result<Option<&'static str>> {
+        Ok(None)
+    }
+
     /// Productive workers cannot restart command holds or spend models on work
     /// awaiting free reconciliation. A stale preview cannot authorize a claim.
     pub fn claim_productive(&mut self, workflow: &str, owner: &str, now_ms: i64, ttl_ms: i64) -> Result<Option<Lease>> {

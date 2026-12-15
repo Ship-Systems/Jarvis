@@ -597,6 +597,11 @@ fn structured_review_base(raw: &str, expected_head: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Why the merge sweep's reconciliation claim was refused, for its log line.
+pub(super) fn sweep_decline_reason(_existing: Option<&durable::Snapshot>, _now: i64) -> &'static str {
+    "workflow busy (another holder owns the lease)"
+}
+
 /// Free reconciliation shares the builder lease but never hashes the deploy
 /// checkout as if it were the reviewed PR. Completed sweep scopes release;
 /// a cancelled remote operation retains its durable intent for reconciliation.

@@ -158,6 +158,12 @@ mod stale_loop;
 #[path = "self_improve_stale_loop_tests.rs"]
 mod stale_loop_tests;
 
+#[path = "self_improve_resume_noop.rs"]
+mod resume_noop;
+#[cfg(test)]
+#[path = "self_improve_resume_noop_tests.rs"]
+mod resume_noop_tests;
+
 #[path = "self_improve_provider_readiness.rs"]
 pub(crate) mod provider_readiness;
 
