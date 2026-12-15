@@ -11,7 +11,7 @@ impl<'ast> Visit<'ast> for PublicAsyncFunctions {
                 .sig
                 .inputs
                 .first()
-                .and_then(|argument| match argument {
+                .map(|argument| match argument {
                     syn::FnArg::Typed(argument) => match argument.ty.as_ref() {
                         syn::Type::Reference(reference) => match reference.elem.as_ref() {
                             syn::Type::Path(path) => path

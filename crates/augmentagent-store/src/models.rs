@@ -1,4 +1,3 @@
-use crate::{Store, StoreResult};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,19 +33,6 @@ pub struct Email {
     /// Separates reactive 1:1 DMs from proactive feed engagement and read-only digest items.
     #[serde(default = "default_kind")]
     pub kind: String,
-}
-
-impl Store {
-    /// Whether an E.164 phone number belongs to an address-book contact.
-    pub fn address_book_has_phone(&self, phone: &str) -> StoreResult<bool> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM address_book_phone WHERE phone = ?1)",
-                [phone],
-                |row| row.get(0),
-            )
-        })
-    }
 }
 
 impl Email {

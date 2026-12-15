@@ -76,25 +76,11 @@ mod tests {
     fn store() -> (Store, tempfile::NamedTempFile) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path()).unwrap();
-        store
-            .with_conn(|conn| {
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS address_book_phone (phone TEXT PRIMARY KEY)",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
         (store, file)
     }
 
     fn add_phone(store: &Store, phone: &str) {
-        store
-            .with_conn(|conn| {
-                conn.execute("INSERT INTO address_book_phone (phone) VALUES (?1)", [phone])?;
-                Ok(())
-            })
-            .unwrap();
+        store.replace_address_book("carddav", &[phone.to_string()]).unwrap();
     }
 
     #[test]
