@@ -288,6 +288,7 @@ pub static PRODUCERS: &[Producer] = &[
     // -- Approval surfaces (#1289) -------------------------------------------
     act(p("approval_broker", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 4, BROKER, "Discord approval broker: cards, flag notices, digests")),
     act(p("owner_alert_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, BROKER, "critical owner alerts with acknowledgment controls")),
+    p("owner_dm_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, Route::DiscordOnly("owner link DMs are delivered privately as Discord link buttons"), "private owner DM carrying a link button (#2414)"),
     p("imessage_owner_health_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, Route::DiscordOnly("delivery-health fallback is excluded from the failing iMessage mirror"), "owner iMessage delivery failure fallback"),
     p("imessage_owner_health_layout", "crates/augmentagent-approval-discord/src/imessage_owner.rs", "CreateMessage::new(", 1, Route::DiscordOnly("delivery-health footer prevents a recursive native failure notice"), "owner iMessage delivery-health message"),
     p("imessage_owner_echo_layout", "crates/augmentagent-approval-discord/src/imessage_owner.rs", "CreateMessage::new(", 1, Route::DiscordOnly("the 'Sent from iMessage' footer keeps the echo out of the iMessage mirror"), "owner iMessage conversation echoed to Discord"),
@@ -313,6 +314,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("broker_fan_out", "crates/augmentagent-approval-discord/src/sync.rs", ".post_flag_notice(", 1, BROKER, "MultiSurfaceBroker fan-out"),
     p("broker_default_notice", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "ApprovalBroker default notice"),
     p("card_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 5, TRANSPORT, "Discord card builders"),
+    p("owner_dm_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 1, TRANSPORT, "owner-DM link button message builder (#2414)"),
     p("code_mode_failure", "crates/augmentagent-channel-core/src/code_mode/failure.rs", ".post_flag_notice(", 1, BROKER, "code-mode failure notice"),
     p("engagement", "crates/augmentagent-channel-core/src/engagement.rs", ".post_digest(", 1, BROKER, "engagement digest"),
     p("engagement", "crates/augmentagent-channel-core/src/engagement.rs", ".post_flag_notice(", 2, BROKER, "engagement notices"),

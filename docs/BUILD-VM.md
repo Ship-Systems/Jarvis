@@ -168,6 +168,26 @@ of pausing the VM until its deadline. When the image or the volume fills, the
 build reports `JARVIS_READINESS:build_cache_full` naming the image or the scratch
 root.
 
+### Open-file limit for gVisor builds
+
+gVisor serves every host-backed guest file through sandbox-side processes that
+run under the launching process's `RLIMIT_NOFILE`, so the whole sandbox shares
+one host open-file budget and the guest also sees that limit. A parallel cargo
+build maps hundreds of `rmeta`/`rlib` files; under the old `LimitNOFILE=4096`
+guests died with `EMFILE` before writing `outcome.json`, and every build
+surfaced as `JARVIS_EXECUTION:supervisor_failure`. Five guests opening 1000
+files each failed at 4096 and passed at 65536.
+
+The worker unit (`ensure-autopr-worker.sh`) and the daemon unit
+(`install-autostart.sh`) therefore default to `LimitNOFILE=65536`. The worker
+does not inherit a daemon value below that; an explicit
+`AUGMENTAGENT_UNIT_NOFILE` still wins on either. Tenants never build and keep
+4096. Before each gVisor launch the controller raises its soft limit to the hard
+limit; if the result is below 16384 it refuses with
+`JARVIS_READINESS:build_fd_limit` before any sandbox starts. To fix it, set
+`AUGMENTAGENT_UNIT_NOFILE=65536` (or higher), re-run the installer and restart
+the service. The QEMU (v1) path boots its own kernel and is not checked.
+
 Closing the bridge removes the session. A bridge killed without cleanup (the
 reasoner watchdog kills the whole process group) leaves its session behind. The
 daemon's hourly sweep loop, which also runs at start, removes sessions whose owner
