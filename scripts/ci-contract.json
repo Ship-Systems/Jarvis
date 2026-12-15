@@ -42,34 +42,6 @@
       "body": "bash scripts/tests/agent-pr-verify-gate.test.sh\nbash scripts/tests/cargo-target-guard.test.sh\npython3 scripts/ci-contract.py verify\npython3 scripts/tests/ci_contract_test.py\npython3 scripts/tests/ci_apt_install_test.py\npython3 scripts/tests/ci_pinned_tools_test.py\npython3 scripts/tests/ci_targeted_test.py\npython3 scripts/tests/ci_hosted_space_test.py\n\npython3 scripts/tests/ci_build_vm_test.py\n",
       "shell": "bash"
     },
-    "browser-sidecar/synthetic-page-macos/2": {
-      "body": "bash sidecars/browser/setup.sh",
-      "shell": "bash",
-      "vm_provisioning": [
-        "python-browser-runtime"
-      ]
-    },
-    "browser-sidecar/synthetic-page-macos/3": {
-      "body": "sidecars/browser/.venv/bin/python -m unittest sidecars.browser.test_smoke -v",
-      "shell": "bash",
-      "vm_provisioning": [
-        "python-browser-runtime"
-      ]
-    },
-    "browser-sidecar/synthetic-page/2": {
-      "body": "bash sidecars/browser/setup.sh",
-      "shell": "bash",
-      "vm_provisioning": [
-        "python-browser-runtime"
-      ]
-    },
-    "browser-sidecar/synthetic-page/3": {
-      "body": "sidecars/browser/.venv/bin/python -m unittest sidecars.browser.test_smoke -v",
-      "shell": "bash",
-      "vm_provisioning": [
-        "python-browser-runtime"
-      ]
-    },
     "computer-use/browser-macos/2": {
       "body": "npm ci",
       "shell": "bash"
@@ -352,7 +324,7 @@
       "shell": "bash"
     },
     "macos/platform-macos/30": {
-      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
+      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update install-autoship-worker-host update-autoship-worker refresh-provider-auth; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
       "shell": "bash"
     },
     "macos/platform-macos/31": {
@@ -636,7 +608,7 @@
       "shell": "bash"
     },
     "platform/platform/32": {
-      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
+      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update install-autoship-worker-host update-autoship-worker refresh-provider-auth; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
       "shell": "bash"
     },
     "platform/platform/33": {
@@ -1236,133 +1208,9 @@
       "sha256": "31fee34abc5e38cbc836d902ad0db3b23008aeaaaaa0ff184281bdea0f48e276"
     },
     ".github/workflows/browser-sidecar.yml": {
-      "defaults": {},
-      "env": {},
-      "events": {
-        "merge_group": {
-          "types": [
-            "checks_requested"
-          ]
-        },
-        "pull_request": {
-          "paths": [
-            "sidecars/browser/**",
-            "scripts/start-sidecar.py",
-            "crates/augmentagent-browser-client/**",
-            "crates/augmentagent-cli/src/installers.rs",
-            "systemd/augmentagent-browser-sidecar.service",
-            ".github/workflows/browser-sidecar.yml",
-            "scripts/ci-contract.py",
-            "scripts/ci-contract.json",
-            "scripts/ci-contract-sync.py",
-            "scripts/tests/ci_contract_test.py",
-            "scripts/ci-pinned-tools.py",
-            "scripts/tests/ci_pinned_tools_test.py"
-          ]
-        },
-        "push": {
-          "branches": [
-            "main"
-          ],
-          "paths": [
-            "sidecars/browser/**",
-            "scripts/start-sidecar.py",
-            "crates/augmentagent-browser-client/**",
-            "crates/augmentagent-cli/src/installers.rs",
-            "systemd/augmentagent-browser-sidecar.service",
-            ".github/workflows/browser-sidecar.yml",
-            "scripts/ci-contract.py",
-            "scripts/ci-contract.json",
-            "scripts/ci-contract-sync.py",
-            "scripts/tests/ci_contract_test.py",
-            "scripts/ci-pinned-tools.py",
-            "scripts/tests/ci_pinned_tools_test.py"
-          ]
-        },
-        "schedule": [
-          {
-            "cron": "33 9 * * *"
-          }
-        ]
-      },
-      "jobs": {
-        "synthetic-page": {
-          "name": "synthetic-page (${{ matrix.os }})",
-          "runs-on": "${{ matrix.os }}",
-          "steps": [
-            {
-              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-              "with": {
-                "persist-credentials": false
-              }
-            },
-            {
-              "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
-              "with": {
-                "cache": "pip",
-                "cache-dependency-path": "sidecars/browser/requirements.txt",
-                "python-version": "3.12"
-              }
-            },
-            {
-              "command_id": "browser-sidecar/synthetic-page/2",
-              "name": "Install pinned browser runtime"
-            },
-            {
-              "command_id": "browser-sidecar/synthetic-page/3",
-              "name": "Synthetic page and restart contract"
-            }
-          ],
-          "strategy": {
-            "fail-fast": false,
-            "matrix": {
-              "os": [
-                "ubuntu-latest"
-              ]
-            }
-          },
-          "timeout-minutes": 30
-        },
-        "synthetic-page-macos": {
-          "concurrency": {
-            "cancel-in-progress": false,
-            "group": "${{ github.workflow }}-synthetic-page-macos-${{ github.event.pull_request.number || github.ref }}"
-          },
-          "if": "github.event_name != 'merge_group'",
-          "name": "synthetic-page (macos-latest)",
-          "needs": [
-            "synthetic-page"
-          ],
-          "runs-on": "macos-latest",
-          "steps": [
-            {
-              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-              "with": {
-                "persist-credentials": false
-              }
-            },
-            {
-              "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
-              "with": {
-                "cache": "pip",
-                "cache-dependency-path": "sidecars/browser/requirements.txt",
-                "python-version": "3.12"
-              }
-            },
-            {
-              "command_id": "browser-sidecar/synthetic-page-macos/2",
-              "name": "Install pinned browser runtime"
-            },
-            {
-              "command_id": "browser-sidecar/synthetic-page-macos/3",
-              "name": "Synthetic page and restart contract"
-            }
-          ],
-          "timeout-minutes": 30
-        }
-      },
-      "role": "validation",
-      "sha256": "947b87ee83cca8908d108efb8a6da55390687cf0253c657412ee5dad7c79b697"
+      "reason": "retired Playwright browser sidecar, removed by #3513; no longer PR validation",
+      "role": "excluded",
+      "sha256": "6fc1983042d445884eeca15c17ac6cd71f5550cb10ba51c8383b8aab6e5f1aa1"
     },
     ".github/workflows/claude-pr-review.yml": {
       "reason": "optional comment-only external review",
