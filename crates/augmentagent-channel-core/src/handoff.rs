@@ -109,6 +109,7 @@ impl ClaudeHooks {
             .ok_or_else(|| anyhow::anyhow!("invalid primary settings"))?;
         let hooks = object.entry("hooks").or_insert_with(|| json!({})).as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("invalid primary hooks"))?;
+        let command = journal_hook_command(&script, journal, HOOK_CHECKPOINT_SECS, HOOK_KILL_GRACE_SECS);
         let pre_tool_guards = hooks.remove("PreToolUse").unwrap_or_else(|| json!([]));
         anyhow::ensure!(pre_tool_guards.is_array(), "invalid primary hook groups");
         let guards = directory.path().join("pre-tool-guards.json");
