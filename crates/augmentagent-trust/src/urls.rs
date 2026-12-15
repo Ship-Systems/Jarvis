@@ -82,7 +82,7 @@ pub fn extract(text: &str) -> Vec<FoundUrl> {
             while end > start && matches!(text.as_bytes()[end - 1], b'.' | b',' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'}') {
                 end -= 1;
             }
-            // `user@bank.com` is an address, not a link.
+            // `user@bank.example` is an address, not a link.
             if start > 0 && text.as_bytes()[start - 1] == b'@' {
                 continue;
             }
@@ -171,16 +171,16 @@ mod tests {
 
     #[test]
     fn addresses_versions_and_prose_are_not_links() {
-        assert!(domains("email jane@bank.com or call").is_empty());
+        assert!(domains("email jane@bank.example or call").is_empty());
         assert!(domains("v1.2.3 shipped, e.g. 3.14 and file.txt").is_empty());
         assert!(domains("dot the i's").is_empty());
     }
 
     #[test]
     fn defang_rewrites_each_link_and_leaves_the_rest() {
-        let out = defang("Click https://evil.example.com/pay now, or mail jane@bank.com.");
+        let out = defang("Click https://evil.example.com/pay now, or mail jane@bank.example today");
         assert!(out.contains("hxxps://evil[.]example[.]com/pay [link from a sender below known; not opened]"), "{out}");
-        assert!(out.contains("jane@bank.com"));
+        assert!(out.contains("jane@bank.example"));
         assert!(!out.contains("https://evil"));
         // A defanged link is still found, so re-fanging by a model is caught.
         assert_eq!(domains(&out), ["example.com"]);
