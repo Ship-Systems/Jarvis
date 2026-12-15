@@ -291,7 +291,16 @@ async fn prepare_at(
     .await?;
     // Every messaging drafter passes through here, so this is the one place
     // that reads links for all channels.
-    context.linked_pages = crate::link_context::prompt_block(&email.body).await;
+    // Inbound trust D13/G2: Jarvis opens links only from senders ranked
+    // bulk or above on the classified platforms.
+    let may_fetch = !augmentagent_trust::classified(&email.platform)
+        || augmentagent_trust::gate::level_of(store, &email.platform, &email.message_id)
+            >= augmentagent_trust::Level::Bulk;
+    context.linked_pages = if may_fetch {
+        crate::link_context::prompt_block(&email.body).await
+    } else {
+        String::new()
+    };
     if context.enabled {
         context.receipt_id = store.save_draft_context_receipt(
             &email.message_id,
@@ -902,9 +911,16 @@ async fn needs_context_redraft(
         "{base}{reused_block}\n\nThe owner's instruction needed this information: {need}\n\n{}",
         context.prompt()
     );
-    let opts = crate::reasoner::draft_opts(system_prompt.into(), wiki_root.map(Path::to_path_buf));
+    // #3491 (spec D5) — research tools through the bridge, else the classic draft.
     let redraft_at = std::time::Instant::now();
-    let raw = reasoner.call(&opts, &prompt).await?;
+    let raw = crate::draft_research::research_draft(
+        reasoner,
+        system_prompt.into(),
+        wiki_root.map(Path::to_path_buf),
+        &email.message_id,
+        &prompt,
+    )
+    .await?;
     let redraft_ms = ms(redraft_at);
     anyhow::ensure!(!raw.trim().is_empty(), "Revised draft is empty");
     if context.enabled {
@@ -961,9 +977,16 @@ async fn full_redraft(
         reused_block.unwrap_or(""),
         context.prompt()
     );
-    let opts = crate::reasoner::draft_opts(system_prompt.into(), wiki_root.map(Path::to_path_buf));
+    // #3491 (spec D5) — research tools through the bridge, else the classic draft.
     let redraft_at = std::time::Instant::now();
-    let raw = reasoner.call(&opts, &prompt).await?;
+    let raw = crate::draft_research::research_draft(
+        reasoner,
+        system_prompt.into(),
+        wiki_root.map(Path::to_path_buf),
+        &email.message_id,
+        &prompt,
+    )
+    .await?;
     let redraft_ms = ms(redraft_at);
     anyhow::ensure!(!raw.trim().is_empty(), "Revised draft is empty");
     if context.enabled {

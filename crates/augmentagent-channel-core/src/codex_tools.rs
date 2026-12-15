@@ -411,6 +411,19 @@ impl BridgeLaunch {
             compute_launch.is_none() || !tool.starts_with("mcp__compute__")).collect();
         let web_search = opts.allowed_tools.iter().any(|tool| tool == "WebSearch");
         let web_fetch = opts.allowed_tools.iter().any(|tool| tool == "WebFetch");
+        // Inbound trust D10 — native web cannot run the trust hook, so an
+        // acting preset carrying it runs on Codex without web tools rather
+        // than refusing to launch (or fetching unchecked links).
+        let trust_guarded = settings
+            .pointer("/hooks/PreToolUse")
+            .and_then(|value| value.as_array())
+            .is_some_and(|groups| groups.iter().any(|group| {
+                group.get("hooks").and_then(|value| value.as_array()).is_some_and(|hooks| {
+                    hooks.iter().any(|hook| hook.get("command").and_then(|c| c.as_str())
+                        .is_some_and(|c| c.ends_with(augmentagent_trust::hook::HOOK_SUBCOMMAND)))
+                })
+            }));
+        let (web_search, web_fetch) = if trust_guarded { (false, false) } else { (web_search, web_fetch) };
         if web_search || web_fetch {
             // Native web exposes search and page retrieval as one capability.
             // It does not traverse the bridge's original PreToolUse hooks.
@@ -450,6 +463,7 @@ impl BridgeLaunch {
         // scope marker above: it selects the bridge's workspace-shell mode
         // and is not itself passed on to commands.
         let workspace_shell = environment.remove(WORKSPACE_SHELL_ENV).as_deref() == Some("1");
+        environment.remove(CLAUDE_BRIDGE_ENV);
         let runner = build_runner();
         let scratch = crate::build_scratch::policy_scratch_dir(crate::build_scratch::scratch_dir(), &write_roots);
         if let BuildRunner::Unavailable { reason } = &runner {
@@ -569,12 +583,19 @@ pub fn bridge_tool_timeout_secs(settings: &serde_json::Value) -> u64 {
     BRIDGE_TOOL_TIMEOUT_SECS.max(longest + 60)
 }
 
+/// #3491 — a marker in a preset's environment that runs Claude with its tools
+/// served by this bridge outside autoship (reply drafting, spec D5). Like
+/// [`WORKSPACE_SHELL_ENV`], it selects the launch and never reaches a command.
+pub const CLAUDE_BRIDGE_ENV: &str = "JARVIS_CLAUDE_BRIDGE";
+
 /// Native Claude retains provider transport, but every model-visible tool is
 /// served by the same constrained bridge as Codex. Lifetime owns private policy.
 pub struct ClaudeBridgeLaunch {
     pub bridge: BridgeLaunch,
     pub config_path: PathBuf,
     pub allowed_tools: Vec<String>,
+    /// #3491 — native tools a drafting launch keeps (web search and fetch).
+    pub native_tools: Vec<String>,
     _directory: tempfile::TempDir,
 }
 impl ClaudeBridgeLaunch {
@@ -582,33 +603,60 @@ impl ClaudeBridgeLaunch {
         use std::collections::BTreeSet;
         use std::os::unix::fs::OpenOptionsExt;
         use std::io::Write;
+        // #3491 — reply drafting (spec D5) also keeps native web search and
+        // fetch, and the daemon's read-only memory server. Autoship keeps
+        // exactly the bridge.
+        let drafting = opts.env.iter().any(|(key, value)| key == CLAUDE_BRIDGE_ENV && value == "1");
         let mut tools = BTreeSet::new();
+        let mut native_tools = Vec::new();
+        let mut memory_tools = BTreeSet::new();
         for tool in &opts.allowed_tools {
             let name = if tool.starts_with("Bash(") && tool.ends_with(')') { "Bash" } else { tool.as_str() };
+            if drafting && matches!(name, "WebSearch" | "WebFetch") {
+                native_tools.push(name.to_string());
+                continue;
+            }
+            if drafting && name.starts_with("mcp__memory__") {
+                memory_tools.insert(name.to_string());
+                continue;
+            }
             anyhow::ensure!(matches!(name, "Read" | "Write" | "Edit" | "Glob" | "Grep" | "Bash"),
                 "autoship Claude tool has no guarded bridge implementation: {name}");
             tools.insert(format!("mcp__jarvis__{name}"));
         }
         // Profile hooks remain enforced inside the bridge, never in the native
-        // CLI. Additional MCP services cannot smuggle a second tool transport.
+        // CLI. Additional MCP services cannot smuggle a second tool transport;
+        // a drafting launch may add only the daemon's own memory server.
+        let mut memory_server = None;
         if let Some(raw) = &opts.settings_json {
             let settings: serde_json::Value = serde_json::from_str(raw)?;
-            anyhow::ensure!(settings.get("mcpServers").is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
-                "autoship Claude accepts only its daemon-owned tool bridge");
+            let servers = settings.get("mcpServers").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+            for (name, server) in servers {
+                let daemon_memory = drafting && name == "memory" && server.get("command").and_then(|c| c.as_str())
+                    .is_some_and(|c| c.ends_with("/target/release/augmentagent-mcp-memory"));
+                anyhow::ensure!(daemon_memory, "autoship Claude accepts only its daemon-owned tool bridge");
+                memory_server = Some(server);
+            }
         }
+
         let directory = tempfile::Builder::new().prefix("autoship-claude-bridge-").tempdir()?;
         let bridge = BridgeLaunch::prepare_with_write_mode(opts, directory.path(), true)?;
         let config_path = bridge.policy_path.parent().expect("private policy directory").join("claude-mcp.json");
-        let config = serde_json::json!({"mcpServers":{"jarvis":{
+        let mut config = serde_json::json!({"mcpServers":{"jarvis":{
             "command":"/usr/bin/python3", "args":["-I",directory.path().join("tool-bridge.py"),bridge.policy_path]
         }}});
+        if let Some(server) = memory_server {
+            config["mcpServers"]["memory"] = server;
+        }
+        tools.extend(memory_tools);
+        tools.extend(native_tools.iter().cloned());
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&config_path)?;
         file.write_all(&serde_json::to_vec(&config)?)?;
         file.sync_all()?;
-        Ok(Self { bridge, config_path, allowed_tools: tools.into_iter().collect(), _directory: directory })
+        Ok(Self { bridge, config_path, allowed_tools: tools.into_iter().collect(), native_tools, _directory: directory })
     }
     pub fn args(&self) -> Vec<String> {
-        vec!["--tools".into(), "".into(), "--allowedTools".into(), self.allowed_tools.join(" "),
+        vec!["--tools".into(), self.native_tools.join(","), "--allowedTools".into(), self.allowed_tools.join(" "),
             "--strict-mcp-config".into(), "--mcp-config".into(), self.config_path.to_string_lossy().into_owned(),
             "--setting-sources".into(), "".into(), "--disable-slash-commands".into()]
     }

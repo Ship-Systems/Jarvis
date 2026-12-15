@@ -52,9 +52,15 @@ enum Op {
         /// Staged composer uploads (`web_attachments`), in order.
         #[serde(default)]
         attachments: Vec<String>,
+        /// #3491 — set by Node only for a Cloudflare Access login (spec D3).
+        #[serde(default)]
+        full_mode: bool,
     },
     #[serde(rename = "turn.cancel")]
     TurnCancel { turn_id: String },
+    /// #3491 (spec D6) — exact-text revision from a rework thread.
+    #[serde(rename = "action.set_text")]
+    ActionSetText { action_id: String, text: String },
     #[serde(rename = "action.resolve")]
     ActionResolve {
         action_id: String,
@@ -159,8 +165,10 @@ impl WebSurface {
                 turn_id,
                 text,
                 attachments,
+                full_mode,
             } => {
-                let submitted = self.runner.submit_with(&thread_id, &turn_id, &text, &attachments)?;
+                let submitted =
+                    self.runner.submit_full(&thread_id, &turn_id, &text, &attachments, full_mode)?;
                 json!({"turn_id": turn_id, "status": submitted.status.as_str()})
             }
             Op::TurnCancel { turn_id } => {
@@ -168,7 +176,7 @@ impl WebSurface {
                 json!({"turn_id": turn_id, "status": status.as_str()})
             }
             Op::LoopResolve { turn_id, verb } => resolve_loop(&self.store, &turn_id, &verb)?,
-            Op::ActionResolve { .. } | Op::ConversationRead { .. } | Op::AlertControl { .. } => {
+            Op::ActionResolve { .. } | Op::ActionSetText { .. } | Op::ConversationRead { .. } | Op::AlertControl { .. } => {
                 unreachable!("dispatched async")
             }
         })
@@ -178,6 +186,9 @@ impl WebSurface {
 #[async_trait]
 impl WebOps for WebSurface {
     async fn dispatch(&self, op: &str, mut args: Value) -> Result<Value, OpError> {
+        if let Some(result) = crate::web_inbox::dispatch(&self.store, op, &args).await {
+            return result;
+        }
         if let Value::Object(fields) = &mut args {
             fields.insert("op".into(), Value::String(op.into()));
         }
@@ -190,6 +201,12 @@ impl WebOps for WebSurface {
         } = op
         {
             return read_conversation(&self.conversations, &action_id, before, limit).await;
+        }
+        if let Op::ActionSetText { action_id, text } = op {
+            let Some(actions) = &self.actions else {
+                return Err(OpError::new("internal", "approvals are not available"));
+            };
+            return set_text_action(actions.as_ref(), &action_id, &text).await;
         }
         if let Op::AlertControl { alert_id, verb } = op {
             return control_alert(&self.store, &alert_id, &verb);
@@ -366,6 +383,22 @@ pub async fn resolve_action(
 
 /// `action.resolve` verb `quick_refine` (#3234): the Discord select's quick
 /// refine, through the shared [`augmentagent_approval_discord::quick_refine`].
+/// #3491 — `action.set_text`: replace a pending card's draft exactly.
+pub async fn set_text_action(
+    actions: &dyn ApprovalActionHandler,
+    action_id: &str,
+    text: &str,
+) -> Result<Value, OpError> {
+    if action_id.is_empty() {
+        return Err(OpError::new("bad_request", "action_id is required"));
+    }
+    if text.trim().is_empty() {
+        return Err(OpError::new("bad_request", "the revised draft is empty"));
+    }
+    let outcome = actions.set_text(action_id, text).await;
+    web_outcome_json(&outcome).map(|outcome| json!({ "outcome": outcome }))
+}
+
 pub async fn refine_action(
     store: &Store,
     actions: &dyn ApprovalActionHandler,

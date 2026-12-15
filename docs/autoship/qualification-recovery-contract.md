@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Qualification recovery: source data and durable holds
 
 Status: source replay, the unchanged productive-claim fence, original native

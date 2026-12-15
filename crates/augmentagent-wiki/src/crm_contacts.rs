@@ -305,6 +305,15 @@ impl Contact {
         }
     }
 
+    /// Whether this locally verified person is eligible for a warm-touch
+    /// reminder, with a caller-provided fallback for missing cadence.
+    pub fn warm_touch_cadence_days(&self, default_days: i64) -> Option<i64> {
+        if self.close != Some(true) || self.crm_exclude || default_days <= 0 {
+            return None;
+        }
+        Some(self.cadence_days().unwrap_or(default_days))
+    }
+
     pub fn cadence_days(&self) -> Option<i64> {
         match self
             .cadence

@@ -125,6 +125,11 @@ mod policy_hold;
 mod legacy_readmission;
 #[path = "self_improve_closed_targets.rs"]
 mod closed_targets;
+#[path = "self_improve_superseded_prs.rs"]
+mod superseded_prs;
+#[cfg(test)]
+#[path = "self_improve_superseded_prs_tests.rs"]
+mod superseded_prs_tests;
 #[path = "self_improve_attempt_cap.rs"]
 mod attempt_cap;
 #[path="self_improve_scope_policy.rs"]
@@ -1418,6 +1423,7 @@ pub(crate) fn scope_opts(worktree: PathBuf) -> augmentagent_channel_core::Reason
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -3697,6 +3703,7 @@ fn review_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -3902,6 +3909,7 @@ fn codex_review_opts(worktree: PathBuf, system_prompt: &str) -> augmentagent_cha
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -5378,6 +5386,7 @@ fn fix_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -7840,22 +7849,35 @@ async fn resume_draft_pr(
     ci_findings = ci_repair::current_input(&worktree, &workflow, ci_findings).await?;
     // #3280: a required check red on the bound head is repaired, never
     // re-reviewed; without a diagnosis it parks once, with one comment.
-    if ci_findings.is_none() {
-        let head = workflow.binding().head.clone();
-        match resume_gate::red_repair(&worktree, pr, &head, gate_row.as_ref()).await {
-            resume_gate::Red::Green => {}
-            resume_gate::Red::Repair(input) => ci_findings = Some(input),
-            resume_gate::Red::Park => {
-                workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
-                if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
-                        &format!("Auto-resume: a required check failed on head `{}` and no CI diagnosis is available to repair it. \
-                                  Parked: no further review until the head changes or the check passes.", short_sha(&head))).await? {
-                    return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
-                }
-                resume_gate::record_parked(pr, &head);
-                return Ok(RunReport::held(format!("PR #{pr}: required check red on {}; parked for repair", short_sha(&head))));
+    // #3383: read the PR's checks now, after integration. A `main` merge on a
+    // red head is not a repair, so the red carries to it (see `route_red`).
+    let parked: Option<String> = 'red: {
+        if ci_findings.is_none() {
+            let head = workflow.binding().head.clone();
+            match resume_gate::red_repair(&worktree, pr, &head, resume_gate::pr_row(repo_root, pr).await.as_ref()).await {
+                resume_gate::Red::Green => {}
+                resume_gate::Red::Repair(input) => ci_findings = Some(input),
+                resume_gate::Red::Park { head: published } => break 'red Some(published),
             }
         }
+        // With revise rounds off, a repair input is never consumed and the
+        // review below would approve over the red check. Park instead.
+        if ci_findings.is_some() && revise_rounds() == 0 {
+            break 'red Some(resume_gate::pr_row(repo_root, pr).await
+                .and_then(|row| row.get("headRefOid").and_then(|v| v.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| workflow.binding().head.clone()));
+        }
+        None
+    };
+    if let Some(parked) = parked {
+        workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
+        if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
+                &format!("Auto-resume: a required check failed on head `{}` and no CI repair is available for it. \
+                          Parked: no further review until the head changes or the check passes.", short_sha(&parked))).await? {
+            return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
+        }
+        resume_gate::record_parked(pr, &parked);
+        return Ok(RunReport::held(format!("PR #{pr}: required check red on {}; parked for repair", short_sha(&parked))));
     }
     let mut notes_log: Vec<String> = Vec::new();
     // #889 — the reviewer's previous round's findings, fed back so it judges
@@ -8370,7 +8392,10 @@ async fn resume_draft_pr(
                 workflow.finish()?;
                 return Ok(RunReport::built(format!("PR #{pr}: validated revision published; PR milestone complete")));
             }
-            if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
+            // #3383: one LGTM note per head; a head already approved gets no
+            // second identical comment.
+            if !resume_gate::lgtm_posted(resume_gate::get(pr).as_ref(), reviewed_head)
+                && !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
                     &format!("Auto-resume: LGTM from internal reviewers (QA approve; independent: {}) \
                             after {rounds_done} revision round(s) against current \
                             `main`.\n\n{}",
@@ -8844,6 +8869,16 @@ fn finish_selected_command_attempt(
 
 /// Drive one self-improvement attempt. `dry_run` stops before opening the PR
 /// (prints what it would do) so the loop can be exercised safely.
+/// #3493 (D5): `resource watch` keeps `autoship-intake-paused` in the state
+/// dir while any governed volume is critical. Runs in flight finish; no new
+/// one starts, and the held tick is not billed.
+fn intake_hold(state_dir: &Path) -> Option<RunReport> {
+    state_dir.join(crate::resource_watch::INTAKE_MARKER).exists().then(|| {
+        RunReport::held("auto-PR held: intake paused by resource watch (a disk is critical); \
+            resumes when every governed volume has room".into())
+    })
+}
+
 pub async fn run_once(repo_root: &Path, dry_run: bool) -> Result<RunReport> {
     run_once_with_dispatch(repo_root,dry_run,dispatch_selected).await
 }
@@ -8857,6 +8892,10 @@ fn dispatch_selected(repo:&Path,dry_run:bool,selected:Option<targeted::Resolved>
 // tests can observe the exact handoff without admitting a native execution.
 async fn run_once_with_dispatch<F>(repo_root:&Path,dry_run:bool,dispatch:F)->Result<RunReport>
 where F:for<'a> FnOnce(&'a Path,bool,Option<targeted::Resolved>)->futures::future::BoxFuture<'a,Result<RunReport>> {
+    // #3493 (D5): a governed volume is critical; start nothing new.
+    if let Some(held) = augmentagent_channel_core::state_dir::state_dir().and_then(|d| intake_hold(&d)) {
+        return Ok(held);
+    }
     if !dry_run {
         // An empty/legacy store preserves the existing read-only readiness path.
         let queued = crate::autoship_workflow::WorkflowStore::open_read_only(&workflow::path())?
@@ -13594,6 +13633,10 @@ impl AutoPrLoop {
                 let reservation = DailyCounter::update(&counter_path,
                     |counter| Ok(counter.begin_attempt(started_day)))?;
                 let _ = std::fs::write(&tick_stamp, b"");
+                // #2642: a failure is only this tick's issue's once this tick
+                // commits to one. A run that fails before selection (the
+                // execution preflight) must not inherit the previous tick's.
+                note_current_issue(0);
                 let outcome = {
                     let run = async {
                         match &points {
@@ -21132,6 +21175,28 @@ with (pathlib.Path(os.environ['AUTOSHIP_COMPLETE_INVENTORY_CHILD'])/'calls').ope
         assert!(body.contains("result = self.run_builds(shutdown, tick) =>"));
         assert!(body.contains("result = &mut reconciliation => result"));
         assert!(!body.contains("timeout(max_tick"));
+    }
+
+    /// #3493 (D5): `resource watch` writes the intake marker while a governed
+    /// volume is critical. No new run starts; nothing is billed.
+    #[test]
+    fn a_critical_disk_holds_intake_without_billing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(intake_hold(dir.path()).is_none());
+        std::fs::write(dir.path().join(crate::resource_watch::INTAKE_MARKER), "2026-12-13T00:00:00Z").unwrap();
+        let held = intake_hold(dir.path()).expect("held while the marker exists");
+        assert!(held.held && !held.billed, "held, never billed");
+        assert!(held.message.contains("disk"), "{}", held.message);
+    }
+
+    #[test]
+    fn the_intake_hold_is_checked_before_any_work() {
+        let src = include_str!("self_improve.rs");
+        let start = src.find("async fn run_once_with_dispatch<F>").expect("run_once_with_dispatch");
+        let body = &src[start..start + 600];
+        let hold = body.find("intake_hold(").expect("intake hold in run_once_with_dispatch");
+        let store = body.find("WorkflowStore::open_read_only").expect("first real work");
+        assert!(hold < store, "the hold comes first");
     }
 
     // Structural (codex on #859): a revision-round failure is recorded with

@@ -1167,8 +1167,12 @@ impl Store {
         // #2284 — owner messages for channels that never index them.
         crate::owner_reply::migrate(conn)?;
         crate::phone::migrate(conn)?;
+        // #3406 — per-call timing for chat turns.
+        crate::chat_metrics::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
         crate::web_chat::migrate(conn)?;
+        // #2873 — the dashboard notifications inbox.
+        crate::web_notifications::migrate(conn)?;
         // #1287 — live listener health reported by interactive surfaces.
         crate::surface_health::migrate(conn)?;
         // #1289 — approval-card pointers per surface.
@@ -1413,6 +1417,8 @@ impl Store {
         crate::team_coverage::migrate(conn)?;
         // #1833 — trusted-contact autonomy state and D12 sender auth.
         crate::autonomy::migrate(conn)?;
+        // docs/INBOUND-TRUST.md stage 1 — needs email_sender_auth (above).
+        crate::inbound_trust::migrate(conn)?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS email_guard_observations (
             id INTEGER PRIMARY KEY, message_id TEXT NOT NULL, action_id TEXT NOT NULL,
             attempt_n INTEGER NOT NULL, guard TEXT NOT NULL, disposition TEXT NOT NULL,
@@ -2046,6 +2052,21 @@ impl Store {
         )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_heartbeat_items_ref ON heartbeat_items(ref)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS heartbeat_promises (\
+                 message_id     TEXT PRIMARY KEY,\
+                 message_at_ms  INTEGER NOT NULL,\
+                 promise_text   TEXT NOT NULL,\
+                 due_at_ms      INTEGER NOT NULL,\
+                 resolved_at_ms INTEGER\
+             )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_heartbeat_promises_due \
+                ON heartbeat_promises(due_at_ms) WHERE resolved_at_ms IS NULL",
             [],
         )?;
 
@@ -4674,6 +4695,8 @@ impl Store {
             "SELECT fromEmail, subject, triageResult \
              FROM emails \
              WHERE firstSeenAt >= ?1 \
+               AND NOT EXISTS (SELECT 1 FROM message_trust t WHERE t.message_id = emails.messageId \
+                               AND t.level IN ('junk', 'scam')) \
              ORDER BY firstSeenAt DESC \
              LIMIT ?2",
         )?;
