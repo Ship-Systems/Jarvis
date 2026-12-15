@@ -154,7 +154,7 @@ type sidecar struct {
 	history       *historyLedger
 	media         *mediaCache
 	downloadMedia func(context.Context, *waE2E.ImageMessage) ([]byte, error)
-	uploadMedia   mediaUploader
+	fileTransport fileSendTransport
 	// writeMu protects clients/lastQR and serializes writes to each socket.
 	writeMu sync.Mutex
 	clients map[net.Conn]struct{}
@@ -571,11 +571,7 @@ func (s *sidecar) opSendText(conn net.Conn, req rpcRequest) {
 		s.fail(conn, req.RequestID, "Internal", "outbound identity reservation failed")
 		return
 	}
-	msg := &waE2E.Message{Conversation: &p.Text}
-	if p.ReplyTo != "" {
-		msg.Conversation = nil
-		msg.ExtendedTextMessage = &waE2E.ExtendedTextMessage{Text: &p.Text, ContextInfo: &waE2E.ContextInfo{StanzaID: &p.ReplyTo}}
-	}
+	msg := textMessage(p.Text, p.ReplyTo)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	resp, err := s.client.SendMessage(ctx, jid, msg, whatsmeow.SendRequestExtra{ID: messageID})

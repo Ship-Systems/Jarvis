@@ -55,7 +55,7 @@ use uuid::Uuid;
 
 use crate::types::{WaContact, WaEvent, WaMessage};
 
-/// One locally-observed history page returned by the sidecar.
+/// A file to send through the sidecar's `send_file` op.
 #[derive(Debug, Clone)]
 pub struct SendFile {
     pub account: Option<String>,
@@ -68,6 +68,7 @@ pub struct SendFile {
     pub reply_to: Option<String>,
 }
 
+/// One locally-observed history page returned by the sidecar.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WaHistoryPage {
     pub messages: Vec<WaMessage>,
@@ -441,9 +442,12 @@ impl WaClient {
 
     /// Copy an attachment into the private sidecar staging directory and send it.
     pub async fn send_file(&self, request: SendFile) -> Result<String, WaError> {
-        let dir = default_outgoing_dir();
-        fs::create_dir_all(&dir)?;
-        #[cfg(unix)] fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        self.send_file_in(&default_outgoing_dir(), request).await
+    }
+
+    async fn send_file_in(&self, dir: &Path, request: SendFile) -> Result<String, WaError> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)] fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let path = dir.join(format!("{}.upload", Uuid::new_v4()));
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
         use std::io::Write;
@@ -455,8 +459,10 @@ impl WaClient {
             "mime_type": request.mime_type, "caption": request.caption,
             "path": path, "reply_to": request.reply_to,
         })).await;
-        if !matches!(&result, Err(WaError::Sidecar { kind, .. }) if kind == "Uncertain") {
-            if result.is_err() { let _ = fs::remove_file(&path); }
+        // An uncertain outcome may still be sent by the sidecar on retry, so
+        // its staged copy stays; every other failure is definite.
+        if result.is_err() && !matches!(&result, Err(WaError::Sidecar { kind, .. }) if kind == "Uncertain") {
+            let _ = fs::remove_file(&path);
         }
         let result = result?;
         Ok(result.get("message_id").and_then(Value::as_str).unwrap_or_default().to_owned())
@@ -566,6 +572,28 @@ mod tests {
         let id = client.send_file(SendFile { account: None, chat_jid: "1@s.whatsapp.net".into(), delivery_key: None, file_name: "report.txt".into(), mime_type: "text/plain".into(), caption: "report".into(), bytes: b"attachment".to_vec(), reply_to: Some("quoted-id".into()) }).await.unwrap();
         assert_eq!(id, "FILE");
         std::env::remove_var("AUGMENTAGENT_WA_OUTGOING_DIR");
+    }
+
+    #[tokio::test]
+    async fn send_file_keeps_staged_copy_only_when_outcome_is_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let outgoing = dir.path().join("wa-outgoing");
+        for (kind, retained) in [("Uncertain", true), ("SendFailed", false)] {
+            let path = sock(&dir, &format!("{kind}.sock"));
+            mock_sidecar(path.clone(), move |req| vec![serde_json::json!({
+                "version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": false,
+                "error": {"kind": kind, "message": "synthetic"}
+            }).to_string()]).await;
+            let (tx, _rx) = mpsc::channel(8);
+            let client = WaClient::connect(&path, tx).await.unwrap();
+            let request = SendFile { account: None, chat_jid: "1@s.whatsapp.net".into(), delivery_key: Some(kind.into()), file_name: "r.txt".into(), mime_type: "text/plain".into(), caption: String::new(), bytes: b"x".to_vec(), reply_to: None };
+            assert!(client.send_file_in(&outgoing, request).await.is_err());
+            let staged = fs::read_dir(&outgoing).unwrap().count();
+            assert_eq!(staged, usize::from(retained), "{kind}: staged files left = {staged}");
+            for entry in fs::read_dir(&outgoing).unwrap() {
+                fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+        }
     }
 
     #[tokio::test]

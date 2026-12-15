@@ -23,17 +23,69 @@ type uploadedMedia struct {
 	FileLength uint64
 }
 
-type mediaUploader interface {
-	Upload(context.Context, []byte, whatsmeow.MediaType) (uploadedMedia, error)
+// fileSendTransport is the slice of the WhatsApp client that send_file needs.
+// Production wraps whatsmeow; tests inject a fake to prove the op's
+// reservation, upload and message construction without a network.
+type fileSendTransport interface {
+	account() (string, bool)
+	connected() bool
+	newMessageID() types.MessageID
+	upload(context.Context, []byte, whatsmeow.MediaType) (uploadedMedia, error)
+	send(context.Context, types.JID, *waE2E.Message, types.MessageID) (types.MessageID, error)
 }
 
-type whatsmeowUploader struct { client *whatsmeow.Client }
+type whatsmeowFileTransport struct{ client *whatsmeow.Client }
 
-func (u whatsmeowUploader) Upload(ctx context.Context, data []byte, kind whatsmeow.MediaType) (uploadedMedia, error) {
-	r, err := u.client.Upload(ctx, data, kind)
-	if err != nil { return uploadedMedia{}, err }
+func (t whatsmeowFileTransport) account() (string, bool) {
+	if t.client == nil || t.client.Store == nil || t.client.Store.ID == nil {
+		return "", false
+	}
+	return t.client.Store.ID.ToNonAD().String(), true
+}
+
+func (t whatsmeowFileTransport) connected() bool { return t.client.IsConnected() }
+
+func (t whatsmeowFileTransport) newMessageID() types.MessageID { return t.client.GenerateMessageID() }
+
+func (t whatsmeowFileTransport) upload(ctx context.Context, data []byte, kind whatsmeow.MediaType) (uploadedMedia, error) {
+	r, err := t.client.Upload(ctx, data, kind)
+	if err != nil {
+		return uploadedMedia{}, err
+	}
 	return uploadedMedia{URL: r.URL, DirectPath: r.DirectPath, MediaKey: r.MediaKey,
 		FileEncSHA256: r.FileEncSHA256, FileSHA256: r.FileSHA256, FileLength: r.FileLength}, nil
+}
+
+func (t whatsmeowFileTransport) send(ctx context.Context, jid types.JID, msg *waE2E.Message, id types.MessageID) (types.MessageID, error) {
+	resp, err := t.client.SendMessage(ctx, jid, msg, whatsmeow.SendRequestExtra{ID: id})
+	return resp.ID, err
+}
+
+func (s *sidecar) fileSender() fileSendTransport {
+	if s.fileTransport != nil {
+		return s.fileTransport
+	}
+	return whatsmeowFileTransport{s.client}
+}
+
+// textMessage builds a text send, quoting replyTo when one is given.
+func textMessage(text, replyTo string) *waE2E.Message {
+	if replyTo == "" {
+		return &waE2E.Message{Conversation: &text}
+	}
+	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: &text, ContextInfo: &waE2E.ContextInfo{StanzaID: &replyTo}}}
+}
+
+// fileMessage builds an image for image/* and a document for everything else.
+func fileMessage(kind whatsmeow.MediaType, upload uploadedMedia, mimeType, caption, fileName, replyTo string) *waE2E.Message {
+	var contextInfo *waE2E.ContextInfo
+	if replyTo != "" {
+		contextInfo = &waE2E.ContextInfo{StanzaID: &replyTo}
+	}
+	if kind == whatsmeow.MediaImage {
+		return &waE2E.Message{ImageMessage: &waE2E.ImageMessage{URL: &upload.URL, DirectPath: &upload.DirectPath, MediaKey: upload.MediaKey, FileEncSHA256: upload.FileEncSHA256, FileSHA256: upload.FileSHA256, FileLength: &upload.FileLength, Mimetype: &mimeType, Caption: &caption, ContextInfo: contextInfo}}
+	}
+	return &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{URL: &upload.URL, DirectPath: &upload.DirectPath, MediaKey: upload.MediaKey, FileEncSHA256: upload.FileEncSHA256, FileSHA256: upload.FileSHA256, FileLength: &upload.FileLength, Mimetype: &mimeType, Caption: &caption, FileName: &fileName, ContextInfo: contextInfo}}
 }
 
 func outgoingFile(path string) ([]byte, error) {
@@ -73,16 +125,18 @@ func (s *sidecar) opSendFile(conn net.Conn, req rpcRequest) {
 	}
 	definite := true
 	defer func() { if definite { _ = os.Remove(p.Path) } }()
-	if s.client == nil || s.client.Store.ID == nil { s.fail(conn, req.RequestID, "NotPaired", "no linked device"); return }
-	if p.Key != "" && (len(p.Key) > 256 || p.Account != s.client.Store.ID.ToNonAD().String()) {
+	transport := s.fileSender()
+	account, paired := transport.account()
+	if !paired { s.fail(conn, req.RequestID, "NotPaired", "no linked device"); return }
+	if p.Key != "" && (len(p.Key) > 256 || p.Account != account) {
 		s.fail(conn, req.RequestID, "BadRequest", "invalid delivery identity"); return
 	}
-	if !s.client.IsConnected() { s.fail(conn, req.RequestID, "NotConnected", "websocket not connected"); return }
+	if !transport.connected() { s.fail(conn, req.RequestID, "NotConnected", "websocket not connected"); return }
 	jid, err := types.ParseJID(p.ChatJID)
 	if err != nil { s.fail(conn, req.RequestID, "BadRequest", "bad jid"); return }
 	if s.outbound == nil { s.fail(conn, req.RequestID, "Internal", "outbound identity store unavailable"); return }
-	account, chat := s.client.Store.ID.ToNonAD().String(), jid.ToNonAD().String()
-	messageID := s.client.GenerateMessageID()
+	chat := jid.ToNonAD().String()
+	messageID := transport.newMessageID()
 	if p.Key != "" {
 		rec, fresh, err := s.outbound.reserveDelivery(account, chat, p.Key, string(data), string(messageID))
 		if err != nil { s.fail(conn, req.RequestID, "Internal", "delivery reservation failed"); return }
@@ -91,25 +145,16 @@ func (s *sidecar) opSendFile(conn net.Conn, req rpcRequest) {
 			return
 		}
 	} else if err := s.outbound.reserve(account, chat, string(messageID)); err != nil { s.fail(conn, req.RequestID, "Internal", "outbound identity reservation failed"); return }
-	uploader := s.uploadMedia
-	if uploader == nil { uploader = whatsmeowUploader{s.client} }
 	kind := whatsmeow.MediaDocument
 	if strings.HasPrefix(strings.ToLower(p.MimeType), "image/") { kind = whatsmeow.MediaImage }
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second); defer cancel()
-	upload, err := uploader.Upload(ctx, data, kind)
+	upload, err := transport.upload(ctx, data, kind)
 	if err != nil { definite = false; s.fail(conn, req.RequestID, "SendFailed", err.Error()); return }
-	contextInfo := (*waE2E.ContextInfo)(nil)
-	if p.ReplyTo != "" { contextInfo = &waE2E.ContextInfo{StanzaID: &p.ReplyTo} }
-	var msg *waE2E.Message
-	if kind == whatsmeow.MediaImage {
-		msg = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{URL: &upload.URL, DirectPath: &upload.DirectPath, MediaKey: upload.MediaKey, FileEncSHA256: upload.FileEncSHA256, FileSHA256: upload.FileSHA256, FileLength: &upload.FileLength, Mimetype: &p.MimeType, Caption: &p.Caption, ContextInfo: contextInfo}}
-	} else {
-		msg = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{URL: &upload.URL, DirectPath: &upload.DirectPath, MediaKey: upload.MediaKey, FileEncSHA256: upload.FileEncSHA256, FileSHA256: upload.FileSHA256, FileLength: &upload.FileLength, Mimetype: &p.MimeType, Caption: &p.Caption, FileName: &p.FileName, ContextInfo: contextInfo}}
-	}
-	resp, err := s.client.SendMessage(ctx, jid, msg, whatsmeow.SendRequestExtra{ID: messageID})
+	msg := fileMessage(kind, upload, p.MimeType, p.Caption, p.FileName, p.ReplyTo)
+	sentID, err := transport.send(ctx, jid, msg, messageID)
 	if err != nil { definite = false; s.fail(conn, req.RequestID, "SendFailed", err.Error()); return }
-	if p.Key != "" && (resp.ID != messageID || s.outbound.confirmDelivery(account, chat, p.Key, string(resp.ID)) != nil) {
+	if p.Key != "" && (sentID != messageID || s.outbound.confirmDelivery(account, chat, p.Key, string(sentID)) != nil) {
 		definite = false; s.fail(conn, req.RequestID, "Uncertain", "delivery confirmation unavailable"); return
 	}
-	s.ok(conn, req.RequestID, map[string]interface{}{"message_id": resp.ID})
+	s.ok(conn, req.RequestID, map[string]interface{}{"message_id": sentID})
 }
