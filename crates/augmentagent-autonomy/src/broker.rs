@@ -640,6 +640,12 @@ impl ApprovalBroker for AutonomyBroker {
     ) -> Result<String, ApprovalError> {
         self.inner.post_owner_alert(notice).await
     }
+    async fn post_owner_dm(
+        &self,
+        message: augmentagent_approval_discord::OwnerDm,
+    ) -> Result<(), ApprovalError> {
+        self.inner.post_owner_dm(message).await
+    }
     async fn post_approval(
         &self,
         action_id: &str,
