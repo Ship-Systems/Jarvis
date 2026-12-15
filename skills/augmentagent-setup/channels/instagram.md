@@ -17,9 +17,8 @@ reel/story, or comment via the private web API. Status JSON reports
 - For any live posting or DM, the arming gate
   `INSTAGRAM_REAL_ACCOUNT_ENABLED` must be set to `true` AND
   `instagram validate` must pass on a live session.
-- Posting paths (feed images, reels) use the browser sidecar; on a pure
-  SSH host without DISPLAY the sidecar cannot launch. Install the
-  sidecar stack first (`augmentagent install browser-sidecar`).
+- Browser-driven posting (feed images, reels, stories) is retired with
+  the Playwright browser sidecar. Posting goes through SocialAPI.
 
 ## Steps
 
@@ -81,9 +80,6 @@ marker string.
   session. The user must log into instagram.com via Chrome on a residential
   IP, complete the challenge, then re-harvest cookies. Do not retry
   blindly; it counts against ban risk.
-- "browser sidecar timeout" on a posting flow. Sidecar stack missing or
-  no DISPLAY. Run `augmentagent install browser-sidecar` and retry from
-  a graphical session. See `reference/troubleshooting.md`.
 - "rate limit" on validate. Instagram's private API has a hard daily
   quota; do not loop validation. One run per change, then stop.
 - "missing csrftoken" on POST. The `csrftoken` cookie and the

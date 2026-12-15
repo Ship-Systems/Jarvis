@@ -18,10 +18,11 @@ headless Chrome needs are present — Remotion's `npx remotion browser ensure`
 only has to fetch the Chrome Headless Shell binary itself (~150 MB), separate
 from the browser sidecar's Playwright/system Chromium.
 
-## Architecture — mirrors the browser sidecar
+## Architecture — the sidecar pattern
 
-The renderer is a **sidecar**, deliberately built to the same pattern as
-`sidecars/browser/` so there's one IPC convention in the codebase:
+The renderer is a **sidecar**, built to the same NDJSON-over-Unix-socket
+pattern as the fetch and WhatsApp sidecars (#75 §6), so there's one IPC
+convention in the codebase:
 
 ```
 augmentagent render  (CLI)

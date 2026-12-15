@@ -227,6 +227,7 @@ pub fn default_mcp_config_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use std::fs;
     use tempfile::TempDir;
@@ -376,6 +377,7 @@ mod tests {
 
     #[test]
     fn default_path_honors_env_override() {
+        let _env = test_env_lock();
         // Save + restore — process-wide env state is shared across tests.
         let prev = std::env::var("AUGMENTAGENT_MCP_CONFIG").ok();
         std::env::set_var("AUGMENTAGENT_MCP_CONFIG", "/tmp/custom-mcp.json");

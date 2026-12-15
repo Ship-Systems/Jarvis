@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use augmentagent_channel_core::crm_strength::{self, ScoreRunOpts};
 use augmentagent_channel_core::crm_review::{self, ReviewOpts};
 use augmentagent_channel_core::crm_tags::{self, TagRunOpts};
 use augmentagent_store::Store;
@@ -52,6 +53,19 @@ pub enum CrmOp {
         /// Reclassify pages reviewed within the last 7 days too.
         #[arg(long)]
         force: bool,
+    },
+    /// Recompute relationship strength from the message index (#2791).
+    /// Materializes the `crm_strength` view and mirrors `strength:` into
+    /// person pages; `crm_exclude:` pages are left out. Dry run unless
+    /// `--apply`. Meant to run nightly (a `crm-score` timer, before
+    /// `crm tags`, which treats a scored page as a significant contact).
+    Score {
+        /// Write the view and the pages. Without it, compute and report only.
+        #[arg(long)]
+        apply: bool,
+        /// Days of history the volume, balance and channel terms look at.
+        #[arg(long, default_value_t = 365)]
+        window_days: i64,
     },
     /// Nightly communication review (#2792): create a page for any contact
     /// that crosses the significance threshold, refresh the pages that
@@ -117,6 +131,23 @@ pub async fn run(op: &CrmOp, store: Arc<Store>, wiki_dir: Option<&Path>) -> Resu
                 &today,
             )
             .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        CrmOp::Score { apply, window_days } => {
+            let wiki = wiki_dir.context("crm score needs --wiki-dir")?;
+            anyhow::ensure!(wiki.is_dir(), "wiki dir {} does not exist", wiki.display());
+            // Identity resolution is the handle -> person cache; rebuild it from
+            // the wiki so an identity added today is scored today.
+            augmentagent_messages::people::resolve_people(&store, wiki)?;
+            let opts = ScoreRunOpts {
+                apply: *apply,
+                window_days: *window_days,
+            };
+            let now = chrono::Utc::now();
+            let today = now.format("%Y-%m-%d").to_string();
+            let report =
+                crm_strength::run(&store, wiki, &opts, now.timestamp_millis(), &today).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }

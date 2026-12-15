@@ -282,12 +282,14 @@ pub static PRODUCERS: &[Producer] = &[
     p("imessage_compose_activity", "crates/augmentagent-approval-discord/src/event_handler.rs", "CreateMessage::new(", 1, REPLY, "manual-text warning attached to a compose card"),
     p("imessage_compose_activity_fallback", "crates/augmentagent-approval-discord/src/broker.rs", ".post_flag_notice(", 1, BROKER, "manual-text warning when the card is outside recent history"),
     p("imessage_compose_activity_default", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "manual-text warning on configured approval surfaces"),
+    p("heartbeat_notice_default", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "plain heartbeat notice on brokers without Discord controls (#2295)"),
     act(p("calendar_rsvp", "crates/augmentagent-cli/src/calendar_rsvp.rs", "send_message(&", 1, BROKER, "calendar RSVP approval card")),
     act(p("calendar_reschedule", "crates/augmentagent-cli/src/calendar_reschedule.rs", "send_message(&", 1, BROKER, "calendar reschedule approval card")),
     p("calendar_rsvp_layout", "crates/augmentagent-cli/src/calendar_rsvp.rs", "CreateMessage::new(", 1, TRANSPORT, "calendar RSVP receipt fallback"),
     // -- Approval surfaces (#1289) -------------------------------------------
     act(p("approval_broker", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 4, BROKER, "Discord approval broker: cards, flag notices, digests")),
     act(p("owner_alert_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, BROKER, "critical owner alerts with acknowledgment controls")),
+    act(p("heartbeat_notice_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, BROKER, "heartbeat notice with Done / Snooze controls (#2295)")),
     p("owner_dm_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, Route::DiscordOnly("owner link DMs are delivered privately as Discord link buttons"), "private owner DM carrying a link button (#2414)"),
     p("imessage_owner_health_discord", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, Route::DiscordOnly("delivery-health fallback is excluded from the failing iMessage mirror"), "owner iMessage delivery failure fallback"),
     p("imessage_owner_health_layout", "crates/augmentagent-approval-discord/src/imessage_owner.rs", "CreateMessage::new(", 1, Route::DiscordOnly("delivery-health footer prevents a recursive native failure notice"), "owner iMessage delivery-health message"),
@@ -314,6 +316,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("broker_fan_out", "crates/augmentagent-approval-discord/src/sync.rs", ".post_flag_notice(", 1, BROKER, "MultiSurfaceBroker fan-out"),
     p("broker_default_notice", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "ApprovalBroker default notice"),
     p("card_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 5, TRANSPORT, "Discord card builders"),
+    p("heartbeat_notice_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 1, TRANSPORT, "heartbeat notice builder (#2295)"),
     p("owner_dm_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 1, TRANSPORT, "owner-DM link button message builder (#2414)"),
     p("code_mode_failure", "crates/augmentagent-channel-core/src/code_mode/failure.rs", ".post_flag_notice(", 1, BROKER, "code-mode failure notice"),
     p("engagement", "crates/augmentagent-channel-core/src/engagement.rs", ".post_digest(", 1, BROKER, "engagement digest"),
@@ -339,6 +342,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("owner_text_health", "crates/augmentagent-cli/src/imessage_send.rs", ".post_digest(", 2, BROKER, "owner text sender health and failed escalation notices"),
     p("cli_broker_digests", CLI, ".post_digest(", 4, BROKER, "contacts sync, signature backfill, pending-review and contact auto-merge digests"),
     p("cli_broker_notices", CLI, ".post_flag_notice(", 2, BROKER, "compose fan-out / family cards"),
+    p("reasoner_latch_notice", CLI, ".post_flag_notice(", 1, BROKER, "reasoner latch engaged/cleared transitions from the daemon"),
     act(p("pr_awaiting_approval", "crates/augmentagent-cli/src/self_improve.rs", ".post_flag_notice(", 1, BROKER, "agent-coding PR awaiting approval")),
     p("heartbeat", "crates/augmentagent-heartbeat/src/runner.rs", ".post_flag_notice(", 2, BROKER, "heartbeat check-ins"),
     p("proactive", "crates/augmentagent-proactive/src/runner.rs", ".post_flag_notice(", 1, BROKER, "proactive notices"),
@@ -347,6 +351,7 @@ pub static PRODUCERS: &[Producer] = &[
     // -- Loops (#1292) --------------------------------------------------------
     act(p("loop_output_slack", "crates/augmentagent-channel-slack/src/commands/loops.rs", "impl LoopPoster for", 2, LOOP, "loop results and reminders on Slack")),
     act(p("loop_output_discord", CLI, "impl LoopPoster for", 1, LOOP, "loop results and reminders on Discord")),
+    act(p("loop_output_whatsapp", "crates/augmentagent-channel-whatsapp/src/loop_delivery.rs", "impl LoopPoster for", 2, LOOP, "loop results and reminders on WhatsApp")),
     // #2817: web loops post into the Jarvis Dashboard thread they came from.
     act(p("loop_output_web", "crates/augmentagent-approval-discord/src/web_loops.rs", "impl LoopPoster for", 1, LOOP, "loop results and reminders in Jarvis Dashboard threads")),
     // -- Replies, interaction responses and Discord-only posts ---------------
