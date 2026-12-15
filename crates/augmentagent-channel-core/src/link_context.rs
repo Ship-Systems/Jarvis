@@ -300,13 +300,7 @@ mod tests {
         if std::env::var(ENABLE_ENV).is_err() {
             let file = tempfile::NamedTempFile::new().unwrap();
             let store = augmentagent_store::Store::open(file.path()).unwrap();
-            store
-                .with_conn(|conn| {
-                    conn.execute("CREATE TABLE IF NOT EXISTS address_book_phone (phone TEXT PRIMARY KEY)", [])?;
-                    conn.execute("INSERT INTO address_book_phone (phone) VALUES ('+15551234567')", [])?;
-                    Ok(())
-                })
-                .unwrap();
+            store.replace_address_book("carddav", &["+15551234567".into()]).unwrap();
             let crate::known_contact::ContactStatus::Known(contact) =
                 crate::known_contact::known_contact("imessage", "+15551234567", &store)
             else {
