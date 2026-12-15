@@ -127,10 +127,13 @@ class Wait(unittest.TestCase):
         self.assertNotIn('.github/workflows/rust.yml', required)
         self.assertNotIn('.github/workflows/apple-notes.yml', required)
 
-    def test_cli_runs_binary_tests_single_threaded_like_the_suites(self):
+    def test_cli_binary_tests_run_in_parallel_under_nextest_like_the_suites(self):
+        # Each nextest test is its own process, so tests that touch process
+        # state (env, cwd) no longer need --test-threads=1.
         commands = targeted.test_commands(['augmentagent-cli', 'augmentagent-store'])
         self.assertEqual(commands[0][-2:], ['-p', 'augmentagent-store'])
-        self.assertIn(['--bins', '--', '--test-threads=1'], [c[-3:] for c in commands])
+        self.assertIn(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bins'], commands)
+        self.assertFalse(any('--test-threads=1' in c for c in commands))
         self.assertIn(['--test', '*'], [c[-2:] for c in commands])
         self.assertEqual(targeted.test_commands([]), [])
 
