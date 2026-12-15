@@ -37,6 +37,21 @@ use augmentagent_store::{
 use crate::gmail::{extract_bare_email, split_recipients, GmailApi};
 use crate::outbound::parse_rfc2822_or_ms;
 use crate::sigextract::{is_cc_only_bystander, is_event_blast, is_human_sender, is_meeting_invite};
+use crate::verification_code::is_verification_code_email;
+
+fn gmail_ingest_trigger(store: &Store, email: &Email, fallback: IngestTrigger) -> IngestTrigger {
+    if !is_human_sender(&email.from, &email.body) {
+        return IngestTrigger::GmailBulk;
+    }
+    if let (Some(account), Some(thread)) = (&email.account_entity_id, &email.thread_id) {
+        match store.gmail_thread_has_owner_send(account, thread) {
+            Ok(true) => return IngestTrigger::GmailOwnerReplied,
+            Ok(false) => {}
+            Err(error) => warn!(%error, "could not check owner reply evidence for wiki ingest"),
+        }
+    }
+    fallback
+}
 
 /// Default inbound poll cadence. Was 120s; raised to 300s in the Composio
 /// call-volume cleanup — with the per-account `after:` cursor a tick is
@@ -221,6 +236,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         let (Some(root), Some(schema)) = (&self.config.wiki_root, &self.wiki_schema) else {
             return;
         };
+        let trigger = gmail_ingest_trigger(&self.store, email, trigger);
         spawn_ingest(
             Arc::clone(&self.reasoner),
             root.clone(),
@@ -285,6 +301,11 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
     /// Not public since normal callers should rely on `run`, but tests call it
     /// directly to exercise the logic deterministically.
     pub async fn retry_once(&self) -> anyhow::Result<usize> {
+        if let Some(until) = self.reasoner.chain_latched_until() {
+            info!("retry tick deferred: every reasoner provider latched until {until}");
+            return Ok(0);
+        }
+
         let now_ms = now_millis();
         let candidates: Vec<RetryableReply> = self.store.list_retryable_replies(
             crate::inbound::PLATFORM,
@@ -470,6 +491,22 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             self.store
                 .mark_email_processed(&email.message_id, TriageResult::Skip)?;
             println!("[skip:loop-delivery] {} from={}", email.message_id, email.from);
+            return Ok(Some(DispatchOutcome::Skipped));
+        }
+        if is_verification_code_email(&email.from, &email.subject, &email.body) {
+            self.store.record_email_guard(&email.message_id, retry.map(|r| r.0), augmentagent_store::email_guards::EmailGuard::VerificationCode)?;
+            self.store.log_action(
+                &email.message_id,
+                email.thread_id.as_deref(),
+                &email.from,
+                &email.subject,
+                Some(&email.body),
+                None,
+                ActionStatus::Skipped,
+            )?;
+            self.store
+                .mark_email_processed(&email.message_id, TriageResult::Skip)?;
+            println!("[skip:verification-code] {} from={}", email.message_id, email.from);
             return Ok(Some(DispatchOutcome::Skipped));
         }
         if !self.config.dry_run {
@@ -2211,6 +2248,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_tick_defers_without_counting_while_chain_latched() {
+        use augmentagent_channel_core::{cooldown::CooldownLatch, fallback::FallbackReasoner};
+        use augmentagent_channel_core::providers::ProviderKind;
+
+        let (store, _file) = tmp_store();
+        let email = Email {
+            attachments: Vec::new(), to: String::new(), cc: String::new(),
+            message_id: "latched-retry".into(), thread_id: Some("latched-thread".into()),
+            from: "sender@example.com".into(), subject: "Question".into(),
+            body: "Can you help?".into(), date: "2026-04-18".into(),
+            account_entity_id: Some("acc1".into()), platform: "gmail".into(), kind: "dm".into(),
+        };
+        store.upsert_email(&email).unwrap();
+        let action_id = store.log_action(
+            &email.message_id, email.thread_id.as_deref(), &email.from, &email.subject,
+            Some(&email.body), Some("Response"), ActionStatus::Error,
+        ).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        latch.latch("claude", chrono::Utc::now() + chrono::Duration::minutes(1), "synthetic outage");
+        let reasoner = Arc::new(FallbackReasoner::for_tests(
+            vec![(ProviderKind::Claude, Arc::new(ScriptedReasoner::new([])))], latch,
+        ));
+        let channel = GmailChannel::new(
+            store.clone(), Arc::new(StubGmail { emails: vec![] }), reasoner,
+            Arc::new(RecordingBroker::default()),
+            GmailChannelConfig {
+                skill_dir: PathBuf::from("/tmp/nonexistent-skill"), dry_run: false,
+                retry_min_gap: Duration::ZERO, ..Default::default()
+            },
+        );
+
+        assert_eq!(channel.retry_once().await.unwrap(), 0);
+        let row = store.get_action_with_email(&action_id).unwrap().unwrap();
+        assert_eq!(row.retry_count, 0);
+        assert_eq!(row.action.status, "error");
+    }
+
+    #[tokio::test]
     async fn dry_run_skip_flow() {
         let (store, _f) = tmp_store();
         let gmail = Arc::new(StubGmail {
@@ -2680,6 +2756,54 @@ mod tests {
         assert!(store.is_email_complete("m-bot").unwrap());
     }
 
+    #[tokio::test]
+    async fn a_verification_code_email_is_skipped_without_a_model_call() {
+        let (store, _f) = tmp_store();
+        let gmail = Arc::new(StubGmail {
+            emails: vec![Email {
+                attachments: Vec::new(),
+                to: "owner@example.com".into(),
+                cc: String::new(),
+                message_id: "m-verification-code".into(),
+                thread_id: Some("t-verification-code".into()),
+                from: "noreply@accounts.example.com".into(),
+                subject: "Your sign-in code".into(),
+                body: "123456".into(),
+                date: "2026-05-27".into(),
+                account_entity_id: Some("acc1".into()),
+                platform: "gmail".into(),
+                kind: "dm".into(),
+            }],
+        });
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"reply","reason":"should not be used"}"#,
+        ]));
+        let broker = Arc::new(RecordingBroker::default());
+        let ch = GmailChannel::new(
+            store.clone(),
+            gmail,
+            reasoner.clone(),
+            broker.clone(),
+            GmailChannelConfig {
+                skill_dir: PathBuf::from("/tmp/nonexistent-skill"),
+                dry_run: false,
+                ..Default::default()
+            },
+        );
+
+        let out = ch.poll_once().await.unwrap();
+
+        assert_eq!(out.skipped, 1);
+        assert!(reasoner.prompts.lock().unwrap().is_empty());
+        assert!(broker.posts.lock().unwrap().is_empty());
+        assert!(broker.flag_posts.lock().unwrap().is_empty());
+        assert!(store.is_email_complete("m-verification-code").unwrap());
+        assert_eq!(
+            store.email_guard_history("m-verification-code").unwrap(),
+            "attempt 1: verification_code => skip"
+        );
+    }
+
     /// #2246: the inbound copy of an email a loop sent to the owner's own
     /// connected address is skipped before any model call, while a reply
     /// that quotes it goes through triage as usual.
@@ -2733,6 +2857,32 @@ mod tests {
         assert!(store.is_email_complete("m-loop").unwrap());
         assert_eq!(store.email_guard_history("m-loop").unwrap(), "attempt 1: loop_delivery => skip");
         assert_eq!(store.email_guard_history("m-reply").unwrap(), "", "a reply quoting the email is triaged normally");
+    }
+
+    #[test]
+    fn wiki_contact_policy_requires_human_mail_and_account_scoped_reply() {
+        let (store, _file) = tmp_store();
+        let mut email = Email {
+            message_id: "fixture-inbound".into(),
+            thread_id: Some("fixture-thread".into()),
+            from: "Example Person <casey@example.com>".into(),
+            to: String::new(),
+            cc: String::new(),
+            attachments: Vec::new(),
+            subject: "Project question".into(),
+            body: "Can we meet to discuss the project?".into(),
+            date: "2026-10-01".into(),
+            account_entity_id: Some("fixture-account".into()),
+            platform: "gmail".into(),
+            kind: "dm".into(),
+        };
+        let classify = |email: &Email| gmail_ingest_trigger(&store, email, IngestTrigger::Triaged);
+        store.record_outbound_thread_event("other-account", "other-send", Some("fixture-thread"), 1).unwrap();
+        assert!(matches!(classify(&email), IngestTrigger::Triaged));
+        store.record_self_sent_message("fixture-send", Some("fixture-thread"), Some("fixture-account"), None).unwrap();
+        assert!(matches!(classify(&email), IngestTrigger::GmailOwnerReplied));
+        email.from = "Newsletter <noreply@example.com>".into();
+        assert!(matches!(classify(&email), IngestTrigger::GmailBulk));
     }
 
     /// #222: a Partiful "Registration Confirmed" event blast where the

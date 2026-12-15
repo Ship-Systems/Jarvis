@@ -219,16 +219,85 @@ export function resetAccessJwksCache(): void {
   accessJwks = null;
 }
 
+/** Why a presented Access token was refused (for the log and the 403 page). */
+interface AccessRejection {
+  reason: string;
+  email?: string;
+  /** The token's signing-key id, logged so a key rotation is visible. */
+  kid?: string;
+}
+
+// One log line per reason per window: a redirect loop or a scanner replaying a
+// bad token must not flood stderr.
+const REJECT_LOG_WINDOW_MS = 10_000;
+const rejectLoggedAt = new Map<string, number>();
+
+function logAccessRejection(req: Request, why: AccessRejection): void {
+  const now = Date.now();
+  const last = rejectLoggedAt.get(why.reason) ?? 0;
+  if (now - last < REJECT_LOG_WINDOW_MS) return;
+  rejectLoggedAt.set(why.reason, now);
+  const kid = why.kid ? ` kid=${why.kid.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)}` : "";
+  const who = why.email ? ` email=${why.email}` : "";
+  console.warn(`[security] Access token rejected: reason=${why.reason}${kid}${who} ${req.method} ${req.path}`);
+}
+
+/** Reset the rejection log throttle (tests). */
+export function resetAccessRejectLog(): void {
+  rejectLoggedAt.clear();
+}
+
+const REJECT_PAGE_REASONS: Record<string, string> = {
+  email: "this email is not on Jarvis's allow list (AUGMENTAGENT_CF_ACCESS_EMAILS)",
+  aud: "the token is for a different Access application (AUGMENTAGENT_CF_ACCESS_AUD)",
+  iss: "the token comes from a different Access team (AUGMENTAGENT_CF_ACCESS_TEAM_DOMAIN)",
+  signature: "the token signature did not verify",
+  unknown_kid: "the token was signed with a key Access does not publish",
+  alg: "the token uses an unexpected algorithm",
+  malformed: "the token is malformed",
+};
+
+function htmlEscape(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
 /** A rejected top-level navigation goes to the Access login; everything else
- *  (API, htmx, SSE) gets 401 JSON so the page can reload through the login. */
-function rejectAccess(req: Request, res: Response, cfg: AccessConfig): void {
+ *  (API, htmx, SSE) gets 401 JSON so the page can reload through the login.
+ *  When Access already admitted the browser but Jarvis refuses its token
+ *  (`why` set, other than an expired token), a redirect would just come
+ *  straight back: an endless loop. The navigation gets a 403 page that says
+ *  why instead, and the refusal is logged. */
+function rejectAccess(req: Request, res: Response, cfg: AccessConfig, why?: AccessRejection): void {
+  if (why) logAccessRejection(req, why);
   const navigate =
     req.header("sec-fetch-mode") === "navigate" &&
     !req.header("hx-request") &&
     !(req.header("accept") || "").includes("text/event-stream");
-  if (navigate) {
+  // An unknown signing key is usually a token from before a Cloudflare key
+  // rotation (a laptop back from sleep): the Access login mints a fresh one.
+  // The marker cookie allows that once a minute, so a key Jarvis still
+  // cannot verify ends at the 403 page instead of a redirect loop.
+  const reauthOnce = why?.reason === "unknown_kid" && !/(?:^|;\s*)jarvis_reauth=1(?:;|$)/.test(req.header("cookie") || "");
+  const renewable = !why || why.reason === "expired" || why.reason === "not_yet_valid" || reauthOnce;
+  if (navigate && renewable) {
     const host = (req.header("host") || "").toLowerCase();
+    if (reauthOnce) res.setHeader("Set-Cookie", "jarvis_reauth=1; Max-Age=60; Path=/; Secure; HttpOnly; SameSite=Lax");
     res.redirect(302, `https://${cfg.teamDomain}/cdn-cgi/access/login/${host}`);
+    return;
+  }
+  if (navigate && why) {
+    const as = why.email ? ` as <b>${htmlEscape(why.email)}</b>` : "";
+    const detail = REJECT_PAGE_REASONS[why.reason] ?? why.reason;
+    res
+      .status(403)
+      .type("html")
+      .send(
+        `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+          `<title>Jarvis: sign-in refused</title><body style="font:16px system-ui;max-width:560px;margin:15vh auto;padding:0 20px">` +
+          `<h1 style="font-size:20px">Signed in${as}, but Jarvis refused it</h1>` +
+          `<p>Cloudflare Access let you in, but Jarvis rejected the token: ${htmlEscape(detail)}.</p>` +
+          `<p><a href="https://${htmlEscape(cfg.teamDomain)}/cdn-cgi/access/logout">Sign out of Access</a> and try another account.</p>`,
+      );
     return;
   }
   res.status(401).json({ error: "authentication required" });
@@ -238,14 +307,20 @@ function requireAccessJwt(req: Request, res: Response, next: NextFunction, cfg: 
   const token = (req.header("cf-access-jwt-assertion") || "").trim();
   const kid = token ? jwtKid(token) : null;
   if (!kid) {
-    rejectAccess(req, res, cfg);
+    // No token at all (a bot, or a request that never went through Access):
+    // the normal login redirect, not logged. A token without a kid is logged.
+    rejectAccess(req, res, cfg, token ? { reason: "malformed" } : undefined);
     return;
   }
   jwksFor(cfg.teamDomain)
     .keysFor(kid)
     .then((keys) => {
-      if (verifyAccessJwt(token, { ...cfg, now: Date.now(), keys }).ok) next();
-      else rejectAccess(req, res, cfg);
+      const result = verifyAccessJwt(token, { ...cfg, now: Date.now(), keys });
+      if (result.ok) {
+        markAuth(req, "access");
+        next();
+      }
+      else rejectAccess(req, res, cfg, { reason: result.reason, email: result.email, kid });
     })
     .catch((err) => {
       if (err instanceof JwksUnavailableError) {
@@ -257,12 +332,25 @@ function requireAccessJwt(req: Request, res: Response, next: NextFunction, cfg: 
     });
 }
 
+/** #3491 — how `requireAuth` admitted a request. Only an Access login
+ *  identifies the owner by name; the API key is a shared secret and local
+ *  admission trusts headers any local process can send (spec D3). */
+export type AuthKind = "local" | "api_key" | "access" | "session";
+const admittedBy = new WeakMap<object, AuthKind>();
+export function markAuth(req: object, kind: AuthKind): void {
+  admittedBy.set(req, kind);
+}
+export function authKindOf(req: object): AuthKind | undefined {
+  return admittedBy.get(req);
+}
+
 /** Auth middleware applied to BOTH routers. Accepts a Bearer/x-api-key header
  *  (machine clients) OR a valid signed session cookie (browser), or in Access
  *  mode a valid Access JWT instead of the cookie. Fail-closed: remote and
  *  machine requests always need credentials; local browsers do not. */
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   if (isLocalBrowser(req)) {
+    markAuth(req, "local");
     next();
     return;
   }
@@ -270,6 +358,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
 
   const token = bearerToken(req);
   if (token && constantTimeEqual(token, key)) {
+    markAuth(req, "api_key");
     next();
     return;
   }
@@ -283,6 +372,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   const cookies = parseCookies(req.header("cookie"));
   const session = cookies[SESSION_COOKIE];
   if (session && verifySession(session)) {
+    markAuth(req, "session");
     next();
     return;
   }
@@ -423,7 +513,7 @@ export function contentSecurityPolicy(_req: Request, res: Response, next: NextFu
       "default-src 'self'",
       "script-src 'self'",
       "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data:",
+      "img-src 'self' data: blob:",
       "connect-src 'self'",
       "font-src 'self' data:",
       "frame-ancestors 'none'",

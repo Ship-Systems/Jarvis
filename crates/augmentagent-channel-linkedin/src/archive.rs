@@ -9,7 +9,7 @@ pub const MAILBOX_QUERY: &str = "messengerConversations.9501074288a12f3ae9e3c7ea
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
-    #[error("LinkedIn session rejected; refresh credentials")]
+    #[error("LinkedIn session expired or not connected; re-run `augmentagent linkedin login`")]
     Auth,
     #[error(
         "LinkedIn redirected the API request; session or request compatibility needs verification"
@@ -145,6 +145,9 @@ impl ArchiveReader {
         let status = response.status();
         match status.as_u16() {
             401 | 403 => return Err(ArchiveError::Auth),
+            300..=399 if is_linkedin_login_redirect(response.headers()) => {
+                return Err(ArchiveError::Auth);
+            }
             300..=399 => return Err(ArchiveError::Redirect),
             429 => {
                 let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -299,6 +302,28 @@ impl ArchiveReader {
         Ok(Page { items, next })
     }
 }
+fn is_linkedin_login_redirect(headers: &reqwest::header::HeaderMap) -> bool {
+    let Some(location) = headers
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(location) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host != "linkedin.com" && !host.ends_with(".linkedin.com") {
+        return false;
+    }
+    matches!(
+        url.path(),
+        "/login" | "/uas/login" | "/auth/login" | "/authwall"
+    ) || url.path().starts_with("/checkpoint/")
+}
+
 fn transport_error(error: reqwest::Error) -> ArchiveError {
     if error.is_timeout() {
         ArchiveError::Timeout

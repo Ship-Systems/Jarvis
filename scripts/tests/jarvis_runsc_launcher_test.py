@@ -9,9 +9,11 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stderr
 
@@ -23,6 +25,8 @@ SPEC.loader.exec_module(launcher)
 ID = '0123456789abcdef'
 MIB = 1 << 20
 UID = os.getuid()
+GID = os.getgid()
+SANDBOX_UID, SANDBOX_GID = 1500000, 1500001
 FLAGS = ['--network=none', '--platform=systrap', '--overlay2=root:memory']
 CAPS = ['CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_SETUID', 'CAP_SETGID', 'CAP_KILL']
 
@@ -55,11 +59,16 @@ class Fixture(unittest.TestCase):
         self.runsc.chmod(0o755)
         self.config = self.tmp / 'etc/config.json'
         self.config.parent.mkdir()
-        self.config.write_text(json.dumps({'gvisor_dir': str(gvisor), 'memory_mb_max': 4096, 'pids_max': 512}))
+        self.settings = {'gvisor_dir': str(gvisor), 'memory_mb_max': 4096, 'pids_max': 512, 'sandbox_uid': SANDBOX_UID}
+        self.write_settings()
         self.state = self.tmp / 'run'
         self.foreign = set()
         self.mounted = set()
         self.umounts = []
+        self.binds = []
+        self.chowns = {}
+        self.on_bind = None
+        self.users = {UID: (str(self.home), GID), SANDBOX_UID: ('/nonexistent', SANDBOX_GID)}
         self.umount_ok = True
         self.events = []
         self.write_bundle(self.build_config())
@@ -106,6 +115,24 @@ class Fixture(unittest.TestCase):
         cfg['mounts'] = cfg['mounts'][:5] + [bind('/ort-cache', self.src['cache'])]
         return cfg
 
+    def write_settings(self):
+        self.config.write_text(json.dumps(self.settings))
+
+    def passwd(self, uid):
+        home, gid = self.users[uid]
+        return types.SimpleNamespace(pw_dir=home, pw_gid=gid)
+
+    def bind(self, fd, target, flags):
+        st = os.fstat(fd)
+        self.binds.append({'object': (st.st_dev, st.st_ino), 'target': target, 'flags': flags})
+        self.mounted.add(target)
+        if self.on_bind:
+            self.on_bind(target)
+
+    def ident(self, path):
+        st = os.lstat(path)
+        return (st.st_dev, st.st_ino)
+
     def write_bundle(self, cfg):
         (self.bundle / 'config.json').write_text(json.dumps(cfg))
 
@@ -130,9 +157,10 @@ class Fixture(unittest.TestCase):
         err = io.StringIO()
         with redirect_stderr(err):
             rc = launcher.main(argv, environ, euid=euid, config_path=str(self.config), state_base=str(self.state),
-                               home_of=lambda uid: str(self.home), trusted_uid=UID, uid_of=self.owner,
+                               passwd=self.passwd, trusted_uid=UID, uid_of=self.owner,
                                exec_fn=lambda path, a, e: subprocess.call(a, env=e),
-                               mounted_fn=lambda p: p in self.mounted, umount_fn=self.umount,
+                               mounted_fn=lambda p: p in self.mounted, umount_fn=self.umount, bind_fn=self.bind,
+                               chown_fn=lambda p, u, g: self.chowns.__setitem__(p, (u, g)),
                                pdeathsig_fn=lambda: self.events.append('pdeathsig'))
         self.stderr = err.getvalue()
         return rc
@@ -266,6 +294,125 @@ class LauncherRefusalTests(Fixture):
         self.run_refused(lambda c: c['mounts'][5]['options'].__setitem__(3, 'rbind'))
 
 
+class LauncherComputeShapeTests(Fixture):
+    """#3135: compute's sized tmpfs rows and its preparation rows, accepted only in a compute shape."""
+    def tmpfs(self, destination, *options):
+        return {'destination': destination, 'type': 'tmpfs', 'source': 'tmpfs', 'options': ['nosuid', 'nodev', *options]}
+
+    def compute(self, *binds):
+        cfg = self.build_config()
+        cfg['process']['args'] = ['/usr/bin/python3', '-I', '-S', '/guest.py']
+        cfg['mounts'] = [cfg['mounts'][0], self.tmpfs('/tmp', 'size=128m', 'mode=1777'),
+                         self.tmpfs('/home/worker', 'size=16m'), self.tmpfs('/work', 'size=256m', 'mode=0700'),
+                         self.tmpfs('/outputs', 'size=64m', 'mode=0700'), bind('/usr', '/usr'), *binds]
+        return cfg
+
+    def prepare(self):
+        return self.compute(bind('/cache', self.src['cache'], ro=False),
+                            {**bind('/root/control', self.src['control'], ro=False),
+                             'options': ['rw', 'nosuid', 'nodev', 'noexec', 'bind']})
+
+    def run_config(self, cfg):
+        self.write_bundle(cfg)
+        rc = self.launch(['run', str(self.bundle), ID])
+        written = self.written() if rc == 0 else None
+        stderr = self.stderr
+        self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
+        self.stderr = stderr
+        return rc, written
+
+    def test_accepts_both_compute_phases_with_sized_tmpfs(self):
+        for name, cfg in (('execution', self.compute(bind('/ort-cache', self.src['cache']))), ('prepare', self.prepare())):
+            with self.subTest(phase=name):
+                rc, written = self.run_config(cfg)
+                self.assertEqual(rc, 0, self.stderr)
+                tmpfs = {m['destination']: m['options'] for m in written['mounts'] if m['type'] == 'tmpfs'}
+                self.assertEqual(tmpfs['/work'], ['nosuid', 'nodev', 'size=256m', 'mode=0700'])
+                self.assertEqual(tmpfs['/outputs'], ['nosuid', 'nodev', 'size=64m', 'mode=0700'])
+
+    def test_refuses_a_writable_cache_in_execution(self):
+        for cfg in (self.compute(bind('/ort-cache', self.src['cache'], ro=False)),
+                    self.compute(bind('/cache', self.src['cache'], ro=False)),
+                    self.compute(bind('/root/control', self.src['control'], ro=False))):
+            with self.subTest(mounts=[m['destination'] for m in cfg['mounts']]):
+                self.assertEqual(self.run_config(cfg)[0], 2)
+
+    def test_refuses_preparation_rows_outside_the_compute_shape(self):
+        cases = {
+            'cache next to the execution cache': lambda c: c['mounts'].append(bind('/ort-cache', self.src['toolchain'])),
+            'workspace in prepare': lambda c: c['mounts'].append(bind('/workspace', self.src['ws'], ro=False)),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                cfg = self.prepare(); mutate(cfg)
+                self.assertEqual(self.run_config(cfg)[0], 2)
+        build = self.build_config()
+        build['mounts'].append(bind('/cache', self.src['registry'], ro=False))
+        self.assertEqual(self.run_config(build)[0], 2)
+        build = self.build_config()
+        build['mounts'].append(self.tmpfs('/work', 'size=256m', 'mode=0700'))
+        self.assertEqual(self.run_config(build)[0], 2)
+        native = self.native_config()
+        native['mounts'].append(bind('/cache', self.src['registry'], ro=False))
+        self.assertEqual(self.run_config(native)[0], 2)
+
+    def test_compute_tmpfs_sizes_are_exact(self):
+        for index, options in ((3, ['size=1g', 'mode=0700']), (3, ['mode=0700']), (4, ['size=64m', 'mode=0777']),
+                               (4, ['size=64m', 'mode=0700', 'noexec', 'size=1g'])):
+            with self.subTest(destination=index, options=options):
+                cfg = self.compute()
+                cfg['mounts'][index]['options'] = ['nosuid', 'nodev', *options]
+                self.assertEqual(self.run_config(cfg)[0], 2)
+        self.assertEqual(self.calls(), [], 'runsc ran for a refused compute shape')
+
+
+class LauncherWorkspacePathTests(Fixture):
+    """#3143: an npm workspace path may hold single inner spaces; nothing else is widened."""
+    def run_with_node_modules(self, destination, ro=True):
+        """Launch with the node_modules row at destination; returns (rc, written mount destinations)."""
+        cfg = self.build_config()
+        cfg['mounts'][9] = bind(destination, self.src['nm'], ro=ro)
+        self.write_bundle(cfg)
+        rc = self.launch(['run', str(self.bundle), ID])
+        written = [m['destination'] for m in self.written()['mounts']] if rc == 0 else []
+        stderr = self.stderr
+        self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
+        self.stderr = stderr
+        return rc, written
+
+    def test_accepts_inner_spaces_in_a_workspace_segment(self):
+        for destination in ('/workspace/packages/worker space/node_modules',
+                            '/workspace/my app/packages/a b c/node_modules'):
+            with self.subTest(destination=destination):
+                rc, written = self.run_with_node_modules(destination)
+                self.assertEqual(rc, 0, self.stderr)
+                self.assertIn(destination, written)
+
+    def test_refuses_traversal_edge_spaces_and_control_characters(self):
+        for destination in ('/workspace/../node_modules', '/workspace/packages/../node_modules',
+                            '/workspace/ worker/node_modules', '/workspace/worker /node_modules',
+                            '/workspace/worker  space/node_modules', '/workspace/ /node_modules',
+                            '/workspace/worker\tspace/node_modules', '/workspace/worker\nspace/node_modules',
+                            '/workspace/worker\x00space/node_modules', '/workspace/worker\u00a0space/node_modules',
+                            '/workspace/worker\rspace/node_modules', '/workspace/worker space/node_modules\n',
+                            'workspace/worker space/node_modules', '/workspace/worker$space/node_modules'):
+            with self.subTest(destination=destination):
+                self.assertEqual(self.run_with_node_modules(destination)[0], 2)
+                self.assertIn('refused', self.stderr)
+        self.assertEqual(self.calls(), [], 'runsc ran for a refused workspace path')
+
+    def test_spaced_workspace_mount_stays_read_only(self):
+        self.assertEqual(self.run_with_node_modules('/workspace/worker space/node_modules', ro=False)[0], 2)
+
+    def test_symlinked_source_for_a_spaced_workspace_is_refused(self):
+        link = self.tmp / 'src/link nm'
+        link.symlink_to(self.src['nm'])
+        cfg = self.build_config()
+        cfg['mounts'][9] = bind('/workspace/worker space/node_modules', str(link))
+        self.write_bundle(cfg)
+        self.assertEqual(self.launch(['run', str(self.bundle), ID]), 2)
+
+
 class LauncherArgvTests(Fixture):
     def test_run_uses_fixed_flags_root_and_empty_env(self):
         self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
@@ -286,7 +433,7 @@ class LauncherArgvTests(Fixture):
     def test_run_writes_limits_cgroup_and_hardened_mounts(self):
         self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
         cfg = self.written()
-        self.assertEqual(cfg['root'], {'path': str(self.bundle / 'rootfs'), 'readonly': False})
+        self.assertEqual(cfg['root'], {'path': self.root() + '/mounts/rootfs', 'readonly': False})
         self.assertEqual(cfg['linux']['resources'], {
             'memory': {'limit': (2048 + 64) * MIB, 'swap': (2048 + 64) * MIB},
             'cpu': {'quota': 200000, 'period': 100000}, 'pids': {'limit': 512}})
@@ -324,7 +471,7 @@ class LauncherDeleteTests(Fixture):
         Path(netns).write_text('')
         self.mounted.add(netns)
         self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
-        self.assertEqual(self.umounts, [netns])
+        self.assertEqual(self.umounts[0], netns)
         self.assertFalse(os.path.lexists(self.root()))
         self.assertEqual(self.launch(['delete', ID]), 0, 'deleting a gone sandbox is a no-op')
 
@@ -339,19 +486,186 @@ class LauncherDeleteTests(Fixture):
         self.assertTrue(os.path.isdir(self.root()))
 
 
+class LauncherUserNamespaceTests(Fixture):
+    """B2: sandbox root is the dedicated jarvis-sandbox uid on the host; the worker stays 1:1."""
+
+    def test_run_maps_sandbox_root_to_the_sandbox_uid_and_the_worker_one_to_one(self):
+        self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
+        linux = self.written()['linux']
+        self.assertEqual(sorted(n['type'] for n in linux['namespaces']),
+                         ['ipc', 'mount', 'network', 'pid', 'user', 'uts'])
+        self.assertEqual(linux['uidMappings'], [{'containerID': 0, 'hostID': SANDBOX_UID, 'size': 1},
+                                                {'containerID': UID, 'hostID': UID, 'size': 1}])
+        self.assertEqual(linux['gidMappings'], [{'containerID': 0, 'hostID': SANDBOX_GID, 'size': 1},
+                                                {'containerID': GID, 'hostID': GID, 'size': 1}])
+
+    def assertRefused(self, argv):
+        self.assertNotEqual(self.launch(argv), 0)
+        self.assertRegex(self.stderr, r'\Ajarvis-runsc: refused: [^\n]+\n\Z')
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(os.path.lexists(self.root()))
+
+    def test_launcher_config_needs_a_sandbox_uid(self):
+        for bad in (None, 0, -1, '1500000', True):
+            with self.subTest(sandbox_uid=bad):
+                if bad is None:
+                    self.settings.pop('sandbox_uid')
+                else:
+                    self.settings['sandbox_uid'] = bad
+                self.write_settings()
+                self.assertRefused(['run', str(self.bundle), ID])
+
+    def test_sandbox_uid_must_not_be_the_caller_or_share_its_group(self):
+        self.settings['sandbox_uid'] = UID
+        self.write_settings()
+        self.assertRefused(['run', str(self.bundle), ID])
+        self.settings['sandbox_uid'] = SANDBOX_UID
+        self.write_settings()
+        for gid in (0, GID):
+            self.users[SANDBOX_UID] = ('/nonexistent', gid)
+            self.assertRefused(['run', str(self.bundle), ID])
+        del self.users[SANDBOX_UID]  # the configured user was removed from the host
+        self.assertRefused(['run', str(self.bundle), ID])
+
+    def test_caller_cannot_supply_a_user_namespace_or_mappings(self):
+        cfg = self.build_config()
+        cfg['linux']['namespaces'].append({'type': 'user'})
+        self.write_bundle(cfg)
+        self.assertRefused(['run', str(self.bundle), ID])
+        cfg = self.build_config()
+        cfg['linux']['uidMappings'] = [{'containerID': 0, 'hostID': 0, 'size': 1}]
+        self.write_bundle(cfg)
+        self.assertRefused(['run', str(self.bundle), ID])
+
+
+class LauncherStagingTests(Fixture):
+    """B9: runsc only ever sees root-owned bind mounts of the directories that were validated."""
+
+    def test_rootfs_and_caller_sources_are_staged_under_the_state_dir(self):
+        cfg_in = self.build_config()
+        self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
+        cfg, staged = self.written(), self.root() + '/mounts'
+        for d in (self.root(), staged):
+            self.assertEqual(oct(os.stat(d).st_mode & 0o777), '0o710', d)
+            self.assertEqual(self.chowns[d], (0, SANDBOX_GID), 'only the sandbox group may traverse')
+        self.assertEqual(cfg['root']['path'], staged + '/rootfs')
+        sources = [m['source'] for m in cfg_in['mounts'] if m['type'] == 'bind' and m['source'] not in ('/usr', '/etc/alternatives')]
+        want = {staged + '/rootfs': self.ident(self.bundle / 'rootfs')}
+        want.update({f'{staged}/{n}': self.ident(src) for n, src in enumerate(sources)})
+        self.assertEqual({b['target']: b['object'] for b in self.binds}, want)
+        by_dst = {m['destination']: m for m in cfg['mounts']}
+        self.assertEqual(by_dst['/usr']['source'], '/usr')
+        self.assertEqual(by_dst['/etc/alternatives']['source'], '/etc/alternatives')
+        for m in cfg['mounts']:
+            if m['type'] == 'bind' and m['destination'] not in ('/usr', '/etc/alternatives'):
+                self.assertRegex(m['source'], '^' + staged + r'/[0-9]+\Z')
+        flags = {b['target']: b['flags'] for b in self.binds}
+        nosuid_nodev = launcher.MS_NOSUID | launcher.MS_NODEV
+        self.assertEqual(flags[by_dst['/toolchain']['source']], nosuid_nodev | launcher.MS_RDONLY)
+        self.assertEqual(flags[by_dst['/workspace']['source']], nosuid_nodev)
+        self.assertEqual(flags[by_dst['/root/control']['source']], nosuid_nodev | launcher.MS_NOEXEC)
+        self.assertEqual(flags[staged + '/rootfs'], nosuid_nodev)
+
+    def test_source_swapped_for_a_symlink_after_validation_is_refused_and_unwound(self):
+        victim = self.tmp / 'victim'
+        victim.mkdir()
+        self.mark_foreign(victim)
+
+        def swap(target):
+            if target.endswith('/rootfs'):  # after validation, before /toolchain is opened for staging
+                os.rename(self.src['toolchain'], self.src['toolchain'] + '.old')
+                os.symlink(victim, self.src['toolchain'])
+        self.on_bind = swap
+        self.assertNotEqual(self.launch(['run', str(self.bundle), ID]), 0)
+        self.assertEqual(self.stderr, 'jarvis-runsc: refused: mount source\n')
+        self.assertEqual(self.calls(), [])
+        self.assertNotIn(self.ident(victim), [b['object'] for b in self.binds])
+        self.assertEqual(self.mounted, set(), 'every staged mount is unmounted on refusal')
+        self.assertFalse(os.path.lexists(self.root()))
+
+    def test_delete_unmounts_and_removes_every_staged_mount(self):
+        self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
+        targets = {b['target'] for b in self.binds}
+        self.assertEqual(len(targets), 7)
+        self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
+        self.assertEqual(set(self.umounts), targets)
+        self.assertEqual(self.mounted, set())
+        self.assertFalse(os.path.lexists(self.root()))
+        self.assertTrue(os.path.isdir(self.src['ws']) and os.path.isdir(self.bundle / 'rootfs'))
+
+    def test_delete_keeps_state_and_sources_while_a_staged_mount_is_busy(self):
+        self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
+        (Path(self.src['ws']) / 'keep').write_text('x')
+        ws_target = next(m['source'] for m in self.written()['mounts'] if m['destination'] == '/workspace')
+        os.symlink(Path(self.src['ws']) / 'keep', Path(ws_target) / 'keep')  # stands in for the mounted content
+        self.umount_ok = False
+        self.assertNotEqual(self.launch(['delete', ID]), 0)
+        self.assertEqual(self.stderr, 'jarvis-runsc: refused: mount busy\n')
+        self.assertTrue(os.path.isdir(ws_target))
+        self.assertEqual((Path(self.src['ws']) / 'keep').read_text(), 'x')
+
+
+class LauncherIdempotentDeleteTests(Fixture):
+    """B3: Rust retention deletes by id after the caller is gone; repeats must be harmless."""
+
+    def test_delete_twice_and_after_the_caller_bundle_is_gone(self):
+        self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
+        for path in (self.bundle, self.home):  # the dead caller's private dir has been cleaned up
+            shutil.rmtree(path)
+        self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
+        self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
+        self.assertFalse(os.path.lexists(self.root()))
+        self.assertEqual(self.mounted, set())
+
+    def test_delete_finishes_a_half_done_delete(self):
+        self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
+        root = Path(self.root())
+        first = sorted((root / 'mounts').iterdir())[0]
+        self.mounted.discard(str(first))
+        first.rmdir()  # an earlier delete got this far before it was killed
+        (root / 'bundle/config.json').unlink()
+        self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
+        self.assertFalse(os.path.lexists(root))
+        self.assertEqual(self.mounted, set())
+
+    def test_delete_cleans_up_a_run_that_never_reached_runsc(self):
+        root = Path(self.root())
+        (root / 'mounts/0').mkdir(parents=True)
+        self.mounted.add(str(root / 'mounts/0'))
+        self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
+        self.assertFalse(os.path.lexists(root))
+        self.assertEqual(self.mounted, set())
+
+
 class LauncherSchemaTests(Fixture):
     def test_accepts_every_config_oci_bundle_writes(self):
-        configs = {'build': self.build_config(), 'native': self.native_config(), 'compute': self.compute_config()}
-        backend = SCRIPTS / 'sandbox_backend.py'
-        if backend.exists():  # #3000: the real writer, when it has landed
-            spec = importlib.util.spec_from_file_location('sandbox_backend', backend)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            self.assertTrue(hasattr(module, 'oci_bundle'))
-        for mode, cfg in configs.items():
+        """B10: the real writer, not hand-written fixtures, must pass the launcher's own schema check."""
+        spec = importlib.util.spec_from_file_location('sandbox_backend', SCRIPTS / 'sandbox_backend.py')
+        sandbox = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sandbox)
+        src = self.src
+        mounts = {
+            'build': [('/usr', '/usr', True), ('/etc/alternatives', '/etc/alternatives', True),
+                      ('/workspace', src['ws'], False), ('/root/control', src['control'], False),
+                      ('/toolchain', src['toolchain'], True), ('/cargo/registry', src['registry'], True),
+                      ('/workspace/web/node_modules', src['nm'], True), ('/build-cache', src['cache'], False),
+                      ('/workspace/packages/worker space/node_modules', src['registry'], True)],
+            'native': [('/usr', src['guest-usr'], True), ('/native', src['native'], True)],
+            'compute': [('/usr', '/usr', True), ('/ort-cache', src['cache'], True)],
+            # #3135: dependency preparation, a writable cache plus the proxy mailbox.
+            'compute-prepare': [('/usr', '/usr', True), ('/cache', src['cache'], False),
+                                ('/root/control', src['control'], False)],
+        }
+        entries = [('etc', 0o040755, b'', 0, 0), ('etc/hosts', 0o100644, b'127.0.0.1 localhost\n', 0, 0),
+                   ('guest.py', 0o100400, b'pass\n', 0, 0)]
+        for mode, rows in mounts.items():
             with self.subTest(mode=mode):
-                self.write_bundle(copy.deepcopy(cfg))
+                shutil.rmtree(self.bundle)
+                config_path, _ = sandbox.oci_bundle(entries, rows, mode.split('-')[0], private_dir=self.bundle.parent,
+                                                    memory_mb=2048)
+                self.assertEqual(config_path, self.bundle / 'config.json')
                 self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
+                self.assertEqual(self.written()['process']['args'], json.loads(config_path.read_text())['process']['args'])
                 self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
 
 

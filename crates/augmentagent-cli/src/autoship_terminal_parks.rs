@@ -177,6 +177,52 @@ impl WorkflowStore {
         Ok(migrated)
     }
 
+    /// Discard and restart eligible evidence/custody parks when the reversible
+    /// rollout is enabled. The old episode remains immutable behind its
+    /// unrecoverable frontier; protected workflow fences still take precedence.
+    pub(crate) fn recover_terminal_parks(
+        &mut self,
+        repository: &str,
+        now: i64,
+        enabled: bool,
+    ) -> Result<usize> {
+        if !enabled {
+            return Ok(0);
+        }
+        let (issue, pr_prefix) = prefixes(repository);
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, String, i64, Option<u64>)> = tx
+            .prepare(
+                "SELECT id,checkpoint,generation,pr FROM workflow WHERE lease_until<=?1
+                 AND (substr(id,1,length(?2))=?2 OR substr(id,1,length(?3))=?3)
+                 AND json_valid(checkpoint) AND json_extract(checkpoint,'$.stage')='scope'
+                 ORDER BY heartbeat_at,id LIMIT 64",
+            )?
+            .query_map(params![now, issue, pr_prefix], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut moved = 0;
+        for (id, raw, generation, pr) in rows {
+            let Ok(cp) = serde_json::from_str::<Checkpoint>(&raw) else { continue };
+            if !TERMINAL_PARK_RECOVERY_REASONS.iter().any(|(reason, action)|
+                cp.next.reason == *reason && cp.next.action == *action)
+                || !movable(&tx, &id)?
+            {
+                continue;
+            }
+            let worktree = qualification_schedule::context(&tx, &id, &cp.binding)
+                .ok()
+                .flatten()
+                .map(|context| context.worktree);
+            reverify(&tx, &id, generation, &cp, pr, "automatic_terminal_park_recovery", worktree.as_deref(), now)?;
+            moved += 1;
+            if moved == BATCH {
+                break;
+            }
+        }
+        tx.commit()?;
+        Ok(moved)
+    }
+
     /// Free worker maintenance (#2356). An original-verifier hold whose
     /// retained source is missing (or whose free recovery window elapsed)
     /// can never be recovered; record it and re-verify from scratch. #2370:
@@ -258,7 +304,8 @@ impl WorkflowStore {
             }
         }
         tx.commit()?;
-        Ok(moved)
+        let restarted = self.recover_terminal_parks(repository, now, terminal_park_recovery_enabled())?;
+        Ok(moved + restarted)
     }
 
     /// The free recovery inspection found the retained source unavailable and
@@ -373,6 +420,44 @@ mod tests {
             .filter(|(_, k, _, _)| k == kind)
             .map(|(_, _, payload, _)| serde_json::from_str(&payload).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn enabled_terminal_park_recovery_restarts_every_registered_reason_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkflowStore::open(&dir.path().join("workflow.db")).unwrap();
+        for (index, (reason, action)) in TERMINAL_PARK_RECOVERY_REASONS.iter().enumerate() {
+            let id = format!("owner/repo#{}", 2800 + index);
+            let binding = park_evidence(&mut store, &id, &dir.path().join(format!("gone-{index}")), None, 1);
+            let lease = store.claim(&id, "park", 5, 100).unwrap().unwrap();
+            let mut checkpoint = store.snapshot(&id).unwrap().unwrap().checkpoint;
+            checkpoint.next = NextAction { reason: (*reason).into(), action: (*action).into(), eligible_at_ms: 0 };
+            store.checkpoint(&lease, &checkpoint, 6).unwrap();
+            store.release(&lease, 7).unwrap();
+            store.conn.execute(
+                "INSERT INTO bounded_attempt(workflow,purpose,binding,attempts) VALUES(?1,?2,?3,1)",
+                params![id, "original-verifier", &binding.head],
+            ).unwrap();
+            let before = store.snapshot(&id).unwrap().unwrap();
+            assert_eq!(store.recover_terminal_parks("owner/repo", 9, false).unwrap(), 0);
+            assert_eq!(store.snapshot(&id).unwrap().unwrap().checkpoint.next.reason, *reason);
+            assert_eq!(store.recover_terminal_parks("owner/repo", 10, true).unwrap(), 1);
+            let fresh = store.snapshot(&id).unwrap().unwrap();
+            assert_eq!(fresh.checkpoint.next.reason, REVERIFY_REASON);
+            assert_eq!(
+                (fresh.attempts, fresh.wall_ms, fresh.model_calls, fresh.tokens),
+                (before.attempts, before.wall_ms, before.model_calls, before.tokens),
+            );
+            let audits = audit(&store, &id, UNRECOVERABLE);
+            assert_eq!(audits.len(), 1);
+            assert_eq!(audits[0]["prior_checkpoint"], serde_json::to_string(&before.checkpoint).unwrap());
+            assert_eq!(audits[0]["lost"]["bounded_attempts"], serde_json::json!([["original-verifier", binding.head.as_str()]]));
+            assert_eq!(store.recover_terminal_parks("owner/repo", 11, true).unwrap(), 0);
+            assert_eq!(audit(&store, &id, UNRECOVERABLE).len(), 1);
+            let claim = store.claim_productive_for_binding(&id, "fresh", 12, 100, &binding).unwrap().unwrap();
+            assert_eq!(store.scope_stage_response(&claim, &binding, OLD_KEY, 13).unwrap(), None);
+            store.release(&claim, 14).unwrap();
+        }
     }
 
     #[test]

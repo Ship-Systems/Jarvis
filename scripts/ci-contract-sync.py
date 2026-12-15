@@ -11,7 +11,12 @@ CONTRACT=ROOT/'scripts/ci-contract.json'
 EXCLUDED={'autonomous-code-scanner.yml':'scheduled autonomous scanner and issue reporting',
           'issue-to-pr.yml':'issue-driven implementation and publication, not PR validation',
           'claude-pr-review.yml':'optional comment-only external review',
-          'rust-cache.yml':'main-branch Rust dependency cache warming, not PR validation'}
+          'rust-cache.yml':'main-branch Rust dependency cache warming, not PR validation',
+          'gvisor-conformance.yml':'main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation'}
+
+# Base and head of the change under test: the pull request's, or in the merge
+# queue the group's (its base branch tip and the group commit).
+SHA_INPUT = {side: '${{ github.event.pull_request.'+side+'.sha || github.event.merge_group.'+side+'_sha }}' for side in ('base','head')}
 
 PR_CONCURRENCY = {
  'group': "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}",
@@ -106,14 +111,15 @@ def generate(root=ROOT):
                     if previous:
                         body=old['commands'][previous.group(1)]['body']
                     else:body=step['run']
-                    body=body.replace('${{ github.event.pull_request.base.sha }}','${CI_CONTRACT_BASE}').replace('${{ github.event.pull_request.head.sha }}','${CI_CONTRACT_HEAD}')
+                    for side,variable in (('base','${CI_CONTRACT_BASE}'),('head','${CI_CONTRACT_HEAD}')):
+                        body=body.replace(SHA_INPUT[side],variable).replace('${{ github.event.pull_request.'+side+'.sha }}',variable)
                     if '${{' in body:raise ValueError('unresolved expression in '+identifier)
                     if identifier in commands:raise ValueError('duplicate workflow stem '+source.stem)
                     commands[identifier]={'body':body,'shell':step.get('shell',job.get('defaults',{}).get('run',{}).get('shell',data.get('defaults',{}).get('run',{}).get('shell','bash')))}
                     if previous and 'vm_provisioning' in old['commands'][previous.group(1)]:
                         commands[identifier]['vm_provisioning']=old['commands'][previous.group(1)]['vm_provisioning']
                     wrapper=f'python3 "${{{{ github.workspace }}}}/scripts/ci-contract.py" step --hosted --id {identifier}'
-                    if '${CI_CONTRACT_BASE}' in body:wrapper+=' --input-base "${{ github.event.pull_request.base.sha }}" --input-head "${{ github.event.pull_request.head.sha }}"'
+                    if '${CI_CONTRACT_BASE}' in body:wrapper+=' --input-base "'+SHA_INPUT['base']+'" --input-head "'+SHA_INPUT['head']+'"'
                     replacement=json.dumps(wrapper)+('' if raw[run_node.end_mark.index:run_node.end_mark.index+1]=='\n' else '\n')
                     replacements.append((run_node.start_mark.index,run_node.end_mark.index,replacement))
                     row.pop('run');row['command_id']=identifier
