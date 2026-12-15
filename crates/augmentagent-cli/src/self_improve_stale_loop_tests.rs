@@ -457,5 +457,6 @@ async fn worker_posts_one_give_up_comment_per_park() {
     let log = std::fs::read_to_string(std::env::var("AUTOSHIP_STALE_GH_LOG").unwrap()).unwrap_or_default();
     let comments = log.lines().filter(|line| line.contains("\"comment\"") && line.contains(stale_loop::GIVE_UP_REPEATED_REFUSAL)).count();
     let labels = log.lines().filter(|line| line.contains("--add-label") && line.contains(GAVE_UP_LABEL)).count();
-    assert_eq!((comments, labels), (1, 1), "a parked issue was re-parked on later refusals:\n{log}");
+    // #3565: a park escalates once and never labels the issue out of the pool.
+    assert_eq!((comments, labels), (1, 0), "a parked issue was re-parked on later refusals:\n{log}");
 }
