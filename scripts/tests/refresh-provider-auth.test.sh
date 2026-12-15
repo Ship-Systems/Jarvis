@@ -22,13 +22,13 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/bin"; HOME_DIR="$TMP/home"; STATE="$TMP/state"; CALLS="$TMP/calls"; POSTS="$TMP/posts"
 mkdir -p "$BIN" "$HOME_DIR/.claude" "$HOME_DIR/.codex"
-SECRETS='sk-ant-oat01-ACCESSSECRET sk-ant-ort01-REFRESHSECRET codex-refresh-SECRET codex-id-SECRET'
+SECRETS='fake-claude-access-SECRET fake-claude-refresh-SECRET codex-refresh-SECRET codex-id-SECRET'
 now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 HOUR=3600000
 
 # Credential writers. Codex's access token is a JWT whose payload carries exp.
 claude_cred() { # EXPIRES_AT_MS
-  printf '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-ACCESSSECRET","refreshToken":"sk-ant-ort01-REFRESHSECRET","expiresAt":%s}}\n' "$1" \
+  printf '{"claudeAiOauth":{"accessToken":"fake-claude-access-SECRET","refreshToken":"fake-claude-refresh-SECRET","expiresAt":%s}}\n' "$1" \
     > "$HOME_DIR/.claude/.credentials.json"
 }
 codex_cred() { # EXPIRES_AT_MS
@@ -46,10 +46,10 @@ PY
 cat > "$BIN/claude" <<EOF
 #!/usr/bin/env bash
 echo "claude \$* cwd=\$PWD entries=\$(ls -A | wc -l | tr -d ' ')" >> "$CALLS"
-echo "debug: sk-ant-oat01-ACCESSSECRET"; echo "debug: sk-ant-oat01-ACCESSSECRET" >&2
+echo "debug: fake-claude-access-SECRET"; echo "debug: fake-claude-access-SECRET" >&2
 [ -n "\${FAKE_CLAUDE_HANG:-}" ] && exec sleep 30
 if [ -n "\${FAKE_CLAUDE_NEW_EXP:-}" ]; then
-  printf '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-ACCESSSECRET","refreshToken":"sk-ant-ort01-REFRESHSECRET","expiresAt":%s}}\n' "\$FAKE_CLAUDE_NEW_EXP" > "\$HOME/.claude/.credentials.json"
+  printf '{"claudeAiOauth":{"accessToken":"fake-claude-access-SECRET","refreshToken":"fake-claude-refresh-SECRET","expiresAt":%s}}\n' "\$FAKE_CLAUDE_NEW_EXP" > "\$HOME/.claude/.credentials.json"
 fi
 echo ok
 exit "\${FAKE_CLAUDE_EXIT:-0}"
