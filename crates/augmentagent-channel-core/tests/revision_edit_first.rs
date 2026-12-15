@@ -317,6 +317,22 @@ async fn needs_context_escalates_to_retrieval_once() {
 }
 
 #[tokio::test]
+async fn revision_with_grounded_facts_appends_sources_block() {
+    let f = fixture();
+    let agent = Recorder::default()
+        .edit("NEEDS_CONTEXT: the meeting link")
+        .evidence(json!({
+            "action":"ready",
+            "facts":[{"text":"join URL for Tue 10:00 sync","source_ids":["m01"]}],
+            "gaps":[]
+        }))
+        .full("Here is the link.");
+    let draft = revise(&f, &agent, "include the meeting link", config()).await;
+    let (_, sources) = augmentagent_approval_discord::split_sources(&draft);
+    assert!(sources.iter().any(|source| source.contains("m01 — join URL")), "{sources:?}");
+}
+
+#[tokio::test]
 async fn malformed_edit_response_retries_then_falls_back_to_full_path() {
     let f = fixture();
     let agent = Recorder::default()
@@ -499,7 +515,7 @@ async fn propose_event_answer_stages_one_pending_calendar_card() {
     f.email.account_entity_id = Some(entity);
     let start = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
     let reply = format!(
-        r#"PROPOSE_EVENT: {{\"summary\":\"Planning\",\"start_datetime\":\"{start}\",\"duration_minutes\":30,\"attendees\":[\"peer@example.invalid\"],\"create_meeting_room\":true}}"#
+        r#"PROPOSE_EVENT: {{"summary":"Planning","start_datetime":"{start}","duration_minutes":30,"attendees":["peer@example.invalid"],"create_meeting_room":true}}"#
     );
     let agent = Recorder::default().edit(&reply);
     let error = redraft_with(

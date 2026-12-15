@@ -450,7 +450,7 @@ pub fn scan_producer_sites(root: &Path) -> BTreeMap<(String, &'static str), usiz
 /// Lines outside `#[cfg(test)]` items and outside
 /// `// producer-scan: off` … `// producer-scan: on` (the registry below).
 #[cfg(test)]
-fn non_test_lines(text: &str) -> Vec<&str> {
+pub(crate) fn non_test_lines(text: &str) -> Vec<&str> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut i = 0;
