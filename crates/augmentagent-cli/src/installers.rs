@@ -29,6 +29,27 @@ fn scripts_dir() -> String {
     std::env::var("AUGMENTAGENT_SCRIPTS_DIR").unwrap_or_else(|_| "scripts".to_string())
 }
 
+pub(crate) fn valid_tenant_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 63
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(
+            "tenant name must be 1-63 lowercase letters, digits, or internal hyphens".into(),
+        );
+    }
+    Ok(())
+}
+
+fn parse_tenant_name(name: &str) -> Result<String, String> {
+    valid_tenant_name(name)?;
+    Ok(name.to_owned())
+}
+
 /// Where the systemd unit templates live (browser-sidecar uses these directly
 /// rather than via a shell installer). Override with `AUGMENTAGENT_SYSTEMD_DIR`.
 fn systemd_dir() -> String {
@@ -126,7 +147,7 @@ pub enum InstallComponent {
     /// must be lowercase `[a-z0-9-]`; the underlying script enforces this.
     Tenant {
         /// Tenant slug (lowercase `[a-z0-9-]`, no leading/trailing `-`).
-        #[arg(long)]
+        #[arg(long, value_parser = parse_tenant_name)]
         name: String,
         #[command(flatten)]
         flags: InstallFlags,
@@ -173,7 +194,7 @@ pub enum UninstallComponent {
     /// Multi-tenant daemon (`scripts/uninstall-tenant.sh <name>`).
     Tenant {
         /// Tenant slug (lowercase `[a-z0-9-]`, no leading/trailing `-`).
-        #[arg(long)]
+        #[arg(long, value_parser = parse_tenant_name)]
         name: String,
         #[command(flatten)]
         flags: UninstallFlags,
@@ -1039,6 +1060,33 @@ pub async fn run_uninstall(component: UninstallComponent) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn tenant_name_parser_rejects_traversal_and_bad_slugs() {
+        for name in ["acme", "code-coffee"] {
+            assert!(
+                crate::Cli::try_parse_from(["augmentagent", "install", "tenant", "--name", name])
+                    .is_ok()
+            );
+            assert!(
+                crate::Cli::try_parse_from(["augmentagent", "uninstall", "tenant", "--name", name])
+                    .is_ok()
+            );
+        }
+
+        let too_long = "a".repeat(64);
+        for name in ["..", "../x", "a/b", "-x", "x-", "Acme", "a b", "", too_long.as_str()] {
+            assert!(
+                crate::Cli::try_parse_from(["augmentagent", "install", "tenant", "--name", name])
+                    .is_err()
+            );
+            assert!(
+                crate::Cli::try_parse_from(["augmentagent", "uninstall", "tenant", "--name", name])
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn macos_tenant_plan_keeps_existing_env_and_never_removes_data() {

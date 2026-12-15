@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -307,9 +308,10 @@ func TestMediaAndQuoteMetadataReachTheWire(t *testing.T) {
 	s.registerConn(server)
 	defer s.unregisterConn(server)
 	chat, _ := types.ParseJID("15551234567@s.whatsapp.net")
+	alt, _ := types.ParseJID("15551234567@s.whatsapp.net")
 	event := &events.Message{
 		Info: types.MessageInfo{
-			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+			MessageSource: types.MessageSource{Chat: chat, Sender: chat, SenderAlt: alt},
 			ID:            "image-1", Timestamp: time.Unix(100, 0),
 		},
 		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
@@ -331,6 +333,9 @@ func TestMediaAndQuoteMetadataReachTheWire(t *testing.T) {
 	if err := json.Unmarshal(line, &frame); err != nil {
 		t.Fatal(err)
 	}
+	if frame["sender_alt"] != "15551234567@s.whatsapp.net" {
+		t.Fatalf("sender alternate identity lost: %+v", frame)
+	}
 	if frame["quoted_message_id"] != "quoted-1" || frame["text"] != "look at this" {
 		t.Fatalf("quote or caption lost: %+v", frame)
 	}
@@ -341,6 +346,39 @@ func TestMediaAndQuoteMetadataReachTheWire(t *testing.T) {
 	mentions, ok := frame["mentioned_jids"].([]interface{})
 	if !ok || len(mentions) != 1 || mentions[0] != "2@s.whatsapp.net" {
 		t.Fatalf("mentions lost: %+v", frame)
+	}
+}
+
+func TestEditCarriesOriginalMessageID(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	s := &sidecar{}
+	s.registerConn(server)
+	defer s.unregisterConn(server)
+	chat, _ := types.ParseJID("15551234567@s.whatsapp.net")
+	event := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+			ID: "edit-event", Timestamp: time.Unix(100, 0),
+		},
+		IsEdit: true,
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Key: &waCommon.MessageKey{ID: strptr("original-message")},
+		}},
+	}
+	go s.handleWAEvent(event)
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := bufio.NewReader(client).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame map[string]interface{}
+	if err := json.Unmarshal(line, &frame); err != nil {
+		t.Fatal(err)
+	}
+	if frame["quoted_message_id"] != "original-message" {
+		t.Fatalf("edit target lost: %+v", frame)
 	}
 }
 

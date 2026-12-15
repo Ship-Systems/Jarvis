@@ -138,3 +138,15 @@ test("a bad cursor never reaches the daemon; a missing action says so", async (t
   assert.equal(gone.status, 404);
   assert.match(gone.html, /That action no longer exists/);
 });
+
+test("an Instagram conversation names the network and shows handles, not internal ids", async (t) => {
+  await fakeDaemon(t, () => ({ ok: true, conversation: view({
+    platform: "socialapi", counterpart: "juliemauskop <socialapi:instagram:1174961678327487>", subject: "[Instagram DM from juliemauskop]",
+    messages: [{ message_id: "i1", sender: "juliemauskop <socialapi:instagram:1174961678327487>", body: "Back in SF", timestamp_ms: Date.UTC(2030, 0, 7, 14, 0), from_me: false, is_trigger: true }],
+    open_link: null,
+  }) }));
+  const get = await startApp(t);
+  const { html } = await get("/web/approvals/a-1/conversation");
+  assert.ok(!html.includes("socialapi:"), html);
+  assert.match(html, /juliemauskop/);
+});
