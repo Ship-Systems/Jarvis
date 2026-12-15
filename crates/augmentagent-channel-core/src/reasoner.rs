@@ -4335,6 +4335,28 @@ mod tests {
     /// path-scopes Read/Write/Edit/Glob/Grep to the wiki root. Without
     /// this, the `wiki-ask.md` "scoped to the wiki root" claim is
     /// prompt-as-policy, not policy.
+    /// Inbound trust D9/D10: the guard adds the session env and one
+    /// PreToolUse hook running `<bin> inbound hook`, and keeps every hook the
+    /// preset already had.
+    #[test]
+    fn install_trust_guard_adds_session_env_and_the_inbound_hook() {
+        let mut opts = ask_opts(std::path::PathBuf::from("/wiki"), std::path::PathBuf::from("/repo"));
+        let before: serde_json::Value = serde_json::from_str(opts.settings_json.as_deref().unwrap_or("{}")).unwrap();
+        let before_groups = before["hooks"]["PreToolUse"].as_array().map_or(0, Vec::len);
+        install_trust_guard(&mut opts, std::path::Path::new("/repo/target/release/augmentagent"), "web:t:u", true, std::path::Path::new("/data/agent.db"));
+        // The last value wins when the CLI is spawned.
+        let env = |k: &str| opts.env.iter().rev().find(|(name, _)| name == k).map(|(_, v)| v.clone());
+        assert_eq!(env("AUGMENTAGENT_AGENT_SESSION").as_deref(), Some("web:t:u"));
+        assert_eq!(env("AUGMENTAGENT_OWNER_PRESENT").as_deref(), Some("1"));
+        assert_eq!(env("AUGMENTAGENT_DB").as_deref(), Some("/data/agent.db"));
+        let after: serde_json::Value = serde_json::from_str(opts.settings_json.as_deref().unwrap()).unwrap();
+        let groups = after["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), before_groups + 1, "existing hooks are kept");
+        let last = groups.last().unwrap();
+        assert_eq!(last["matcher"], augmentagent_trust::hook::HOOK_MATCHER);
+        assert_eq!(last["hooks"][0]["command"], "/repo/target/release/augmentagent inbound hook");
+    }
+
     #[test]
     fn ask_opts_installs_pretool_use_hook_for_file_tools() {
         let repo = tempfile::tempdir().expect("repo tmpdir");
