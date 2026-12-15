@@ -22,11 +22,13 @@ pub mod auth;
 pub mod channel;
 pub mod contact;
 pub mod control;
+pub mod conversation_view;
 mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
 pub mod parity;
 pub mod owner;
+pub mod surface;
 pub mod types;
 
 pub use api::{default_socket_path, WaClient, WaError};
@@ -43,7 +45,7 @@ pub use control::{
 pub use owner::{admit, admit_and_record, Admission, RejectReason};
 pub use types::{
     extract_device_phone, extract_sender_jid, is_whatsapp_email, Jid, WaContact, WaEvent,
-    WaMessage, ACCOUNT_PREFIX,
+    WaMessage, WaMessageMetadata, ACCOUNT_PREFIX,
 };
 
 /// Platform discriminator used in `Email::platform` and
