@@ -4,7 +4,16 @@ use async_trait::async_trait;
 use augmentagent_approval_discord::{ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker};
 use augmentagent_channel_whatsapp::{WaClient, WaMessage, WhatsappControlConfig, WhatsappControlSurface};
 use augmentagent_store::approval_cards::ApprovalCardState;
-use augmentagent_store::{ActionStatus, Email, Store, SurfacePlatform};
+use augmentagent_phone::{tools::ToolServer, DialRequest, OwnerLink, PhoneConfig, PhoneService, ProviderError, SystemClock, Telephony};
+use augmentagent_store::owner::ControlConversationKind;
+use augmentagent_store::{ActionStatus, Email, Store, SurfaceAccountRef, SurfaceConversationRef, SurfaceOwnerRef, SurfacePlatform};
+
+struct NoPhone;
+#[async_trait]
+impl Telephony for NoPhone {
+    async fn create(&self, _: DialRequest) -> Result<String, ProviderError> { Ok("fixture".into()) }
+    async fn hangup(&self, _: &str) -> Result<(), ProviderError> { Ok(()) }
+}
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -56,8 +65,9 @@ fn email(id: &str) -> Email {
 }
 
 fn owner_says(id: &str, text: &str, quoted: &str) -> WaMessage {
-    serde_json::from_value(json!({"id":id,"chat":CHAT,"sender":CHAT,"text":text,"timestamp":1,
-        "from_me":false,"quoted_message_id":quoted}))
+    // The admitted owner, writing from another of their devices.
+    serde_json::from_value(json!({"id":id,"chat":CHAT,"sender":"12025550111:8@s.whatsapp.net",
+        "text":text,"timestamp":1,"from_me":true,"agent_outbound":false,"quoted_message_id":quoted}))
     .unwrap()
 }
 
@@ -104,6 +114,16 @@ async fn surface() -> Fixture {
     });
     let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
     store.allow_whatsapp_outbound(CHAT).unwrap();
+    let linked = augmentagent_channel_whatsapp::Jid::new("12025550111:2@s.whatsapp.net");
+    let account = SurfaceAccountRef::new(SurfacePlatform::new("whatsapp").unwrap(), "device:12025550111").unwrap();
+    let owner = SurfaceOwnerRef::new(account.clone(), linked.bare()).unwrap();
+    store.bind_surface_owner(&owner, 1).unwrap();
+    let conversation = SurfaceConversationRef::new(account, linked.bare(), None).unwrap();
+    store.set_surface_control_conversation(&conversation, ControlConversationKind::Direct, 1).unwrap();
+    let service = Arc::new(PhoneService::new(store.clone(), Arc::new(NoPhone), Arc::new(SystemClock),
+        PhoneConfig::new(true, "https://phone.example.test", "fixture-secret-at-least-32-bytes",
+            vec![OwnerLink { surface_owner: owner, owner_id: "fixture-owner".into() }]).unwrap()));
+    let tools = ToolServer::start(service).await.unwrap();
     let actions = Arc::new(Actions::default());
     let control = WhatsappControlSurface::new(
         client,
@@ -111,7 +131,9 @@ async fn surface() -> Fixture {
         WhatsappControlConfig { control_chat_jid: CHAT.into() },
         Some(actions.clone()),
         None,
-    );
+    )
+    .with_phone_tools(linked, tools)
+    .unwrap();
     let first = pending_draft(&store, "m1", "Thursday works.");
     let second = pending_draft(&store, "m2", "Friday works.");
     control.post_approval(&first, &email("m1"), "Thursday works.").await.unwrap();
