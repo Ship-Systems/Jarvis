@@ -4,6 +4,7 @@ import path from "path";
 import type {
   ActionRecord,
   ActionStatus,
+  ScheduledActionRecord,
   ChannelSubscription,
   DashboardStats,
   Sender,
@@ -217,6 +218,15 @@ export function initDb(dbPath?: string): Database.Database {
       idem_key  TEXT PRIMARY KEY,
       posted_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS heartbeat_promises (
+      message_id     TEXT PRIMARY KEY,
+      message_at_ms  INTEGER NOT NULL,
+      promise_text   TEXT NOT NULL,
+      due_at_ms      INTEGER NOT NULL,
+      resolved_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_heartbeat_promises_due
+      ON heartbeat_promises(due_at_ms) WHERE resolved_at_ms IS NULL;
   `);
 
   // Additive migrations for existing DBs created before the platform/kind columns landed.
@@ -493,6 +503,47 @@ export function getActions(opts: {
     .prepare(`${baseSelect}${whereClause} ORDER BY a.createdAt DESC LIMIT ? OFFSET ?`)
     .all(...params, limit, offset) as CompactableAction[];
   return rows.map(withBody);
+}
+
+// #2816 — armed scheduled sends, soonest first. `scheduledAtMs` is added by
+// the Rust daemon's migration; before it runs there is nothing scheduled.
+export function getScheduledActions(limit: number): ScheduledActionRecord[] {
+  const db = getDb();
+  const columns = db.prepare("PRAGMA table_info(actions)").all() as { name: string }[];
+  if (!columns.some((c) => c.name === "scheduledAtMs")) return [];
+  const rows = db
+    .prepare(
+      `SELECT a.*, e.platform AS platform, e.kind AS kind, ${COMPACTED_BODY_SQL} AS compactedBody
+       FROM actions a LEFT JOIN emails e ON a.messageId = e.messageId
+       WHERE a.status = 'scheduled' AND a.scheduledAtMs IS NOT NULL
+       ORDER BY a.scheduledAtMs ASC LIMIT ?`
+    )
+    .all(limit) as (ScheduledActionRecord & { compactedBody?: string | null })[];
+  return rows.map((row) => withBody(row) as ScheduledActionRecord);
+}
+
+/** #3234 — an invite calendar auto-accept answered, still undeclined. */
+export interface AutoRsvpRecord {
+  id: string;
+  subject: string;
+  draftBody: string | null;
+  createdAt: number;
+}
+
+// calendar_rsvp.rs DECLINED_MARKER: Decline appends it to the receipt's draft.
+const RSVP_DECLINED_MARKER = "\ndeclined via Discord at ";
+
+/** Auto-accept receipts (`gcal`/`rsvp_auto`, status sent) since `sinceMs`, newest first. */
+export function listAutoRsvps(sinceMs: number, limit = 20): AutoRsvpRecord[] {
+  return getDb()
+    .prepare(
+      `SELECT a.id, a.subject, a.draftBody, a.createdAt
+       FROM actions a JOIN emails e ON a.messageId = e.messageId
+       WHERE e.platform = 'gcal' AND e.kind = 'rsvp_auto' AND a.status = 'sent' AND a.createdAt >= ?
+         AND instr(COALESCE(a.draftBody, ''), ?) = 0
+       ORDER BY a.createdAt DESC LIMIT ?`,
+    )
+    .all(sinceMs, RSVP_DECLINED_MARKER, limit) as AutoRsvpRecord[];
 }
 
 export function getActionById(id: string): ActionRecord | undefined {
@@ -975,6 +1026,26 @@ export function setConfig(key: string, value: string): void {
 
 export function deleteConfig(key: string): void {
   getDb().prepare("DELETE FROM config WHERE key = ?").run(key);
+}
+
+// #3232: the last Inbox message seq the owner has seen, shared by every device.
+const INBOX_SEEN_KEY = "web_inbox_seen_seq";
+
+export function inboxSeenSeq(): number {
+  return Number(getConfig(INBOX_SEEN_KEY) ?? 0) || 0;
+}
+
+/** Moves the read point forward to `seq`; never back. */
+export function markInboxSeen(seq: number): void {
+  if (!Number.isSafeInteger(seq) || seq <= 0) return;
+  const now = Date.now();
+  getDb()
+    .prepare(
+      `INSERT INTO config (key, value, updatedAt) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT),
+         updatedAt = excluded.updatedAt`,
+    )
+    .run(INBOX_SEEN_KEY, String(seq), now);
 }
 
 // --- Emails (ETL) ---

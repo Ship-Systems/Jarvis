@@ -69,11 +69,20 @@ import {
   runCli,
 } from "./slackApi";
 import { requireApiKey } from "./apiV1";
-import { requireAuth } from "./security";
+import { accessModeEnabled, requireAuth } from "./security";
 import { createModelRouterRoutes } from "./modelRouterRoutes";
 import { createWebRoutes } from "./web/routes";
 import { createFragmentRoutes } from "./web/fragments";
+import { createReplayRoutes } from "./web/replay";
+import { createAttachmentRoutes } from "./web/attachments";
+import { webReadDb } from "./web/routes";
+import { createActivityRoutes } from "./web/activity";
+import { createDraftingFetchRoutes } from "./web/draftingFetches";
+import { createLiveRoutes } from "./web/live";
+import { createPeopleRoutes, defaultWikiDir, palettePeople } from "./web/people";
+import { createBrainRoutes } from "./web/brainPage";
 import { createSessionManager } from "./sessionProcesses";
+import { readBoxHealth } from "./boxHealth";
 // Auto-update signature gate (security #298). Shared with the 5-min poller in
 // index.ts so both auto-update paths enforce the same owner-signature
 // requirement before any pull/build/restart. See src/updateGuard.ts.
@@ -156,7 +165,21 @@ router.use((_req, res, next) => {
 router.use(createModelRouterRoutes());
 router.use(createWebRoutes());
 // GET / serves the Jarvis Dashboard app (#2717); legacy pages sit under "More".
-router.use(createFragmentRoutes());
+router.use(createFragmentRoutes({ people: () => palettePeople() }));
+// A turn's TabAgent browser replay (#2845), loaded lazily by the log.
+router.use(createReplayRoutes());
+// Files Jarvis attached to an answer (`ATTACH:`), as downloads from the wiki.
+router.use(createAttachmentRoutes({ answer: (turnId) => webReadDb().answerText(turnId), wikiDir: defaultWikiDir }));
+// A turn's live activity (tool calls, thinking, browser frame) for the loader.
+router.use(createActivityRoutes());
+// #3491 (spec R2) — web calls made while drafting replies.
+router.use(createDraftingFetchRoutes());
+// A running turn's TabAgent browser, live (#3090): an SSE proxy to the bridge.
+router.use(createLiveRoutes());
+// People / CRM view and relationship stats (#2797).
+router.use(createPeopleRoutes());
+// The Brain view of the wiki graph with live agent activity (#3097).
+router.use(createBrainRoutes());
 
 function getComposioClient(): Composio | null {
   const apiKey = getConfig("composio_api_key") || process.env.COMPOSIO_API_KEY;
@@ -316,6 +339,15 @@ function fullNameValid(s: unknown): s is string {
 
 router.get("/repos", (_req, res) => {
   res.render("repos", { page: "repos" });
+});
+
+// #2806: tells the admin pages whether to show the API-key field. Gated by
+// requireAuth like everything here, so in Access mode the caller already
+// proved itself with an Access JWT, the loopback admit, or the key; the
+// owner's browser needs no key. Machine clients keep sending it.
+router.get("/api/auth/mode", (_req, res) => {
+  const access = accessModeEnabled();
+  res.json({ access, keyRequired: !access });
 });
 
 // JSON: allowlist + recent run history (key-gated).
@@ -2193,6 +2225,15 @@ router.get("/api/sessions", (_req, res) => {
   } catch (e) {
     res.status(500).json({ error: (e as Error).message });
   }
+});
+
+// #3493 — Box health: what `augmentagent resource watch` last measured.
+router.get("/health/box", (_req, res) => {
+  res.render("box-health", { page: "box-health", health: readBoxHealth() });
+});
+
+router.get("/api/box-health", (_req, res) => {
+  res.json(readBoxHealth());
 });
 
 router.post("/api/sessions/:pid/stop", (req, res) => {

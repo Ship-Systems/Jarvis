@@ -3,22 +3,34 @@
 // routes.ts and renders HTML instead of JSON. Errors render inline with the
 // HTTP status from errors.ts.
 
+import { inboxSeenSeq, markInboxSeen } from "../db";
+import { INBOX_THREAD_ID } from "./inboxPush";
 import { Router, type Request, type Response } from "express";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
-import { rankPalette, type PaletteAction } from "./palette.logic";
+import { fillApproval } from "./fillAsk";
+import { answersFromForm, askLabel, parseNeedsInput } from "./needsInput.logic";
+import { cardRecipients, displayAddress } from "./cardRecipients.logic";
+import { rankPalette, type PaletteAction, type PalettePerson } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
 import { createInboxFragments, inboxLocals } from "./inbox";
+import { REFINE_PRESETS } from "./refinePresets";
+import { alertDue, alertHeading, alertSourceHref } from "./alerts.logic";
+import { formatSendTime, ownerZone, sendsIn, WEB_SCHEDULE_PRESETS, zoneAbbreviation } from "./sendTime.logic";
 import {
   cancelTurn,
+  controlAlert,
   createThread,
+  readConversation,
   listApprovals,
   listThreads,
   resolveApproval,
+  resolveLoopReminder,
   resetSession,
   submitTurn,
+  fullModeFor,
   threadLog,
   updateThread,
   webReadDb,
@@ -36,6 +48,9 @@ export const LEGACY_PAGES: readonly PaletteAction[] = [
   { id: "audit", label: "Activity", href: "/audit" },
   { id: "resume", label: "Resume", href: "/resume" },
   { id: "settings", label: "Settings", href: "/settings" },
+  { id: "people", label: "People", href: "/people" },
+  { id: "people-stats", label: "Relationship stats", href: "/people/stats" },
+  { id: "brain", label: "Brain", href: "/brain" },
 ];
 
 const PALETTE_ACTIONS: readonly PaletteAction[] = [
@@ -47,12 +62,15 @@ const PALETTE_ACTIONS: readonly PaletteAction[] = [
 const HUMAN_ERRORS: Readonly<Record<string, string>> = {
   thread_not_found: "Thread not found.",
   turn_not_found: "That message no longer exists.",
+  alert_not_found: "That alert no longer exists.",
   action_not_found: "That action no longer exists.",
   notification_not_found: "That notification no longer exists.",
   thread_archived: "This thread is archived. Unarchive it to send.",
   turn_conflict: "That message was already sent with different text.",
   already_resolved: "Already resolved elsewhere.",
   text_too_large: "Message is over 32 KiB.",
+  file_too_large: "That file is over 20 MB.",
+  upload_not_found: "That file is no longer available.",
   thread_busy: "Jarvis is still working on this thread. Try again in a moment.",
   jarvis_offline: "Jarvis is offline right now.",
   web_disabled: "Jarvis web chat is not enabled on this server.",
@@ -85,6 +103,7 @@ const PLATFORMS: Readonly<Record<string, string>> = {
   whatsapp: "WhatsApp", telegram: "Telegram", linkedin: "LinkedIn", instagram: "Instagram", twitter: "X",
   reddit: "Reddit", gcal: "Calendar", calendar: "Calendar", calendly: "Calendly", luma: "Luma",
   partiful: "Partiful", meetup: "Meetup", notion: "Notion", linear: "Linear", github: "GitHub",
+  socialapi: "Social", facebook: "Facebook", tiktok: "TikTok", threads: "Threads", youtube: "YouTube",
 };
 
 /** Product name for an action's platform id; unknown ids are capitalized, never shown raw. */
@@ -92,12 +111,62 @@ export function platformLabel(p?: string): string {
   const id = p || "gmail";
   return PLATFORMS[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
 }
+/** The card's tag. Instagram and the other social networks arrive through
+ * SocialAPI: name the network, from the sender's `socialapi:<network>:` id
+ * or a "[Instagram DM from …]" subject, never the plumbing. */
+export function cardPlatformLabel(a: { platform?: string; fromEmail?: string | null; subject?: string | null }): string {
+  if (a.platform !== "socialapi") return platformLabel(a.platform);
+  const network = /socialapi:([a-z]+):/i.exec(a.fromEmail ?? "")?.[1] ?? /^\[([A-Za-z]+) (?:DM|comment|reply|mention)\b/i.exec(a.subject ?? "")?.[1];
+  return network ? platformLabel(network.toLowerCase()) : platformLabel("socialapi");
+}
+
 // Schemes a manual-send link may use; anything else (javascript:, data:) is dropped.
 const SAFE_LINK = /^(https?:|mailto:|sms:|tel:)/i;
 
-function approvalsLocals() {
-  const { actions } = listApprovals();
-  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel };
+/** The bold line on an approval card. Email shows its subject. Chat cards
+ * show their conversation label ("iMessage: Charlotte"); a compose card's
+ * subject is its first draft, which would sit above the revised text and
+ * make a revision look like it did nothing, so it is not shown. */
+export function cardSubject(a: { platform?: string; subject?: string | null }): string | null {
+  const subject = (a.subject ?? "").trim();
+  if (!subject) return null;
+  const platform = a.platform || "gmail";
+  if (platform === "gmail" || platform === "email" || platform === "outlook") return subject;
+  return /^[A-Za-z][\w .-]{0,30}: /.test(subject) && subject.length <= 120 ? subject : null;
+}
+
+function approvalsLocals(freshId?: string) {
+  const { actions, scheduled, autoRsvps } = listApprovals();
+  const now = Date.now();
+  const zone = ownerZone();
+  return {
+    actions,
+    scheduled,
+    refinePresets: REFINE_PRESETS,
+    autoRsvps,
+    shortTime,
+    now,
+    renderPlainText,
+    stripDraftAnnotations,
+    platformLabel,
+    cardPlatformLabel,
+    cardRecipients,
+    cardSubject,
+    // #2818 — open needs-input asks on the card.
+    parseNeedsInput,
+    askLabel,
+    freshId,
+    // #2816 — the Schedule picker and send times, in the owner's zone.
+    schedulePresets: WEB_SCHEDULE_PRESETS,
+    zoneLabel: zoneAbbreviation(zone, now),
+    sendTime: (ms: number) => formatSendTime(ms, zone),
+    sendsIn: (ms: number) => sendsIn(ms, now),
+  };
+}
+
+/** Non-blank form text, else undefined. */
+function formText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
 }
 
 /** htmx form posts send strings; the shared handlers want JSON booleans. */
@@ -110,12 +179,22 @@ function formBool(value: unknown): boolean | undefined {
 
 function sidebarLocals(db: ReadDb, archived: boolean, active: string) {
   const { threads } = listThreads(db, archived);
-  return { threads, archived, active, shortTime, now: Date.now() };
+  // #3232: an open Inbox is a read Inbox, including on each sidebar refresh.
+  if (active === INBOX_THREAD_ID) markInboxSeen(db.inboxMaxSeq());
+  const inboxUnread = db.inboxUnread(inboxSeenSeq());
+  return { threads, archived, active, shortTime, now: Date.now(), inboxId: INBOX_THREAD_ID, inboxUnread };
+}
+
+function alertsLocals(db: ReadDb, notice: string | null = null) {
+  const now = Date.now();
+  return { alerts: db.openOwnerAlerts(now), alertNow: now, alertHeading, alertDue, alertSourceHref, alertNotice: notice };
 }
 
 function logLocals(db: ReadDb, threadId: string) {
   const thread = db.getThread(threadId);
-  return { thread, rows: logRows(threadLog(db, threadId, {})), clockTime };
+  const log = threadLog(db, threadId, {});
+  const controls = db.loopControls([...new Set(log.messages.map((m) => m.turn_id))]);
+  return { thread, rows: logRows(log, controls), clockTime };
 }
 
 /**
@@ -131,11 +210,14 @@ function renderError(res: Response, err: unknown, target = "#j-toast"): void {
 
 export interface FragmentRoutesOptions {
   readDb?: () => ReadDb;
+  /** Person pages for the palette (dashboard.ts passes palettePeople). */
+  people?: () => readonly PalettePerson[];
 }
 
 /** `GET /` plus the `/web/*` fragments. Mount behind requireAuth. */
 export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   const db = opts.readDb ?? webReadDb;
+  const people = opts.people ?? (() => []);
   const router = Router();
   const handle = (fn: (req: Request, res: Response) => unknown) => async (req: Request, res: Response) => {
     try {
@@ -156,6 +238,7 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
       ...(thread ? logLocals(db(), thread.id) : { rows: [], clockTime }),
       ...approvalsLocals(),
       inbox: inboxLocals(db(), shortTime),
+      ...alertsLocals(db()),
       thread,
       missing: Boolean(requested && !thread),
       pane,
@@ -192,7 +275,7 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   router.post("/web/threads/:id/turns", async (req, res) => {
     const threadId = String(req.params.id);
     try {
-      await submitTurn(threadId, req.body);
+      await submitTurn(threadId, req.body, fullModeFor(req));
     } catch (err) {
       renderError(res, err, "#composer-error");
       return;
@@ -205,9 +288,49 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
   }));
 
+  router.get("/web/alerts", handle((_req, res) => {
+    res.render("web/alerts", alertsLocals(db()));
+  }));
+
+  router.post("/web/alerts/:id", handle(async (req, res) => {
+    const { message } = await controlAlert(String(req.params.id), req.body);
+    res.render("web/alerts", alertsLocals(db(), message));
+  }));
+
+  router.post("/web/turns/:id/loop", handle(async (req, res) => {
+    await resolveLoopReminder(String(req.params.id), req.body);
+    res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
+  }));
+
   router.post("/web/threads/:id/reset-session", handle(async (req, res) => {
     const { thread } = await resetSession(String(req.params.id));
     res.render("web/log", logLocals(db(), thread.id));
+  }));
+
+  router.post("/web/approvals/:id/fill", handle(async (req, res) => {
+    const actionId = String(req.params.id);
+    const { outcome } = await fillApproval(actionId, { answers: answersFromForm(req.body) });
+    const freshId = outcome.kind === "revised" ? actionId : undefined;
+    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome: { ...outcome, actionId } });
+  }));
+
+  router.get("/web/approvals/:id/conversation", handle(async (req, res) => {
+    const before = req.query.before;
+    const c = await readConversation(String(req.params.id), before);
+    const zone = ownerZone();
+    const fmt = new Intl.DateTimeFormat("en-US", { timeZone: zone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    res.render("web/conversation", {
+      c: {
+        ...c,
+        counterpart: displayAddress(c.counterpart ?? ""),
+        messages: c.messages.map((m) => ({ ...m, sender: displayAddress(m.sender ?? "") })),
+      },
+      first: before === undefined,
+      link: c.open_link && /^https?:\/\//i.test(c.open_link) ? c.open_link : null,
+      platform: cardPlatformLabel({ platform: c.platform ?? "", fromEmail: c.counterpart, subject: c.subject }),
+      when: (ms: number) => fmt.format(ms),
+      renderPlainText,
+    });
   }));
 
   router.get("/web/approvals", handle((_req, res) => {
@@ -216,17 +339,26 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
 
   router.post("/web/approvals/:id", handle(async (req, res) => {
     // An empty revise note box rides along with every verb; drop it.
-    const note = typeof req.body?.note === "string" && req.body.note.trim() ? req.body.note : undefined;
-    const { outcome } = await resolveApproval(String(req.params.id), { verb: req.body?.verb, note });
+    const note = formText(req.body?.note);
+    // #2816 — a preset chip posts `when`; the custom box posts `when_text`.
+    const when = formText(req.body?.when) ?? formText(req.body?.when_text);
+    const actionId = String(req.params.id);
+    // #3234 — a quick-refine chip posts `preset`.
+    const preset = formText(req.body?.preset);
+    const { outcome } = await resolveApproval(actionId, { verb: req.body?.verb, note, when, preset });
     const link = outcome.link && SAFE_LINK.test(outcome.link) ? outcome.link : undefined;
-    res.render("web/approvals", { ...approvalsLocals(), oob: true, outcome: { ...outcome, link } });
+    // A revised card stays in the list with new text: mark it so it is
+    // highlighted and scrolled into view instead of looking unchanged.
+    const freshId = outcome.kind === "revised" ? actionId : undefined;
+    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome: { ...outcome, link, actionId } });
   }));
 
   router.use(createInboxFragments(db, shortTime, handle));
 
   router.get("/web/palette", handle((req, res) => {
     const threads = db().listThreads(false).map((t: WebThread) => ({ id: t.id, title: t.title, updatedAt: t.updated_at }));
-    const entries = rankPalette(query(req, "q"), { actions: PALETTE_ACTIONS, threads }, { limit: 12 });
+    const q = query(req, "q");
+    const entries = rankPalette(q, { actions: PALETTE_ACTIONS, threads, people: q.trim() ? people() : [] }, { limit: 12 });
     res.render("web/palette", { entries });
   }));
 

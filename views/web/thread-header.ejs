@@ -1,6 +1,9 @@
-<header id="thread-header" class="j-head"<% if (locals.oob) { %> hx-swap-oob="true"<% } %>>
+<header id="thread-header" class="j-head"<% if (thread) { %> data-title="<%= thread.title %>"<% } %><% if (locals.oob) { %> hx-swap-oob="true"<% } %>>
   <div class="j-head-title">
     <h1 id="thread-title"><%= thread ? thread.title : (missing ? 'Thread not found' : 'Jarvis') %></h1>
+    <% if (thread) { %><%# #3491 — the model this thread runs on, filled by web.js. %>
+    <span id="thread-model" class="j-model-chip" data-model="/api/web/threads/<%= encodeURIComponent(thread.id) %>/model" hidden></span>
+    <% } %>
     <% if (thread && (thread.pinned || thread.archived)) { %>
     <p class="j-head-meta"><%= [thread.pinned && 'Pinned', thread.archived && 'Archived'].filter(Boolean).join(' · ') %></p>
     <% } %>
@@ -16,5 +19,5 @@
     </div>
   </details>
   <% } %>
-  <button type="button" class="j-btn j-rail-toggle" data-action="toggle-rail" aria-label="Toggle approvals" title="Toggle approvals"><%- include('icon', { name: 'panel' }) %></button>
+  <button type="button" class="j-btn j-rail-toggle" data-action="toggle-rail" aria-controls="approvals-rail" aria-expanded="false" aria-label="Toggle approvals" title="Toggle approvals"><%- include('icon', { name: 'panel' }) %><span class="j-badge j-toggle-badge" aria-hidden="true"></span></button>
 </header>

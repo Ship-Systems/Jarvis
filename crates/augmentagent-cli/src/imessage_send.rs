@@ -24,6 +24,8 @@ pub(crate) const PLATFORM: &str = "imessage";
 pub(crate) struct ImessageSendConfig {
     pub bundle_dir: Option<PathBuf>,
     pub send_enabled: bool,
+    /// #2283 — SMS/RCS threads may be sent (`AUGMENTAGENT_IMESSAGE_SMS_ENABLED`).
+    pub phone_services: bool,
 }
 
 impl ImessageSendConfig {
@@ -31,6 +33,7 @@ impl ImessageSendConfig {
         Self {
             bundle_dir: augmentagent_channel_imessage::ImessageConfig::load().map(|c| c.repo_dir),
             send_enabled: augmentagent_channel_imessage::send_enabled(),
+            phone_services: augmentagent_channel_imessage::sms_enabled(),
         }
     }
 }
@@ -88,7 +91,11 @@ impl ReplyApprover {
             .conversations()
             .map_err(|e| format!("reading the iMessage bundle: {e:#}"))?;
         let thread_id = action.email.thread_id.as_deref().unwrap_or_default();
-        let target = augmentagent_channel_imessage::resolve_target(thread_id, &conversations)
+        let target = augmentagent_channel_imessage::resolve_target_for(
+            thread_id,
+            &conversations,
+            self.imessage.phone_services,
+        )
             .map_err(|e| format!("cannot send: {e}"))?;
         // Keyed on the chat identifier for groups too, so owner defaults and
         // denials apply the same way (#1738); the guid is only the target.
@@ -401,9 +408,27 @@ pub(crate) fn run_outbox(store: &Store, op: &OutboxOp) -> anyhow::Result<()> {
             Ok(())
         }
         OutboxOp::Health => {
-            let health = store.owner_text_health(chrono::Utc::now().timestamp_millis(),120_000)?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let health = store.owner_text_health(now, 120_000)?;
+            let threshold = std::env::var("AUGMENTAGENT_ALERT_STARVED_MIN_TRIAGED")
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|value| *value >= 0)
+                .unwrap_or(50);
+            let starved = store.owner_alert_starved(now, threshold)?;
+            let alert_starved = if starved.starved {
+                serde_json::json!({"starved":starved.starved,"triaged":starved.triaged,
+                    "assessed":starved.assessed,"threshold":starved.threshold,
+                    "window_start_ms":starved.window_start_ms,"window_end_ms":starved.window_end_ms,
+                    "recovery_hint":"Check owner-alert assessment processing."})
+            } else {
+                serde_json::json!({"starved":starved.starved,"triaged":starved.triaged,
+                    "assessed":starved.assessed,"threshold":starved.threshold,
+                    "window_start_ms":starved.window_start_ms,"window_end_ms":starved.window_end_ms})
+            };
             println!("{}",serde_json::json!({"enabled":health.enabled,"healthy":health.healthy,
-                "detail":health.detail,"heartbeat_at_ms":health.heartbeat_at_ms,"last_success_at_ms":health.last_success_at_ms}));
+                "detail":health.detail,"heartbeat_at_ms":health.heartbeat_at_ms,
+                "last_success_at_ms":health.last_success_at_ms,"alert_starved":alert_starved}));
             Ok(())
         }
         OutboxOp::Claim { .. } => {
@@ -536,6 +561,7 @@ pub(crate) async fn run_cli_resolve(
         linkedin: None,
         discord: None,
         slack: Default::default(),
+        whatsapp_sender: None,
         telegram: Default::default(),
         github: None,
         socialapi: None,
@@ -692,6 +718,7 @@ mod tests {
         approver.imessage = ImessageSendConfig {
             bundle_dir: Some(bundle),
             send_enabled,
+            ..Default::default()
         };
         Fixture {
             store,

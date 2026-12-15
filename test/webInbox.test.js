@@ -122,8 +122,10 @@ test("ReadDb lists notifications newest update first with parsed actions and cou
     assert.equal(alert.link, "https://discord.com/channels/@me/12/34");
     assert.equal(db.unreadNotifications(), 2);
     assert.equal(db.listNotifications({ limit: 1, offset: 2 })[0].kind, "digest");
-    assert.ok(db.notificationsChangedSince(now - 2e3) >= now - 1e3);
-    assert.equal(db.notificationsChangedSince(now + 1e6), null);
+    const changed = db.notificationsChangedSince(now - 2e3);
+    assert.ok(changed.length >= 1);
+    assert.ok(Math.max(...changed.map((r) => r.changed_at)) >= now - 1e3);
+    assert.deepEqual(db.notificationsChangedSince(now + 1e6), []);
   } finally {
     db.close();
   }
@@ -136,7 +138,7 @@ test("a database without the inbox table reads as empty", () => {
   try {
     assert.deepEqual(db.listNotifications(), []);
     assert.equal(db.unreadNotifications(), 0);
-    assert.equal(db.notificationsChangedSince(0), null);
+    assert.deepEqual(db.notificationsChangedSince(0), []);
   } finally {
     db.close();
   }

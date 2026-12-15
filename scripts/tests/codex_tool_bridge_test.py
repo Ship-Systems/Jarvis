@@ -15,15 +15,18 @@ SPEC.loader.exec_module(bridge)
 # Tests that run commands or render PDFs go through the kernel sandbox. A host
 # that cannot enforce it (kernels older than Linux 6.12, no libseccomp, no
 # Poppler) skips them with the reason, or fails them in CI, where
-# REQUIRE_ENFORCEABLE_SANDBOX=1.
+# REQUIRE_ENFORCEABLE_SANDBOX=1. Tests that admit a build session also need the
+# Linux ext4 formatter behind the cache image (#3175).
 CAPABILITIES_SPEC = importlib.util.spec_from_file_location(
     'host_capabilities', Path(__file__).with_name('host_capabilities.py'))
 capabilities = importlib.util.module_from_spec(CAPABILITIES_SPEC)
 CAPABILITIES_SPEC.loader.exec_module(capabilities)
 SANDBOX_UNAVAILABLE = capabilities.sandbox_unavailable_reason()
 POPPLER_UNAVAILABLE = capabilities.poppler_unavailable_reason()
+BUILD_CACHE_UNAVAILABLE = capabilities.build_cache_unavailable_reason()
 requires_sandbox = capabilities.requirement(SANDBOX_UNAVAILABLE)
 requires_poppler = capabilities.requirement(POPPLER_UNAVAILABLE)
+requires_build_cache = capabilities.requirement(BUILD_CACHE_UNAVAILABLE)
 
 
 class FilteredEnvInputTests(unittest.TestCase):
@@ -474,6 +477,7 @@ class ToolPolicyTests(unittest.TestCase):
         with self.assertRaises(bridge.Denied):
             self.policy.read('plain.txt')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'command sandbox is Linux-only; refused off Linux (#2750)')
     def test_bridge_and_command_sandbox_share_one_file_verification_helper(self):
         import os
         verifier = bridge.file_verification()
@@ -564,6 +568,7 @@ class ToolPolicyTests(unittest.TestCase):
         self.assertEqual(result['exit_code'],0)
         self.assertEqual(result['stdout'],'DISPATCH_OK')
 
+    @requires_sandbox
     def test_command_cannot_read_outside_scope(self):
         policy=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
             'write_roots':[],'allowed_tools':['Bash(cat *)']})
@@ -571,6 +576,7 @@ class ToolPolicyTests(unittest.TestCase):
         self.assertNotEqual(outcome['exit_code'],0)
         self.assertNotIn('SYNTHETIC_PRIVATE',outcome['stdout'])
 
+    @requires_sandbox
     def test_command_cannot_read_credential_files_inside_read_scope(self):
         (self.root/'.env').write_text('SYNTHETIC_SECRET')
         policy=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
@@ -596,6 +602,30 @@ class ToolPolicyTests(unittest.TestCase):
         ]:
             with self.subTest(argv=argv),self.assertRaises(bridge.Denied):
                 policy.check_service_argv(argv)
+
+    def test_wiki_attach_is_admitted_only_for_a_wiki_writing_profile(self):
+        image=self.root/'owner-image.png'
+        image.write_bytes(b'synthetic')
+        command=f'augmentagent wiki attach {image} drivers-license'
+        wiki=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
+            'write_roots':[str(self.root)],
+            'allowed_tools':['Read','Write','Edit','Bash(augmentagent wiki attach *)']})
+        argv=wiki.command_argv(command)
+        self.assertEqual(argv,['augmentagent','wiki','attach',str(image),'drivers-license'])
+        wiki.check_service_argv(argv)
+        for refused in [
+            ['augmentagent','wiki','attach',str(self.outside),'drivers-license'],
+            ['augmentagent','wiki','attach','.env','drivers-license'],
+            ['augmentagent','wiki','attach'],
+            ['augmentagent','wiki','migrate','--to','v2'],
+            ['augmentagent','wiki','attach',str(image),'drivers-license','--wiki-dir',str(self.outside.parent)],
+        ]:
+            with self.subTest(argv=refused),self.assertRaises(bridge.Denied):
+                wiki.check_service_argv(refused)
+        reader=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
+            'write_roots':[],'allowed_tools':['Read','Bash(augmentagent gmail *)']})
+        with self.assertRaisesRegex(bridge.Denied,'not permitted by this profile'):
+            reader.command_argv(command)
 
     @requires_sandbox
     def test_build_command_uses_disposable_workspace_and_syncs_safe_source_changes(self):
@@ -692,14 +722,14 @@ else:
         self.assertIn('1 passed',outcome['stdout'])
         self.assertFalse((self.root/'target').exists())
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG') and
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG') and
                          __import__('os').environ.get('JARVIS_TEST_PACKAGE_NETWORK'),
-                         'requires private KVM runtime and explicit public crate GET probe')
+                         'requires a private sandbox runtime and explicit public crate GET probe')
     def test_vm_builds_uncached_public_crate_and_reuses_it_offline(self):
         import os
         private = Path(self.temp.name)
         registry = private / 'empty-registry'; registry.mkdir()
-        config = json.loads(Path(os.environ['JARVIS_TEST_VM_CONFIG']).read_text())
+        config = json.loads(Path(os.environ['JARVIS_TEST_SANDBOX_CONFIG']).read_text())
         config['registry'] = str(registry)
         config_file = private / 'runtime.json'; config_file.write_text(json.dumps(config)); config_file.chmod(0o600)
         (self.root / 'src').mkdir()
@@ -720,9 +750,9 @@ else:
         self.assertFalse((self.root / 'target').exists())
         self.assertFalse((self.root / '.cargo-home').exists(), 'private caches must not be reconciled into source')
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG') and
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG') and
                          __import__('os').environ.get('JARVIS_TEST_PACKAGE_NETWORK'),
-                         'requires private KVM runtime and explicit public package GET probe')
+                         'requires a private sandbox runtime and explicit public package GET probe')
     def test_vm_installs_uncached_public_npm_package_without_general_network(self):
         import os
         (self.root / 'package.json').write_text(json.dumps({'name': 'synthetic-registry-probe',
@@ -745,7 +775,7 @@ Promise.all([direct,denied({method:'POST'},405),denied({servername:'registry.npm
  .then(()=>console.log('SYNTHETIC_PUBLIC_PACKAGE_OK_NETWORK_BLOCKED')).catch(error=>{console.error(error);process.exitCode=1;});""")
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         self.addCleanup(policy.close)
         installed = policy.run_command('npm install is-number@7.0.0 --no-audit --no-fund --fetch-retries=0 --fetch-timeout=10000', timeout=60)
         self.assertEqual(installed['exit_code'], 0, installed)
@@ -758,13 +788,13 @@ Promise.all([direct,denied({method:'POST'},405),denied({servername:'registry.npm
         self.assertFalse((self.root / 'node_modules').exists())
         fresh = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         self.addCleanup(fresh.close)
         restored = fresh.run_command('npm ci --no-audit --no-fund --fetch-retries=0 --fetch-timeout=10000', timeout=60)
         self.assertEqual(restored['exit_code'], 0, restored)
 
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_npm_ci_installs_local_locked_dependency_and_next_build_uses_it(self):
         import io
         import os
@@ -798,7 +828,7 @@ console.log('SYNTHETIC_INSTALL_BUILD_OK');""")
         (old / 'index.js').write_text("module.exports='SYNTHETIC_OLD';")
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Edit', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         installed = policy.run_command('npm ci --offline --no-audit --no-fund', timeout=60)
         self.assertEqual(installed['exit_code'], 0, installed)
         built = policy.run_command('npm test --offline', timeout=60)
@@ -817,14 +847,14 @@ console.log('SYNTHETIC_INSTALL_BUILD_OK');""")
         self.assertFalse(owned_cache.exists(), 'closing the bridge must remove its private dependency copy')
 
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_install_rejects_concurrent_manifest_edit_before_sync(self):
         import os
         from unittest.mock import patch
         (self.root / 'package.json').write_text(json.dumps({'name': 'synthetic-race', 'version': '1.0.0'}))
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         original_copy = bridge.BuildSnapshot.__init__
         def concurrent_owner_edit(snapshot, *args, **kwargs):
             original_copy(snapshot, *args, **kwargs)
@@ -836,7 +866,7 @@ console.log('SYNTHETIC_INSTALL_BUILD_OK');""")
         self.assertFalse((self.root / 'package-lock.json').exists(), 'stale lock must not reach the checkout before rejection')
         self.assertIsNone(policy._node_install_cache)
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires a private VM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private VM runtime')
     def test_vm_build_dispatch_supports_loopback_dependencies_and_guarded_reconciliation(self):
         import os
         (self.root / 'node_modules/fixture').mkdir(parents=True)
@@ -855,7 +885,7 @@ const server=net.createServer(); server.listen(0,'127.0.0.1',()=>{
         config = {'cwd': str(self.root), 'read_roots': [str(self.root)], 'write_roots': [str(self.root)],
             'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
             'environment': {'PATH': '/nonexistent-synthetic-host-bin'},
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')}
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')}
         outcome = bridge.Policy(config).run_command(f'npm --prefix={self.root} test --offline', timeout=30)
         self.assertEqual(outcome['exit_code'], 0, outcome)
         self.assertIn('SYNTHETIC_DEPENDENCY', outcome['stdout'])
@@ -871,7 +901,7 @@ const server=net.createServer(); server.listen(0,'127.0.0.1',()=>{
             bridge.Policy(config).run_command('npm test --offline', timeout=30)
         self.assertEqual(self.policy.read('source.txt'), 'before')
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_npm_workspace_dependencies_are_available_and_readonly(self):
         import os
         package=self.root/'packages/worker space'
@@ -889,7 +919,7 @@ fs.writeFileSync('result.txt','SYNTHETIC_WORKSPACE_OK');
 """)
         policy=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
             'write_roots':[str(self.root)],'allowed_tools':['Read','Write','Bash(npm *)'],
-            'build_vm_config':os.environ['JARVIS_TEST_VM_CONFIG'],'build_scratch_dir':os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config':os.environ['JARVIS_TEST_SANDBOX_CONFIG'],'build_scratch_dir':os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         outcome=policy.run_command("npm --prefix 'packages/worker space' test --offline",timeout=30)
         self.assertEqual(outcome['exit_code'],0,outcome)
         self.assertIn('SYNTHETIC_NESTED_DEPENDENCY',outcome['stdout'])
@@ -930,11 +960,11 @@ fs.writeFileSync('result.txt','SYNTHETIC_WORKSPACE_OK');
         with self.assertRaisesRegex(bridge.Denied,'dependency'):
             policy.node_dependency_roots()
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_build_in_fresh_worktree_uses_readonly_checkout_dependencies(self):
         import os
         main,linked,policy=self.linked_dependency_fixture()
-        policy.build_vm_config=os.environ['JARVIS_TEST_VM_CONFIG'];policy.build_runner='vm'
+        policy.build_vm_config=os.environ['JARVIS_TEST_SANDBOX_CONFIG'];policy.build_runner='vm'
         policy._scratch=bridge.BuildScratch(os.environ.get('JARVIS_TEST_BUILD_SCRATCH'))
         (linked/'job.js').write_text("""const fs=require('node:fs');
 if(require('fixture')!=='SYNTHETIC_DEPENDENCY') throw new Error('missing dependency');
@@ -2249,20 +2279,208 @@ def make_deep_tree(parent, depth, leaf='deep.txt'):
 
 
 def remove_tree_iteratively(path):
-    # shutil.rmtree recurses per directory level on Python 3.12.
+    # shutil.rmtree recurses per directory level on Python 3.12, and a joined
+    # 1500-level path exceeds PATH_MAX on BSD hosts (1024). Lift every nested
+    # directory next to the tree and empty it through its own descriptor: no
+    # call sees more than one path component, and two descriptors are enough
+    # whatever the depth.
     import os
     if not os.path.lexists(path):
         return
-    for base, directories, files in os.walk(path, topdown=False):
-        for name in files:
-            os.unlink(os.path.join(base, name))
-        for name in directories:
-            target = os.path.join(base, name)
-            if os.path.islink(target):
-                os.unlink(target)
-            else:
-                os.rmdir(target)
-    os.rmdir(path)
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+        return
+    parent, name = os.path.split(os.path.abspath(path))
+    holder = tempfile.mkdtemp(prefix='.remove-', dir=parent)
+    os.rename(os.path.join(parent, name), os.path.join(holder, '0'))
+    hold = os.open(holder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        pending, lifted = ['0'], 0
+        while pending:
+            current = pending.pop()
+            descriptor = os.open(current, os.O_RDONLY | os.O_DIRECTORY, dir_fd=hold)
+            try:
+                with os.scandir(descriptor) as entries:
+                    children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+                for child, directory in children:
+                    if not directory:
+                        os.unlink(child, dir_fd=descriptor)
+                        continue
+                    lifted += 1
+                    os.rename(child, str(lifted), src_dir_fd=descriptor, dst_dir_fd=hold)
+                    pending.append(str(lifted))
+            finally:
+                os.close(descriptor)
+            os.rmdir(current, dir_fd=hold)
+    finally:
+        os.close(hold)
+    os.rmdir(holder)
+
+
+PROC = Path('/proc')  # replaced in tests to exercise the hosts that have none
+
+
+def process_is_zombie(pid):
+    """A pidfd calls a dead but unreaped process exited, and ps shows that portably.
+
+    An orphan is normally reaped at once, but a host whose init does not reap
+    leaves the zombie behind, where signalling still succeeds.
+    """
+    import shutil
+    if not shutil.which('ps'):
+        return False
+    state = subprocess.run(['ps', '-o', 'state=', '-p', str(pid)],
+                           capture_output=True, text=True, timeout=10).stdout.split()
+    return not state or state[0].startswith('Z')
+
+
+def wait_for_process_exit(pid, timeout):
+    """Wait out timeout for pid to exit: a pidfd where there is one, polling elsewhere."""
+    import os
+    import select
+    import time
+    deadline = time.monotonic() + timeout
+    opener = getattr(os, 'pidfd_open', None)
+    if opener is not None:
+        try:
+            pidfd = opener(pid)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pidfd = None  # pidfds compiled out or refused for this pid
+        if pidfd is not None:
+            try:
+                watcher = select.poll()
+                watcher.register(pidfd, select.POLLIN)
+                return bool(watcher.poll(max(0.0, deadline - time.monotonic()) * 1000))
+            finally:
+                os.close(pidfd)
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return process_is_zombie(pid)
+        time.sleep(0.02)
+
+
+def kill_process(pid):
+    """SIGKILL a process that may already have gone, and may never have been ours."""
+    import os
+    import signal
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def child_process_ids(pid):
+    """The children of pid, or None where the host cannot report them.
+
+    /proc answers on Linux kernels built with CONFIG_PROC_CHILDREN; pgrep
+    answers everywhere else, including hosts without /proc at all.
+    """
+    import shutil
+    try:
+        return [int(value) for value in
+                (PROC / str(pid) / 'task' / str(pid) / 'children').read_text().split()]
+    except OSError:
+        pass
+    if not shutil.which('pgrep'):
+        return None
+    run = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True, timeout=10)
+    if run.returncode not in (0, 1):
+        return None
+    return [int(value) for value in run.stdout.split()]
+
+
+class HelperPortabilityTests(unittest.TestCase):
+    """#2988: the helpers above must hold where PATH_MAX is 1024 and /proc and pidfds are absent."""
+
+    SPAWN = ("child=subprocess.Popen([sys.executable,'-I','-c',sys.argv[1]],stdin=subprocess.PIPE,"
+             'stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);print(child.pid,flush=True)')
+
+    def test_deep_tree_removal_stays_inside_bsd_path_and_descriptor_limits(self):
+        import os
+        from unittest.mock import patch
+        lengths, live, peak = [], [0], [0]
+        def measured(call):
+            def wrapper(*arguments, **keywords):
+                lengths.extend(len(value) for value in (*arguments, *keywords.values())
+                               if isinstance(value, (str, bytes)))
+                return call(*arguments, **keywords)
+            return wrapper
+        def opened(call):
+            def wrapper(*arguments, **keywords):
+                descriptor = call(*arguments, **keywords)
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+                return descriptor
+            return wrapper
+        def closed(call):
+            def wrapper(descriptor):
+                live[0] -= 1
+                return call(descriptor)
+            return wrapper
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'workspace'
+            root.mkdir()
+            (root / 'shallow.txt').write_text('SYNTHETIC_SHALLOW\n')
+            make_deep_tree(root, 1500)
+            (root / 'd' / 'link').symlink_to(root / 'shallow.txt')
+            patches = [patch.object(os, name, measured(getattr(os, name))) for name in
+                       ('scandir', 'unlink', 'rmdir', 'rename', 'mkdir', 'stat', 'lstat')]
+            patches.append(patch.object(os, 'open', opened(measured(os.open))))
+            patches.append(patch.object(os, 'close', closed(os.close)))
+            for patcher in patches:
+                patcher.start()
+            try:
+                remove_tree_iteratively(str(root / 'd'))
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(os.listdir(root), ['shallow.txt'])
+            self.assertEqual((root / 'shallow.txt').read_text(), 'SYNTHETIC_SHALLOW\n')
+        self.assertLessEqual(max(lengths), 1024, 'a cleanup call exceeded the BSD path limit')
+        self.assertLessEqual(peak[0], 8, 'cleanup held a descriptor per tree level')
+
+    def orphan(self, seconds):
+        """A process this test does not own, so nothing of ours reaps it."""
+        run = subprocess.run([sys.executable, '-I', '-c', 'import subprocess,sys;' + self.SPAWN,
+                              f'import time;time.sleep({seconds})'],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        pid = int(run.stdout)
+        self.addCleanup(kill_process, pid)
+        return pid
+
+    def test_process_exit_is_detected_with_and_without_pidfd_support(self):
+        import os
+        from unittest.mock import patch
+        for supported in (True, False):
+            replacement = getattr(os, 'pidfd_open', None) if supported else None
+            with self.subTest(pidfd=supported), patch.object(os, 'pidfd_open', replacement, create=True):
+                pid = self.orphan(1)
+                self.assertFalse(wait_for_process_exit(pid, 0.1), 'a running process reported as exited')
+                self.assertTrue(wait_for_process_exit(pid, 10), 'exit of a finished process not observed')
+
+    def test_children_are_listed_with_and_without_proc(self):
+        from unittest.mock import patch
+        parent = subprocess.Popen([sys.executable, '-I', '-c',
+                                   'import subprocess,sys;' + self.SPAWN + ';sys.stdin.readline()',
+                                   'import sys;sys.stdin.readline()'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(kill_process, parent.pid)
+        try:
+            child = int(parent.stdout.readline())
+            self.addCleanup(kill_process, child)
+            self.assertEqual(child_process_ids(parent.pid), [child])
+            with patch.dict(globals(), PROC=Path('/no-proc.invalid')):
+                self.assertEqual(child_process_ids(parent.pid), [child])
+        finally:
+            parent.kill()
+            parent.communicate(timeout=10)
 
 
 class BridgeResilienceTests(unittest.TestCase):
@@ -2751,8 +2969,6 @@ class BoundedGrepTests(unittest.TestCase):
                                         killed=True, reaped=True, returncode=-9)])
 
     def test_parent_death_during_a_long_match_ends_the_bridge_and_its_matcher(self):
-        import os
-        import select
         import time
         program = """import json,subprocess,sys
 child=subprocess.Popen([sys.executable,'-I',sys.argv[1],sys.argv[2]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -2767,44 +2983,23 @@ sys.stdin.readline()
 """
         parent = subprocess.Popen([sys.executable, '-c', program, str(SPEC.origin), str(self.config), self.PATHOLOGICAL],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        pidfd = None
         pid = None
         try:
             pid = int(parent.stdout.readline())
-            pidfd = os.pidfd_open(pid)
             time.sleep(0.2)
-            children = None
-            try:
-                children = [int(value) for value in
-                            Path(f'/proc/{pid}/task/{pid}/children').read_text().split()]
-            except FileNotFoundError:
-                pass  # kernel without CONFIG_PROC_CHILDREN
+            children = child_process_ids(pid)
             parent.communicate('exit\n', timeout=5)
-            watcher = select.poll()
-            watcher.register(pidfd, select.POLLIN)
-            self.assertTrue(watcher.poll(1000), 'bridge kept running a match after its parent died')
+            self.assertTrue(wait_for_process_exit(pid, 1),
+                            'bridge kept running a match after its parent died')
             if children is not None:
                 self.assertTrue(children, 'no matcher process was observed during the search')
             deadline = time.monotonic() + 2
             for child in children or []:
-                while time.monotonic() < deadline:
-                    try:
-                        state = Path(f'/proc/{child}/stat').read_text().rsplit(') ', 1)[1].split()[0]
-                    except (FileNotFoundError, ProcessLookupError):
-                        break
-                    if state == 'Z':
-                        break
-                    time.sleep(0.02)
-                else:
-                    self.fail('matcher process outlived the bridge')
+                self.assertTrue(wait_for_process_exit(child, max(0.0, deadline - time.monotonic())),
+                                'matcher process outlived the bridge')
         finally:
-            if pidfd is not None:
-                import signal
-                try:
-                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                os.close(pidfd)
+            if pid is not None:
+                kill_process(pid)
             if parent.poll() is None:
                 parent.kill()
                 parent.communicate(timeout=5)
@@ -3361,6 +3556,73 @@ class AbandonedCleanupProcTests(unittest.TestCase):
                 child.kill(); child.wait()
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'build VM is Linux-only; refused off Linux (#2753)')
+class BuildCacheDirectoryTests(unittest.TestCase):
+    """gVisor (spec D10): a per-session cache directory with the same budgets as the image."""
+
+    def setUp(self):
+        import os
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name)) / 'scratch'; self.root.mkdir(mode=0o700)
+
+    def session(self):
+        import os
+        from unittest.mock import patch
+        scratch = bridge.BuildScratch(str(self.root))
+        scratch.directory_mode = True
+        scratch.cache_bytes = 1024**2
+        scratch.statvfs = lambda target: os.statvfs_result((4096, 4096, 0, 0, 500 * 1024**3 // 4096, 0, 0, 0, 0, 255))
+        with patch.object(bridge.subprocess, 'run', side_effect=AssertionError('mke2fs ran for a directory cache')):
+            scratch.open()
+        self.addCleanup(scratch.close)
+        self.assertTrue(scratch.cache.is_dir() and not (scratch.session / scratch.IMAGE_NAME).exists())
+        return scratch
+
+    def assertOverBudget(self, scratch):
+        with self.assertRaises(bridge.Readiness) as raised:
+            scratch.check_cache_budget()
+        self.assertEqual(raised.exception.category, 'build_cache_full')
+
+    def test_walk_bounds_count_as_over_budget(self):
+        import os
+        scratch = self.session()
+        outside = self.root.parent / 'outside.bin'; outside.write_bytes(b'x' * (4 * 1024**2))
+        (scratch.cache / 'link').symlink_to(outside)
+        (scratch.cache / 'target').mkdir(); (scratch.cache / 'target/small').write_bytes(b'x' * 4096)
+        scratch.check_cache_budget()  # a symlink to a big file is not followed
+        scratch.WALK_ENTRIES = 2
+        self.assertOverBudget(scratch)  # the entry bound alone
+        scratch.WALK_ENTRIES = bridge.BuildScratch.WALK_ENTRIES
+        scratch.WALK_SECONDS = -1
+        self.assertOverBudget(scratch)  # the time bound alone
+        scratch.WALK_SECONDS = bridge.BuildScratch.WALK_SECONDS
+        (scratch.cache / 'target/big').write_bytes(os.urandom(2 * 1024**2))
+        self.assertOverBudget(scratch)  # real bytes over the cap
+
+    def test_over_budget_resets_only_own_session(self):
+        import os, stat as stat_module
+        mine, other = self.session(), self.session()
+        (other.cache / 'kept').write_bytes(b'x' * 4096); (other.cache / 'kept').chmod(0o640)
+        (mine.cache / 'small').write_bytes(b'x' * 4096); (mine.cache / 'small').chmod(0o640)
+        self.assertFalse(mine.reset_cache_if_over_budget())
+        self.assertEqual(stat_module.S_IMODE((mine.cache / 'small').stat().st_mode), 0o640, 'the cache was chmodded')
+        (mine.cache / 'deep').mkdir(); (mine.cache / 'deep/big').write_bytes(os.urandom(2 * 1024**2))
+        self.assertTrue(mine.reset_cache_if_over_budget())
+        self.assertEqual(list(mine.cache.iterdir()), [])
+        self.assertEqual(stat_module.S_IMODE(mine.cache.stat().st_mode), 0o700)
+        self.assertEqual((other.cache / 'kept').read_bytes(), b'x' * 4096)
+        self.assertEqual(stat_module.S_IMODE((other.cache / 'kept').stat().st_mode), 0o640)
+        # Admission counts each directory cache's last walked usage, like an image's allocated blocks.
+        third = bridge.BuildScratch(str(self.root)); third.directory_mode = True
+        third.cache_bytes, third.budget_bytes, third.statvfs = mine.cache_bytes, mine.cache_bytes + 2048, mine.statvfs
+        other.check_cache_budget()
+        self.assertGreaterEqual(int((other.session / other.USAGE_NAME).read_text()), 4096)
+        with self.assertRaises(bridge.Readiness) as raised:
+            third.open()
+        self.assertEqual(raised.exception.category, 'build_scratch_space')
+
+
 class BuildScratchTests(unittest.TestCase):
     """#1036: VM build scratch lives under the configured root, never /tmp."""
 
@@ -3411,9 +3673,11 @@ class BuildScratchTests(unittest.TestCase):
 
             @staticmethod
             def run(runtime, workspace, argv, environment, timeout=120, node_workspaces=(),
-                    download_info=None, scratch_dir=None, build_cache=None, storage_lease=None, cleanup_receipt=None):
+                    download_info=None, scratch_dir=None, build_cache=None, storage_lease=None, cleanup_receipt=None,
+                    failure_evidence=None):
                 test.calls.append({'workspace': Path(workspace), 'argv': argv, 'environment': environment,
-                                   'timeout': timeout, 'scratch_dir': scratch_dir, 'build_cache': build_cache})
+                                   'timeout': timeout, 'scratch_dir': scratch_dir, 'build_cache': build_cache,
+                                   'failure_evidence': failure_evidence})
                 return {'exit_code': 0, 'stdout': '', 'stderr': ''}
         self.fake_vm = FakeVm
 
@@ -3440,6 +3704,7 @@ class BuildScratchTests(unittest.TestCase):
     def under(self, path, root):
         return Path(path).resolve().is_relative_to(Path(root).resolve())
 
+    @requires_build_cache
     def test_snapshot_control_and_cache_paths_resolve_under_the_scratch_root(self):
         policy = self.policy()
         policy.run_command('cargo build')
@@ -3486,6 +3751,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertEqual(list(inside.iterdir()), [])
         self.assertEqual(self.calls, [])
 
+    @requires_build_cache
     def test_low_free_space_is_refused_before_any_file_is_created(self):
         policy = self.policy()
         policy._scratch.cache_bytes = 12 * 1024**3
@@ -3553,6 +3819,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertEqual(policy.preflight_builds(), {'ready': True, 'builds_required': False})
         self.assertEqual(self.calls, [])
 
+    @requires_build_cache
     def test_admission_holds_an_exclusive_lock_on_the_scratch_root(self):
         import fcntl, os
         policy = self.policy()
@@ -3602,6 +3869,7 @@ class BuildScratchTests(unittest.TestCase):
         with self.assertRaises(bridge.Readiness, msg='invalid accounting cannot silently become zero'):
             policy._scratch._require_space(root_fd)
 
+    @requires_build_cache
     def test_concurrent_sessions_share_one_budget_and_reserve_unallocated_growth(self):
         import os
         cap = 64 * 1024**2
@@ -3632,6 +3900,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertEqual(bridge.BuildScratch.HEADROOM_BYTES, 20 * 1024**3)
         self.assertEqual(bridge.BuildScratch.BUDGET_BYTES, 24 * 1024**3)
 
+    @requires_build_cache
     def test_admission_uses_the_policy_limits(self):
         # #1092: the daemon-supplied limits, not the class defaults, gate
         # admission. A 5 GiB headroom (far below the 20 GiB default) admits a
@@ -3681,6 +3950,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertEqual(policy._scratch.headroom_bytes, bridge.BuildScratch.HEADROOM_BYTES)
         self.assertEqual(policy._scratch.budget_bytes, bridge.BuildScratch.BUDGET_BYTES)
 
+    @requires_build_cache
     def test_host_volume_full_after_a_build_is_a_named_readiness_error(self):
         policy = self.policy()
         def fills_the_volume(*args, **kwargs):
@@ -3693,6 +3963,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertTrue(text.startswith('[runner=vm] JARVIS_READINESS:build_cache_full'), text)
         self.assertIn(str(self.scratch), text)
 
+    @requires_build_cache
     def test_guest_reporting_a_full_cache_image_is_a_named_readiness_error(self):
         policy = self.policy()
         def image_full(*args, **kwargs):
@@ -3703,6 +3974,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertIn('JARVIS_READINESS:build_cache_full', str(raised.exception))
         self.assertIn('build-cache.img', str(raised.exception))
 
+    @requires_build_cache
     def test_controller_vm_timeout_reaches_the_model_as_execution_failure(self):
         policy = self.policy()
         def deadline(*args, **kwargs):
@@ -3717,6 +3989,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertNotIn('Operation denied', text)
         self.assertNotIn('JARVIS_READINESS:', text, 'an executed timeout is not a preflight refusal')
 
+    @requires_build_cache
     def test_controller_cleanup_failure_reaches_the_model_without_becoming_a_profile_refusal(self):
         policy = self.policy()
         def unverified(*args, **kwargs):
@@ -3732,6 +4005,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertNotIn('command_timeout', text)
         self.assertNotIn('JARVIS_READINESS:', text)
 
+    @requires_build_cache
     def test_cleanup_hold_refuses_a_second_build_without_storage_configuration(self):
         policy=self.policy();calls=[]
         def unverified(*args,**kwargs):
@@ -3745,6 +4019,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertEqual(len(calls),1,'cleanup hold dispatched a second VM build')
         self.assertTrue(second['isError']);self.assertIn('cleanup_unverified',second['content'][0]['text'])
 
+    @requires_build_cache
     def test_cleanup_hold_retains_workspace_and_session_after_close(self):
         policy=self.policy();seen={}
         def unverified(runtime,workspace,*args,**kwargs):
@@ -3758,6 +4033,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertTrue(session.is_dir(),'bridge close removed an unverified VM session')
         self.assertTrue(seen['workspace'].is_dir(),'bridge close removed an unverified VM workspace')
 
+    @requires_build_cache
     def test_failed_prelaunch_marker_write_does_not_create_a_cleanup_hold(self):
         from unittest.mock import patch
         policy=self.policy();original=bridge.json.dump
@@ -3772,6 +4048,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertNotIn('[runner=',response['content'][0]['text'],'marker write failure claimed a process started')
         policy.run_command('cargo test');self.assertEqual(len(self.calls),1,'prelaunch storage recovery could not proceed')
 
+    @requires_build_cache
     def test_marker_lookup_failure_cannot_release_retained_workspace(self):
         from unittest.mock import patch
         policy=self.policy();seen={}
@@ -3789,6 +4066,7 @@ class BuildScratchTests(unittest.TestCase):
         with patch.object(bridge.os,'lstat',side_effect=unavailable):policy.close()
         self.assertTrue(seen['workspace'].is_dir(),'failed marker lookup was treated as verified cleanup')
 
+    @requires_build_cache
     def test_cleanup_hold_survives_a_new_bridge_policy(self):
         first=self.policy();calls=[]
         def unverified(*args,**kwargs):
@@ -3801,6 +4079,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertEqual(len(calls),1,'a new bridge policy bypassed the retained cleanup hold')
         self.assertTrue(response['isError']);self.assertIn('cleanup_unverified',response['content'][0]['text'])
 
+    @requires_build_cache
     def test_live_inflight_command_reports_busy_without_calling_it_failed_cleanup(self):
         policy=self.policy();policy._scratch.open()
         private=policy._scratch.tmp/'jarvis-vm-build-inflight';private.mkdir(mode=0o700)
@@ -3814,6 +4093,7 @@ class BuildScratchTests(unittest.TestCase):
         # Fixture has not launched a process, so end this pre-launch marker.
         policy._scratch.command_cleanup()
 
+    @requires_build_cache
     def test_cleanup_hold_releases_only_for_its_exact_private_receipt(self):
         policy=self.policy();seen=[]
         def run(runtime,workspace,*args,**kwargs):
@@ -3832,6 +4112,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertFalse(policy._scratch.cleanup_pending())
         session=policy._scratch.session;policy.close();self.assertFalse(session.exists())
 
+    @requires_build_cache
     def test_verified_supervisor_failure_is_fixed_execution_diagnostic(self):
         policy = self.policy()
         def failed(*args, **kwargs):
@@ -3846,6 +4127,25 @@ class BuildScratchTests(unittest.TestCase):
         self.assertNotIn('Operation denied', text)
         self.assertNotIn('JARVIS_READINESS:', text)
 
+    @requires_build_cache
+    def test_supervisor_failure_evidence_outlives_the_session_and_stays_private(self):
+        """#3259: the log tail goes to a private directory under the scratch root."""
+        policy = self.policy(); seen = {}
+        def failed(*args, **kwargs):
+            seen['evidence'] = kwargs['failure_evidence']; seen['scratch'] = kwargs['scratch_dir']
+            raise self.fake_vm.ExecutionFailed('SYNTHETIC_PRIVATE_SUPERVISOR_DETAIL')
+        self.fake_vm.run = staticmethod(failed)
+        response = bridge.Server(policy).dispatch({'method': 'tools/call', 'params': {
+            'name': 'Bash', 'arguments': {'command': 'cargo test'}}})
+        text = response['content'][0]['text']
+        self.assertTrue(text.startswith('[runner=vm] JARVIS_EXECUTION:supervisor_failure '), text)
+        self.assertNotIn('SYNTHETIC_PRIVATE', text)
+        evidence = Path(seen['evidence'])
+        self.assertEqual(evidence, self.scratch / 'supervisor-failures')
+        self.assertFalse(self.under(evidence, policy._scratch.session), 'evidence would be deleted with the session')
+        self.assertNotIn('supervisor-failures', text, 'the public diagnostic does not name private evidence')
+
+    @requires_build_cache
     def test_guest_error_text_cannot_impersonate_a_controller_supervisor_failure(self):
         policy = self.policy()
         def failed(*args, **kwargs):
@@ -3856,6 +4156,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertTrue(response['isError'])
         self.assertNotIn('JARVIS_EXECUTION:supervisor_failure', response['content'][0]['text'])
 
+    @requires_build_cache
     def test_guest_nonzero_exit_codes_remain_command_results(self):
         for status in (1, 125, 137):
             with self.subTest(guest_status=status):
@@ -3866,6 +4167,7 @@ class BuildScratchTests(unittest.TestCase):
                 self.assertEqual(result['exit_code'], status)
                 self.assertEqual(result['stderr'], 'synthetic guest failure')
 
+    @requires_build_cache
     def test_guest_error_text_cannot_impersonate_a_controller_timeout(self):
         policy = self.policy()
         def guest_error(*args, **kwargs):
@@ -3876,6 +4178,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertTrue(response['isError'])
         self.assertNotIn('JARVIS_EXECUTION:command_timeout', response['content'][0]['text'])
 
+    @requires_build_cache
     def test_non_deadline_controller_cleanup_proof_is_classified_through_dispatch(self):
         from codex_build_vm_test import BuildScratchPlacementTests, vm
         # Keep the real controller's exception identities through the VM shim.
@@ -3906,6 +4209,7 @@ class BuildScratchTests(unittest.TestCase):
                 if not cleanup_failed:
                     self.assertTrue(text.startswith('[runner=vm] JARVIS_EXECUTION:supervisor_failure '), text)
 
+    @requires_build_cache
     def test_two_cargo_calls_in_a_session_reuse_the_target_directory(self):
         import os
         policy = self.policy()
@@ -3923,6 +4227,7 @@ class BuildScratchTests(unittest.TestCase):
             handle.seek(1024 + 56)
             self.assertEqual(handle.read(2), b'\x53\xef', 'an ext filesystem the guest can mount')
 
+    @requires_build_cache
     def test_session_close_removes_its_scratch_and_records_its_owner(self):
         import os
         policy = self.policy()
@@ -3935,6 +4240,7 @@ class BuildScratchTests(unittest.TestCase):
         policy.close()
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    @requires_build_cache
     def test_build_commands_default_to_the_configured_timeout(self):
         server = bridge.Server(self.policy(build_timeout_secs=600))
         server.execute('Bash', {'command': 'cargo build'})
@@ -3949,6 +4255,7 @@ class BuildScratchTests(unittest.TestCase):
         self.assertGreaterEqual(self.calls[-1]['timeout'], bridge.BUILD_TIMEOUT_DEFAULT)
         self.assertGreaterEqual(bridge.BUILD_TIMEOUT_DEFAULT, 600)
 
+    @requires_build_cache
     def test_registry_is_never_copied_on_the_host(self):
         policy = self.policy()
         copies = []
@@ -3974,9 +4281,9 @@ class BuildScratchTests(unittest.TestCase):
             'name': 'Bash', 'arguments': {'command': 'cargo build'}}})
         self.assertNotIn('[runner=', response['content'][0]['text'])
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG')
                          and __import__('os').environ.get('JARVIS_TEST_BUILD_SCRATCH'),
-                         'requires a provisioned private KVM runtime and a scratch root')
+                         'requires a provisioned private sandbox runtime and a scratch root')
     def test_real_vm_second_cargo_build_in_a_session_is_incremental(self):
         import os, time
         # A cached registry dependency makes a cold build visibly longer.
@@ -3988,7 +4295,7 @@ class BuildScratchTests(unittest.TestCase):
                                               '#[test] fn adds() { assert_eq!(add(&Pair { a: 2, b: 2 }), 4); }\n')
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(cargo *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'],
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'],
             'build_scratch_dir': os.environ['JARVIS_TEST_BUILD_SCRATCH'], 'build_timeout_secs': 600})
         self.addCleanup(policy.close)
         timings, outcomes = [], []
@@ -4268,7 +4575,16 @@ class ReadAllowanceTests(unittest.TestCase):
 
     def test_daemon_umask_attachment_is_readable(self):
         # umask 0002: the daemon's own attachments are 0664 in its primary group.
+        import os
+        # A BSD host gives a new file the group of its parent directory, not the
+        # daemon's primary group: reproduce that where a second group exists, and
+        # state the group the policy accepts rather than inheriting one.
+        foreign = next((group for group in os.getgroups() if group != os.getgid()), None)
+        if foreign is not None:
+            os.chown(self.attachment, -1, foreign)
+        os.chown(self.attachment, -1, os.getgid())
         self.attachment.chmod(0o664)
+        self.assertEqual(os.stat(self.attachment).st_gid, os.getgid())
         self.assertEqual(bridge.Server(self.policy).call('Read', {'file_path': str(self.attachment)}),
                          'SYNTHETIC_ATTACHMENT')
 

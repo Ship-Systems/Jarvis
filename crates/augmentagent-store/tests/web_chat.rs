@@ -1,5 +1,5 @@
 use augmentagent_store::web_chat::{
-    web_turn_ref, WebChatError, WebTurnEnd, WebTurnErrorCode, WebTurnStatus,
+    web_turn_ref, WebChatError, INBOX_THREAD_ID, WebTurnEnd, WebTurnErrorCode, WebTurnStatus,
 };
 use augmentagent_store::{Store, SurfaceTurnResolution, SurfaceTurnStatus};
 
@@ -368,4 +368,116 @@ fn web_chat_reset_session_is_refused_while_busy_and_drops_the_binding() {
         store.web_reset_session("missing"),
         Err(WebChatError::ThreadNotFound)
     ));
+}
+
+#[test]
+fn web_chat_notice_is_a_done_jarvis_message_kept_out_of_fallback_history() {
+    let (_dir, store) = store();
+    let t = store.web_create_thread(None).unwrap();
+    let before = store.web_thread(&t.id).unwrap();
+    store.web_submit_turn(&t.id, "ask", "log in for me").unwrap();
+    let notice = store
+        .web_post_notice(&t.id, "Take over: http://handoff.example/one-time")
+        .unwrap();
+    assert!(notice.starts_with("notice:"), "{notice}");
+    // A done turn row, so the dashboard's turn watcher refreshes the open log.
+    let turn = store.web_turn(&notice).unwrap();
+    assert_eq!(turn.thread_id, t.id);
+    assert_eq!(turn.status, WebTurnStatus::Done);
+    let (role, text): (String, String) = store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT role, text FROM web_chat_messages WHERE turn_id=?1",
+                [&notice],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(role, "jarvis");
+    assert!(text.contains("one-time"));
+    assert_eq!(owner_count(&store, &notice), 1, "no owner message");
+    assert!(store.web_thread(&t.id).unwrap().changed_at >= before.changed_at);
+    // The one-time link never reaches the model as history.
+    store.web_submit_turn(&t.id, "next", "thanks").unwrap();
+    let history = store.web_fallback_history(&t.id, "next").unwrap();
+    assert!(history.contains("log in for me"));
+    assert!(!history.contains("one-time"), "{history}");
+    // Unknown threads and empty text are refused.
+    assert!(matches!(
+        store.web_post_notice("missing", "x"),
+        Err(WebChatError::ThreadNotFound)
+    ));
+    assert!(matches!(
+        store.web_post_notice(&t.id, "  "),
+        Err(WebChatError::BadRequest(_))
+    ));
+}
+
+/// #3232 — Discord-only notices (flags, digests, owner alerts, autonomy and
+/// trust notices) are mirrored into one pinned Inbox thread, so the app shows
+/// everything Discord does. The thread is created on first use, exactly once.
+#[test]
+fn inbox_notices_land_in_one_pinned_inbox_thread() {
+    let (_dir, store) = store();
+    assert!(store.web_threads().unwrap().iter().all(|t| t.id != INBOX_THREAD_ID));
+    let first = store.web_post_inbox("🚩 **Important**: from `a@example.com`").unwrap();
+    let second = store.web_post_inbox("⏰ Owner alert: call the bank").unwrap();
+    assert_ne!(first, second);
+    let threads = store.web_threads().unwrap();
+    let inbox: Vec<_> = threads.iter().filter(|t| t.id == INBOX_THREAD_ID).collect();
+    assert_eq!(inbox.len(), 1, "one inbox thread");
+    assert_eq!(inbox[0].title, "Inbox");
+    assert!(inbox[0].pinned && inbox[0].title_set && !inbox[0].archived);
+    // Notices are `done` turns, never queued work.
+    assert_eq!(store.web_turn(&first).unwrap().status, WebTurnStatus::Done);
+    assert!(store.web_post_inbox("   ").is_err(), "empty notices are refused");
+}
+
+/// The owner may archive or rename the inbox; a new notice brings it back
+/// (unarchived) without clobbering the owner's title.
+#[test]
+fn a_new_notice_unarchives_the_inbox_and_keeps_its_title() {
+    let (_dir, store) = store();
+    store.web_post_inbox("first").unwrap();
+    store.web_set_thread(INBOX_THREAD_ID, None, Some(true)).unwrap();
+    store.web_rename_thread(INBOX_THREAD_ID, "Alerts").unwrap();
+    store.web_post_inbox("second").unwrap();
+    let inbox = store.web_thread(INBOX_THREAD_ID).unwrap();
+    assert!(!inbox.archived, "a new notice must be visible");
+    assert_eq!(inbox.title, "Alerts");
+}
+
+#[test]
+fn inbox_loop_messages_create_the_inbox_and_carry_controls() {
+    let (_dir, store) = store();
+    let turn = store
+        .web_post_inbox_loop_message("⏰ take meds", Some(("loop-1", 1_000)))
+        .unwrap();
+    let thread = store.web_thread(INBOX_THREAD_ID).unwrap();
+    assert!(thread.pinned);
+    let control = store.web_loop_control(&turn).unwrap();
+    assert_eq!(control.thread_id, INBOX_THREAD_ID);
+    assert_eq!(control.loop_id, "loop-1");
+}
+
+/// #3236 — phone transcript parts go to their own app thread, once per key.
+#[test]
+fn phone_transcript_parts_land_once_in_the_phone_thread() {
+    use augmentagent_store::web_chat::PHONE_THREAD_ID;
+    let (_dir, store) = store();
+    assert!(store.web_post_phone_transcript("t1:owner", "Phone — you: hi").unwrap());
+    assert!(!store.web_post_phone_transcript("t1:owner", "Phone — you: hi").unwrap(), "a retried part is not posted twice");
+    assert!(store.web_post_phone_transcript("t1:agent", "Phone — Jarvis: hello").unwrap());
+    let thread = store.web_thread(PHONE_THREAD_ID).unwrap();
+    assert_eq!(thread.title, "Phone calls");
+    assert!(!thread.pinned, "transcripts are not the Inbox");
+    let texts: Vec<String> = store
+        .with_conn(|c| {
+            c.prepare("SELECT text FROM web_chat_messages WHERE thread_id = ?1 ORDER BY seq")?
+                .query_map([PHONE_THREAD_ID], |r| r.get(0))?
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(texts, ["Phone — you: hi", "Phone — Jarvis: hello"]);
+    assert!(store.web_post_phone_transcript("t2", " ").is_err());
 }

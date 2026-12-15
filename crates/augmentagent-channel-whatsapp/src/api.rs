@@ -52,6 +52,24 @@ use uuid::Uuid;
 
 use crate::types::{WaContact, WaEvent, WaMessage};
 
+/// One locally-observed history page returned by the sidecar.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WaHistoryPage {
+    pub messages: Vec<WaMessage>,
+    #[serde(default)]
+    pub next_before: Option<String>,
+    #[serde(default)]
+    pub known_since: i64,
+    #[serde(default)]
+    pub complete: bool,
+}
+
+/// A media file materialized by the local WhatsApp sidecar.
+#[derive(Debug, Clone)]
+pub struct WaDownloadedMedia {
+    pub path: PathBuf,
+}
+
 const PROTOCOL_VERSION: u32 = 1;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -334,7 +352,7 @@ impl WaClient {
         }
     }
 
-    /// `list_chats` — recent 1:1 chats the linked device knows about.
+    /// `list_chats` — locally-observed chats, including groups.
     pub async fn list_chats(&self, limit: u32) -> Result<Vec<WaContact>, WaError> {
         let v = self
             .call("list_chats", serde_json::json!({ "limit": limit }))
@@ -343,24 +361,39 @@ impl WaClient {
         Ok(serde_json::from_value(chats)?)
     }
 
-    /// `fetch_history` — last `limit` messages of one chat (used by the
-    /// control surface to give the reasoner conversation context).
+    /// `fetch_history` — one locally-observed page for a chat.
+    pub async fn fetch_history_page(
+        &self,
+        chat_jid: &str,
+        limit: u32,
+        before: Option<&str>,
+    ) -> Result<WaHistoryPage, WaError> {
+        let v = self
+            .call("fetch_history", serde_json::json!({
+                "chat_jid": chat_jid, "limit": limit, "before": before,
+            }))
+            .await?;
+        Ok(serde_json::from_value(v)?)
+    }
+
+    /// Compatibility wrapper returning the first page's messages.
     pub async fn fetch_chat_history(
         &self,
         chat_jid: &str,
         limit: u32,
     ) -> Result<Vec<WaMessage>, WaError> {
-        let v = self
-            .call(
-                "fetch_history",
-                serde_json::json!({ "chat_jid": chat_jid, "limit": limit }),
-            )
-            .await?;
-        let msgs = v
-            .get("messages")
-            .cloned()
-            .unwrap_or(Value::Array(Vec::new()));
-        Ok(serde_json::from_value(msgs)?)
+        Ok(self.fetch_history_page(chat_jid, limit, None).await?.messages)
+    }
+
+    /// Materialize cached media for a message. The sidecar enforces the cap
+    /// while fetching, before it writes the private local file.
+    pub async fn download_media(&self, key: &str, max_bytes: u64) -> Result<WaDownloadedMedia, WaError> {
+        let v = self.call("download_media", serde_json::json!({
+            "key": key, "max_bytes": max_bytes,
+        })).await?;
+        let path = v.get("path").and_then(Value::as_str).filter(|path| !path.is_empty())
+            .ok_or_else(|| WaError::Protocol("download_media response had no path".into()))?;
+        Ok(WaDownloadedMedia { path: PathBuf::from(path) })
     }
 
     /// `send_text` — outbound text to a chat. Returns the server message id.
@@ -687,6 +720,29 @@ mod tests {
         std::env::set_var("AUGMENTAGENT_WA_SOCK", "/tmp/custom-wa.sock");
         assert_eq!(default_socket_path(), PathBuf::from("/tmp/custom-wa.sock"));
         std::env::remove_var("AUGMENTAGENT_WA_SOCK");
+    }
+
+    #[tokio::test]
+    async fn fetch_history_page_decodes_cursor_and_known_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sock(&dir, "wa.sock");
+        mock_sidecar(path.clone(), |req| {
+            assert_eq!(req["op"], "fetch_history");
+            assert_eq!(req["params"]["before"], "42:older");
+            vec![serde_json::json!({
+                "version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": true,
+                "result": {"messages": [{"id":"new","chat":"chat@s.whatsapp.net",
+                    "sender":"sender@s.whatsapp.net","timestamp":50}],
+                    "next_before":"50:new","known_since":10,"complete":false}
+            }).to_string()]
+        }).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let client = WaClient::connect(&path, tx).await.unwrap();
+        let page = client.fetch_history_page("chat@s.whatsapp.net", 2, Some("42:older")).await.unwrap();
+        assert_eq!(page.messages[0].id, "new");
+        assert_eq!(page.next_before.as_deref(), Some("50:new"));
+        assert_eq!(page.known_since, 10);
+        assert!(!page.complete);
     }
 
     #[test]

@@ -22,7 +22,7 @@ const BELOW: Coverage = Coverage::Exempt(
     "inside the inner broker, below the AutonomyBroker: it only ever runs for a card the decorator already decided",
 );
 const REPOST: Coverage = Coverage::Exempt(
-    "owner-driven repost of an existing card (back to queue / recompose / scheduled send): post_approval_card is forwarded ungated",
+    "owner-driven repost of an existing card (back to queue / recompose / scheduled send / rework set-text, #3491): post_approval_card is forwarded ungated",
 );
 
 /// `(file, marker, count, coverage)`. Slack's `approvals/card.rs` posts
@@ -67,7 +67,12 @@ pub const EXEMPT_CARD_PATHS: &[(&str, &str, usize, Coverage)] = &[
     // The CLI: identity-merge cards ride serve's broker; Back to queue and
     // Recompose repost an existing card.
     ("crates/augmentagent-cli/src/main.rs", PA, 1, W),
-    ("crates/augmentagent-cli/src/main.rs", PAC, 2, REPOST),
+    ("crates/augmentagent-cli/src/main.rs", PAC, 3, REPOST),
+    // #2873 — the dashboard inbox broker wraps the surfaces broker inside the
+    // autonomy gate, so its card forwarding is below the decorator.
+    ("crates/augmentagent-cli/src/web_inbox.rs", PA, 1, BELOW),
+    ("crates/augmentagent-cli/src/web_inbox.rs", PAC, 1, BELOW),
+    ("crates/augmentagent-cli/src/web_inbox.rs", PAN, 1, BELOW),
 ];
 
 /// The markers that post a card.

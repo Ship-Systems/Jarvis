@@ -44,6 +44,8 @@ use augmentagent_channel_core::{build_workflow_reasoner as build_reasoner, Fallb
 mod shared_ci;
 #[path = "self_improve_ci_repair.rs"]
 mod ci_repair;
+#[path = "self_improve_resume_gate.rs"]
+mod resume_gate;
 #[path = "self_improve_hosted_ci.rs"]
 mod hosted_ci;
 #[path = "self_improve_integration_checks.rs"]
@@ -184,6 +186,7 @@ mod alignment;
 mod push_destination;
 #[path = "self_improve_repository_identity.rs"]
 mod repository_identity;
+pub(crate) use repository_identity::same_repository;
 #[cfg(test)]
 #[path = "self_improve_repository_identity_tests.rs"]
 mod repository_identity_tests;
@@ -690,6 +693,7 @@ async fn run(cmd: &str, args: &[&str], cwd: &Path) -> Result<(bool, String, Stri
     }
     // #2444: a GitHub write clears this tick's shared reads, before and after.
     gh_budget::observed(cmd, args);
+    gh_budget::count_command(cmd, args);
     let mut command = Command::new(cmd);
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).process_group(0);
     let child = command.spawn().with_context(|| format!("spawn {cmd}"))?;
@@ -989,12 +993,58 @@ async fn repo_owner_from_remote(repo_root: &Path) -> Option<String> {
 /// configured allowlist OR GitHub reports a write-access `authorAssociation`
 /// (`OWNER` / `MEMBER` / `COLLABORATOR`). Default-deny: an empty login or an
 /// unknown association is untrusted.
-fn author_is_trusted(login: &str, association: &str, allowlist: &[String]) -> bool {
+/// A GitHub login in one spelling. `gh` JSON names a GitHub App's bot
+/// `app/<slug>`; REST and the GraphQL viewer name it `<slug>[bot]`. Both
+/// become `<slug>[bot]`, which no user login can collide with.
+pub(crate) fn canonical_login(login: &str) -> String {
     let login = login.trim().to_ascii_lowercase();
+    match login.strip_prefix("app/") {
+        Some(slug) => format!("{slug}[bot]"),
+        None => login,
+    }
+}
+
+/// Whether two GitHub actor logins name the same account, for comparing
+/// GraphQL `Bot.login` (`<slug>`) with REST (`<slug>[bot]`) on records that
+/// other fields already bind, such as a merge receipt.
+pub(crate) fn same_github_actor(a: &str, b: &str) -> bool {
+    let bare = |login: &str| {
+        let login = canonical_login(login);
+        login.strip_suffix("[bot]").map(str::to_owned).unwrap_or(login)
+    };
+    let a = bare(a);
+    !a.is_empty() && a == bare(b)
+}
+
+/// Bodies of the comments a PR's author left on it, from `gh pr view --json
+/// author,comments`. `gh` names an App author `app/<slug>` but its comments
+/// `<slug>`, so the logins are compared as one actor.
+fn author_comment_bodies(raw: &str) -> Vec<String> {
+    let Ok(view) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(author) = view.pointer("/author/login").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    view["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c.pointer("/author/login")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|login| same_github_actor(login, author))
+        })
+        .filter_map(|c| c["body"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn author_is_trusted(login: &str, association: &str, allowlist: &[String]) -> bool {
+    let login = canonical_login(login);
     if login.is_empty() {
         return false;
     }
-    if allowlist.iter().any(|a| a == &login) {
+    if allowlist.iter().any(|a| canonical_login(a) == login) {
         return true;
     }
     matches!(
@@ -1368,6 +1418,7 @@ pub(crate) fn scope_opts(worktree: PathBuf) -> augmentagent_channel_core::Reason
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -2094,12 +2145,28 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     continue;
                 }
                 let head = candidate_head.clone().unwrap_or_default();
-                let recorded = match serde_json::to_string(&record) { Ok(value) => value, Err(_) => continue };
+                // #2800: without strict protection GitHub reports a head that
+                // lacks main as CLEAN; ask whether a green one contains main.
+                let merge_state = match finalize::merge_state(row) {
+                    finalize::MergeState::Other if !heal && candidate.checks_green == Some(true) => {
+                        let contains = finalize::head_contains_main(repo_root, &repository, &head).await;
+                        let state = finalize::effective_merge_state(finalize::MergeState::Other, contains);
+                        if state == finalize::MergeState::Behind {
+                            info!(pr, "merge sweep: green head lacks current main; merging main in before merge");
+                        }
+                        state
+                    }
+                    state => state,
+                };
+                let Ok(recorded) = serde_json::to_string(&record) else {
+                    warn!(pr, "merge sweep skipped: opened-PR record not serializable"); continue;
+                };
                 // #2458: an uncarried update is authorized by the head it merged into.
                 let pending_carry = carry.as_ref().filter(|c| c.pending);
                 let authorized = pending_carry.map_or(head.as_str(), |c| c.reviewed_head.as_str());
                 let mut sweep_lease = match workflow::SweepGuard::acquire(&repository, issue, pr, branch, authorized, &recorded).await {
                     Ok(Some(lease)) => lease,
+                    // The lease logs which: busy, awaiting reverification, or a head/approval mismatch.
                     Ok(None) => { info!(pr, "merge sweep: workflow busy or approval evidence changed"); continue; }
                     Err(error) => { warn!(pr, "merge sweep lease unavailable: {error:#}"); continue; }
                 };
@@ -2107,11 +2174,17 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     if let Err(error) = sweep_lease.carry_main_update(repo_root, &head).await {
                         warn!(pr, "merge sweep cannot carry the approval to the main update: {error:#}"); continue;
                     }
+                    // #3205: the sweep moved an owned head itself; the adoption record follows.
+                    if let Some(carried) = pending_carry {
+                        if let Err(error) = adoption::follow_worker_head(&workflow::path(), &repository, pr, &carried.reviewed_head, &head) {
+                            warn!(pr, "merge sweep cannot move the adoption record to the main update: {error:#}");
+                        }
+                    }
                 }
                 // #2458: green but BEHIND main under strict protection. Merge
                 // main in with a merge commit; checks rerun on it and a later
                 // tick merges it once green. No worker slot, no model call.
-                if heal || finalize::step(candidate.checks_green, finalize::merge_state(row)) == finalize::Step::UpdateBranch {
+                if heal || finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch {
                     let main = match sweep_lease.validate_for_main_update(repo_root, pr, &head).await {
                         Ok(main) => main,
                         Err(error) => { warn!(pr, "merge sweep cannot update stale or unowned candidate: {error:#}"); continue; }
@@ -2137,6 +2210,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 }
                 let Some(readied) = ready_for_merge(repo_root, pr,
                     row.get("isDraft").and_then(serde_json::Value::as_bool),||sweep_lease.validate_note_dispatch()).await else {
+                    warn!(pr, "merge sweep skipped: draft state unknown or `gh pr ready` refused; retrying next sweep");
                     continue;
                 };
                 // Codex: a check can go green-to-red without a new commit —
@@ -2170,7 +2244,10 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     }
                     continue;
                 }
-                let merge_intent = match sweep_lease.merge_intent() { Ok(intent) => intent, Err(_) => continue };
+                let merge_intent = match sweep_lease.merge_intent() {
+                    Ok(intent) => intent,
+                    Err(error) => { warn!(pr, "merge sweep skipped: merge intent unavailable: {error:#}"); continue; }
+                };
                 if let Err(error) = sweep_lease.validate_remote(repo_root, pr, &head).await {
                     warn!(pr, "merge sweep ownership/head changed before merge: {error:#}"); continue;
                 }
@@ -2258,9 +2335,18 @@ mod finalize;
 
 async fn checks_green(repo_root: &Path, pr: u64) -> Option<bool> {
     let evidence = hosted_ci::observe(repo_root, Some(pr), None).await.ok()?;
-    match evidence.state.as_str() {
+    sweep_ci_verdict(&evidence.state, &evidence.reason)
+}
+
+/// The merge sweep's reading of hosted CI. A PR cut before main's CI policy
+/// changed reads "unknown" with a stale-policy reason (#2305): that is
+/// not-green-yet, so a BEHIND draft takes the nightly main-update step that
+/// fixes it. Any other unknown stays unknown and never updates or merges.
+fn sweep_ci_verdict(state: &str, reason: &str) -> Option<bool> {
+    match state {
         "passed" => Some(true),
         "pending" | "failed" => Some(false),
+        "unknown" if ci_repair::unknown_dependency(reason) == "hosted_ci_policy_stale" => Some(false),
         _ => None,
     }
 }
@@ -3612,6 +3698,7 @@ fn review_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -3817,6 +3904,7 @@ fn codex_review_opts(worktree: PathBuf, system_prompt: &str) -> augmentagent_cha
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -4224,6 +4312,16 @@ impl ParkReason {
     }
 }
 
+/// #3259: the Verification lines of an un-parked PR. A hosted-CI preflight
+/// is not a local gate pass, so the body says so instead of "passed".
+fn unparked_verification(local_gate_passed: bool) -> String {
+    if local_gate_passed {
+        "- Shared applicable local CI gate: passed\n- Hosted-only CI requirements: enforced separately on the exact PR head".into()
+    } else {
+        "- Local CI gate: not run; hosted CI on the exact PR head decides".into()
+    }
+}
+
 /// Every path a unified diff touches, from its `diff --git` headers.
 fn touched_path_set(diff: &str) -> std::collections::BTreeSet<String> {
     diff.lines()
@@ -4441,6 +4539,16 @@ async fn find_resumable_draft(
         let held = candidate.source_issue.is_some_and(|issue| backoff.holds(issue, now));
         if held { info!(pr=candidate.pr, issue=?candidate.source_issue, "skip: draft inside a deterministic-refusal backoff"); }
         !held
+    });
+    // #3280: an approved head waiting on CI, or a red head already parked
+    // with its one comment, is not handed out again until something changes.
+    let main = resume_gate::local_main(repo_root).await;
+    adopted.retain(|candidate| {
+        let row = prs.as_array().and_then(|rows| rows.iter().find(|row| row.get("number").and_then(|n| n.as_u64()) == Some(candidate.pr)));
+        let decision = row.map_or(resume_gate::Decision::Resume, |row| resume_gate::decide_row(candidate.pr, row, &main));
+        let skip = matches!(decision, resume_gate::Decision::SkipApproved | resume_gate::Decision::SkipParked);
+        if skip { info!(pr=candidate.pr, ?decision, "skip: resume gate"); }
+        !skip
     });
     let select = |cursor| {
         if let Some(finishing) = adoption::select_finishing(&adopted, &ledger, utc_day_now(), only, &retries, &plan.tiers) {
@@ -5191,7 +5299,7 @@ fn automerge_eligible(author: &str, owner: Option<&str>, authors_csv: Option<&st
         // list themselves too — no silent unions).
         Some(csv) => csv
             .split(',')
-            .any(|a| a.trim().eq_ignore_ascii_case(author.trim())),
+            .any(|a| canonical_login(a) == canonical_login(author)),
         None => matches!(owner, Some(o) if o.trim().eq_ignore_ascii_case(author.trim())),
     }
 }
@@ -5273,6 +5381,7 @@ fn fix_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -5409,18 +5518,36 @@ impl std::fmt::Display for CiInfrastructureDeferred {
 }
 impl std::error::Error for CiInfrastructureDeferred {}
 
+/// #3259: the builder's sandbox ran nothing, so nothing was compiled or
+/// tested. #3220-#3222 were published like this and failed hosted CI on
+/// compile errors one `cargo check` would have caught.
+fn builder_execution_unavailable(summary: &str) -> bool {
+    summary.contains("JARVIS_EXECUTION:supervisor_failure") || plan_proof::none_executed(summary)
+}
+
 impl CiGateResult {
+    /// #3259: a builder that could not execute anything is an infrastructure
+    /// deferral, whatever the gate said: `for_workflow` records the retry
+    /// (no attempt charged, candidate kept) and nothing is published.
+    fn require_builder_execution(self, summary: &str) -> Self {
+        if !builder_execution_unavailable(summary) { return self; }
+        CiGateResult(Err(anyhow::anyhow!(
+            "builder execution unavailable: the isolated build sandbox ran no command, so nothing was compiled or tested")))
+    }
+
     /// Outer errors stop the attempt. Only the inner code failure may enter a
     /// repair branch, after infrastructure and capacity have been ruled out.
     async fn for_workflow(self, workflow: &mut workflow::WorkflowGuard) -> Result<Result<()>> {
         let error=match self.0 {
             Ok(())=>{
                 workflow.verification_gate_passed(crate::autoship_workflow::VerificationDomain::Ci).await?;
+                workflow.set_local_ci_gate_passed(true);
                 return Ok(Ok(()));
             }
             Err(error)=>error,
         };
         if error.downcast_ref::<hosted_ci::AwaitingHostedCi>().is_some() {
+            workflow.set_local_ci_gate_passed(false);
             // Publication can proceed. Do not clear infrastructure history or
             // record verification_gate_passed before GitHub has tested the head.
             return Ok(Ok(()));
@@ -5829,7 +5956,15 @@ async fn main_is_red(repo_root: &Path) -> std::result::Result<Option<RedMain>, b
     // Re-read hosted evidence on every observation: reruns can change the
     // verdict without a new commit. Never reuse the legacy local-gate cache.
     hosted_ci::main_status(repo_root).await.map_err(|error| {
-        warn!("GitHub main CI unavailable; yielding without local build: {error:#}");
+        // #3260: a held answer repeats the last read inside its backoff;
+        // it was logged when read. A stale controller is named as such.
+        if error.downcast_ref::<hosted_ci::HeldMainRead>().is_some() {
+            tracing::debug!("main CI read held; yielding without local build: {error:#}");
+        } else if infra_failure_reason(&format!("{error:#}")) == Some("controller CI policy rollout pending") {
+            warn!("main CI not read; yielding until the autoship pin moves: {error:#}");
+        } else {
+            warn!("GitHub main CI unavailable; yielding without local build: {error:#}");
+        }
         baseline_priority::Deferred::DiagnosticUnavailable
     })
 }
@@ -7304,6 +7439,19 @@ async fn resume_draft_pr(
         return Ok(RunReport::held(format!("PR #{pr}: resume controls require owner input or remote-effect reconciliation")));
     }
 
+    // #3280: one LGTM per head. An approved head waiting on CI, or a red head
+    // already parked, spends nothing: no review, no comment, no attempt.
+    let gate_row = resume_gate::pr_row(repo_root, pr).await;
+    if let (Some(row), None) = (&gate_row, expected_head) {
+        match resume_gate::decide_row(pr, row, &resume_gate::local_main(repo_root).await) {
+            resume_gate::Decision::SkipApproved => return Ok(RunReport::held(format!(
+                "PR #{pr}: LGTM already recorded on this head against current main; awaiting CI"))),
+            resume_gate::Decision::SkipParked => return Ok(RunReport::held(format!(
+                "PR #{pr}: required check red on a parked head; awaiting a new head"))),
+            _ => {}
+        }
+    }
+
     // Whatever happens next counts as today's attempt on this issue, so a
     // failing resume moves on to other work instead of re-running every tick.
     AttemptLedger::mark_persist(&attempt_ledger_path(), utc_day_now(), issue_no);
@@ -7367,15 +7515,12 @@ async fn resume_draft_pr(
         &gh,
         // Only comments by the PR's author — the account the loop runs as —
         // so nobody else can plant "findings" in the QA prompt.
-        &[
-            "pr", "view", &pr.to_string(), "--json", "author,comments", "-q",
-            ".author.login as $me | [.comments[] | select(.author.login == $me) | .body]",
-        ],
+        &["pr", "view", &pr.to_string(), "--json", "author,comments"],
         repo_root,
     )
     .await
     {
-        Ok((true, out, _)) => serde_json::from_str(&out).unwrap_or_default(),
+        Ok((true, out, _)) => author_comment_bodies(&out),
         _ => Vec::new(),
     };
     let mut prior_qa = parse_qa_findings(&prior_comments);
@@ -7395,7 +7540,15 @@ async fn resume_draft_pr(
     // merged `main`, ran the full gate and only then discovered there was
     // nobody to review it — then billed the run and blamed "capacity" for
     // what was usually unknown provenance, every day, forever.
-    let imported = adoption::preflight(repo_root, pr, branch).await?;
+    // #3205: an ownership change outside the worker skips this PR only.
+    let imported = match adoption::preflight(repo_root, pr, branch, dry_run).await? {
+        adoption::Preflight::Changed(why) => {
+            info!(pr, "skip: {why}; discovery rebinds it on a later tick");
+            return Ok(RunReport::held(format!("PR #{pr}: {why}")));
+        }
+        adoption::Preflight::Adopted { .. } => true,
+        adoption::Preflight::NotAdopted => false,
+    };
     if imported { prior_qa = None; prior_notes = None; }
     let reviewer = if imported && authors.is_ok() { adoption::imported_reviewer() }
         else { select_session_isolated_reviewer(&reviewer_pool(), authors, reviewer_status) };
@@ -7689,6 +7842,25 @@ async fn resume_draft_pr(
     // Carry remote failures into the revision loop, not only the local gate.
     // Consume this snapshot once: after a push it describes the previous head.
     ci_findings = ci_repair::current_input(&worktree, &workflow, ci_findings).await?;
+    // #3280: a required check red on the bound head is repaired, never
+    // re-reviewed; without a diagnosis it parks once, with one comment.
+    if ci_findings.is_none() {
+        let head = workflow.binding().head.clone();
+        match resume_gate::red_repair(&worktree, pr, &head, gate_row.as_ref()).await {
+            resume_gate::Red::Green => {}
+            resume_gate::Red::Repair(input) => ci_findings = Some(input),
+            resume_gate::Red::Park => {
+                workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
+                if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
+                        &format!("Auto-resume: a required check failed on head `{}` and no CI diagnosis is available to repair it. \
+                                  Parked: no further review until the head changes or the check passes.", short_sha(&head))).await? {
+                    return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
+                }
+                resume_gate::record_parked(pr, &head);
+                return Ok(RunReport::held(format!("PR #{pr}: required check red on {}; parked for repair", short_sha(&head))));
+            }
+        }
+    }
     let mut notes_log: Vec<String> = Vec::new();
     // #889 — the reviewer's previous round's findings, fed back so it judges
     // convergence instead of re-scoping every round.
@@ -8210,6 +8382,7 @@ async fn resume_draft_pr(
                            truncate(&independent.notes, 2500))).await? {
                 return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
             }
+            resume_gate::record_lgtm(pr, reviewed_head, &resume_gate::local_main(&worktree).await);
             if !policy_allows {
                 workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
                 notify_review_unless(workflow.legacy_notice_suppressed(), &format!(
@@ -8675,6 +8848,16 @@ fn finish_selected_command_attempt(
 
 /// Drive one self-improvement attempt. `dry_run` stops before opening the PR
 /// (prints what it would do) so the loop can be exercised safely.
+/// #3493 (D5): `resource watch` keeps `autoship-intake-paused` in the state
+/// dir while any governed volume is critical. Runs in flight finish; no new
+/// one starts, and the held tick is not billed.
+fn intake_hold(state_dir: &Path) -> Option<RunReport> {
+    state_dir.join(crate::resource_watch::INTAKE_MARKER).exists().then(|| {
+        RunReport::held("auto-PR held: intake paused by resource watch (a disk is critical); \
+            resumes when every governed volume has room".into())
+    })
+}
+
 pub async fn run_once(repo_root: &Path, dry_run: bool) -> Result<RunReport> {
     run_once_with_dispatch(repo_root,dry_run,dispatch_selected).await
 }
@@ -8688,6 +8871,10 @@ fn dispatch_selected(repo:&Path,dry_run:bool,selected:Option<targeted::Resolved>
 // tests can observe the exact handoff without admitting a native execution.
 async fn run_once_with_dispatch<F>(repo_root:&Path,dry_run:bool,dispatch:F)->Result<RunReport>
 where F:for<'a> FnOnce(&'a Path,bool,Option<targeted::Resolved>)->futures::future::BoxFuture<'a,Result<RunReport>> {
+    // #3493 (D5): a governed volume is critical; start nothing new.
+    if let Some(held) = augmentagent_channel_core::state_dir::state_dir().and_then(|d| intake_hold(&d)) {
+        return Ok(held);
+    }
     if !dry_run {
         // An empty/legacy store preserves the existing read-only readiness path.
         let queued = crate::autoship_workflow::WorkflowStore::open_read_only(&workflow::path())?
@@ -9550,7 +9737,7 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
         // compiler/test output verbatim and repairs while budget remains. The
         // rounds come out of the same revise budget the review loop draws on,
         // so a run never spends more revision calls than it could before.
-        let mut gate_result = verification_gate(&worktree, &workflow_guard.audit_logger()).await.for_workflow(&mut workflow_guard).await?;
+        let mut gate_result = verification_gate(&worktree, &workflow_guard.audit_logger()).await.require_builder_execution(&summary).for_workflow(&mut workflow_guard).await?;
         while let Err(gate_err) = &gate_result {
             if gate_err.is::<hosted_ci::MainPolicyReconciliation>() { break; }
             if workflow_guard.audit_logger().resource_capacity_seen() { return Err(gate_result.unwrap_err()); }
@@ -10390,7 +10577,7 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
         (_, false) => "QA review (changes requested)",
     };
     let verification = park.as_ref().map_or_else(
-        || "- Shared applicable local CI gate: passed\n- Hosted-only CI requirements: enforced separately on the exact PR head".to_string(),
+        || unparked_verification(workflow_guard.local_ci_gate_passed()),
         ParkReason::verification,
     );
     let pr_body = format!(
@@ -12645,6 +12832,8 @@ impl AttemptRecord {
 fn infra_failure_reason(text: &str) -> Option<&'static str> {
     const SIGNS: &[(&str, &str)] = &[
         ("acceptance infrastructure unavailable", "acceptance verifier infrastructure"),
+        // #3259 — the builder's isolated sandbox ran no command.
+        ("builder execution unavailable", "builder execution sandbox"),
         // #2572 — main moved its CI policy past the pinned controller.
         ("controller rollout pending", "controller CI policy rollout pending"),
         ("shared ci prerequisite unavailable", "shared CI environment prerequisite"),
@@ -14756,6 +14945,35 @@ for tool, arguments in [
     }
 
     #[test]
+    fn author_trust_matches_a_github_app_bot_in_every_api_spelling() {
+        // `gh` JSON spells an App's bot `app/<slug>`; REST and the GraphQL
+        // viewer spell it `<slug>[bot]`. One allowlist entry covers both.
+        let allow = vec!["autoship-app[bot]".to_string()];
+        assert!(author_is_trusted("app/autoship-app", "NONE", &allow));
+        assert!(author_is_trusted("Autoship-App[bot]", "CONTRIBUTOR", &allow));
+        let allow = vec!["app/autoship-app".to_string()];
+        assert!(author_is_trusted("autoship-app[bot]", "CONTRIBUTOR", &allow));
+        // A user with the App's slug as login is a different account.
+        assert!(!author_is_trusted("autoship-app", "NONE", &allow));
+        assert!(!author_is_trusted("app/other-app", "NONE", &allow));
+        assert!(same_github_actor("autoship-app", "autoship-app[bot]"));
+        assert!(same_github_actor("app/autoship-app", "Autoship-App[bot]"));
+        assert!(!same_github_actor("autoship-app", "other-app[bot]"));
+        assert!(!same_github_actor("", "[bot]"));
+    }
+
+    #[test]
+    fn prior_findings_come_only_from_the_pr_author_including_an_app() {
+        let view = |author: &str| serde_json::json!({"author":{"login":author},"comments":[
+            {"author":{"login":"autoship-app"},"body":"app note"},
+            {"author":{"login":"owner"},"body":"owner note"},
+            {"author":{"login":"stranger"},"body":"planted"}]}).to_string();
+        assert_eq!(author_comment_bodies(&view("app/autoship-app")), vec!["app note".to_string()]);
+        assert_eq!(author_comment_bodies(&view("owner")), vec!["owner note".to_string()]);
+        assert!(author_comment_bodies("not json").is_empty());
+    }
+
+    #[test]
     fn author_trust_denies_strangers_and_empty() {
         let allow = vec!["owner-login".to_string()];
         // A random public author with a non-write association is untrusted.
@@ -15039,6 +15257,17 @@ for tool, arguments in [
         ));
         // Blank allowlist falls back to the owner default.
         assert!(automerge_eligible("nolanmak", Some("nolanmak"), Some("  ")));
+    }
+
+    #[test]
+    fn automerge_allowlist_names_an_app_author_in_either_spelling() {
+        // An adopted PR's author comes from `gh` (`app/<slug>`); the
+        // allowlist may use the REST spelling (`<slug>[bot]`).
+        let csv = Some("owner,autoship-app[bot]");
+        assert!(automerge_eligible("app/autoship-app", Some("owner"), csv));
+        assert!(automerge_eligible("autoship-app[bot]", Some("owner"), csv));
+        assert!(!automerge_eligible("autoship-app", Some("owner"), csv));
+        assert!(!automerge_eligible("app/other-app", Some("owner"), csv));
     }
 
     #[test]
@@ -15556,7 +15785,7 @@ for tool, arguments in [
 
     #[tokio::test]
     async fn individual_hung_gate_is_stopped_without_deleting_candidate() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("hung-gate-").unwrap();
         std::fs::write(dir.path().join("candidate"), "keep work").unwrap();
         let result = run_sandboxed_bounded("/bin/sh", &["-c", "sleep 0.2; touch late-write"],
             dir.path(), &[("PATH".into(), "/usr/bin:/bin".into())], std::time::Duration::from_millis(20), &test_resource_audit(dir.path())).await;
@@ -18238,6 +18467,25 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         assert!(run_body.contains("independent.recorded_verdict()"), "the fresh lane records its verdict");
     }
 
+    /// #2800: with strict protection off GitHub reports CLEAN for a head
+    /// that lacks main. The sweep must consult the head's main ancestry
+    /// before choosing merge over update-branch, or it either strands the
+    /// PR (merge refused forever) or merges a head never tested on main.
+    #[test]
+    fn sweep_takes_update_branch_for_a_green_head_lacking_main() {
+        let src = include_str!("self_improve.rs");
+        let start = src.find("async fn merge_sweep_selected(").expect("the sweep");
+        let sweep = code_only(&src[start..start + src[start..].find("\n}\n").expect("end")]);
+        let ancestry = sweep.find("finalize::head_contains_main(").expect("the sweep reads main ancestry");
+        let effective = sweep.find("finalize::effective_merge_state(").expect("and folds it into the merge state");
+        let update = sweep.find("finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch")
+            .expect("update-branch is chosen from the effective state");
+        let lease = sweep.find("workflow::SweepGuard::acquire(").expect("the lease");
+        assert!(ancestry < effective && effective < lease && lease < update, "ancestry is read before the lease and the step");
+        assert!(!sweep.contains("finalize::step(candidate.checks_green, finalize::merge_state(row))"),
+            "GitHub's raw state alone cannot see a head behind main without strict protection");
+    }
+
     /// TDD 3 / C3 (#1076) — a genuine Codex approval still unlocks the
     /// override and still merges through the sweep.
     #[test]
@@ -20904,6 +21152,28 @@ with (pathlib.Path(os.environ['AUTOSHIP_COMPLETE_INVENTORY_CHILD'])/'calls').ope
         assert!(!body.contains("timeout(max_tick"));
     }
 
+    /// #3493 (D5): `resource watch` writes the intake marker while a governed
+    /// volume is critical. No new run starts; nothing is billed.
+    #[test]
+    fn a_critical_disk_holds_intake_without_billing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(intake_hold(dir.path()).is_none());
+        std::fs::write(dir.path().join(crate::resource_watch::INTAKE_MARKER), "2026-12-13T00:00:00Z").unwrap();
+        let held = intake_hold(dir.path()).expect("held while the marker exists");
+        assert!(held.held && !held.billed, "held, never billed");
+        assert!(held.message.contains("disk"), "{}", held.message);
+    }
+
+    #[test]
+    fn the_intake_hold_is_checked_before_any_work() {
+        let src = include_str!("self_improve.rs");
+        let start = src.find("async fn run_once_with_dispatch<F>").expect("run_once_with_dispatch");
+        let body = &src[start..start + 600];
+        let hold = body.find("intake_hold(").expect("intake hold in run_once_with_dispatch");
+        let store = body.find("WorkflowStore::open_read_only").expect("first real work");
+        assert!(hold < store, "the hold comes first");
+    }
+
     // Structural (codex on #859): a revision-round failure is recorded with
     // the REVISED diff (`diff2` / a fresh final diff), never the pre-revision
     // snapshot — that context is what the next attempt is told.
@@ -22365,6 +22635,51 @@ mod iterate_not_delete_tests {
         assert!(!parked.headline().contains("repair budget"));
     }
 
+    /// #3259: #3220-#3222 shipped with every proof line saying the sandbox
+    /// supervisor failed before any Cargo output.
+    const UNEXECUTED_PROOF: &str = "Fixed it.\n\nTEST-PROOF\ntest: tests::a\nred: unable to execute: isolated execution supervisor failed before Cargo output\ngreen: unable to execute: isolated execution supervisor failed before Cargo output\ntest: tests::b\nred: test tests::b ... FAILED\ngreen: Unable to execute: isolated execution supervisor failed\nEND-TEST-PROOF\n";
+
+    #[test]
+    fn builder_that_ran_nothing_is_detected() {
+        assert!(builder_execution_unavailable(UNEXECUTED_PROOF));
+        assert!(builder_execution_unavailable(
+            "cargo test failed: [runner=vm] JARVIS_EXECUTION:supervisor_failure The isolated execution supervisor failed."));
+        let mixed = UNEXECUTED_PROOF.replace("green: Unable to execute: isolated execution supervisor failed", "green: test tests::b ... ok");
+        assert!(!builder_execution_unavailable(&mixed), "one executed proof means the sandbox ran");
+        assert!(!builder_execution_unavailable("TEST-PROOF\ntest: t\nred: test t ... FAILED\ngreen: test t ... ok\nEND-TEST-PROOF\n"));
+        assert!(!builder_execution_unavailable("Fixed it with no proof block."));
+        assert!(!builder_execution_unavailable("TEST-PROOF: none (docs)"));
+        assert!(!builder_execution_unavailable("TEST-PROOF\nEND-TEST-PROOF\n"), "an empty block is a missing proof, not a sandbox failure");
+    }
+
+    #[test]
+    fn builder_that_ran_nothing_is_an_infrastructure_deferral_not_a_publication() {
+        for gate in [CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())), CiGateResult(Ok(()))] {
+            let error = gate.require_builder_execution(UNEXECUTED_PROOF).0.expect_err("must not reach publication");
+            assert!(error.downcast_ref::<hosted_ci::AwaitingHostedCi>().is_none(), "AwaitingHostedCi permits publication");
+            assert_eq!(infra_failure_reason(&format!("{error:#}")), Some("builder execution sandbox"));
+        }
+        let ran = "TEST-PROOF\ntest: t\nred: test t ... FAILED\ngreen: test t ... ok\nEND-TEST-PROOF\n";
+        let kept = CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())).require_builder_execution(ran).0.unwrap_err();
+        assert!(kept.downcast_ref::<hosted_ci::AwaitingHostedCi>().is_some(), "an executed build keeps its gate result");
+        // The fresh build's first gate checks the builder before the gate
+        // result is consumed, so the deferral returns before `gh pr create`.
+        let body = run_once_src();
+        let first = body.find("let mut gate_result = verification_gate(&worktree, &workflow_guard.audit_logger()).await.require_builder_execution(&summary).for_workflow(&mut workflow_guard).await?;")
+            .expect("first gate must require builder execution");
+        assert!(first < body.find("\"pr\", \"create\"").expect("publication"));
+    }
+
+    #[test]
+    fn pr_body_does_not_claim_a_local_gate_pass_after_hosted_preflight() {
+        let hosted = unparked_verification(false);
+        assert!(!hosted.contains("gate: passed"), "{hosted}");
+        assert!(hosted.contains("Local CI gate: not run; hosted CI on the exact PR head decides"), "{hosted}");
+        assert!(unparked_verification(true).contains("Shared applicable local CI gate: passed"));
+        assert!(run_once_src().contains("|| unparked_verification(workflow_guard.local_ci_gate_passed()),"),
+            "the body must use the gate result this run actually observed");
+    }
+
     #[test]
     fn park_comment_names_the_reason_under_a_stable_marker() {
         let gate = ParkReason::GateRed("error[E0308]: mismatched types".into());
@@ -23163,3 +23478,18 @@ mod ci_repair_tests;
 #[cfg(test)]
 #[path="self_improve_stall_tests.rs"]
 mod stall_tests;
+
+#[cfg(test)]
+mod sweep_ci_verdict_tests {
+    use super::sweep_ci_verdict;
+    #[test]
+    fn stale_ci_policy_is_not_green_so_a_behind_draft_can_update_from_main() {
+        let stale = "CI policy changed; reviewed controller rollout required";
+        assert_eq!(sweep_ci_verdict("unknown", stale), Some(false));
+        assert_eq!(sweep_ci_verdict("unknown", "PR changed paths incomplete"), None);
+        assert_eq!(sweep_ci_verdict("unknown", ""), None);
+        assert_eq!(sweep_ci_verdict("passed", ""), Some(true));
+        assert_eq!(sweep_ci_verdict("pending", ""), Some(false));
+        assert_eq!(sweep_ci_verdict("failed", stale), Some(false));
+    }
+}
