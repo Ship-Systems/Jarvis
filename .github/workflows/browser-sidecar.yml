@@ -1,6 +1,9 @@
 name: Browser sidecar (Linux + macOS)
 
 on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
   pull_request:
     paths:
       - 'sidecars/browser/**'
@@ -75,6 +78,8 @@ jobs:
     # they drift. Starts only after the Linux leg passes for the same commit.
     name: synthetic-page (macos-latest)
     needs: [synthetic-page]
+    # Not in merge-queue groups: main's push run covers macOS after the merge.
+    if: github.event_name != 'merge_group'
     runs-on: macos-latest
     # macOS batching (docs/ci/macos-batching.md): on main one run of this job
     # is in progress and at most one waits; a newer push replaces the waiting
