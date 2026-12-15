@@ -44,7 +44,7 @@ pub use control::{
 pub use owner::{admit, admit_and_record, Admission, RejectReason};
 pub use types::{
     extract_device_phone, extract_sender_jid, is_whatsapp_email, Jid, WaContact, WaEvent,
-    WaMessage, ACCOUNT_PREFIX,
+    WaMessage, WaMessageMetadata, ACCOUNT_PREFIX,
 };
 
 /// Platform discriminator used in `Email::platform` and
