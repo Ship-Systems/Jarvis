@@ -987,6 +987,20 @@
     "evidence": null
   },
   {
+    "id": "cli:gateway",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux exposes augmentagent gateway; it prints the OmniRoute environment for the interactive claude/codex wrappers.",
+    "macos_target": "Mac exposes augmentagent gateway with the same environment output for the wrappers.",
+    "prerequisites": [
+      "Rust CLI",
+      "OmniRoute gateway configuration or synthetic fixtures"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1666",
+    "test_plan": "Run augmentagent gateway --help on both hosts and the gateway_cmd unit tests; check env output against a synthetic config.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:tabagent-tool",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Hidden MCP server for TabAgent browse and act tools in the owner's Chrome, attached to owner-authorized turns; proxies to the loopback TabAgent REST API with a scoped token read from a private file and never starts a TabAgent daemon.",
@@ -1587,6 +1601,20 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1245",
     "test_plan": "Run install-autostart.sh against stubbed systemd and launchd in a disposable home; check file, state and rollback.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "installer:install-gateway-wrappers.sh",
+    "source": "scripts/install-gateway-wrappers.sh",
+    "linux_baseline": "Linux install-gateway-wrappers.sh writes the claude-omniroute and codex-omniroute wrappers into ~/.local/bin.",
+    "macos_target": "Mac install-gateway-wrappers.sh writes the same wrappers idempotently without changing unrelated files.",
+    "prerequisites": [
+      "Rust CLI",
+      "private test home"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1666",
+    "test_plan": "Run scripts/tests/gateway_wrappers_test.py in a disposable home on Linux and macOS.",
     "status": "unverified",
     "evidence": null
   },
