@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Main protection rollout
 
 Read-only observation on 2026-10-26: canonical repository `nolanmak/Jarvis`
