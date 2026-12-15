@@ -56,12 +56,10 @@ fn the_checked_in_matrix_passes_every_check() {
 
 #[test]
 fn owner_command_scenario_covers_whatsapp_commands() {
-    for name in ["reset", "new"] {
-        assert!(matches!(
-            OWNER_COMMANDS.iter().find(|command| command.name == name).unwrap().whatsapp,
-            WhatsappMapping::Command
-        ));
-    }
+    // `new` is an alias of `reset`, not a separate registry entry.
+    let reset = OWNER_COMMANDS.iter().find(|command| command.name == "reset").unwrap();
+    assert!(reset.aliases.contains(&"new"));
+    assert!(matches!(reset.whatsapp, WhatsappMapping::Command));
     let m = matrix();
     let scenario = m
         .shared_scenarios

@@ -1191,6 +1191,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_revise_with_feedback() {
+        assert_eq!(
+            parse_control_command("revise make it shorter and warmer"),
+            ControlCommand::Revise { reference: None, feedback: "make it shorter and warmer".into() }
+        );
+        assert_eq!(
+            parse_control_command("redo  less formal"),
+            ControlCommand::Revise { reference: None, feedback: "less formal".into() }
+        );
+    }
+
+    #[test]
     fn parses_revise_with_reference_and_feedback() {
         assert_eq!(
             parse_control_command("revise #a1b2c3 make it shorter and warmer"),
