@@ -3,6 +3,7 @@
 // The handler functions are exported so the HTML fragment routes can reuse them;
 // they throw DaemonError for every failure, and errors.ts maps it to HTTP.
 
+import { threadModelInfo } from "./modelLabel";
 import { authKindOf } from "../security";
 import { Router, type Request, type Response } from "express";
 import { getActions, getDb, getScheduledActions, listAutoRsvps, type AutoRsvpRecord } from "../db";
@@ -300,6 +301,8 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
     json(200, (req) => threadLog(db(), id(req), req.query as { before?: unknown; limit?: unknown })),
   );
   router.post("/api/web/threads/:id/turns", json(202, (req) => submitTurn(id(req), req.body, fullModeFor(req))));
+  // #3491 — the model chip in the thread header.
+  router.get("/api/web/threads/:id/model", json(200, (req) => threadModelInfo(id(req), fullModeFor(req))));
   router.use(createUploadRoutes());
   router.post("/api/web/turns/:id/cancel", json(200, (req) => cancelTurn(id(req))));
   router.post("/api/web/approvals/:id/fill", json(200, (req) => fillApproval(id(req), req.body)));
