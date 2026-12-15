@@ -14,6 +14,12 @@ fn sentences() -> Vec<String> {
         .collect()
 }
 
+/// The ADR with every run of whitespace collapsed, so a required phrase
+/// matches even where Markdown soft-wraps it.
+fn flat() -> String {
+    ADR.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn has_iso_date(line: &str) -> bool {
     line.as_bytes().windows(10).any(|w| {
         w[..4].iter().all(u8::is_ascii_digit)
@@ -50,7 +56,7 @@ fn adr_selects_media_streams_to_live_websocket_bridge() {
         "Agent Connect is not a dependency",
         "SIP is not selected",
     ] {
-        assert!(ADR.contains(required), "ADR must state: {required}");
+        assert!(flat().contains(required), "ADR must state: {required}");
     }
 }
 
@@ -60,7 +66,7 @@ fn adr_excludes_webrtc_for_the_twilio_bridge() {
         "WebRTC is not used for the Twilio WebSocket bridge",
         "not a general rejection of WebRTC",
     ] {
-        assert!(ADR.contains(required), "ADR must state: {required}");
+        assert!(flat().contains(required), "ADR must state: {required}");
     }
 }
 
@@ -85,7 +91,7 @@ fn adr_keeps_conversation_relay_default_and_live_opt_in() {
         "explicit opt-in",
         "No production enablement",
     ] {
-        assert!(ADR.contains(required), "ADR must state: {required}");
+        assert!(flat().contains(required), "ADR must state: {required}");
     }
     for drift in [
         "default to openai_live",
@@ -93,7 +99,7 @@ fn adr_keeps_conversation_relay_default_and_live_opt_in() {
         "enabled by default",
         "production default is openai_live",
     ] {
-        assert!(!ADR.contains(drift), "ADR must not enable the Live backend: {drift}");
+        assert!(!flat().contains(drift), "ADR must not enable the Live backend: {drift}");
     }
     for sentence in sentences() {
         let selects_live = sentence.contains("openai_live") || sentence.contains("Live backend");
@@ -116,10 +122,10 @@ fn adr_records_identity_playback_and_failure_mapping() {
         "durable relay claim",
         "A returned `mark` confirms buffer drain, not audible playback",
         "A `clear` cancels queued playback",
-        "Terminal bridge failures close the socket",
+        "are terminal bridge failures that close the socket",
         "no transport closure establishes an owner hangup",
     ] {
-        assert!(ADR.contains(required), "ADR must state: {required}");
+        assert!(flat().contains(required), "ADR must state: {required}");
     }
 }
 
