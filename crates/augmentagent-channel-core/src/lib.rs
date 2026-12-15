@@ -23,6 +23,7 @@ pub mod cooldown;
 pub mod conversation_view;
 pub mod crm_review;
 pub mod crm_ship_leads;
+pub mod crm_strength;
 pub mod crm_tags;
 pub mod decision;
 // #2422 — default-off, per-platform "a new DM arrived" owner-alert policy.
