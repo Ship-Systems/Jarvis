@@ -24,6 +24,7 @@ pub mod contact;
 pub mod control;
 pub mod conversation_view;
 pub mod harness;
+pub mod loop_delivery;
 mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
@@ -46,6 +47,10 @@ pub use control::{
 pub use harness::{
     ProviderSelection, TurnReply, WhatsappConversationHarness, WhatsappTurn,
     FINISHED_BEFORE_RESTART_REPLY, INTERRUPTED_REPLY, SESSION_UNCERTAIN_REPLY,
+};
+pub use loop_delivery::{
+    parse_whatsapp_loop_ref, whatsapp_loop_ref, WhatsappAwareLoopPoster, WhatsappAwareRunner,
+    WhatsappLoopPoster, WHATSAPP_LOOP_OWNER_PREFIX, WHATSAPP_LOOP_REF_PREFIX,
 };
 pub use owner::{admit, admit_and_record, Admission, RejectReason};
 pub use types::{
