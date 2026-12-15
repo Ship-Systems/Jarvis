@@ -1,7 +1,16 @@
 use async_trait::async_trait;
 use augmentagent_approval_discord::{AuditCtx, QueryHandler};
 use augmentagent_channel_whatsapp::{WaClient, WaMessage, WhatsappControlConfig, WhatsappControlSurface};
-use augmentagent_store::Store;
+use augmentagent_phone::{tools::ToolServer, DialRequest, OwnerLink, PhoneConfig, PhoneService, ProviderError, SystemClock, Telephony};
+use augmentagent_store::owner::ControlConversationKind;
+use augmentagent_store::{Store, SurfaceAccountRef, SurfaceConversationRef, SurfaceOwnerRef, SurfacePlatform};
+
+struct NoPhone;
+#[async_trait]
+impl Telephony for NoPhone {
+    async fn create(&self, _: DialRequest) -> Result<String, ProviderError> { Ok("fixture".into()) }
+    async fn hangup(&self, _: &str) -> Result<(), ProviderError> { Ok(()) }
+}
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -25,8 +34,11 @@ impl QueryHandler for Recording {
 }
 
 fn message(name: &str, mime: &str, text: &str) -> WaMessage {
+    // Sent by the admitted owner from another of their devices: control
+    // input is only run for the linked owner with a stored binding.
     serde_json::from_value(json!({"id":"media","chat":"12025550111@s.whatsapp.net",
-        "sender":"12025550111@s.whatsapp.net","text":text,"timestamp":1,"from_me":false,
+        "sender":"12025550111:8@s.whatsapp.net","text":text,"timestamp":1,"from_me":true,
+        "agent_outbound":false,
         "media":{"kind":"document","file_name":name,"mime_type":mime,"size":4}})).unwrap()
 }
 
@@ -57,8 +69,19 @@ async fn fixture(fail: bool, name: &str, mime: &str, text: &str) -> (Arc<Recordi
     });
     let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
     store.allow_whatsapp_outbound("12025550111@s.whatsapp.net").unwrap();
+    let linked = augmentagent_channel_whatsapp::Jid::new("12025550111:2@s.whatsapp.net");
+    let account = SurfaceAccountRef::new(SurfacePlatform::new("whatsapp").unwrap(), "device:12025550111").unwrap();
+    let owner = SurfaceOwnerRef::new(account.clone(), linked.bare()).unwrap();
+    store.bind_surface_owner(&owner, 1).unwrap();
+    let conversation = SurfaceConversationRef::new(account, linked.bare(), None).unwrap();
+    store.set_surface_control_conversation(&conversation, ControlConversationKind::Direct, 1).unwrap();
+    let service = Arc::new(PhoneService::new(store.clone(), Arc::new(NoPhone), Arc::new(SystemClock),
+        PhoneConfig::new(true, "https://phone.example.test", "fixture-secret-at-least-32-bytes",
+            vec![OwnerLink { surface_owner: owner, owner_id: "fixture-owner".into() }]).unwrap()));
+    let tools = ToolServer::start(service).await.unwrap();
     let handler = Arc::new(Recording { current: Mutex::new(String::new()), calls: AtomicUsize::new(0), turns: AtomicUsize::new(0), fail });
-    let control = WhatsappControlSurface::new(client, store, WhatsappControlConfig { control_chat_jid:"12025550111@s.whatsapp.net".into() }, None, Some(handler.clone()));
+    let control = WhatsappControlSurface::new(client, store, WhatsappControlConfig { control_chat_jid:"12025550111@s.whatsapp.net".into() }, None, Some(handler.clone()))
+        .with_phone_tools(linked, tools).unwrap();
     // Keep the descriptor arguments exercised at each call site.
     let _ = (mime, text);
     (handler, replies, dir, control)
