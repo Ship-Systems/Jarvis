@@ -4,6 +4,7 @@
 // daemon has migrated.
 
 import { INBOX_THREAD_ID } from "./inboxPush";
+import type { PendingApprovalRow } from "./approvalPush";
 import Database from "better-sqlite3";
 import type { OwnerAlertRow } from "./alerts.logic";
 import type { TurnStatus, WebThread } from "./daemonClient";
@@ -40,6 +41,49 @@ export interface ThreadLog {
   turns: WebTurn[];
 }
 
+export const DEFAULT_NOTIFICATION_LIMIT = 50;
+export const MAX_NOTIFICATION_LIMIT = 100;
+
+/** A notification button; the control it runs stays in the daemon. */
+export interface WebNotificationAction {
+  verb: string;
+  label: string;
+}
+
+/** One row of the daemon-owned inbox (#2873). */
+export interface WebNotification {
+  id: number;
+  kind: string;
+  title: string;
+  body: string;
+  actions: WebNotificationAction[];
+  link: string | null;
+  created_at: number;
+  updated_at: number;
+  read_at: number | null;
+  acted_verb: string | null;
+  acted_summary: string | null;
+  acted_at: number | null;
+}
+
+const NOTIFICATION_COLUMNS =
+  "id, kind, title, body, actions, link, created_at, updated_at, read_at, acted_verb, acted_summary, acted_at";
+
+function toNotification(row: Omit<WebNotification, "actions"> & { actions: string }): WebNotification {
+  let actions: WebNotificationAction[] = [];
+  try {
+    const parsed = JSON.parse(row.actions);
+    if (Array.isArray(parsed)) {
+      actions = parsed
+        .filter((a) => a && typeof a.verb === "string" && typeof a.label === "string")
+        .map((a) => ({ verb: a.verb, label: a.label }));
+    }
+  } catch {
+    // A malformed row shows without buttons.
+  }
+  return { ...row, actions };
+}
+
 /** A `wiki_touches` row: the agent or owner read, wrote or hit a wiki page. */
 export interface WikiTouch {
   id: number;
@@ -62,7 +106,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|owner_alerts)/.test(err.message);
+  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|owner_alerts|actions|emails)/.test(err.message);
 }
 
 export class ReadDb {
@@ -160,6 +204,55 @@ export class ReadDb {
            WHERE thread_id = ? AND role = 'jarvis' AND seq > ? ORDER BY seq LIMIT ?`,
         )
         .all(INBOX_THREAD_ID, seq, limit) as Array<{ seq: number; text: string }>,
+    );
+  }
+
+  /** The inbox, newest update first. */
+  listNotifications(opts: { limit?: number; offset?: number } = {}): WebNotification[] {
+    const limit = Math.min(opts.limit ?? DEFAULT_NOTIFICATION_LIMIT, MAX_NOTIFICATION_LIMIT);
+    return this.read([], () =>
+      (this.db
+        .prepare(
+          `SELECT ${NOTIFICATION_COLUMNS} FROM web_notifications
+           ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`,
+        )
+        .all(limit, opts.offset ?? 0) as Array<Omit<WebNotification, "actions"> & { actions: string }>).map(toNotification),
+    );
+  }
+
+  unreadNotifications(): number {
+    return this.read(0, () =>
+      (this.db.prepare("SELECT COUNT(*) AS n FROM web_notifications WHERE read_at IS NULL").get() as { n: number }).n,
+    );
+  }
+
+  /** Watcher query: every web_notifications row changed at or after `cursor`. */
+  notificationsChangedSince(cursor: number): Array<{ id: number; changed_at: number }> {
+    return this.read([], () =>
+      this.db
+        .prepare("SELECT id, changed_at FROM web_notifications WHERE changed_at >= ?")
+        .all(cursor) as Array<{ id: number; changed_at: number }>,
+    );
+  }
+
+  /** The newest actions rowid; 0 before the table exists. */
+  approvalsMaxSeq(): number {
+    return this.read(0, () => {
+      const row = this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS seq FROM actions").get() as { seq: number };
+      return row.seq;
+    });
+  }
+
+  /** Cards still pending whose actions rowid is past `seq`, oldest first. */
+  pendingApprovalsAfter(seq: number, limit = 50): PendingApprovalRow[] {
+    return this.read([], () =>
+      this.db
+        .prepare(
+          `SELECT a.rowid AS seq, a.id, e.platform AS platform, a.subject, a.draftBody
+           FROM actions a LEFT JOIN emails e ON a.messageId = e.messageId
+           WHERE a.rowid > ? AND a.status = 'pending' ORDER BY a.rowid LIMIT ?`,
+        )
+        .all(seq, limit) as PendingApprovalRow[],
     );
   }
 

@@ -56,6 +56,7 @@ pub mod sync;
 // this crate, so the shared implementation must live on this side.
 pub mod timeparse;
 
+pub use attachments::{prepare_answer_delivery, prepare_answer_files, PreparedFile};
 pub use broker::{DiscordApprovalBroker, DiscordConfig};
 pub use conversation_card::{dashboard_public_base, ConversationReader, ConversationSnapshot};
 // #501 — `append_envelope_markers` is shared with the CLI's Back-to-queue
@@ -79,11 +80,13 @@ pub use layout::{
 };
 // #2014: the DM compose paths attach the register warning via
 // `register::attach_dm_register_warning`; the card renders it as "⚠️ Register".
-pub use layout::{append_register_warning, split_register};
+pub use layout::{append_register_warning, split_register, append_time_warning, split_time_warning};
 // #501 — scheduled-notice layout, for brokers/tests outside this crate.
 pub use layout::{scheduled_notice_message, schedule_modal, SCHEDULE_CUSTOM_VALUE};
 pub use layout::reminder_buttons;
 pub use layout::auto_rsvp_notice_message;
+/// Build the safe Discord layout for owner link delivery.
+pub use layout::owner_dm_link_message;
 pub use loops::{
     handle_loop_command_with_model, handle_loop_command, match_loop_prefix, max_active_per_user, min_interval_secs,
     next_cron_firing_ms, normalize_and_validate_cron, parse_interval, pause_after_failures,
@@ -218,6 +221,13 @@ pub enum ApprovalError {
     Unsupported(String),
 }
 
+/// A private message delivered to the configured owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerDm {
+    /// Deliver a link as a Discord link button rather than in message content.
+    Link { url: String },
+}
+
 /// Post a fresh approval card to Discord. Non-blocking: returns once the
 /// Discord API round-trip finishes, not when the user clicks a button.
 #[async_trait]
@@ -232,6 +242,17 @@ pub trait ApprovalBroker: Send + Sync {
     async fn post_owner_alert(&self, _notice: &augmentagent_store::alert_schedule::AlertNotice)
         -> Result<String,ApprovalError> {
         Err(ApprovalError::Discord("owner alerts are not supported by this broker".into()))
+    }
+    /// Deliver a typed private message to the configured owner.
+    async fn post_owner_dm(&self, _message: OwnerDm) -> Result<(), ApprovalError> {
+        Err(ApprovalError::Unsupported("owner DMs".into()))
+    }
+    /// #2873 — redraw the owner alert card at `message_url` (returned by
+    /// [`Self::post_owner_alert`]) after a decision taken on another surface.
+    /// The default has no card to redraw.
+    async fn refresh_owner_alert(&self, _message_url: &str, _alert: &augmentagent_store::owner_alerts::OwnerAlert)
+        -> Result<(),ApprovalError> {
+        Ok(())
     }
     async fn post_approval(
         &self,
@@ -401,6 +422,20 @@ impl ApprovalBroker for NoopBroker {
         _: &str,
     ) -> Result<(), ApprovalError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod approval_broker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn post_owner_dm_default_is_unsupported() {
+        let error = NoopBroker
+            .post_owner_dm(OwnerDm::Link { url: "https://portal.example/link".into() })
+            .await
+            .expect_err("default owner-DM delivery must not send");
+        assert!(matches!(error, ApprovalError::Unsupported(_)));
     }
 }
 

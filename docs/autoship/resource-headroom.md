@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Autoship resource headroom recovery
 
 Native-state capacity and run memory admission are separate checks. A generic

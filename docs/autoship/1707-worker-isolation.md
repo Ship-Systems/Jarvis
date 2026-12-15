@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Worker checkout isolation (#1707)
 
 The worker uses the existing harness-owned controller, fetched from remote main,

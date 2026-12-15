@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # #1766 repair exhaustion: read-only production diagnosis
 
 Source: `~/.local/state/augmentagent/autopr-workflow.sqlite3`, read over SSH using SQLite URI `mode=ro` and `PRAGMA query_only=ON`. No production builds, tests, calls, configuration, workflows, or service state were modified.

@@ -36,6 +36,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
@@ -50,7 +53,20 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::types::{WaContact, WaEvent, WaMessage};
+use crate::types::{WaContact, WaDownloadedMedia, WaEvent, WaMessage};
+
+/// A file to send through the sidecar's `send_file` op.
+#[derive(Debug, Clone)]
+pub struct SendFile {
+    pub account: Option<String>,
+    pub chat_jid: String,
+    pub delivery_key: Option<String>,
+    pub file_name: String,
+    pub mime_type: String,
+    pub caption: String,
+    pub bytes: Vec<u8>,
+    pub reply_to: Option<String>,
+}
 
 /// One locally-observed history page returned by the sidecar.
 #[derive(Debug, Clone, Deserialize)]
@@ -62,12 +78,6 @@ pub struct WaHistoryPage {
     pub known_since: i64,
     #[serde(default)]
     pub complete: bool,
-}
-
-/// A media file materialized by the local WhatsApp sidecar.
-#[derive(Debug, Clone)]
-pub struct WaDownloadedMedia {
-    pub path: PathBuf,
 }
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -99,6 +109,14 @@ pub fn default_socket_path() -> PathBuf {
     } else {
         PathBuf::from(format!("/tmp/augmentagent-{uid}")).join("wa.sock")
     }
+}
+
+/// Private staging directory for files handed to the WhatsApp sidecar.
+pub fn default_outgoing_dir() -> PathBuf {
+    if let Ok(path) = std::env::var("AUGMENTAGENT_WA_OUTGOING_DIR") {
+        if !path.is_empty() { return PathBuf::from(path); }
+    }
+    default_socket_path().parent().unwrap_or_else(|| Path::new(".")).join("wa-outgoing")
 }
 
 fn users_uid() -> u32 {
@@ -385,17 +403,6 @@ impl WaClient {
         Ok(self.fetch_history_page(chat_jid, limit, None).await?.messages)
     }
 
-    /// Materialize cached media for a message. The sidecar enforces the cap
-    /// while fetching, before it writes the private local file.
-    pub async fn download_media(&self, key: &str, max_bytes: u64) -> Result<WaDownloadedMedia, WaError> {
-        let v = self.call("download_media", serde_json::json!({
-            "key": key, "max_bytes": max_bytes,
-        })).await?;
-        let path = v.get("path").and_then(Value::as_str).filter(|path| !path.is_empty())
-            .ok_or_else(|| WaError::Protocol("download_media response had no path".into()))?;
-        Ok(WaDownloadedMedia { path: PathBuf::from(path) })
-    }
-
     /// `send_text` — outbound text to a chat. Returns the server message id.
     pub async fn send_text(&self, chat_jid: &str, text: &str) -> Result<String, WaError> {
         let v = self
@@ -410,6 +417,40 @@ impl WaClient {
             .to_string())
     }
 
+    /// Send quoted text without changing the existing text-send API.
+    pub async fn send_text_reply(&self, account: &str, chat: &str, key: &str, text: &str, reply_to: &str) -> Result<String, WaError> {
+        let result = self.call("send_text", serde_json::json!({"account":account,"chat_jid":chat,"delivery_key":key,"text":text,"reply_to":reply_to})).await?;
+        Ok(result.get("message_id").and_then(Value::as_str).unwrap_or_default().to_owned())
+    }
+
+    /// Copy an attachment into the private sidecar staging directory and send it.
+    pub async fn send_file(&self, request: SendFile) -> Result<String, WaError> {
+        self.send_file_in(&default_outgoing_dir(), request).await
+    }
+
+    async fn send_file_in(&self, dir: &Path, request: SendFile) -> Result<String, WaError> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)] fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let path = dir.join(format!("{}.upload", Uuid::new_v4()));
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        use std::io::Write;
+        file.write_all(&request.bytes)?;
+        file.sync_all()?;
+        let result = self.call("send_file", serde_json::json!({
+            "account": request.account, "chat_jid": request.chat_jid,
+            "delivery_key": request.delivery_key, "file_name": request.file_name,
+            "mime_type": request.mime_type, "caption": request.caption,
+            "path": path, "reply_to": request.reply_to,
+        })).await;
+        // An uncertain outcome may still be sent by the sidecar on retry, so
+        // its staged copy stays; every other failure is definite.
+        if result.is_err() && !matches!(&result, Err(WaError::Sidecar { kind, .. }) if kind == "Uncertain") {
+            let _ = fs::remove_file(&path);
+        }
+        let result = result?;
+        Ok(result.get("message_id").and_then(Value::as_str).unwrap_or_default().to_owned())
+    }
+
     /// Reserve a stable delivery key at the sidecar before network I/O.
     pub async fn send_text_with_key(&self, account: &str, chat: &str, key: &str, text: &str) -> Result<String, WaError> {
         let result = self.call("send_text", serde_json::json!({"account":account,"chat_jid":chat,"delivery_key":key,"text":text})).await?;
@@ -421,6 +462,25 @@ impl WaClient {
     pub async fn lookup_delivery(&self, account: &str, chat: &str, key: &str) -> Result<Option<String>, WaError> {
         let result = self.call("lookup_delivery", serde_json::json!({"account":account,"chat_jid":chat,"delivery_key":key})).await?;
         Ok((result.get("sent").and_then(Value::as_bool) == Some(true)).then(|| result.get("message_id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned)).flatten())
+    }
+
+    /// `download_media` — materialize retained media for `(chat, message)`.
+    /// The sidecar enforces `max_bytes` before it fetches and again on the
+    /// bytes, then writes a private, content-hashed local file.
+    pub async fn download_media(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        max_bytes: u64,
+    ) -> Result<WaDownloadedMedia, WaError> {
+        let result = self
+            .call("download_media", serde_json::json!({
+                "chat_jid": chat_jid,
+                "message_id": message_id,
+                "max_bytes": max_bytes,
+            }))
+            .await?;
+        Ok(serde_json::from_value(result)?)
     }
 
     /// `status` — sidecar self-report (paired? connected? which device JID?).
@@ -492,6 +552,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mid, "3EB0SENT");
+    }
+
+    #[tokio::test]
+    async fn send_file_writes_private_copy_and_sends_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sock(&dir, "wa.sock");
+        let outgoing = dir.path().join("wa-outgoing");
+        std::env::set_var("AUGMENTAGENT_WA_OUTGOING_DIR", &outgoing);
+        mock_sidecar(path.clone(), move |req| {
+            assert_eq!(req["op"], "send_file");
+            assert_eq!(req["params"]["reply_to"], "quoted-id");
+            let staged = PathBuf::from(req["params"]["path"].as_str().unwrap());
+            assert_eq!(staged.parent(), Some(outgoing.as_path()));
+            assert_eq!(fs::read(&staged).unwrap(), b"attachment");
+            #[cfg(unix)] assert_eq!(fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o600);
+            vec![serde_json::json!({"version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": true, "result": {"message_id":"FILE"}}).to_string()]
+        }).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let client = WaClient::connect(&path, tx).await.unwrap();
+        let id = client.send_file(SendFile { account: None, chat_jid: "1@s.whatsapp.net".into(), delivery_key: None, file_name: "report.txt".into(), mime_type: "text/plain".into(), caption: "report".into(), bytes: b"attachment".to_vec(), reply_to: Some("quoted-id".into()) }).await.unwrap();
+        assert_eq!(id, "FILE");
+        std::env::remove_var("AUGMENTAGENT_WA_OUTGOING_DIR");
+    }
+
+    #[tokio::test]
+    async fn send_file_keeps_staged_copy_only_when_outcome_is_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let outgoing = dir.path().join("wa-outgoing");
+        for (kind, retained) in [("Uncertain", true), ("SendFailed", false)] {
+            let path = sock(&dir, &format!("{kind}.sock"));
+            mock_sidecar(path.clone(), move |req| vec![serde_json::json!({
+                "version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": false,
+                "error": {"kind": kind, "message": "synthetic"}
+            }).to_string()]).await;
+            let (tx, _rx) = mpsc::channel(8);
+            let client = WaClient::connect(&path, tx).await.unwrap();
+            let request = SendFile { account: None, chat_jid: "1@s.whatsapp.net".into(), delivery_key: Some(kind.into()), file_name: "r.txt".into(), mime_type: "text/plain".into(), caption: String::new(), bytes: b"x".to_vec(), reply_to: None };
+            assert!(client.send_file_in(&outgoing, request).await.is_err());
+            let staged = fs::read_dir(&outgoing).unwrap().count();
+            assert_eq!(staged, usize::from(retained), "{kind}: staged files left = {staged}");
+            for entry in fs::read_dir(&outgoing).unwrap() {
+                fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -743,6 +847,53 @@ mod tests {
         assert_eq!(page.next_before.as_deref(), Some("50:new"));
         assert_eq!(page.known_since, 10);
         assert!(!page.complete);
+    }
+
+    #[tokio::test]
+    async fn download_media_returns_path_and_maps_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sock(&dir, "wa.sock");
+        mock_sidecar(path.clone(), |req| {
+            assert_eq!(req["op"], "download_media");
+            assert_eq!(req["params"]["chat_jid"], "chat@example.invalid");
+            assert_eq!(req["params"]["message_id"], "media-1");
+            assert_eq!(req["params"]["max_bytes"], 1024);
+            vec![serde_json::json!({
+                "version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": true,
+                "result": {"path": "/tmp/media/hash.bin", "size": 3, "sha256": "hash",
+                    "mime_type": "application/octet-stream", "file_name": "display.bin"}
+            }).to_string()]
+        }).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let client = WaClient::connect(&path, tx).await.unwrap();
+        let media = client.download_media("chat@example.invalid", "media-1", 1024).await.unwrap();
+        assert_eq!(media.path, std::path::Path::new("/tmp/media/hash.bin"));
+        assert_eq!(media.size, 3);
+        assert_eq!(media.file_name, "display.bin");
+
+        let unavailable_path = sock(&dir, "unavailable.sock");
+        mock_sidecar(unavailable_path.clone(), |req| vec![serde_json::json!({
+            "version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": false,
+            "error": {"kind": "Unavailable", "message": "media is no longer available; ask the sender to resend"}
+        }).to_string()]).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let client = WaClient::connect(&unavailable_path, tx).await.unwrap();
+        assert!(matches!(
+            client.download_media("chat@example.invalid", "media-1", 1024).await,
+            Err(WaError::Sidecar { kind, .. }) if kind == "Unavailable"
+        ));
+
+        let too_large_path = sock(&dir, "too-large.sock");
+        mock_sidecar(too_large_path.clone(), |req| vec![serde_json::json!({
+            "version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": false,
+            "error": {"kind": "TooLarge", "message": "media exceeds size limit"}
+        }).to_string()]).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let client = WaClient::connect(&too_large_path, tx).await.unwrap();
+        assert!(matches!(
+            client.download_media("chat@example.invalid", "media-1", 1024).await,
+            Err(WaError::Sidecar { kind, .. }) if kind == "TooLarge"
+        ));
     }
 
     #[test]

@@ -298,7 +298,7 @@ apply_update() {
   reconcile_native_runtime || true
 
   if [ "$NEEDS_DASHBOARD_REBUILD" -eq 1 ]; then
-    log "rebuilding dashboard (changed files touched src/, views/, or package.json)"
+    log "rebuilding dashboard (changed files touched src/, views/, package.json or the Tailwind sources)"
     if ! command -v npm >/dev/null 2>&1; then
       log "npm not found on PATH; skipping dashboard rebuild — UI will be stale until manual rebuild"
     elif ! (npm install --production=false >> "$LOG" 2>&1 && npm run build >> "$LOG" 2>&1); then
@@ -668,8 +668,12 @@ if printf '%s\n' "$CHANGED_FILES" | grep -qE "$RUST_REBUILD_PATHS"; then
   NEEDS_REBUILD=1
 fi
 # Dashboard rebuild needed when TS sources, EJS views, or package.json change.
-# tsconfig.json and tailwind.config.js also gate compiled output.
-if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(src/|views/|package(-lock)?\.json|tsconfig\.json|tailwind\.config\.js)'; then
+# tsconfig.json and tailwind.config.js also gate compiled output, and
+# tailwind.input.css compiles into the untracked public/tailwind.css: a
+# CSS-only change that skipped the rebuild shipped stale styles (#3534).
+# scripts/tests/updater-dashboard-trigger.test.sh pins the list.
+DASHBOARD_REBUILD_PATHS='^(src/|views/|package(-lock)?\.json$|tsconfig\.json$|tailwind\.(config\.js|input\.css)$)'
+if printf '%s\n' "$CHANGED_FILES" | grep -qE "$DASHBOARD_REBUILD_PATHS"; then
   NEEDS_DASHBOARD_REBUILD=1
 fi
 # The data-sync cron jobs execute their Python straight out of this checkout, so
