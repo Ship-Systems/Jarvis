@@ -81,7 +81,7 @@ impl SafeFetch {
         let mut image = tempfile::Builder::new()
             .prefix("aa-img-")
             .suffix(&format!(".{ext}"))
-            .tempfile_in(std::env::temp_dir())
+            .tempfile_in(IMAGE_DIR)
             .map_err(|_| FetchMiss::Io)?;
         image.write_all(&body).map_err(|_| FetchMiss::Io)?;
         Ok(image)
@@ -92,6 +92,11 @@ impl SafeFetch {
 pub async fn safe_image_fetch(url: &str) -> Result<TempImage, FetchMiss> {
     SafeFetch::default().image(url).await
 }
+
+/// Images land in `/tmp`, like every other drafter attachment
+/// (`aa-img-*`): the reasoner sandbox reads them from there, and `$TMPDIR`
+/// on macOS is a per-user folder outside it.
+const IMAGE_DIR: &str = "/tmp";
 
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -188,7 +193,7 @@ mod tests {
     }
 
     fn temporary_images() -> std::collections::BTreeSet<std::path::PathBuf> {
-        std::fs::read_dir(std::env::temp_dir())
+        std::fs::read_dir(IMAGE_DIR)
             .unwrap()
             .filter_map(Result::ok)
             .map(|entry| entry.path())
