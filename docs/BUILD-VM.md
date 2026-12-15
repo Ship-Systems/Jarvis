@@ -6,6 +6,16 @@ networking and a read-only public dependency gateway. They do not receive host
 credentials or an external network device.
 Original Write hooks and concurrent-edit checks apply when source changes return.
 
+The same guests run the repository's script test recipes when a profile grants
+them (the autoship builder does): `python3 [-B] scripts/tests/<file>.py`,
+`python3 [-B] scripts/test-<name>.py`, `python3 [-B] -m unittest` with
+`scripts.tests.*` names, `scripts/tests/*.py` paths or
+`discover -s scripts/tests [-p <pattern>]`, `python3 [-B] -m pytest` with
+`scripts/tests/*.py[::<selector>]` paths, and `bash scripts/tests/<name>.test.sh`.
+The bridge checks every token: no `-c` or other interpreter options, no
+paths outside those locations, no `.`/`..` segments. These recipes run only in
+the VM. The host opt-out (`AUGMENTAGENT_BUILD_VM=host`) refuses them.
+
 ## Configuration
 
 The daemon discovers `~/.local/share/augmentagent/build-vm/runtime.json` by
