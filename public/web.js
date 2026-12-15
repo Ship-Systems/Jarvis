@@ -376,7 +376,7 @@
     var data = null;
     try { data = JSON.parse(d.dataset.replay || "null"); } catch (err) {}
     if (!el || !data || !window.TabAgentReplay) {
-      if (el) el.textContent = "The replay player is not available.";
+      if (el) { el.textContent = "The replay player is not available."; el.dataset.mounted = "1"; }
       return (d.replayPlayer = Promise.resolve(null));
     }
     var base = d.dataset.replayBase;
@@ -384,7 +384,7 @@
       manifest: data.manifest,
       steps: data.steps,
       frameUrl: function (name) { return base + name.slice("frames/".length); },
-    }).catch(function () { return null; });
+    }).then(function (player) { el.dataset.mounted = "1"; return player; }, function () { el.dataset.mounted = "1"; return null; });
     return d.replayPlayer;
   }
   document.addEventListener("toggle", function (e) {
@@ -786,8 +786,10 @@
   });
 
   // Thread search filters the loaded list; reapplied after each refetch.
+  // Absent on standalone pages (a Discord turn's browser, #3091), as is the palette.
   var search = document.getElementById("thread-search");
   function filterThreads() {
+    if (!search) return;
     var q = search.value.trim().toLowerCase();
     var shown = 0;
     document.querySelectorAll("#threads .j-group").forEach(function (g) {
@@ -803,7 +805,7 @@
     var none = document.querySelector("#threads .j-no-match");
     if (none) none.hidden = !q || shown > 0;
   }
-  search.addEventListener("input", filterThreads);
+  if (search) search.addEventListener("input", filterThreads);
   body.addEventListener("htmx:afterSwap", function (e) {
     if (e.detail.target.id === "threads" || document.getElementById("threads") === e.detail.elt) filterThreads();
     if (e.detail.target.id === "j-toast") toastLater();
@@ -811,9 +813,9 @@
 
   // Command palette.
   var palette = document.getElementById("palette");
-  var paletteInput = palette.querySelector("input");
+  var paletteInput = palette && palette.querySelector("input");
   function openPalette() {
-    if (palette.open) return;
+    if (!palette || palette.open) return;
     paletteInput.value = "";
     palette.showModal();
     paletteInput.focus();
@@ -829,18 +831,19 @@
     next.classList.add("is-active");
     next.scrollIntoView({ block: "nearest" });
   }
-  paletteInput.addEventListener("keydown", function (e) {
+  if (palette) paletteInput.addEventListener("keydown", function (e) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); move(e.key === "ArrowDown" ? 1 : -1); }
     if (e.key === "Enter") {
       var active = palette.querySelector(".is-active");
       if (active) { e.preventDefault(); active.click(); }
     }
   });
-  palette.addEventListener("click", function (e) { if (e.target === palette) palette.close(); });
+  if (palette) palette.addEventListener("click", function (e) { if (e.target === palette) palette.close(); });
 
   function newThread() {
-    if (palette.open) palette.close();
-    document.getElementById("new-thread").click();
+    if (palette && palette.open) palette.close();
+    var button = document.getElementById("new-thread");
+    if (button) button.click();
   }
 
   // #3232: subscribe this device to web push so Inbox notices reach it.

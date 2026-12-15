@@ -152,6 +152,31 @@ const REGISTER_CLOSE: &str = "\n-->";
 /// scrubbed from a body bound for a recipient.
 const REGISTER_OPEN_PREFIX: &str = "<!--aa:register";
 
+const TIME_OPEN: &str = "<!--aa:time\n";
+const TIME_CLOSE: &str = "\n-->";
+const TIME_OPEN_PREFIX: &str = "<!--aa:time";
+
+/// Attach advisory stale-date lines for card rendering only.
+pub fn append_time_warning(draft: &str, lines: &[String]) -> String {
+    let lines: Vec<String> = lines.iter().map(|line| line.replace(['\n', '\r'], " ").trim().to_string())
+        .filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() { return draft.to_string(); }
+    format!("{}\n\n{}{}{}", draft.trim_end(), TIME_OPEN, lines.join("\n"), TIME_CLOSE)
+}
+
+/// Remove the card-only stale-date warning and return its advisory lines.
+pub fn split_time_warning(draft: &str) -> (String, Vec<String>) {
+    let Some(open_at) = draft.rfind(TIME_OPEN) else { return (draft.to_string(), Vec::new()); };
+    let after_open = open_at + TIME_OPEN.len();
+    let Some(rel_close) = draft[after_open..].find(TIME_CLOSE) else { return (draft.to_string(), Vec::new()); };
+    let lines: Vec<String> = draft[after_open..after_open + rel_close].lines().map(str::trim)
+        .filter(|line| !line.is_empty()).map(str::to_string).collect();
+    if lines.is_empty() { return (draft.to_string(), lines); }
+    let before = draft[..open_at].trim_end();
+    let after = draft[after_open + rel_close + TIME_CLOSE.len()..].trim_start();
+    (if after.is_empty() { before.to_string() } else { format!("{before}\n\n{after}") }, lines)
+}
+
 /// Attach the register warning to a draft body. An empty warning returns the
 /// draft unchanged, keeping the matching-register path byte-identical. Append
 /// this BEFORE any needs-input marker: [`split_needs_input`] truncates at its
@@ -198,7 +223,8 @@ pub fn split_assumes(draft: &str) -> (String, Vec<String>) {
     // #2014 — the register warning is a separate concern, read by
     // [`split_register`]. Splice it out here too so a surface that renders
     // only the assumes payload shows a clean draft instead of raw markup.
-    let without_register = split_register(draft).0;
+    let without_time = split_time_warning(draft).0;
+    let without_register = split_register(&without_time).0;
     let draft: &str = &without_register;
     let Some(open_at) = draft.rfind(ASSUMES_OPEN) else {
         return (draft.to_string(), Vec::new());
@@ -269,6 +295,7 @@ pub fn unwrap_code_fence(text: &str) -> Option<String> {
 /// reply is not wrapped whole in a fence.
 pub fn unwrap_fenced_draft(draft: &str) -> String {
     let (human, needs) = split_needs_input(draft);
+    let (human, time_warnings) = split_time_warning(&human);
     let (human, register) = split_register(&human);
     let (prose, assumes) = split_assumes(&human);
     let Some(reply) = unwrap_code_fence(&prose) else {
@@ -278,6 +305,7 @@ pub fn unwrap_fenced_draft(draft: &str) -> String {
     if let Some(warning) = register {
         out = append_register_warning(&out, &warning);
     }
+    out = append_time_warning(&out, &time_warnings);
     let asks: Vec<(String, String)> = needs.into_iter().map(|n| (n.kind, n.text)).collect();
     append_needs_input_marker(&out, &asks)
 }
@@ -288,7 +316,7 @@ fn strip_markers_for_send(body: &str) -> String {
     // A complete marker comment anywhere (the model sometimes writes a
     // one-line `<!--aa:assumes …-->` before the reply) is spliced out; only
     // an unclosed one truncates, since everything after it is marker text.
-    while let Some(at) = [ASSUMES_OPEN_PREFIX, REGISTER_OPEN_PREFIX, "<!--aa:needs-input"].iter()
+    while let Some(at) = [ASSUMES_OPEN_PREFIX, REGISTER_OPEN_PREFIX, TIME_OPEN_PREFIX, "<!--aa:needs-input"].iter()
         .filter_map(|marker| clean.find(marker)).min()
     {
         touched = true;
@@ -356,6 +384,18 @@ mod unwrap_code_fence_tests {
         // Not fenced: the stored draft is untouched, metadata and all.
         let plain = append_needs_input_marker("See you at 7.", &asks);
         assert_eq!(unwrap_fenced_draft(&plain), plain);
+    }
+
+    #[test]
+    fn a_fenced_reply_keeps_its_time_warning() {
+        let warning = "draft says \"tomorrow\" (= Tue 2026-11-24); it is now Thu 2026-11-26";
+        let carded = append_time_warning("```
+Tomorrow works.
+```", &[warning.to_string()]);
+        let unwrapped = unwrap_fenced_draft(&carded);
+
+        assert_eq!(split_time_warning(&unwrapped).1, [warning]);
+        assert_eq!(strip_assumes_for_send(&unwrapped), "Tomorrow works.");
     }
 }
 
@@ -556,6 +596,7 @@ fn card_embed_and_rows(
     // #2014 — then the register warning, so a casing mismatch with the
     // recipient's own messages is visible on the card without touching the
     // draft the owner approves.
+    let (human_draft, time_warnings) = split_time_warning(&human_draft);
     let (human_draft, register) = split_register(&human_draft);
     // #785 — then lift out the assumed facts, so the preview is the reply the
     // recipient would get and the assumptions get their own field.
@@ -610,6 +651,9 @@ fn card_embed_and_rows(
     }
     if !assumes.is_empty() {
         embed = embed.field("⚠ Assumes", truncate(&format_assumes(&assumes), 1024), false);
+    }
+    if !time_warnings.is_empty() {
+        embed = embed.field("⏰ Time check", truncate(&time_warnings.join("\n"), 1024), false);
     }
     if let Some(warning) = &register {
         embed = embed.field("⚠️ Register", truncate(warning, 1024), false);
@@ -1917,6 +1961,21 @@ mod tests {
         let (human, needs) = split_needs_input(&broken);
         assert_eq!(human, broken);
         assert!(needs.is_empty());
+    }
+
+    #[test]
+    fn time_warning_shows_on_card_without_changing_approve_revision() {
+        let draft = "Tomorrow works.";
+        let line = "draft says \"tomorrow\" (= Tue 2026-11-24); it is now Thu 2026-11-26".to_string();
+        let warned = append_time_warning(draft, &[line.clone()]);
+        let card = json(&approval_message("act-1", &email(), &warned, 0));
+        assert!(card.contains("⏰ Time check"));
+        // The card is compared as serialized JSON, where the quotes are escaped.
+        let encoded_line = serde_json::to_string(&line).unwrap();
+        assert!(card.contains(encoded_line.trim_matches('"')), "{card}");
+        assert_eq!(crate::interaction::draft_revision(&warned), crate::interaction::draft_revision(draft));
+        assert_eq!(strip_assumes_for_send(&warned), draft);
+        assert_eq!(split_assumes(&warned).0, draft);
     }
 
     #[test]
