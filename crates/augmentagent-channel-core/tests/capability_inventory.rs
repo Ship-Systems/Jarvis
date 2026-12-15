@@ -370,8 +370,23 @@ fn scan_workspace() -> (BTreeMap<String, Site>, serde_json::Value) {
     (collect_files(&files, &root), manifest)
 }
 
+/// The preset callsites the `capability_manifest_embed` binary target reports
+/// out of its own `include_str!` of the manifest. It has its own name because
+/// several crates ship an `autoship_case` scratch binary: they share one
+/// `target/debug/autoship_case` path, so whichever built last answered here.
+/// Cargo builds the package's binaries before an integration test that names
+/// one, so reading this forces a focused `--test capability_inventory` run to compile that embed too: `src/bin/`
+/// resolves one directory level deeper than this `tests/` file, and an embed
+/// copied across without that level names no file and fails the build.
+fn manifest_embed_callsites() -> BTreeSet<String> {
+    let observed = std::process::Command::new(env!("CARGO_BIN_EXE_capability_manifest_embed")).output().unwrap();
+    assert!(observed.status.success(), "capability manifest embed failed: {}", String::from_utf8_lossy(&observed.stderr));
+    serde_json::from_slice(&observed.stdout).unwrap()
+}
+
 #[test]
 fn inventory_accounts_for_every_production_preset_and_wrapper() {
+    let embedded_callsites = manifest_embed_callsites();
     let (found, manifest) = scan_workspace();
     let found: BTreeSet<String> = found.into_keys().collect();
     let entries = manifest["presets"].as_array().unwrap();
@@ -389,6 +404,7 @@ fn inventory_accounts_for_every_production_preset_and_wrapper() {
         assert!(manifest["profiles"][profile].is_object(), "unknown permission profile: {profile}");
     }
     assert_eq!(found, declared, "production presets changed; update the capability contract and conformance coverage");
+    assert_eq!(embedded_callsites, declared, "the capability_manifest_embed target embedded a different capability manifest");
 }
 
 /// #448/#1046: `model: None` emits no `--model`, so the spawned CLI inherits
@@ -449,6 +465,7 @@ fn core_presets_match_permission_contracts() {
         ("social_adapter_opts", social_adapter_opts("Synthetic adaptation instructions".into()), TextOnly, false),
         ("loop_parse_opts", loop_parse_opts(), TextOnly, false),
         ("archetype_pick_opts", archetype_pick_opts(), TextOnly, false),
+        ("autonomy_plan_opts", autonomy_plan_opts(), TextOnly, false),
     ];
     let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../docs/reasoner-capabilities.json")).unwrap();
     for (name, opts, class, writable) in presets {
@@ -958,6 +975,18 @@ fn query_attachments_read_identically_under_claude_guard_and_codex_bridge() {
 }
 
 #[test]
+fn whatsapp_contact_defaults_are_not_reasoner_reachable() {
+    use augmentagent_channel_core::reasoner::*;
+    let dir=tempfile::tempdir().unwrap();let wiki=dir.path().to_path_buf();
+    let presets=[ask_opts(wiki.clone(),wiki.clone()),triage_opts(Some(wiki.clone())),
+        draft_opts("Synthetic instructions".into(),Some(wiki.clone())),digest_opts(Some(wiki.clone())),
+        resume_opts(wiki.clone()),tone_summarize_opts(),loop_parse_opts()];
+    for opts in presets {
+        assert!(!opts.allowed_tools.iter().any(|t|t.contains("whatsapp-history")), "{:?}", opts.allowed_tools);
+    }
+}
+
+#[test]
 fn imessage_compose_matches_social_card_scope_and_forbids_send_controls() {
     use augmentagent_channel_core::reasoner::*;
     let dir=tempfile::tempdir().unwrap();let wiki=dir.path().to_path_buf();
@@ -968,13 +997,39 @@ fn imessage_compose_matches_social_card_scope_and_forbids_send_controls() {
         let has=|s:&str|opts.allowed_tools.iter().any(|t|t==s);
         assert_eq!(has("Bash(augmentagent imessage compose *)"),has("Bash(augmentagent socialapi dm *)"));
         assert_eq!(has("Bash(augmentagent imessage allowlist)"),has("Bash(augmentagent socialapi dm *)"));
+        assert_eq!(has("Bash(augmentagent whatsapp compose *)"),has("Bash(augmentagent socialapi dm *)"));
+        assert!(!opts.allowed_tools.iter().any(|t|t.ends_with(" whatsapp *)")||t.contains("whatsapp allow-")||t.contains("whatsapp login")));
         for forbidden in ["imessage *","imessage approve *","imessage allow-outbound *","imessage alerts *","imessage outbox *","imessage contact-defaults *"] {
             assert!(!opts.allowed_tools.iter().any(|t|t.ends_with(&format!(" {forbidden})"))));
         }
     }
     let opts=ask_opts(wiki.clone(),wiki);
     assert!(opts.system_prompt.contains("imessage compose"));
+    assert!(opts.system_prompt.contains("whatsapp compose"));
     assert!(opts.system_prompt.contains("--post"));
     let manifest:serde_json::Value=serde_json::from_str(include_str!("../../../docs/reasoner-capabilities.json")).unwrap();
     assert!(manifest.to_string().contains("imessage compose"));
+    assert!(manifest.to_string().contains("whatsapp compose"));
+}
+
+/// #3491 — the owner full-mode preset: full-agentic (so no text-only
+/// provider can take it), pinned to the quality tier, and documented. It has
+/// no allowlist to bridge, so it is not part of the bridge contract check.
+#[test]
+fn owner_full_preset_is_full_agentic_claude_only_and_documented() {
+    use augmentagent_channel_core::{providers::{classify, tier_of, CapabilityClass, ModelTier}, reasoner::owner_full_opts};
+    let fixture = tempfile::tempdir().unwrap();
+    let wiki = fixture.path().join("wiki");
+    std::fs::create_dir(&wiki).unwrap();
+    let opts = owner_full_opts(wiki, fixture.path().into());
+    assert!(opts.full_mode);
+    assert_eq!(classify(&opts), CapabilityClass::FullAgentic);
+    assert_eq!(tier_of(&opts), ModelTier::Quality);
+    let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../docs/reasoner-capabilities.json")).unwrap();
+    let entry = manifest["presets"].as_array().unwrap().iter()
+        .find(|entry| entry["callsite"] == "crates/augmentagent-channel-core/src/reasoner.rs::owner_full_opts")
+        .expect("owner_full_opts is documented");
+    assert_eq!(entry["permission_profile"], "owner-full");
+    assert_eq!(entry["model_tier"], "quality");
+    assert!(manifest["profiles"]["owner-full"]["scope"].as_str().unwrap().contains("skip-permissions"));
 }

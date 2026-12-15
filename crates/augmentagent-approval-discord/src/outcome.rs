@@ -36,22 +36,40 @@ pub fn describe(outcome: &ApprovalActionOutcome) -> String {
             resolved_message(status, detail.as_deref())
         }
         ApprovalActionOutcome::Approved => "Approved — sending.".into(),
-        ApprovalActionOutcome::CalendarCreated { organizer_account, event_id, html_link, already_existed } => {
+        ApprovalActionOutcome::CalendarCreated { organizer_account, event_id, html_link, join_url, already_existed } => {
             let verb = if *already_existed { "already created" } else { "created" };
             let destination = if organizer_account.trim().is_empty() {
                 "on the primary calendar (organizing account unavailable)".to_string()
             } else {
                 format!("on {organizer_account} (primary calendar)")
             };
-            match html_link.as_deref().filter(|link| !link.trim().is_empty()) {
+            let receipt = match html_link.as_deref().filter(|link| !link.trim().is_empty()) {
                 Some(link) => format!("Calendar event {verb} {destination}: {link} (event ID: {event_id})."),
                 None => format!("Calendar event {verb} {destination}. Event ID: {event_id}."),
+            };
+            match join_url.as_deref().filter(|url| !url.trim().is_empty()) {
+                Some(url) => format!("{receipt} Meet link: {url}"),
+                None => receipt,
             }
         }
         ApprovalActionOutcome::CalendarResponded { account, response, summary } => {
             format!("RSVP sent: {response} for \"{summary}\" on {account}.")
         }
+        ApprovalActionOutcome::CalendarRescheduled { account, summary, when, notified, already_there } => {
+            if *already_there {
+                format!("Meeting \"{summary}\" was already at {when} on {account}; nothing changed.")
+            } else {
+                let guests = if *notified { "guests notified" } else { "guests not notified" };
+                format!("Meeting moved: \"{summary}\" now {when} on {account}; {guests}.")
+            }
+        }
         ApprovalActionOutcome::DocumentSigned { receipt, .. } => format!("Document signed. {receipt}"),
+        ApprovalActionOutcome::ManualSendReady { text, link } => {
+            let open = link.as_deref().map(|l| format!("\nOpen the chat: {l}")).unwrap_or_default();
+            format!(
+                "Approved — not sent automatically. Paste this into WhatsApp:\n```\n{text}\n```{open}\nThe card closes as sent once the archive shows your message."
+            )
+        }
         ApprovalActionOutcome::Skipped => "Skipped — draft discarded.".into(),
         ApprovalActionOutcome::Revised { .. } => "Revising — new draft posted below.".into(),
         ApprovalActionOutcome::Scheduled { local, .. } => {
@@ -176,6 +194,33 @@ mod tests {
         assert!(line.contains("Schedule cancelled"), "{line}");
         let skipped = card_status_line("rejected", Some("skipped by approver")).unwrap();
         assert!(skipped.contains("Skipped"), "{skipped}");
+    }
+
+    /// #2039 AC8 — the reschedule receipt names the meeting, new time,
+    /// account, and whether guests were told.
+    #[test]
+    fn a_reschedule_receipt_says_where_the_meeting_went() {
+        let moved = ApprovalActionOutcome::CalendarRescheduled {
+            account: "owner@example.test".into(),
+            summary: "Sync".into(),
+            when: "Tue Nov 18 15:00–15:30 EST".into(),
+            notified: true,
+            already_there: false,
+        };
+        assert_eq!(
+            describe(&moved),
+            "Meeting moved: \"Sync\" now Tue Nov 18 15:00–15:30 EST on owner@example.test; guests notified."
+        );
+        let quiet = ApprovalActionOutcome::CalendarRescheduled {
+            account: "a@example.test".into(), summary: "S".into(), when: "w".into(),
+            notified: false, already_there: false,
+        };
+        assert!(describe(&quiet).ends_with("guests not notified."));
+        let same = ApprovalActionOutcome::CalendarRescheduled {
+            account: "a@example.test".into(), summary: "S".into(), when: "w".into(),
+            notified: true, already_there: true,
+        };
+        assert!(describe(&same).contains("nothing changed"));
     }
 
     #[test]

@@ -27,6 +27,14 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 
+#[path = "disk_maintenance.rs"]
+mod maintenance;
+#[cfg(test)]
+#[path = "disk_prune_tests.rs"]
+mod prune_tests;
+#[path = "disk_verifier.rs"]
+mod verifier;
+
 const DAY: f64 = 86_400.0;
 
 /// Free bytes below which a gate refuses to start (#1407):
@@ -576,13 +584,7 @@ impl Root {
 }
 
 pub fn gate_target_dir() -> PathBuf {
-    let path = std::env::var("AUGMENTAGENT_GATE_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            PathBuf::from(home).join(".cache/augmentagent-gate-target")
-        });
-    if path.is_absolute() { path } else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path) }
+    augmentagent_channel_core::build_volume::paths().gate
 }
 
 /// Extra target dirs to prune, colon-separated, from the local `.env`.
@@ -729,6 +731,7 @@ pub fn watched_paths(repo_root: &Path) -> Vec<(String, PathBuf)> {
         out.push(("the state dir".into(), dir));
     }
     out.push(("the temp dir".into(), std::env::temp_dir()));
+    out.extend(augmentagent_channel_core::build_volume::watched_paths());
     let gate = resolved(gate_target_dir());
     out.push(("the gate target".into(), gate.clone()));
     let mut gate_devices: Vec<u64> = device_id(&gate).into_iter().collect();
@@ -765,7 +768,11 @@ pub fn merge_by_device(probes: &[(String, u64, f64)]) -> Vec<FsReading> {
     let mut out: Vec<FsReading> = Vec::new();
     for (label, dev, free_gb) in probes {
         match out.iter_mut().find(|r| r.dev == *dev) {
-            Some(r) => r.labels.push(label.clone()),
+            Some(r) => {
+                if !r.labels.contains(label) {
+                    r.labels.push(label.clone());
+                }
+            }
             None => out.push(FsReading { labels: vec![label.clone()], dev: *dev, free_gb: *free_gb }),
         }
     }
@@ -850,7 +857,16 @@ pub fn save_readings(now: &[FsReading], at: chrono::DateTime<chrono::Utc>) {
 }
 
 /// `augmentagent disk status`: what is watched and how much room it has.
-pub fn run_status(repo_root: &Path, json: bool, out: &mut dyn Write) -> Result<()> {
+pub fn run_status(repo_root: &Path, json: bool, unmanaged: bool, out: &mut dyn Write) -> Result<()> {
+    if unmanaged {
+        let caches = unmanaged_caches(repo_root, true);
+        if json {
+            writeln!(out, "{}", serde_json::to_string_pretty(&caches)?)?;
+        } else {
+            write_unmanaged(&caches, out)?;
+        }
+        return Ok(());
+    }
     let readings = read_filesystems(repo_root);
     if json {
         writeln!(out, "{}", serde_json::to_string_pretty(&readings)?)?;
@@ -860,6 +876,27 @@ pub fn run_status(repo_root: &Path, json: bool, out: &mut dyn Write) -> Result<(
     for r in &readings {
         let flag = if r.free_gb < floor { "  LOW" } else { "" };
         writeln!(out, "{:>8.1} GB free{flag}  {}", r.free_gb, r.label())?;
+    }
+    write_unmanaged(&unmanaged_caches(repo_root, true), out)
+}
+
+/// Cargo caches on a managed build volume that housekeeping cannot see (#1754).
+pub fn unmanaged_caches(repo_root: &Path, measure: bool) -> Vec<crate::build_storage::UnmanagedCache> {
+    let Ok(state) = crate::build_storage::state_dir() else { return vec![] };
+    let extra = extra_roots_from(&std::env::var("AUGMENTAGENT_PRUNE_TARGET_DIRS").unwrap_or_default());
+    let known: Vec<PathBuf> = discover_roots(repo_root, &extra).into_iter().map(|r| r.path).collect();
+    crate::build_storage::unmanaged_caches(&state, &known, measure, SystemTime::now())
+}
+
+fn write_unmanaged(caches: &[crate::build_storage::UnmanagedCache], out: &mut dyn Write) -> Result<()> {
+    if caches.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "\nunmanaged Cargo caches (never pruned; adopt or remove after checking nothing writes to them):")?;
+    for c in caches {
+        let idle = c.idle_days.map_or("idle ?".to_string(), |d| format!("idle {d:.0}d"));
+        writeln!(out, "{:>8.1} GB  {idle:>9}  {}", c.bytes as f64 / GIB, c.path.display())?;
+        writeln!(out, "{:>21}adopt: augmentagent disk register --root {} --abandoned", "", c.path.display())?;
     }
     Ok(())
 }
@@ -1188,14 +1225,19 @@ fn fmt_gb(bytes: u64) -> String {
 
 pub fn run_prune(repo_root: &Path, opts: &Options, out: &mut dyn Write) -> Result<()> {
     let state = crate::build_storage::state_dir()?;
-    let Some(_lease) = crate::build_storage::Lease::try_at(&state)? else {
+    run_prune_at(repo_root, opts, out, &state, build_procs)
+}
+
+fn run_prune_at(repo_root: &Path, opts: &Options, out: &mut dyn Write, state: &Path,
+    probe: impl FnOnce() -> Option<Vec<BuildProc>>) -> Result<()> {
+    let Some(_lease) = maintenance::Lease::try_at(state)? else {
         if opts.json { writeln!(out, "{}", serde_json::json!([{
-            "outcome": "deferred: a managed build holds the storage lease", "freed_bytes": 0
-        }]))?; } else { writeln!(out, "deferred: a managed build holds the storage lease; retry next pass")?; }
+            "outcome": "deferred", "detail": "another maintenance pass holds the prune lease", "freed_bytes": 0
+        }]))?; } else { writeln!(out, "deferred: another maintenance pass holds the prune lease; retry next pass")?; }
         return Ok(());
     };
     let mut cleanup = Vec::new();
-    let result = run_prune_locked(repo_root, opts, &mut cleanup, false);
+    let result = run_prune_probed(repo_root, opts, &mut cleanup, false, None, probe(), true);
     out.write_all(&cleanup)?;
     if !opts.dry_run {
         let payload = serde_json::json!({"at": chrono::Utc::now(),
@@ -1208,14 +1250,70 @@ pub fn run_prune(repo_root: &Path, opts: &Options, out: &mut dyn Write) -> Resul
     result
 }
 
-/// Caller holds the shared storage lease. Admission may run inside its own
-/// lane lock; other upgraded writers cannot start until this lease drops.
+/// Admission callers hold their writer lease. All cleanup independently takes
+/// physical target leases so unrelated writers may continue during maintenance.
 pub fn run_prune_locked(repo_root: &Path, opts: &Options, out: &mut dyn Write, admission: bool) -> Result<()> {
     run_prune_with_leases(repo_root, opts, out, admission, None)
 }
 
+/// Days an unmanaged Cargo cache must sit untouched before `disk prune`
+/// adopts it as abandoned (`AUGMENTAGENT_ADOPT_UNMANAGED_DAYS`, default 7).
+fn adopt_unmanaged_days() -> f64 {
+    std::env::var("AUGMENTAGENT_ADOPT_UNMANAGED_DAYS").ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d >= 1.0)
+        .unwrap_or(7.0)
+}
+
+/// The unmanaged caches safe to adopt: idle at least `days` by their newest
+/// write, and not in use by any running process. A cache whose idle time could
+/// not be measured is never adopted.
+fn stale_unmanaged(caches: &[crate::build_storage::UnmanagedCache], days: f64,
+    in_use: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    caches.iter()
+        .filter(|c| !verifier::verifier_name(&c.path)
+            && c.idle_days.is_some_and(|idle| idle >= days) && !in_use(&c.path))
+        .map(|c| c.path.clone())
+        .collect()
+}
+
+/// Unmanaged caches were only ever reported, so an abandoned ad-hoc target sat
+/// forever until someone ran `disk register --abandoned` by hand (89 GB across
+/// three of them on 2026-11-08). A discovering prune now adopts the stale ones,
+/// and the same run reclaims them as orphaned registered targets.
+fn adopt_stale_unmanaged(repo_root: &Path, procs: Option<&[BuildProc]>, dry_run: bool) {
+    let Some(procs) = procs else { return };
+    let resolve = |p: &Path| std::fs::canonicalize(p).ok();
+    let days = adopt_unmanaged_days();
+    let stale = stale_unmanaged(&unmanaged_caches(repo_root, true), days,
+        |path| root_in_use(path, procs, &resolve));
+    let Ok(state) = crate::build_storage::state_dir() else { return };
+    for path in stale {
+        if dry_run {
+            tracing::info!(path = %path.display(), days, "would adopt stale unmanaged cache");
+            continue;
+        }
+        // Adoption changes ownership metadata too: do not enroll a live writer
+        // while the periodic pass runs alongside unrelated managed builds.
+        let Ok(Some(_target)) = crate::storage_leases::TargetLeases::try_cache_roots(
+            std::slice::from_ref(&path), None, &profile_dirs) else { continue };
+        match crate::build_storage::register_abandoned(repo_root, &path, &state) {
+            Ok(_) => tracing::info!(path = %path.display(), days, "adopted stale unmanaged cache as abandoned"),
+            Err(error) => tracing::warn!(path = %path.display(), "could not adopt unmanaged cache: {error:#}"),
+        }
+    }
+}
+
 pub fn run_prune_with_leases(repo_root: &Path, opts: &Options, out: &mut dyn Write, admission: bool,
     held: Option<&crate::storage_leases::TargetLeases>) -> Result<()> {
+    run_prune_probed(repo_root, opts, out, admission, held, build_procs(), false)
+}
+
+fn run_prune_probed(repo_root: &Path, opts: &Options, out: &mut dyn Write, admission: bool,
+    held: Option<&crate::storage_leases::TargetLeases>, procs: Option<Vec<BuildProc>>, public_outcomes: bool) -> Result<()> {
+    if opts.roots.is_empty() && !admission {
+        adopt_stale_unmanaged(repo_root, procs.as_deref(), opts.dry_run);
+    }
     let roots: Vec<Root> = if opts.roots.is_empty() {
         let extra = extra_roots_from(
             &std::env::var("AUGMENTAGENT_PRUNE_TARGET_DIRS").unwrap_or_default(),
@@ -1233,15 +1331,18 @@ pub fn run_prune_with_leases(repo_root: &Path, opts: &Options, out: &mut dyn Wri
             })
             .collect()
     };
-    let procs = build_procs();
     let lane_busy = lane_locks().iter().any(|l| lock_is_held(l));
     let resolve = |p: &Path| std::fs::canonicalize(p).ok();
     let policy = Policy::from_env();
     let now = SystemTime::now();
 
-    let mut reports = Vec::new();
+    let mut reports = if opts.roots.is_empty() {
+        verifier::prune_discovered(repo_root, opts.dry_run, procs.as_deref(), held)?
+    } else { Vec::new() };
     for root in &roots {
-        let target_lease = crate::storage_leases::TargetLeases::try_cache_roots(std::slice::from_ref(&root.path), held);
+        // Verifier retention replaces ordinary age pruning for these roots.
+        if reports.iter().any(|r| r.path == root.path.to_string_lossy()) { continue; }
+        let target_lease = crate::storage_leases::TargetLeases::try_cache_roots(std::slice::from_ref(&root.path), held, &profile_dirs);
         let lease_error = target_lease.as_ref().err().map(|error| format!("cannot verify target lease: {error:#}"));
         let busy = if lease_error.is_some() {
             lease_error.as_deref()
@@ -1266,6 +1367,7 @@ pub fn run_prune_with_leases(repo_root: &Path, opts: &Options, out: &mut dyn Wri
             let reserve = (crate::build_storage::admission_floor_gb() * GIB) as u64;
             root_opts.cap_mb = Some(crate::build_storage::cap_for_free_space(root.bytes(), cap, free, reserve) / (1024 * 1024));
         }
+        crate::build_relocation::retired_options(repo_root, &root, &mut root_opts)?;
         reports.push(prune_root(root, busy, &root_opts, &policy, now));
     }
 
@@ -1277,12 +1379,19 @@ pub fn run_prune_with_leases(repo_root: &Path, opts: &Options, out: &mut dyn Wri
             let claims = allocation.claims(None)?;
             let required = (crate::build_storage::admission_floor_gb() * GIB) as u64;
             reports.extend(crate::disk_pressure::reclaim(repo_root, required, held,
-                opts.dry_run, &claims, &available_bytes)?);
+                opts.dry_run, &claims, &available_bytes, None)?);
         }
     }
 
     if opts.json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&reports)?)?;
+        let mut payload = serde_json::to_value(&reports)?;
+        if public_outcomes {
+            for (value, report) in payload.as_array_mut().unwrap().iter_mut().zip(&reports) {
+                value["detail"] = value["outcome"].take();
+                value["outcome"] = maintenance::outcome(report).into();
+            }
+        }
+        writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
     } else {
         for r in &reports {
             writeln!(
@@ -1290,13 +1399,20 @@ pub fn run_prune_with_leases(repo_root: &Path, opts: &Options, out: &mut dyn Wri
                 "{:<22} {:>9}  {}  [{}]",
                 r.label,
                 fmt_gb(r.freed_bytes),
-                r.outcome,
+                if public_outcomes { format!("{}: {}", maintenance::outcome(r), r.outcome) } else { r.outcome.clone() },
                 r.path
             )?;
         }
         let total: u64 = reports.iter().map(|r| r.freed_bytes).sum();
         let verb = if opts.dry_run { "would free" } else { "freed" };
         writeln!(out, "{verb} {} across {} dirs", fmt_gb(total), reports.len())?;
+        // #1754: say when caches exist that this run cannot touch.
+        if opts.roots.is_empty() {
+            let strays = unmanaged_caches(repo_root, false).len();
+            if strays > 0 {
+                writeln!(out, "{strays} unmanaged Cargo caches not pruned (see `augmentagent disk status --unmanaged`)")?;
+            }
+        }
     }
     Ok(())
 }
@@ -1304,6 +1420,15 @@ pub fn run_prune_with_leases(repo_root: &Path, opts: &Options, out: &mut dyn Wri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_measured_idle_caches_nobody_is_using_are_adopted() {
+        let cache = |p: &str, idle: Option<f64>| crate::build_storage::UnmanagedCache { path: PathBuf::from(p), bytes: 1, idle_days: idle };
+        let caches = [cache("/b/old", Some(31.0)), cache("/b/fresh", Some(2.0)), cache("/b/unmeasured", None),
+            cache("/b/busy", Some(40.0)), cache("/b/edge", Some(7.0))];
+        let picked = stale_unmanaged(&caches, 7.0, |p| p == Path::new("/b/busy"));
+        assert_eq!(picked, vec![PathBuf::from("/b/old"), PathBuf::from("/b/edge")]);
+    }
 
     fn cand(path: &str, mb: u64, idle: f64, kind: Kind) -> Candidate {
         Candidate { path: PathBuf::from(path), bytes: mb * 1024 * 1024, idle_days: idle, kind }
@@ -1518,6 +1643,17 @@ mod tests {
         assert_eq!(merged[0].label(), "/ and the state dir and the release target");
         assert_eq!(merged[2].label(), "the debug target");
         assert_eq!(merged[2].free_gb, 4.0);
+    }
+
+    #[test]
+    fn repeated_labels_on_one_filesystem_render_once() {
+        // #3492 — 27 registered targets on /mnt/build rendered as
+        // "registered build output and registered build output and …".
+        let probes: Vec<_> = (0..27)
+            .map(|_| ("registered build output".to_string(), 5u64, 90.0))
+            .chain([("the gate target".to_string(), 5, 90.0)])
+            .collect();
+        assert_eq!(merge_by_device(&probes)[0].label(), "registered build output and the gate target");
     }
 
     #[test]
@@ -1866,18 +2002,43 @@ mod tests {
         assert!(stranger.exists(), "a sibling of the link target is not ours to prune");
     }
 
+    /// Takes the exclusive flock on `argv[1]`, says so, then holds it until
+    /// its stdin closes.
+    const FLOCK_HOLDER: &str = "\
+import fcntl,sys
+handle=open(sys.argv[1])
+fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+print('held',flush=True)
+sys.stdin.readline()
+";
+
     #[test]
     fn a_held_flock_reads_as_held_and_a_missing_file_does_not() {
-        use std::os::unix::io::AsRawFd;
+        use std::io::BufRead;
         let tmp = tempfile::tempdir().unwrap();
         let lock = tmp.path().join("lane.lock");
         assert!(!lock_is_held(&lock), "missing file");
-        let holder = std::fs::File::create(&lock).unwrap();
+        std::fs::File::create(&lock).unwrap();
         assert!(!lock_is_held(&lock), "exists but nobody holds it");
-        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
-        assert!(lock_is_held(&lock));
-        drop(holder);
-        assert!(!lock_is_held(&lock));
+        // The holder is its own process, like the lane this detects: an flock
+        // taken on our own descriptor still reads as held after we close it
+        // whenever a sibling test's fork carries a copy of that descriptor
+        // into the window before its exec.
+        let mut holder = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-c", FLOCK_HOLDER])
+            .arg(&lock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "held", "the holder took the lock");
+        let while_held = lock_is_held(&lock);
+        drop(holder.stdin.take()); // The holder returns on end-of-input.
+        assert!(holder.wait().unwrap().success());
+        assert!(while_held, "another process holds it");
+        assert!(!lock_is_held(&lock), "the holder has exited");
     }
     #[test]
     fn failed_profile_removal_does_not_claim_freed_space() {

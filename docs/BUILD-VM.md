@@ -44,7 +44,52 @@ access comes only from a per-user ACL entry such as the login-seat grant, not
 from the owner, the `kvm` group entry under the ACL mask, or other bits), or `ok`.
 With the opt-out set it warns that builds run on the host.
 
+### Autoship capacity refusal (#2025)
+
+Protected Claude and Codex calls whose tool policy permits builds inspect the
+bridge's disk requirements before native launch and model-call admission.
+This read-only check uses the same bridge policy as execution and creates no
+scratch image. It also probes existing shared build/update lease files without
+creating them or waiting for a busy lease. Read-only tool policies do not require
+build scratch capacity.
+Actual commands still recheck admission under the normal storage leases.
+
+A new VM cache must leave enough room for the shared build admission reserve.
+The forecast takes the larger of the scratch requirement and the shared reserve
+plus the new cache size. With the default 25 GiB shared admission reserve and
+12 GiB cache, the latter requires 37 GiB free before allocation. Concurrent
+writers can still cause a later refusal; this check does not reserve disk space.
+
+On the first trusted Jarvis Bash readiness refusal during a protected turn,
+the controller stops that provider through its existing supervised cleanup path.
+Disk-space and storage-lease refusals become capacity dependencies with a precise
+`native_tool_<category>` phase and bounded byte counts when available. The
+current wait is also exposed as `tool_capacity_refusal` in CLI JSON status and
+durable progress, and rendered in text status and bound Discord updates. Invalid
+execution configuration remains a local error. The model does not repeatedly
+retry the same unavailable tool inside that turn. Existing edits, charged model
+calls and uncertain-effect fences are preserved; normal workflow admission can
+retry after capacity recovers. This does not change GitHub CI merge requirements
+or enable a host fallback.
+
 ### Build scratch, persistence and timeout (#1036)
+
+Rust dependencies can use native artifacts outside Cargo's registry. In
+particular, `ort-sys` downloads ONNX Runtime during its build script. The build
+guest has no external network interface, so the operator must provision this
+dependency before the build. An optional `ort_cache` field in the private runtime
+JSON names an absolute, literal directory containing the `ort-sys` cache layout:
+`dfbin/<target>/<distribution-sha256>/libonnxruntime.a`. Provision the distribution
+required by the locked `ort-sys` version using its normal integrity-checked
+download on the operator side. This is an explicit dependency export, never a
+discovery or export of the operator's whole home/cache directory.
+
+The guest mounts only that directory read-only at `/ort-cache` and sets
+`ORT_CACHE_DIR=/ort-cache`. Tasks cannot supply this environment variable. The
+selected distribution must already exist; a missing distribution still fails
+the build. This does not disable linking, substitute a stub, add a network
+device, or extend the package gateway's permitted origins. Existing runtime
+declarations without `ort_cache` retain their behavior.
 
 Every VM build file lives under the scratch root, never the root disk:
 `AUGMENTAGENT_BUILD_SCRATCH_DIR` in the daemon environment, default
@@ -139,6 +184,34 @@ A `cargo`, `npm` or `npx` command with no explicit `timeout` gets
 `AUGMENTAGENT_BUILD_TIMEOUT_SECS` (default 600 s, the longest a Claude-lane Bash
 call runs), passed as `build_timeout_secs` and capped at the tool maximum of
 900 s. Other commands default to 120 s. An explicit timeout is honoured.
+
+When the controller's VM deadline expires, the native tool returns
+`[runner=vm] JARVIS_EXECUTION:command_timeout` with a fixed diagnostic. This is
+an execution failure, separate from a profile denial or preflight readiness
+refusal. Guest-provided error text cannot assert this controller-owned category.
+That category requires the supervisor's descendant-cleanup receipt after exit.
+All post-launch exits require the exact `all-descendants-reaped\n` bytes;
+CRLF/CR endings are not equivalent cleanup evidence.
+Missing or invalid cleanup proof instead returns the fixed
+`[runner=vm] JARVIS_EXECUTION:cleanup_unverified` diagnostic. It remains distinct
+from both a verified deadline and a profile refusal, and requires cleanup proof
+before another build can start.
+The bridge records a private `cleanup-pending` marker before launch, bound to a
+fresh supervisor receipt outside the guest-writable workspace and control share.
+Unknown cleanup retains the VM's private control files, command workspace,
+dependency snapshots and session cache, including after bridge close or restart.
+The inherited storage descriptors continue to protect live descendants. The
+controller does not kill the subreaper on an arbitrary cleanup timeout, even
+when no optional global storage lease is configured.
+
+A later admission or managed scratch sweep can release the hold only after
+reading the exact bound, private, singly linked regular receipt; public files,
+links, malformed bytes and other commands' receipts do not qualify. A sweep
+also refuses deletion if a matching owned VM process is still live. Healthy
+in-flight commands report busy; missing cleanup proof remains an explicit hold.
+No unknown cleanup is treated as a completed command or an autonomous shipment.
+The existing deadline and process/storage cleanup remain in force; reporting the
+timeout does not automatically retry the command or grant further permissions.
 
 ### Host provisioning: KVM access that survives logout (operator step)
 
@@ -327,3 +400,9 @@ rebuild, denied direct networking and HTTP mutations, inaccessible signing keys,
 canonical lockfiles and a fresh npm-ci session. A clean worktree of this project
 passed installation, build and all 26 Node tests through the gateway, including
 compilation of its native SQLite addon.
+
+A nonzero supervisor exit after exact descendant-cleanup proof is reported as
+`[runner=vm] JARVIS_EXECUTION:supervisor_failure`, with fixed public text. It is
+separate from a controller deadline, unverified cleanup and a profile/readiness
+refusal. Guest nonzero exit codes remain ordinary command results; guest error
+prose cannot mint the supervisor-failure category.

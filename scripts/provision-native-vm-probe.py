@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare private, explicit native VM artifacts; never install daemon policy."""
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -25,9 +26,12 @@ def dependencies(path):
     return [Path(match) for match in re.findall(r'(?:=>\s+|^\s*)(/[^\s]+)\s+\(', result.stdout, re.M)]
 
 
+def dpkg_query(*args):
+    return subprocess.run(['dpkg-query', *args], capture_output=True, text=True, check=True).stdout
+
+
 def package(path):
-    result = subprocess.run(['dpkg-query', '-S', str(path)], capture_output=True, text=True, check=True)
-    matches = [line.rsplit(': ', 1)[0] for line in result.stdout.splitlines() if line.endswith(': ' + str(path))]
+    matches = [line.rsplit(': ', 1)[0] for line in dpkg_query('-S', str(path)).splitlines() if line.endswith(': ' + str(path))]
     if len(matches) != 1:
         raise RuntimeError('runtime source package identity unavailable')
     return matches[0]
@@ -80,21 +84,100 @@ def native_companions(native):
     return [companion]
 
 
-def stage_runtime(destination, native, bases=()):
+def interpreter_layout():
     python = Path(sys.executable).resolve()
     if not str(python).startswith('/usr/bin/python3.'):
         raise ValueError('provision with distribution /usr/bin/python3')
-    stdlib = Path('/usr/lib') / ('python' + '.'.join(map(str, sys.version_info[:2])))
-    packages = {package(python), package(stdlib / 'json/__init__.py'), package(stdlib / 'encodings/__init__.py')}
+    return python, Path('/usr/lib') / ('python' + '.'.join(map(str, sys.version_info[:2])))
+
+
+# Scripts that run on the staged interpreter inside the VM, and the sibling
+# modules they load from /root rather than from the runtime.
+GUEST_SCRIPTS = ('native-provider-vm-guest.py', 'native-provider-gateway.py')
+GUEST_LOCAL_MODULES = {'native_provider_gateway'}
+# Files whose owning packages make up the staged stdlib. Debian 13 ships json
+# and encodings in libpython3.X-minimal and ctypes in libpython3.X-stdlib.
+# Ubuntu ships json in -stdlib too, so the ctypes probe adds nothing there.
+STDLIB_PROBES = ('json/__init__.py', 'encodings/__init__.py', 'ctypes/__init__.py')
+
+
+def imported_modules(tree, package_name='', top_level_only=False):
+    """Absolute names (with their parent packages) that a module imports.
+
+    top_level_only skips imports nested in try/if blocks and functions, which
+    stdlib modules use for optional or platform-specific dependencies."""
+    found = set()
+    for node in tree.body if top_level_only else ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module != '__future__':
+            found.add(node.module)
+        elif isinstance(node, ast.ImportFrom) and package_name:
+            base = package_name.split('.')[:len(package_name.split('.')) - node.level + 1]
+            if base:
+                found.add('.'.join(base + ([node.module] if node.module else [])))
+    return {'.'.join(name.split('.')[:depth]) for name in found for depth in range(1, name.count('.') + 2)}
+
+
+def require_guest_imports(stdlib, sources, builtins=sys.builtin_module_names):
+    """Refuse a runtime in which a module the guest imports would not resolve."""
+    staged = {path.relative_to(stdlib).as_posix() for path in sources if path.is_relative_to(stdlib)}
+    extensions = {entry.removeprefix('lib-dynload/').split('.', 1)[0] for entry in staged
+                  if entry.startswith('lib-dynload/') and entry.endswith('.so')}
+    def locate(module):
+        relative = module.replace('.', '/')
+        if relative + '/__init__.py' in staged:
+            return relative + '/__init__.py', module
+        if relative + '.py' in staged:
+            return relative + '.py', module.rpartition('.')[0]
+        return None, None
+    pending = {'encodings'}
+    for script in GUEST_SCRIPTS:
+        pending |= imported_modules(ast.parse(Path(__file__).with_name(script).read_bytes())) - GUEST_LOCAL_MODULES
+    seen, missing = set(), set()
+    while pending:
+        module = pending.pop()
+        seen.add(module)
+        if module in builtins or module in extensions:
+            continue
+        source, package_name = locate(module)
+        if source is None:
+            # os.path and (from 3.13) collections.abc have no file: the parent
+            # registers them in sys.modules under their quoted full name.
+            parent, _ = locate(module.rpartition('.')[0]) if '.' in module else (None, None)
+            if parent is None or not re.search(rb'[\'"]' + re.escape(module.encode()) + rb'[\'"]', (stdlib / parent).read_bytes()):
+                missing.add(module)
+            continue
+        pending |= imported_modules(ast.parse((stdlib / source).read_bytes()), package_name, True) - seen
+    if missing:
+        raise ValueError('staged runtime lacks modules the guest imports: ' + ', '.join(sorted(missing)))
+
+
+def runtime_sources(python, stdlib):
+    packages = {package(python)} | {package(stdlib / probe) for probe in STDLIB_PROBES if (stdlib / probe).exists()}
     sources = {python}
     for name in sorted(packages):
-        listing = subprocess.run(['dpkg-query', '-L', name], capture_output=True, text=True, check=True).stdout
-        for raw in listing.splitlines():
+        for raw in dpkg_query('-L', name).splitlines():
             path = Path(raw)
             if path.name in ('sitecustomize.py', 'usercustomize.py'):
                 continue
             if path.is_file() and (path == python or path.is_relative_to(stdlib)):
                 sources.add(path)
+    require_guest_imports(stdlib, sources)
+    return packages, sources
+
+
+def trusted_source(source):
+    canonical = source.resolve()
+    info = canonical.stat()
+    if info.st_uid != 0 or info.st_mode & 0o022 or not canonical.is_relative_to('/usr'):
+        raise ValueError('runtime source is not a trusted distribution file')
+    return canonical
+
+
+def stage_runtime(destination, native, bases=()):
+    python, stdlib = interpreter_layout()
+    packages, sources = runtime_sources(python, stdlib)
     companions = native_companions(native)
     binaries = [python, Path(native).resolve(), *companions, *[path for path in sources if '.so' in path.name]]
     for binary in binaries:
@@ -106,10 +189,7 @@ def stage_runtime(destination, native, bases=()):
         companion_manifest.update(json.loads((Path(base) / 'manifest.json').read_text()).get('native_companions', {}))
         packages.update(copy_base_runtime(base, destination, records))
     for source in sorted(sources):
-        canonical = source.resolve()
-        info = canonical.stat()
-        if info.st_uid != 0 or info.st_mode & 0o022 or not canonical.is_relative_to('/usr'):
-            raise ValueError('runtime source is not a trusted distribution file')
+        canonical = trusted_source(source)
         relative = str(source).removeprefix('/usr/').removeprefix('/')
         if str(source).startswith('/lib'):
             relative = str(source).lstrip('/')
@@ -144,6 +224,22 @@ def sync_runtime(root):
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+
+
+def discard_unpublished_generation(guest, policy_path):
+    """Delete only our own generation after proving it is not published."""
+    if not guest.exists():
+        return
+    try:
+        current=json.loads(helper('native-provider-vm.py').private_bytes(policy_path,2*1024**2))
+    except FileNotFoundError:
+        current={}
+    except Exception:
+        # An unreadable/uncertain pointer cannot justify deleting its runtime.
+        return
+    if not isinstance(current,dict) or current.get('guest_runtime')==str(guest):
+        return
+    shutil.rmtree(guest)
 
 
 def provision(args):
@@ -183,6 +279,7 @@ def provision(args):
         raise ValueError('invalid declared native resource budget')
     lock = os.open(root / 'provision.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     published = False
+    publication_attempted = False
     guest = root / ('runtime-' + uuid.uuid4().hex)
     try:
         info = os.fstat(lock)
@@ -234,6 +331,7 @@ def provision(args):
             stream.write(json.dumps(policy, sort_keys=True).encode())
             stream.flush()
             os.fsync(stream.fileno())
+        publication_attempted = True
         os.replace(temporary, policy_path)
         published = True
         directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -243,12 +341,44 @@ def provision(args):
             os.close(directory)
         return policy_path
     finally:
-        if not published and guest.exists():
-            shutil.rmtree(guest)  # only this invocation's unpublished random generation
+        # Once publication was attempted, completion can be uncertain (or
+        # another actor may already have moved the pointer again). Retain the
+        # generation for any workflow that could have observed it.
+        if not published and not publication_attempted:
+            discard_unpublished_generation(guest,policy_path)
         os.close(lock)
 
 
-def refresh_runtime_policy(policy_path, native):
+def runtime_matches_native(policy, native):
+    """Validate the current generation before deciding whether refresh is needed."""
+    runtime = Path(policy['guest_runtime'])
+    helper('native-provider-vm.py').validate_runtime(runtime)
+    native = Path(native).resolve(strict=True)
+    info = native.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022 or not info.st_mode & 0o111 or info.st_size > 512 * 1024**2:
+        raise ValueError('native executable is not trusted')
+    companions = native_companions(native)
+    if not companions:
+        return True
+    def digest(path):
+        result = hashlib.sha256()
+        with Path(path).open('rb') as stream:
+            for chunk in iter(lambda:stream.read(1024*1024), b''):
+                result.update(chunk)
+        return result.hexdigest()
+    manifest = json.loads((runtime/'manifest.json').read_text())
+    declared = {item['path']:item['sha256'] for item in manifest['files']}
+    entries = manifest.get('native_companions', {}).get(digest(native))
+    if not isinstance(entries, list) or len(entries) != len(companions):
+        return False
+    for companion, entry in zip(companions, entries):
+        relative = str(helper('native-provider-vm.py').safe_relative(entry['path']))
+        if entry.get('name') != companion.name or declared.get(relative) != entry.get('sha256') or entry.get('sha256') != digest(companion):
+            return False
+    return True
+
+
+def refresh_runtime_policy(policy_path, native, only_if_needed=False):
     """Publish only a new immutable runtime pointer; never import auth/grants."""
     policy_path = Path(policy_path)
     if policy_path.absolute() != policy_path.resolve():
@@ -265,6 +395,7 @@ def refresh_runtime_policy(policy_path, native):
     lock = os.open(root/'provision.lock', os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC, 0o600)
     guest = root / ('runtime-' + uuid.uuid4().hex)
     published = False
+    publication_attempted = False
     try:
         info = os.fstat(lock)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
@@ -272,18 +403,28 @@ def refresh_runtime_policy(policy_path, native):
         fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
         if runtime_helper.private_bytes(policy_path, 2*1024**2) != baseline:
             raise ValueError('provider policy changed before runtime refresh')
+        # Recheck under the same publication lock: concurrent updater ticks
+        # must not create successive generations for one executable update.
+        if only_if_needed and runtime_matches_native(policy, native):
+            if runtime_helper.private_bytes(policy_path, 2*1024**2) != baseline:
+                raise ValueError('provider policy changed during runtime inspection')
+            return policy_path
         stage_runtime(guest, native, [Path(policy['guest_runtime'])])
         sync_runtime(guest)
         if runtime_helper.private_bytes(policy_path, 2*1024**2) != baseline:
             raise ValueError('provider policy changed during runtime refresh')
         policy['guest_runtime'] = str(guest)
+        publication_attempted = True
         runtime_helper.atomic(policy_path, json.dumps(policy, sort_keys=True).encode())
         published = True
         return policy_path
     finally:
         os.close(lock)
-        if not published and guest.exists():
-            shutil.rmtree(guest)
+        # Once publication was attempted, completion can be uncertain (or
+        # another actor may already have moved the pointer again). Retain the
+        # generation for any workflow that could have observed it.
+        if not published and not publication_attempted:
+            discard_unpublished_generation(guest,policy_path)
 
 
 def main():

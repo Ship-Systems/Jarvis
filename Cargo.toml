@@ -1,8 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/augmentagent-test-support",
     "crates/augmentagent-finance",
     "crates/augmentagent-store",
+    "crates/augmentagent-autonomy",
     "crates/augmentagent-phone",
     "crates/augmentagent-messages",
     "crates/augmentagent-embeddings",
@@ -48,6 +50,7 @@ members = [
     "crates/augmentagent-docs",
     "crates/augmentagent-tools",
     "crates/augmentagent-mcp-memory",
+    "crates/augmentagent-sd-listen",
 ]
 
 [workspace.package]
@@ -80,7 +83,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 
 # Data
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"

@@ -246,6 +246,52 @@ async fn posted_transaction_supersedes_pending_even_when_pending_arrives_on_late
 }
 
 #[tokio::test]
+async fn new_item_first_sync_not_ready_then_historical_complete() {
+    let server = MockServer::start().await;
+    let client = Client::for_test(&server.uri());
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("data.db");
+    let mut s = FinanceStore::open(&db).unwrap();
+    s.add_item("sandbox", "item", "Household").unwrap();
+    let mut initial = page(json!([transaction("one", json!(1))]), "p1", false);
+    initial["transactions_update_status"] = json!("INITIAL_UPDATE_COMPLETE");
+    reply(&server, "", initial).await;
+    sync_item(&client, &mut s, "sandbox", "item", "fixture-access")
+        .await
+        .unwrap();
+    let (attempt, due) = s.history_retry("sandbox", "item").unwrap();
+    assert_eq!(attempt, 1);
+    let due = due.expect("first retry scheduled");
+    let delay = chrono::DateTime::parse_from_rfc3339(&due).unwrap().to_utc() - chrono::Utc::now();
+    assert!(
+        delay.num_seconds() > 60 && delay.num_seconds() <= 120,
+        "{due}"
+    );
+    // The schedule lives in SQLite, so a restart resumes the same slot.
+    drop(s);
+    let mut s = FinanceStore::open(&db).unwrap();
+    assert_eq!(s.history_retry("sandbox", "item").unwrap(), (1, Some(due)));
+    assert!(s
+        .history_retries_due("sandbox", chrono::Utc::now())
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        s.history_retries_due("sandbox", chrono::Utc::now() + chrono::Duration::minutes(3))
+            .unwrap(),
+        vec!["item".to_owned()]
+    );
+    reply(&server, "p1", page(json!([]), "done", false)).await;
+    sync_item(&client, &mut s, "sandbox", "item", "fixture-access")
+        .await
+        .unwrap();
+    assert_eq!(s.history_retry("sandbox", "item").unwrap(), (0, None));
+    assert!(s
+        .history_retries_due("sandbox", chrono::Utc::now() + chrono::Duration::days(1))
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn bank_amounts_preserve_digits_beyond_binary_float_precision() {
     let server = MockServer::start().await;
     let client = Client::for_test(&server.uri());
@@ -257,5 +303,72 @@ async fn bank_amounts_preserve_digits_beyond_binary_float_precision() {
     assert_eq!(
         s.summary("sandbox", None, None, None).unwrap()[0]["net_outflow"],
         "9007199254740993.01"
+    );
+}
+
+/// #3227: `--account chase` returned nothing although the unfiltered query had
+/// Chase rows. The filter matched only Plaid's opaque account id, while the
+/// names an owner (and the model) sees in `finance status` are item aliases.
+#[tokio::test]
+async fn account_filter_accepts_the_alias_item_or_account_id_and_refuses_unknown_names() {
+    let mut s = FinanceStore::memory().unwrap();
+    for (item, alias, account, txn) in [
+        ("item-chase", "chase", "acct-chase-checking", "t-chase"),
+        ("item-wf", "wellsfargo", "acct-wf-card", "t-wf"),
+    ] {
+        s.add_item("sandbox", item, alias).unwrap();
+        let server = MockServer::start().await;
+        let mut row = transaction(txn, json!(3.0));
+        row["account_id"] = json!(account);
+        let mut body = page(json!([row]), "done", false);
+        body["accounts"] = json!([{"account_id":account,"name":"Card","mask":"0001"}]);
+        reply(&server, "", body).await;
+        sync_item(
+            &Client::for_test(&server.uri()),
+            &mut s,
+            "sandbox",
+            item,
+            "fixture-access",
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        s.transactions("sandbox", None, None, None).unwrap().len(),
+        2
+    );
+    let ids = |filter: &str| -> Vec<String> {
+        s.transactions("sandbox", Some(filter), None, None)
+            .unwrap()
+            .iter()
+            .map(|r| r["transaction_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids("chase"), ["t-chase"], "the alias from finance status");
+    assert_eq!(
+        ids("Chase"),
+        ["t-chase"],
+        "aliases match case-insensitively"
+    );
+    assert_eq!(ids("wellsfargo"), ["t-wf"]);
+    assert_eq!(ids("item-wf"), ["t-wf"], "the item id");
+    assert_eq!(
+        ids("acct-chase-checking"),
+        ["t-chase"],
+        "Plaid's account id still works"
+    );
+    assert_eq!(
+        s.summary("sandbox", Some("chase"), None, None).unwrap()[0]["net_outflow"],
+        "3"
+    );
+    // An unknown name is an error naming the choices, never a silent empty list
+    // that reads as "no transactions".
+    let err = s
+        .transactions("sandbox", Some("amex"), None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("amex") && err.contains("chase") && err.contains("wellsfargo"),
+        "{err}"
     );
 }

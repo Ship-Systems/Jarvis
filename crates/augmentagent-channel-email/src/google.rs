@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use augmentagent_auth::{default_store, CredentialStore};
 use augmentagent_store::Email;
 
-use crate::gmail::{split_recipient_entries, AttachmentMeta, GmailError};
+use crate::gmail::{split_recipient_entries, AttachmentMeta, ComposeIdentity, DraftCandidate, GmailError};
 
 /// Entity-id prefix that marks a Google-connected mailbox. Everything after
 /// it is the mailbox address, lower-cased.
@@ -227,6 +227,10 @@ pub struct DraftSpec<'a> {
     pub body: &'a str,
     pub thread_id: Option<&'a str>,
     pub attachments: &'a [LocalAttachment],
+    /// #2388 — the queued compose this draft is an attempt at, stamped into
+    /// [`crate::gmail::COMPOSE_KEY_HEADER`]. `None` leaves the draft
+    /// header-free.
+    pub compose_key: Option<&'a str>,
 }
 
 struct CachedToken {
@@ -243,6 +247,9 @@ pub struct GoogleGmail {
     app: OAuthApp,
     creds: Arc<dyn CredentialStore>,
     cache: Mutex<HashMap<String, CachedToken>>,
+    /// #1833 D12 — where fetched messages' sender authentication is
+    /// recorded (`email_sender_auth`). `None` records nothing.
+    sender_auth_store: Option<Arc<augmentagent_store::Store>>,
 }
 
 impl std::fmt::Debug for GoogleGmail {
@@ -266,6 +273,7 @@ impl GoogleGmail {
             app,
             creds: default_store(),
             cache: Mutex::new(HashMap::new()),
+            sender_auth_store: None,
         }
     }
 
@@ -285,6 +293,40 @@ impl GoogleGmail {
     pub fn with_credential_store(mut self, creds: Arc<dyn CredentialStore>) -> Self {
         self.creds = creds;
         self
+    }
+
+    /// #1833 D12 — record each fetched message's [`SenderAuth`] (from
+    /// Google's own `Authentication-Results` header) in `store`, keyed by
+    /// message id, for the autonomy gate. The `Email` struct is unchanged.
+    ///
+    /// [`SenderAuth`]: crate::sender_auth::SenderAuth
+    pub fn with_sender_auth_store(mut self, store: Arc<augmentagent_store::Store>) -> Self {
+        self.sender_auth_store = Some(store);
+        self
+    }
+
+    /// #1833 D12 — persist Google's verdict on `msg`'s sender, when a
+    /// store is attached and the message carries Google's own
+    /// `Authentication-Results` header. A store failure is logged, never
+    /// fatal to the fetch: a missing record reads as unauthenticated.
+    fn record_sender_auth(&self, msg: &GmailMessage) {
+        let Some(store) = &self.sender_auth_store else { return };
+        if msg.id.is_empty() {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        // #1833 D9 — a mailing-list message is never a 1:1 thread. Recorded
+        // in the same fetch as the verdict below, so a message with a
+        // verdict and no record here had no `List-Id`.
+        if !msg.header("List-Id").trim().is_empty() {
+            if let Err(e) = store.record_email_list_header(&msg.id, now) {
+                tracing::warn!(message_id = %msg.id, error = %e, "could not record List-Id");
+            }
+        }
+        let Some(auth) = msg.sender_auth() else { return };
+        if let Err(e) = store.record_email_sender_auth(&msg.id, auth, now) {
+            tracing::warn!(message_id = %msg.id, error = %e, "could not record sender authentication");
+        }
     }
 
     pub fn app(&self) -> &OAuthApp {
@@ -672,6 +714,17 @@ impl GoogleGmail {
         query: &str,
         max_total: u32,
     ) -> Result<Vec<Email>, GmailError> {
+        let hits = self.search_hits(email, query, max_total).await?;
+        Ok(hits.into_iter().map(|h| h.email).collect())
+    }
+
+    /// [`Self::search`] keeping each message's Gmail labels (#2040).
+    pub async fn search_hits(
+        &self,
+        email: &str,
+        query: &str,
+        max_total: u32,
+    ) -> Result<Vec<crate::gmail::SearchHit>, GmailError> {
         if max_total == 0 {
             return Ok(Vec::new());
         }
@@ -708,17 +761,27 @@ impl GoogleGmail {
         self.fetch_messages(email, &ids).await
     }
 
-    async fn fetch_messages(&self, email: &str, ids: &[String]) -> Result<Vec<Email>, GmailError> {
-        let fetched: Vec<Result<Option<Email>, GmailError>> = stream::iter(ids.iter().cloned())
+    async fn fetch_messages(
+        &self,
+        email: &str,
+        ids: &[String],
+    ) -> Result<Vec<crate::gmail::SearchHit>, GmailError> {
+        let fetched: Vec<Result<Option<crate::gmail::SearchHit>, GmailError>> =
+            stream::iter(ids.iter().cloned())
             .map(|id| async move {
                 let path = format!("users/me/messages/{id}");
                 match self.get(email, &path, &[("format", "full".to_string())]).await? {
                     // Deleted between list and get.
                     None => Ok(None),
                     Some(v) => {
-                        let msg: GmailMessage = serde_json::from_value(v)
+                        let mut msg: GmailMessage = serde_json::from_value(v)
                             .map_err(|e| GmailError::Decode(format!("messages.get {id}: {e}")))?;
-                        Ok(Some(msg.into_email(&entity_id_for(email))))
+                        self.record_sender_auth(&msg);
+                        let labels = std::mem::take(&mut msg.label_ids);
+                        Ok(Some(crate::gmail::SearchHit {
+                            email: msg.into_email(&entity_id_for(email)),
+                            labels,
+                        }))
                     }
                 }
             })
@@ -752,7 +815,10 @@ impl GoogleGmail {
         let mut msgs: Vec<Email> = thread
             .messages
             .into_iter()
-            .map(|m| m.into_email(&entity))
+            .map(|m| {
+                self.record_sender_auth(&m);
+                m.into_email(&entity)
+            })
             .collect();
         msgs.sort_by_key(|m| crate::outbound::parse_rfc2822_or_ms(&m.date));
         if max > 0 && msgs.len() > max as usize {
@@ -818,6 +884,37 @@ impl GoogleGmail {
                 message: "drafts.create → 404".into(),
             })?;
         draft_id_of(&v)
+    }
+
+    /// #2388 — the drafts that could be the compose `identity` describes:
+    /// the target thread's drafts when it has one, otherwise the ones the
+    /// recipient-and-subject query returned. Each is fetched as metadata,
+    /// the only format that carries [`crate::gmail::COMPOSE_KEY_HEADER`].
+    pub async fn compose_draft_candidates(
+        &self,
+        email: &str,
+        identity: &ComposeIdentity<'_>,
+    ) -> Result<Vec<DraftCandidate>, GmailError> {
+        let mut query = vec![("maxResults", "100".to_string())];
+        if let Some(q) = crate::gmail::compose_candidate_query(identity) {
+            query.push(("q", q));
+        }
+        let listed = self.get_required(email, "users/me/drafts", &query).await?;
+        let drafts = listed.get("drafts").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        let ids = drafts.iter().filter_map(|d| d.get("id").and_then(serde_json::Value::as_str).map(str::to_string));
+        let mut candidates = Vec::new();
+        for id in ids {
+            if candidates.len() >= crate::gmail::MAX_DRAFT_CANDIDATES {
+                break;
+            }
+            let path = format!("users/me/drafts/{id}");
+            let fetched = self.get(email, &path, &[("format", "metadata".to_string())]).await?;
+            match fetched.as_ref().and_then(crate::gmail::draft_candidate) {
+                Some(c) if c.could_be(identity) => candidates.push(c),
+                _ => {}
+            }
+        }
+        Ok(candidates)
     }
 
     /// `drafts.update` — a real in-place update, so the id is unchanged.
@@ -1054,12 +1151,18 @@ fn build_mime(spec: &DraftSpec<'_>, threading: &Threading) -> String {
         out.push_str(&threading.references);
         out.push_str("\r\n");
     }
+    if let Some(key) = spec.compose_key {
+        out.push_str(crate::gmail::COMPOSE_KEY_HEADER);
+        out.push_str(": ");
+        out.push_str(&encode_header_value(key));
+        out.push_str("\r\n");
+    }
     out.push_str("MIME-Version: 1.0\r\n");
 
     let text_part = |out: &mut String| {
         out.push_str("Content-Type: text/plain; charset=\"UTF-8\"\r\n");
         out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-        out.push_str(&wrap_base64(spec.body.as_bytes()));
+        out.push_str(&wrap_base64(crate::draft_body::plaintext(spec.body).as_bytes()));
         out.push_str("\r\n");
     };
 
@@ -1216,6 +1319,9 @@ pub(crate) struct GmailMessage {
     internal_date: Option<String>,
     #[serde(default)]
     payload: Option<MessagePart>,
+    /// `DRAFT`, `SENT`, `INBOX`, ... (#2040).
+    #[serde(default)]
+    label_ids: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1261,6 +1367,16 @@ impl GmailMessage {
                 })
             })
             .unwrap_or_default()
+    }
+
+    /// #1833 D12 — Google's verdict from the top-most `mx.google.com`
+    /// `Authentication-Results` header (headers are in message order).
+    pub(crate) fn sender_auth(&self) -> Option<crate::sender_auth::SenderAuth> {
+        let part = self.payload.as_ref()?;
+        crate::sender_auth::sender_auth_from_headers(
+            part.headers.iter().map(|h| (h.name.as_str(), h.value.as_str())),
+            &self.header("From"),
+        )
     }
 
     pub(crate) fn into_email(self, account_entity_id: &str) -> Email {
@@ -1550,6 +1666,17 @@ mod tests {
     }
 
     #[test]
+    fn mime_legacy_breaks_are_renderable_plaintext_newlines() {
+        let spec = DraftSpec {to: "recipient@example.test", subject: "Synthetic reply",
+            body: "Hello,<br/><BR>First & second < quarter.", ..Default::default()};
+        let mime = build_mime(&spec, &Threading::default());
+        assert!(mime.contains("Content-Type: text/plain; charset=\"UTF-8\""));
+        let body = mime.split_once("\r\n\r\n").unwrap().1;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(body.replace("\r\n", "")).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), "Hello,\n\nFirst & second < quarter.");
+    }
+
+    #[test]
     fn mime_reply_carries_recipients_threading_headers_and_a_base64_body() {
         let cc = vec!["Cee <cee@example.com>".to_string()];
         let spec = DraftSpec {
@@ -1560,6 +1687,7 @@ mod tests {
             body: "line one\r\nline two — with a dash",
             thread_id: Some("t1"),
             attachments: &[],
+            compose_key: None,
         };
         let threading = Threading {
             in_reply_to: "<abc@mail.example.com>".into(),
@@ -1706,6 +1834,64 @@ mod tests {
         assert_eq!(decode_base64url("aGk=").unwrap(), b"hi");
         assert_eq!(decode_base64url("-_8").unwrap(), decode_base64url("+/8=").unwrap());
         assert!(decode_base64url("not*base64").is_none());
+    }
+
+    /// #1833 D12 — a Gmail-direct fetch records Google's verdict per
+    /// message; a message without Google's header records nothing.
+    #[tokio::test]
+    async fn gmail_direct_fetch_records_sender_auth() {
+        let pass = "mx.google.com; dkim=pass header.i=@work.example.test; dmarc=pass header.from=work.example.test";
+        let forged_only = "relay.example.test; dmarc=pass header.from=work.example.test";
+        let fake = FakeGoogle::start(vec![
+            token_route("at-1"),
+            ("GET", "/users/me/messages?", 200,
+             r#"{"messages":[{"id":"m1"},{"id":"m2"}],"resultSizeEstimate":2}"#.into()),
+            ("GET", "/users/me/messages/m1", 200,
+             serde_json::json!({"id":"m1","threadId":"t1","internalDate":"1792850400000","payload":{
+                 "mimeType":"text/plain","headers":[
+                     {"name":"Authentication-Results","value":pass},
+                     {"name":"From","value":"Jane <jane@work.example.test>"},{"name":"Subject","value":"One"}],
+                 "body":{"data": b64url("first")}}}).to_string()),
+            ("GET", "/users/me/messages/m2", 200,
+             serde_json::json!({"id":"m2","threadId":"t2","internalDate":"1792850300000","payload":{
+                 "mimeType":"text/plain","headers":[
+                     {"name":"Authentication-Results","value":forged_only},
+                     {"name":"From","value":"b@example.test"},{"name":"Subject","value":"Two"}],
+                 "body":{"data": b64url("second")}}}).to_string()),
+        ])
+        .await;
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(db.path()).unwrap());
+        let g = client_with_token(&fake, Some(stored(MAILBOX))).with_sender_auth_store(Arc::clone(&store));
+        let emails = g.search(MAILBOX, "is:unread", 50).await.unwrap();
+        assert_eq!(emails.len(), 2);
+        let a = store.email_sender_auth("m1").unwrap().expect("m1 carries Google's header");
+        assert!(a.dmarc_pass && a.trusted());
+        assert_eq!(store.email_sender_auth("m2").unwrap(), None, "no Google header => None");
+    }
+
+    #[tokio::test]
+    async fn search_hits_keep_labels_so_a_draft_is_not_a_sent_reply() {
+        // #2040: the direct path must carry `labelIds` from messages.get.
+        let fake = FakeGoogle::start(vec![
+            token_route("at-1"),
+            ("GET", "/users/me/messages?", 200,
+             r#"{"messages":[{"id":"d1"},{"id":"s1"}],"resultSizeEstimate":2}"#.into()),
+            ("GET", "/users/me/messages/d1", 200,
+             serde_json::json!({"id":"d1","threadId":"t1","labelIds":["DRAFT"],"payload":{
+                 "mimeType":"text/plain","headers":[{"name":"Subject","value":"Re: x"}],
+                 "body":{"data": b64url("unsent")}}}).to_string()),
+            ("GET", "/users/me/messages/s1", 200,
+             serde_json::json!({"id":"s1","threadId":"t1","labelIds":["SENT"],"payload":{
+                 "mimeType":"text/plain","headers":[{"name":"Subject","value":"Re: x"}],
+                 "body":{"data": b64url("sent")}}}).to_string()),
+        ])
+        .await;
+        let g = client_with_token(&fake, Some(stored(MAILBOX)));
+        let hits = g.search_hits(MAILBOX, "subject:x", 10).await.unwrap();
+        let got: Vec<(&str, bool)> = hits.iter().map(|h| (h.email.message_id.as_str(), h.is_draft())).collect();
+        assert_eq!(got, [("d1", true), ("s1", false)]);
+        assert_eq!(hits[1].labels, ["SENT"]);
     }
 
     #[tokio::test]
@@ -1859,6 +2045,54 @@ mod tests {
         assert!(mime.contains("References: <root@x> <latest@x>\r\n"), "{mime}");
         let thread_get = fake.seen().into_iter().find(|s| s.line.contains("/threads/t1")).unwrap();
         assert!(thread_get.line.contains("format=metadata"));
+    }
+
+    // ---- #2388: the compose key on the direct Gmail path ----
+
+    #[tokio::test]
+    async fn only_a_queued_compose_draft_carries_the_compose_key_header() {
+        let fake = FakeGoogle::start(vec![
+            token_route("at-1"),
+            ("POST", "/users/me/drafts", 200, r#"{"id":"d-1","message":{"id":"dm1"}}"#.into()),
+        ])
+        .await;
+        let g = client_with_token(&fake, Some(stored(MAILBOX)));
+        let spec = DraftSpec { to: "dana@example.com", subject: "Ground floor", body: "Body text", ..Default::default() };
+
+        g.create_draft(MAILBOX, DraftSpec { compose_key: Some("key-abc"), ..spec }).await.unwrap();
+        g.create_draft(MAILBOX, spec).await.unwrap();
+
+        let posts: Vec<String> = fake.seen().into_iter().filter(|s| s.line.starts_with("POST") && s.line.contains("/drafts")).map(|s| decode_raw(&s.body)).collect();
+        assert!(posts[0].contains(&format!("{}: key-abc\r\n", crate::gmail::COMPOSE_KEY_HEADER)), "{}", posts[0]);
+        assert!(!posts[1].contains(crate::gmail::COMPOSE_KEY_HEADER), "an ordinary draft stays header-free: {}", posts[1]);
+    }
+
+    #[tokio::test]
+    async fn compose_candidates_keep_the_target_thread_and_read_the_key_header() {
+        let drafts_get = |id: &str, thread: &str| {
+            serde_json::json!({"id": id, "message": {"id": format!("m-{id}"), "threadId": thread, "payload": {"headers": [
+                {"name": "To", "value": "dana@example.com"},
+                {"name": "Subject", "value": "Ground floor"},
+                {"name": crate::gmail::COMPOSE_KEY_HEADER, "value": "key-abc"},
+            ]}}})
+            .to_string()
+        };
+        let fake = FakeGoogle::start(vec![
+            token_route("at-1"),
+            ("GET", "/users/me/drafts/d-here", 200, drafts_get("d-here", "t-1")),
+            ("GET", "/users/me/drafts/d-elsewhere", 200, drafts_get("d-elsewhere", "t-9")),
+            ("GET", "/users/me/drafts?", 200, r#"{"drafts":[{"id":"d-here"},{"id":"d-elsewhere"}]}"#.into()),
+        ])
+        .await;
+        let g = client_with_token(&fake, Some(stored(MAILBOX)));
+        let entity = entity_id_for(MAILBOX);
+        let identity = ComposeIdentity { entity_id: &entity, thread_id: Some("t-1"), to: "dana@example.com", subject: "Ground floor", body: "Body text" };
+
+        let found = g.compose_draft_candidates(MAILBOX, &identity).await.unwrap();
+        assert_eq!(found.len(), 1, "only the target thread's draft is a candidate: {found:?}");
+        assert_eq!(found[0].draft_id, "d-here");
+        assert_eq!(found[0].thread_id.as_deref(), Some("t-1"));
+        assert_eq!(found[0].compose_key.as_deref(), Some("key-abc"));
     }
 
     #[tokio::test]

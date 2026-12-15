@@ -181,7 +181,7 @@ pub async fn install(
             )
             .selected(Some(chat.conversation_id()))
         }),
-    ));
+    ).with_attention_provider(Arc::new(crate::phone_attention::PhoneAttention::new(store.clone()))));
     let transport = Arc::new(WhatsappTransport::new(
         client,
         store.clone(),
@@ -320,7 +320,8 @@ mod tests {
             );
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        // Keep the IPC fixture within Unix socket path limits under managed TMPDIR.
+        let dir = augmentagent_test_support::canonical_tempdir("whatsapp-phone-").unwrap();
         let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
         let account = SurfaceAccountRef::new(
             SurfacePlatform::new("whatsapp").unwrap(),

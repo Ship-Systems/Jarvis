@@ -271,44 +271,60 @@ fn orchestration_limits_keep_typed_report_codes() {
     assert_eq!(report(root.path())["cleanup"]["cleanupVerified"], true);
 }
 
+// pidfd process pinning is Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires provisioned KVM and private build-volume scratch; real CLI signal/recovery QA"]
 fn real_cli_signals_clean_managed_inputs_and_vm_work() {
     cli_signal_cleanup(SignalStage::Running);
 }
 
+// pidfd process pinning is Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires provisioned private scratch; signals the CLI before helper readiness"]
 fn real_cli_startup_signals_are_reported_and_cleaned() {
     cli_signal_cleanup(SignalStage::Startup { stalled: false });
 }
 
+// pidfd process pinning is Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires private scratch; holds compute helper stopped throughout cancellation"]
 fn real_cli_stalled_startup_cancellation_reaps_helper() {
     cli_signal_cleanup(SignalStage::Startup { stalled: true });
 }
 
+// pidfd process pinning is Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires KVM, pinned pip and public NumPy wheel; stops an active wheel fetch"]
 fn real_cli_download_cancellation_reaps_stalled_fetch() {
     cli_signal_cleanup(SignalStage::Download);
 }
 
+// pidfd process pinning is Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires KVM and private scratch; cancels after actual binary logs reach the host"]
 fn real_cli_cancelled_logs_preserve_partial_binary_output() {
     cli_signal_cleanup(SignalStage::LoggedExecution);
 }
 
+// pidfd process pinning is Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires KVM, pinned pip and public NumPy wheel; pauses preparation after pip announces installation"]
 fn real_cli_install_cancellation_reaps_preparation_vm() {
     cli_signal_cleanup(SignalStage::Install);
 }
 
+// pidfd process pinning is Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 enum SignalStage { Running, Startup { stalled: bool }, Download, Install, LoggedExecution }
 
+// pidfd process pinning is Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 fn cli_signal_cleanup(stage: SignalStage) {
     let startup = matches!(stage, SignalStage::Startup { .. });
     let stalled = matches!(stage, SignalStage::Startup { stalled: true } | SignalStage::Download);
@@ -951,7 +967,14 @@ fn real_cli_unrelated_fds_are_absent_from_children_and_guest() {
         }
     }
     let root = tempfile::tempdir().unwrap();
-    let scratch = root.path().join("scratch");
+    // #1823 — the build scratch needs the bridge's free-space headroom; use the
+    // operator's scratch root when one is given rather than the system tempdir.
+    let scratch_parent = std::env::var_os("JARVIS_TEST_COMPUTE_SCRATCH").map(std::path::PathBuf::from);
+    let scratch_dir = match &scratch_parent {
+        Some(parent) => tempfile::Builder::new().prefix("fd-isolation-").tempdir_in(parent).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let scratch = scratch_dir.path().join("scratch");
     std::fs::create_dir(&scratch).unwrap();
     std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
     let canary = root.path().join("private-fd-canary");
@@ -986,14 +1009,28 @@ fn real_cli_unrelated_fds_are_absent_from_children_and_guest() {
                 let Ok(executable) = std::fs::read_link(format!("/proc/{pid}/exe")) else { continue; };
                 let name = executable.file_name().unwrap().to_string_lossy();
                 let kind = if name == "deno" { "deno" } else if name.starts_with("python3") { "helper" } else { continue; };
+                // #1823 — `execve` switches /proc/<pid>/exe to the new image
+                // shortly before it closes the close-on-exec descriptors, so
+                // a child caught in that window still lists the canary, already
+                // flagged O_CLOEXEC by `isolate_descriptors`. That is a pending
+                // close, not an inheritance: look again. A canary without
+                // O_CLOEXEC (dup2 clears it) is a real leak and fails.
                 let descriptors = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap();
+                let mut exec_in_progress = false;
                 for entry in descriptors.flatten() {
                     if let Ok(metadata) = std::fs::metadata(entry.path()) {
-                        assert!(!(metadata.dev() == identity.dev() && metadata.ino() == identity.ino()),
-                                "{kind} inherited the unrelated canary descriptor");
+                        if metadata.dev() == identity.dev() && metadata.ino() == identity.ino() {
+                            let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{}",
+                                entry.file_name().to_string_lossy())).unwrap_or_default();
+                            let Some(flags) = info.lines().find_map(|l| l.strip_prefix("flags:"))
+                                .and_then(|f| u32::from_str_radix(f.trim(), 8).ok()) else { continue; };
+                            assert!(flags & libc::O_CLOEXEC as u32 != 0,
+                                    "{kind} inherited the unrelated canary descriptor (flags {flags:o})");
+                            exec_in_progress = true;
+                        }
                     }
                 }
-                seen.insert(kind);
+                if !exec_in_progress { seen.insert(kind); }
             }
         }
         assert!(Instant::now() < deadline, "did not inspect both Deno and compute helper");
@@ -1004,7 +1041,10 @@ fn real_cli_unrelated_fds_are_absent_from_children_and_guest() {
         assert!(Instant::now() < deadline, "CLI did not finish its descriptor probe");
         std::thread::sleep(Duration::from_millis(10));
     };
-    assert!(status.success(), "guest descriptor isolation failed");
+    assert!(status.success(), "guest descriptor isolation failed: {}",
+            std::fs::read(root.path().join("report.json")).ok()
+                .and_then(|r| serde_json::from_slice::<Value>(&r).ok())
+                .map(|r| r["final"]["error"].to_string()).unwrap_or_else(|| "no report".into()));
     let result = report(root.path());
     assert_eq!(result["final"]["runner"], "vm");
     assert_eq!(result["final"]["stdout"].as_str().unwrap().trim(), "60");

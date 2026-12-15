@@ -127,6 +127,26 @@ async fn record_tool_item_for(kind: ProviderKind, model: &str, opts: &ReasonerOp
     }
 }
 
+fn tool_readiness(item: &serde_json::Value) -> Option<crate::native_tool_readiness::Refusal> {
+    if item["type"] != "mcp_tool_call" || item["server"] != "jarvis" || item["tool"] != "Bash" {
+        return None;
+    }
+    let result = item.get("result")?;
+    let failed = result
+        .get("isError")
+        .or_else(|| result.get("is_error"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let content = result
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    crate::native_tool_readiness::Refusal::tool("mcp__jarvis__Bash", failed, &content)
+}
+
 impl CodexCliReasoner {
     pub fn openai() -> Self {
         Self {
@@ -141,6 +161,13 @@ impl CodexCliReasoner {
         assert!(matches!(kind, ProviderKind::Qwen | ProviderKind::Glm));
         let mut reasoner = Self::openai();
         reasoner.kind = kind;
+        reasoner
+    }
+
+    /// The hosted unfiltered profile (#2214): same bridge, its own endpoint.
+    pub fn yolo() -> Self {
+        let mut reasoner = Self::openai();
+        reasoner.kind = ProviderKind::Yolo;
         reasoner
     }
 
@@ -210,9 +237,18 @@ impl CodexCliReasoner {
             .map(|session| session.begin(self.kind))
             .transpose()?;
         let native_launch = native_lease.as_ref().map(|lease| lease.launch());
-        let router = crate::model_router::current()?.filter(|r| r.enabled() || self.kind != ProviderKind::Codex);
+        // A yolo launch talks to its vendor directly and never consults the
+        // model gateway, whether or not a router file exists or is valid.
+        let yolo = if self.kind == ProviderKind::Yolo {
+            Some(crate::yolo::launch().map_err(|cause| ReasonerError::Local {
+                message: format!("yolo not available: {}", cause.sentence()),
+            })?)
+        } else { None };
+        let router = if yolo.is_some() { None } else {
+            crate::model_router::current()?.filter(|r| r.enabled() || self.kind != ProviderKind::Codex)
+        };
         if matches!(self.kind, ProviderKind::Qwen | ProviderKind::Glm) && router.is_none() {
-            return Err(ReasonerError::Local { message: "Runpod model requires a configured 9Router endpoint".into() }.into());
+            return Err(ReasonerError::Local { message: "Runpod model requires a configured model gateway endpoint".into() }.into());
         }
         let model = if self.kind == ProviderKind::Codex {
             router.as_ref().and_then(|r| r.model(ProviderKind::Codex, tier_of(opts)))
@@ -224,6 +260,13 @@ impl CodexCliReasoner {
         // The marker lines are stripped from the stdin prompt; codex embeds
         // the images in the request itself, so an image turn survives a
         // claude→codex failover instead of arriving as a dead file path.
+        // The yolo model is text-only: image markers become a note, never
+        // `-i` attachments.
+        let noted;
+        let user_message = if yolo.is_some() {
+            noted = crate::images::strip_markers_with_note(user_message);
+            noted.as_str()
+        } else { user_message };
         let extracted = crate::images::extract_image_markers(user_message);
         let (user_message, image_paths) = if extracted.images.is_empty() {
             (user_message.to_string(), Vec::new())
@@ -256,12 +299,17 @@ impl CodexCliReasoner {
                 message: format!("codex tool policy is not ready: {error}"),
             })
         })?;
+        bridge.preflight_builds(provider,opts.audit_logger.as_ref()).await?;
         let effective_system = format!("{effective_system}\n\nJarvis tool transport: use the jarvis MCP tools for the \
             declared file, command and integration operations. The tool workspace is {}. \
             Relative tool paths resolve there. Commands accept one executable and its arguments; \
             split compound shell operations into separate calls. Preserve ATTACH output markers \
-            verbatim when delivering original files. Use native web tools for declared web operations.",
-            opts.cwd.as_ref().or(opts.add_dirs.first()).map(|p| p.display().to_string()).unwrap_or_default());
+            verbatim when delivering original files.{}",
+            opts.cwd.as_ref().or(opts.add_dirs.first()).map(|p| p.display().to_string()).unwrap_or_default(),
+            // Profiles served by the Jarvis web tools (#2202) have no native web.
+            if opts.allowed_tools.iter().any(|tool| tool == "WebSearch") {
+                " Use native web tools for declared web operations."
+            } else { "" });
         let instructions = tmp.path().join("instructions.md");
         std::fs::write(&instructions, effective_system).map_err(|e| {
             anyhow::Error::new(ReasonerError::Local {
@@ -297,7 +345,13 @@ impl CodexCliReasoner {
         if let Some(router) = &router {
             for value in router.codex_overrides() { args.extend(["-c".into(), value]); }
         }
+        if let Some(launch) = &yolo {
+            for value in launch.codex_overrides() { args.extend(["-c".into(), value]); }
+        }
         if let Some((context, compact)) = match self.kind {
+            // The vendor allows far more; input is billed per token and
+            // compaction keeps a long thread's cost bounded.
+            ProviderKind::Yolo => Some((262_144, 229_376)),
             ProviderKind::Qwen => Some((262_144, 229_376)),
             ProviderKind::Glm => Some((32_768, 24_576)),
             _ => None,
@@ -343,7 +397,10 @@ impl CodexCliReasoner {
         cmd.env("CODEX_HOME", codex_home());
         for (key, value) in &bridge.voice_env { cmd.env(key, value); }
         for (key, value) in &bridge.compute_env { cmd.env(key, value); }
-        if let Some(key) = crate::secret_loader::load_provider_key("CODEX_API_KEY") {
+        if let Some(launch) = &yolo {
+            // Its own key, under its own name; the OpenAI key is not passed.
+            cmd.env(crate::yolo::CHILD_KEY_ENV, &launch.api_key);
+        } else if let Some(key) = crate::secret_loader::load_provider_key("CODEX_API_KEY") {
             cmd.env("CODEX_API_KEY", key);
         }
         if let Some(router) = &router { router.configure_codex(&mut cmd); }
@@ -355,14 +412,14 @@ impl CodexCliReasoner {
 
         let launch_audit=opts.audit_logger.clone().or_else(crate::reasoner::default_audit_logger);
         crate::run_resources::check_requirement(provider,launch_audit.as_ref())?;
-        let native_vm = if crate::native_vm::required(launch_audit.as_ref()) {
+        // #1627 — a text turn reserves the text tier, not a builder's 4 GiB.
+        let run_policy = crate::run_resources::declared_policy_for(crate::run_resources::run_kind_for(opts))?;
+        let mut native_vm = if crate::native_vm::required(launch_audit.as_ref()) {
             Some(crate::native_vm::Launch::prepare(provider, opts, &cmd, Some(&bridge), native_launch.as_ref())?)
         } else { None };
         if let (Some(vm),Some(lease))=(&native_vm,&native_lease) {vm.register_retirement(lease);}
-        // #1627 — a text turn reserves the text tier, not a builder's 4 GiB.
-        let run_policy = crate::run_resources::declared_policy_for(crate::run_resources::run_kind_for(opts))?;
-        let spawned = match &native_vm {
-            Some(vm) => crate::process_tree::spawn_admitted_vm(&vm.command, clean, opts.handoff_path.as_deref(), &vm.resource_policy),
+        let spawned = match &mut native_vm {
+            Some(vm) => vm.spawn_admitted(clean, opts.handoff_path.as_deref()),
             None => crate::process_tree::spawn_admitted_with_policy(&cmd, true, clean, opts.handoff_path.as_deref(), false, run_policy.as_ref()),
         };
         let (mut child, process_group) = spawned.map_err(|e| {
@@ -381,6 +438,7 @@ impl CodexCliReasoner {
         })?;
 
         process_group.admit_model(provider,launch_audit.as_ref()).await?;
+        crate::phone_timing::spawned(provider);
 
         if let Some(mut stdin) = child.stdin.take() {
             // #1626 — from the first byte on, the CLI may have the turn.
@@ -421,6 +479,9 @@ impl CodexCliReasoner {
         // #1047 — each `turn.completed` restates the thread's running total,
         // so the last one seen is this call's usage. Keep it; never sum.
         let call_started = std::time::Instant::now();
+        let mut unfinished = crate::token_usage::UnfinishedCallGuard::new(
+            self.usage_log.clone(),self.kind,model.as_str(),capability,call_started,
+        );
         let mut observed_usage: Option<crate::token_usage::TokenUsage> = None;
         while let Some(line) = lines.next_line().await? {
             let line = line.trim();
@@ -431,6 +492,7 @@ impl CodexCliReasoner {
                 debug!("{provider} jsonl parse skip: {line}");
                 continue;
             };
+            crate::phone_timing::codex_event(&v);
             let kind = v.get("type").and_then(|t| t.as_str());
             if kind == Some("thread.started") {
                 if let (Some(vm), Some(id)) = (&native_vm, v.get("thread_id").and_then(|value|value.as_str())) {
@@ -447,10 +509,20 @@ impl CodexCliReasoner {
             }
             if let Some(usage) = crate::token_usage::codex_turn_usage(&v) {
                 observed_usage = Some(usage);
+                unfinished.observe_usage(usage);
             }
             if kind == Some("item.completed") {
                 if let Some(item) = v.get("item") {
                     record_tool_item_for(self.kind, &model, opts, item).await;
+                    if opts.audit_logger.as_ref().is_some_and(|logger|logger.is_protected()) {
+                        if let Some(refused)=tool_readiness(item) {
+                            drop(process_group);
+                            let _=tokio::time::timeout(std::time::Duration::from_secs(4),child.wait()).await;
+                            if let Some(logger)=&opts.audit_logger {logger.drain_checked().await?;}
+                            refused.fail(provider,opts.audit_logger.as_ref())?;
+                            anyhow::bail!("native tool readiness refused");
+                        }
+                    }
                 }
             }
             match kind {
@@ -488,6 +560,7 @@ impl CodexCliReasoner {
             }
         }
 
+        unfinished.finish();
         // #1047 — record what the call cost before its outcome is judged:
         // tokens spent on a turn that ends without an answer are still spent.
         // Best effort, like the Claude path: the logger swallows IO errors.
@@ -529,6 +602,12 @@ impl CodexCliReasoner {
             return Ok(final_text);
         }
 
+        // #1774 — our host stopped the CLI (deploy restart): not a provider
+        // failure, so typed before the failure table can call it one.
+        if let Some(signal) = crate::reasoner::interrupted_by_signal(&status) {
+            warn!("{provider} exec stopped by signal {signal}");
+            return Err(crate::reasoner::interrupted_error(provider, signal));
+        }
         // #1040 — which failure this is decides latching and failover, so it
         // goes through one table (crate::turn_failure), not ad-hoc checks.
         let detail = match turn_failed {
@@ -579,15 +658,11 @@ impl Reasoner for CodexCliReasoner {
 mod tests {
     use super::*;
     use crate::providers::ModelTier;
-    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
 
     fn stub(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
         let path = dir.path().join(name);
-        let mut f = std::fs::File::create(&path).unwrap();
-        writeln!(f, "#!/usr/bin/env bash").unwrap();
-        f.write_all(body.as_bytes()).unwrap();
-        drop(f);
+        augmentagent_test_support::write_executable(&path, format!("#!/usr/bin/env bash\n{body}")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path.to_string_lossy().into_owned()
     }
@@ -607,14 +682,15 @@ mod tests {
             audit_notifier: None,
             session_id: None,
             handoff_path: None,
+            full_mode: false,
         }
     }
 
-    /// Paid, opt-in acceptance probe. Run with a private 9Router config and
+    /// Paid, opt-in acceptance probe. Run with a private model gateway config and
     /// `cargo test -- --ignored`; a text-only response cannot pass this test.
     #[tokio::test]
     #[cfg(target_os = "linux")]
-    #[ignore = "requires live Qwen endpoint, local 9Router, and a paid inference call"]
+    #[ignore = "requires live Qwen endpoint, local model gateway, and a paid inference call"]
     async fn live_qwen_runs_the_jarvis_scoped_file_tools() {
         let config = crate::model_router::load().unwrap().expect("set AUGMENTAGENT_MODEL_ROUTER_CONFIG");
         let config = crate::model_router::select_profile(Some(config), Some(ProviderKind::Qwen)).unwrap();
@@ -1156,6 +1232,72 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
     }
 
     #[tokio::test]
+    async fn protected_codex_yields_on_first_build_readiness_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("repeated");
+        let event = serde_json::json!({"type":"item.completed","item":{"type":"mcp_tool_call",
+            "server":"jarvis","tool":"Bash","arguments":{"command":"cargo test"},
+            "result":{"isError":true,"content":[{"type":"text","text":"JARVIS_READINESS:build_storage_reserve PRIVATE_DIAGNOSTIC"}]},"status":"completed"}});
+        let marker = marker.to_string_lossy().replace('\'', "'\\''");
+        let reported = serde_json::json!({"type":"turn.completed","usage":{"input_tokens":9,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}});
+        let bin=stub(&dir,"fake-codex-tool-capacity",&format!("cat >/dev/null\nprintf '%s\\n' '{}' '{}'\nsleep 2\nprintf repeated > '{}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ok\"}}}}'\n",reported,event,marker));
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let logger = std::sync::Arc::new(
+            crate::tool_audit::AuditLogger::protected(
+                dir.path().join("logs/audit.jsonl"),
+                dir.path().join("anchors/anchor.json"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = admitted.clone();
+        logger
+            .set_model_call_observer(std::sync::Arc::new(move |_| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }))
+            .unwrap();
+        let mut options = opts();
+        options.audit_logger = Some(logger.clone());
+        let usage_path = dir.path().join("usage.jsonl");
+        let mut reasoner = CodexCliReasoner::with_bin(bin);
+        reasoner.usage_log =
+            std::sync::Arc::new(crate::token_usage::UsageLogger::new(usage_path.clone()));
+        let error = reasoner
+            .call(&options, "synthetic implementation")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<ReasonerError>(),
+                Some(ReasonerError::ResourceCapacity { .. })
+            ),
+            "{error:#}"
+        );
+        assert!(!dir.path().join("repeated").exists());
+        assert_eq!(
+            admitted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "spent admission remains charged; no retry"
+        );
+        assert!(!format!("{error:#}").contains("PRIVATE_DIAGNOSTIC"));
+        logger.drain_checked().await.unwrap();
+        let rows: Vec<crate::token_usage::UsageRecord> = std::fs::read_to_string(usage_path)
+            .expect("observed usage must survive early capacity yield")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "one reported usage record, no refund or duplicate"
+        );
+        assert_eq!(rows[0].usage.total(), 10);
+        assert_eq!(rows[0].outcome.as_deref(), Some("unfinished"));
+    }
+
+    #[tokio::test]
     async fn usage_limit_turn_failed_maps_to_rate_limited() {
         let dir = tempfile::tempdir().unwrap();
         let bin = stub(
@@ -1262,9 +1404,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10}}'
 
     /// #1040 — once the turn began, a failure nothing explains is not
     /// evidence of an outage: a message-less `turn.failed`, or a process
-    /// that died mid-turn without a word (the supervisor reports a signal
-    /// death as a plain exit 1, so it is indistinguishable from any other
-    /// silent exit). For a write-capable call tools may already have run, so
+    /// that crashed mid-turn without a word (a signal outside the host-stop
+    /// set, forwarded as 128+n since #1779 — still unexplained). A host stop
+    /// (SIGKILL/TERM/INT/HUP) is `Interrupted` instead; see
+    /// `a_host_killed_codex_is_interrupted_in_every_class`. For a write-capable call tools may already have run, so
     /// fail safe: untyped. #1069 review H1: a text-only or read-only call
     /// cannot repeat a write, and an untyped ending there would respawn codex
     /// on every call during an outage the table does not know, so it is an
@@ -1276,7 +1419,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10}}'
         read_opts.allowed_tools = vec!["Read".into(), "Grep".into()];
         for (name, body) in [
             ("fake-codex-bare-failure", "cat >/dev/null\necho '{\"type\":\"turn.started\"}'\necho '{\"type\":\"turn.failed\",\"error\":{}}'\nexit 1\n"),
-            ("fake-codex-killed", "cat >/dev/null\necho '{\"type\":\"turn.started\"}'\nkill -9 $$\n"),
+            ("fake-codex-crashed", "cat >/dev/null\necho '{\"type\":\"turn.started\"}'\nkill -SEGV $$\n"),
             ("fake-codex-model", "cat >/dev/null\necho '{\"type\":\"turn.started\"}'\necho '{\"type\":\"turn.failed\",\"error\":{\"message\":\"unexpected status 404 Not Found: model_not_found\"}}'\nexit 1\n"),
         ] {
             let reasoner = CodexCliReasoner { kind: ProviderKind::Codex, bin: stub(&dir, name, body), gate: crate::cli_gate::CliGate::global(), usage_log: crate::token_usage::UsageLogger::global(), };
@@ -1288,6 +1431,23 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10}}'
                 assert!(matches!(ReasonerError::find_in(&err), Some(ReasonerError::Unavailable { .. })),
                     "{name} ({label}): {err:#}");
             }
+        }
+    }
+
+    /// #1779 D2 — a codex killed by a host signal mid-turn (OOM SIGKILL,
+    /// `pkill`) is now forwarded as 128+9 and typed `Interrupted` in every
+    /// capability class: never latched, never failed over, never a strike.
+    #[tokio::test]
+    async fn a_host_killed_codex_is_interrupted_in_every_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut read_opts = opts();
+        read_opts.allowed_tools = vec!["Read".into(), "Grep".into()];
+        let body = "cat >/dev/null\necho '{\"type\":\"turn.started\"}'\nkill -9 $$\n";
+        let reasoner = CodexCliReasoner { kind: ProviderKind::Codex, bin: stub(&dir, "fake-codex-killed", body), gate: crate::cli_gate::CliGate::global(), usage_log: crate::token_usage::UsageLogger::global(), };
+        for (label, options) in [("write", write_opts(&dir)), ("text", opts()), ("read", read_opts)] {
+            let err = reasoner.call(&options, "synthetic request").await.unwrap_err();
+            assert!(matches!(ReasonerError::find_in(&err), Some(ReasonerError::Interrupted { signal: 9, .. })),
+                "{label}: {err:#}");
         }
     }
 
@@ -1393,6 +1553,46 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10}}'
             let compact = if kind == ProviderKind::Qwen { 229_376 } else { 24_576 };
             assert!(argv.contains(&format!("model_auto_compact_token_limit={compact}")));
             assert!(!argv.contains("router-secret"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn yolo_launches_against_its_own_endpoint_and_never_through_the_gateway() {
+        for routed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let record = dir.path().join("argv.txt");
+            let environment = dir.path().join("env.txt");
+            let bin = stub(&dir, "fake-codex", &format!(
+                "cat >/dev/null\nprintf '%s\\n' \"$@\" >{}\nenv >{}\necho '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ok\"}}}}'\n",
+                record.display(), environment.display()));
+            let mut reasoner = CodexCliReasoner::yolo();
+            reasoner.bin = bin;
+            let launch = crate::yolo::Launch {
+                base_url: "https://api.experientiallabs.ai/v1".into(),
+                api_key: "xpl_fix".into(),
+                zdr: true,
+            };
+            // A configured gateway must not change a yolo launch.
+            let config = routed.then(|| crate::model_router::parse(&crate::model_router::tests::fixture().to_string()).unwrap());
+            let answer = crate::yolo::LAUNCH_FOR_TESTS.scope(launch,
+                crate::model_router::SNAPSHOT.scope(config, reasoner.call(&opts(), "IMAGE: /tmp/picture.png\nhi"))).await.unwrap();
+            assert_eq!(answer, "ok");
+            assert_eq!(reasoner.provider_name(), "yolo");
+            let argv = std::fs::read_to_string(&record).unwrap();
+            assert!(argv.contains(&format!("-m\n{}\n", model_for(ProviderKind::Yolo, ModelTier::Quality))), "wrong model: {argv}");
+            assert!(argv.contains("model_provider=\"augmentagent_yolo\""), "{argv}");
+            assert!(argv.contains("model_providers.augmentagent_yolo.base_url=\"https://api.experientiallabs.ai/v1\""));
+            assert!(argv.contains("model_providers.augmentagent_yolo.wire_api=\"responses\""));
+            assert!(argv.contains("\"X-Gateway-ZDR\" = \"true\""));
+            assert!(argv.contains("model_context_window=262144"));
+            assert!(argv.contains("--ephemeral"));
+            assert!(!argv.contains("augmentagent_router"), "the gateway block must be absent (routed={routed}): {argv}");
+            assert!(!argv.contains("xpl_fix"), "the key must never be on argv");
+            assert!(!argv.lines().any(|line| line == "-i"), "the text-only model gets no image attachments");
+            let env = std::fs::read_to_string(&environment).unwrap();
+            assert!(env.contains("AUGMENTAGENT_YOLO_API_KEY=xpl_fix"));
+            assert!(!env.contains("CODEX_API_KEY=") && !env.contains("AUGMENTAGENT_ROUTER_API_KEY="));
         }
     }
 
@@ -1603,7 +1803,8 @@ exec python3 -I - "$@" <<'PY'
 import json, os, select, subprocess, sys, time
 spec = next(arg for arg in sys.argv[1:] if arg.startswith('mcp_servers.jarvis='))
 args = json.loads('[' + spec.split('args=[', 1)[1].split(']', 1)[0] + ']')
-bridge = subprocess.Popen(['python3', *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+observer = __GREP_TIMEOUT_OBSERVER__
+bridge = subprocess.Popen(['python3', '-I', '-c', observer, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 pending = b''
 def call(identifier, method, params, seconds):
     global pending
@@ -1628,7 +1829,8 @@ if reply is None:
     bridge.kill()
 bridge.stdin.close()
 bridge.wait()
-report = json.dumps({'grep_seconds': elapsed, 'reply': reply})
+audit = [json.loads(line.split('=', 1)[1]) for line in bridge.stderr.read().decode().splitlines() if line.startswith('GREP_TIMEOUT_AUDIT=')]
+report = json.dumps({'grep_seconds': elapsed, 'reply': reply, 'matchers': audit[-1] if audit else []})
 print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': report}}), flush=True)
 PY
 "##;
@@ -1643,7 +1845,9 @@ PY
         std::fs::create_dir(&workspace).unwrap();
         // Forty characters of backtracking bait for Python's re engine.
         std::fs::write(workspace.join("bait.txt"), format!("{}b\n", "a".repeat(40))).unwrap();
-        let bin = stub(&dir, "fake-codex-grep", FAKE_CODEX_PATHOLOGICAL_GREP);
+        let observer = include_str!("../../../scripts/tests/fixtures/grep_timeout_observer.py");
+        let fixture = FAKE_CODEX_PATHOLOGICAL_GREP.replace("__GREP_TIMEOUT_OBSERVER__", &serde_json::to_string(observer).unwrap());
+        let bin = stub(&dir, "fake-codex-grep", &fixture);
         let gate = std::sync::Arc::new(crate::cli_gate::CliGate::new(1));
         let reasoner = CodexCliReasoner { kind: ProviderKind::Codex, bin, gate: gate.clone(), usage_log: crate::token_usage::UsageLogger::global() };
         let mut options = opts();
@@ -1656,7 +1860,17 @@ PY
         assert_eq!(report["reply"]["result"]["isError"], true, "{report}");
         assert!(report["reply"]["result"]["content"][0]["text"].as_str().unwrap_or_default()
             .contains("time limit"), "{report}");
-        assert!(report["grep_seconds"].as_f64().unwrap() < 2.0, "{report}");
+        // End-to-end elapsed time includes Python startup and host scheduling.
+        // Observe the actual wait deadline and kill/reap outcome instead.
+        let matchers = report["matchers"].as_array().unwrap();
+        assert_eq!(matchers.len(), 1, "{report}");
+        assert_eq!(matchers[0]["timed_waits"], serde_json::json!([1.5]), "{report}");
+        assert_eq!(matchers[0]["expired"], true, "{report}");
+        assert_eq!(matchers[0]["killed"], true, "{report}");
+        assert_eq!(matchers[0]["reaped"], true, "{report}");
+        assert_eq!(matchers[0]["returncode"], -9, "{report}");
+        // Outer liveness watchdog only: 20 s allows CLI/bridge startup,
+        // scheduling and cleanup; the 1.5 s matcher budget is asserted above.
         assert!(held < std::time::Duration::from_secs(20), "gate slot held for {held:?}");
         assert_eq!(gate.in_flight(), 0);
         let next = gate.acquire_timed("codex", "synthetic-next-call", std::time::Duration::from_millis(500)).await;

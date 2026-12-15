@@ -23,7 +23,8 @@ use augmentagent_channel_core::surface_conformance::{
 use augmentagent_channel_core::surface_turn::turn_env;
 use augmentagent_channel_slack::delivery::ProgressConfig;
 use augmentagent_channel_slack::harness::{
-    SlackConversationHarness, CANCELLED_REPLY, INTERRUPTED_REPLY, SLACK_INBOUND_DIR_ENV,
+    SlackConversationHarness, CANCELLED_REPLY, INTERRUPTED_REPLY, SESSION_UNCERTAIN_REPLY,
+    SLACK_INBOUND_DIR_ENV,
 };
 use augmentagent_channel_slack::inbound::InboundOptions;
 use augmentagent_channel_slack::interactive::{
@@ -42,7 +43,8 @@ use augmentagent_channel_slack::transport::web::{
 };
 use augmentagent_store::owner::ControlConversationKind;
 use augmentagent_store::{
-    Store, SurfaceConversationRef, SurfaceTurnRef, SurfaceTurnResolution, SurfaceTurnStatus,
+    NativeConversation, Store, SurfaceConversationRef, SurfaceTurnRef, SurfaceTurnResolution,
+    SurfaceTurnStatus,
 };
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -146,6 +148,10 @@ fn guard_allows_read(path: &str, env: &[(String, String)]) -> Option<bool> {
 struct FakeAgent {
     provider: Arc<RecordingNativeProvider>,
     seen: Mutex<Vec<AgentCall>>,
+    /// #1779 D4 — fail the next answer the way a deploy restart does.
+    interrupt_next: std::sync::atomic::AtomicBool,
+    /// #3406 — the chat turn each answer ran in: (current message, keys).
+    chat: Mutex<Vec<Option<(String, Option<augmentagent_store::ChatTurnKeys>)>>>,
 }
 
 impl FakeAgent {
@@ -153,6 +159,8 @@ impl FakeAgent {
         Arc::new(Self {
             provider,
             seen: Mutex::new(Vec::new()),
+            interrupt_next: std::sync::atomic::AtomicBool::new(false),
+            chat: Mutex::new(Vec::new()),
         })
     }
 }
@@ -168,6 +176,10 @@ impl QueryHandler for FakeAgent {
             "slack"
         );
         assert!(phone.speech.is_none());
+        self.chat.lock().unwrap().push(
+            augmentagent_channel_core::chat_turn::current()
+                .map(|t| (t.current_message().to_string(), t.keys())),
+        );
         let env = turn_env();
         let file_access = env
             .iter()
@@ -192,6 +204,14 @@ impl QueryHandler for FakeAgent {
                 || ctx.guild_id.is_some(),
             file_access,
         });
+        if self
+            .interrupt_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(augmentagent_channel_core::reasoner::interrupted_error(
+                "claude", 15,
+            ));
+        }
         let mut opts = augmentagent_channel_core::reasoner::triage_opts(None);
         opts.session_id = Some(ctx.session_id.clone());
         self.provider.answer(&opts, question, turn_env()).await
@@ -831,6 +851,65 @@ async fn cancel_stops_the_running_turn_reports_it_and_the_thread_continues() {
 // Redelivery and restart
 // ---------------------------------------------------------------------------
 
+/// #1779 D4 (the #1775 live arm) — the provider is stopped by a host signal
+/// while this daemon is still alive: the owner gets `INTERRUPTED_REPLY`, not
+/// an error, the turn is closed as interrupted, and the thread keeps working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_signal_mid_turn_replies_interrupted_and_the_thread_continues() {
+    let h = Harness::new();
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let agent = FakeAgent::new(Arc::clone(&provider));
+    agent
+        .interrupt_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (connector, mut servers) = DuplexConnector::new();
+    let running = start(h.surface(
+        Arc::clone(&h.store),
+        connector,
+        harness_for(&h.store, agent.clone(), &h.wiki),
+        h.config(false, false),
+    ));
+    let mut server = Server::accept(&mut servers).await;
+
+    server
+        .deliver(&channel_message("e1", "plan my week", A))
+        .await;
+    eventually("interrupted reply", || {
+        h.answers(CONTROL, Some(A))
+            .iter()
+            .any(|t| t == INTERRUPTED_REPLY)
+    })
+    .await;
+    let state = h
+        .store
+        .surface_turn_state(&thread_turn(CONTROL, Some(A), A))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.resolution,
+        Some(SurfaceTurnResolution::Interrupted),
+        "{state:?}"
+    );
+
+    server
+        .deliver(&thread_reply(
+            "e2",
+            CONTROL,
+            "try again",
+            "1700000100.000200",
+            A,
+        ))
+        .await;
+    eventually("follow-up answered", || {
+        h.answers(CONTROL, Some(A)).len() == 2
+    })
+    .await;
+    let answers = h.answers(CONTROL, Some(A));
+    assert_eq!(answers[0], INTERRUPTED_REPLY, "{answers:?}");
+    assert_ne!(answers[1], INTERRUPTED_REPLY, "{answers:?}");
+    running.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redelivered_event_never_starts_a_second_turn_even_across_restart() {
     let h = Harness::new();
@@ -963,6 +1042,82 @@ async fn restart_mid_turn_reports_the_interruption_once_and_the_thread_keeps_its
             .count(),
         1
     );
+}
+
+// #1790 (#1774) — the provider is stopped by a host signal *during* the turn (the
+// typed `ReasonerError::Interrupted`, not a string-matched failure): the owner
+// gets the interruption wording instead of an error, the turn is closed as
+// interrupted and the agent is never asked again. The conversation itself is
+// not latched, so the uncertain-session wording stays reserved for a session
+// the store really marked — the arm the interrupted one precedes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_answer_is_reported_without_a_retry_and_is_not_an_uncertain_session() {
+    let h = Harness::new();
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let agent = FakeAgent::new(Arc::clone(&provider));
+    agent
+        .interrupt_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (connector, mut servers) = DuplexConnector::new();
+    let running = start(h.surface(
+        Arc::clone(&h.store),
+        connector,
+        harness_for(&h.store, agent.clone(), &h.wiki),
+        h.config(false, false),
+    ));
+    let mut server = Server::accept(&mut servers).await;
+    let stopped = "1700001000.000100";
+    server
+        .deliver(&owner_dm("e1", "draft the memo", stopped))
+        .await;
+    eventually("interruption reported", || h.answers(DM, None).len() == 1).await;
+    assert_eq!(h.answers(DM, None)[0], INTERRUPTED_REPLY);
+
+    // Nothing re-ran it: the inbound event is consumed, not requeued, and
+    // there is no second agent call and no provider call at all.
+    eventually("inbound event consumed", || {
+        h.inbound_status(&format!("{DM}:{stopped}")) == "handled"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(agent.seen.lock().unwrap().len(), 1);
+    assert!(provider.calls().is_empty());
+    let claim = thread_turn(DM, None, stopped);
+    assert_eq!(
+        h.store
+            .surface_turn_state(&claim)
+            .unwrap()
+            .unwrap()
+            .resolution,
+        Some(SurfaceTurnResolution::Interrupted)
+    );
+    let dm = workspace().conversation(DM, None).unwrap();
+    assert!(
+        !h.store
+            .surface_conversation(&dm)
+            .unwrap()
+            .is_some_and(|c| c.uncertain),
+        "a host signal must not latch the conversation"
+    );
+
+    // A session the store did mark uncertain is the other arm, and it never
+    // reaches the agent.
+    h.store
+        .bind_surface_conversation(&NativeConversation {
+            conversation: dm,
+            provider: "claude".into(),
+            native_session_id: "stuck-session".into(),
+            cwd: h.wiki.to_string_lossy().into_owned(),
+            uncertain: true,
+        })
+        .unwrap();
+    server
+        .deliver(&owner_dm("e2", "and the memo?", "1700001000.000200"))
+        .await;
+    eventually("uncertain reported", || h.answers(DM, None).len() == 2).await;
+    assert_eq!(h.answers(DM, None)[1], SESSION_UNCERTAIN_REPLY);
+    assert_eq!(agent.seen.lock().unwrap().len(), 1);
+    running.stop().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1254,4 +1409,31 @@ async fn the_shared_session_conformance_scenario_passes_for_slack() {
     };
     adapter.restart().await;
     native_session_conformance(&adapter, &provider).await;
+}
+
+
+/// #3406 — a Slack text turn reaches the agent inside a chat turn that
+/// carries the owner's message and the claimed Slack surface keys.
+#[tokio::test]
+async fn a_slack_turn_runs_as_a_chat_turn_with_its_surface_keys() {
+    let h = Harness::new();
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let agent = FakeAgent::new(Arc::clone(&provider));
+    let (connector, mut servers) = DuplexConnector::new();
+    let running = start(h.surface(
+        Arc::clone(&h.store),
+        connector,
+        harness_for(&h.store, agent.clone(), &h.wiki),
+        h.config(false, false),
+    ));
+    let mut server = Server::accept(&mut servers).await;
+    server.deliver(&channel_message("e1", "plan my week", A)).await;
+    eventually("A answered", || h.answers(CONTROL, Some(A)).len() == 1).await;
+    let chat = agent.chat.lock().unwrap().clone();
+    let (message, keys) = chat[0].clone().expect("Slack turn runs as a chat turn");
+    assert_eq!(message, "plan my week");
+    let keys = keys.expect("native Slack turn is claimed");
+    assert_eq!(keys.platform, "slack");
+    assert_eq!(keys.conversation_id, CONTROL);
+    running.stop().await;
 }

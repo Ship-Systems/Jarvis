@@ -595,6 +595,20 @@
     "evidence": null
   },
   {
+    "id": "cli:crm",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "augmentagent crm mcp serves the wiki CRM over stdio MCP (search_people, get_person, list_drifting, set_tags, add_note, log_interaction); romantic is stripped unless --owner; augmentagent crm tags runs the tag classifier jobs over the same pages; offline contract tests run on Linux.",
+    "macos_target": "The same stdio MCP server reads and writes the local wiki/people pages on macOS with identical write rules and owner gating.",
+    "prerequisites": [
+      "Rust CLI",
+      "A wiki directory (--wiki-dir or AUGMENTAGENT_WIKI_DIR)"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2798",
+    "test_plan": "Run cargo test -p augmentagent-wiki --test crm_contacts --test crm_mcp on Linux and macOS, then pipe an initialize + tools/list request into augmentagent --wiki-dir <synthetic wiki> crm mcp on each host.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:deft",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent deft; record its command-specific effects and authorization.",
@@ -819,6 +833,20 @@
     "evidence": null
   },
   {
+    "id": "cli:uploads",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux exposes augmentagent uploads list (reads the owner-upload index) and uploads fetch (downloads one owner-uploads/ object into the ask session dir).",
+    "macos_target": "Mac exposes augmentagent uploads list and fetch with the same index, owner-uploads/ prefix confinement, 25 MB cap and session-dir output.",
+    "prerequisites": [
+      "Rust CLI",
+      "owner-upload S3 bucket or synthetic fixtures"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/995",
+    "test_plan": "Run cargo test -p augmentagent-cli uploads_cmd and -p augmentagent-approval-discord owner_images on Linux and macOS; fetch one archived owner file on each host.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:install",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent install; record its command-specific effects and authorization.",
@@ -959,6 +987,47 @@
     "evidence": null
   },
   {
+    "id": "cli:tabagent-tool",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hidden MCP server for TabAgent browse and act tools in the owner's Chrome, attached to owner-authorized turns; proxies to the loopback TabAgent REST API with a scoped token read from a private file and never starts a TabAgent daemon.",
+    "macos_target": "Hidden MCP server for TabAgent browse and act tools in the owner's Chrome, attached to owner-authorized turns; proxies to the loopback TabAgent REST API with a scoped token read from a private file and never starts a TabAgent daemon.",
+    "prerequisites": [
+      "Rust CLI",
+      "synthetic local HTTP responses"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run cargo test -p augmentagent-cli --bin augmentagent tabagent_tool on native Linux and macOS; record OS, architecture and result.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:tabagent-handoff-url",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Prints the loopback URL for TabAgent's handoff webhook (creating its private secret on first use) so `serve` can post one-time phone handoff links to the owner's Discord; the listener binds 127.0.0.1 only.",
+    "macos_target": "Prints the loopback URL for TabAgent's handoff webhook (creating its private secret on first use) so `serve` can post one-time phone handoff links to the owner's Discord; the listener binds 127.0.0.1 only.",
+    "prerequisites": [
+      "Rust CLI",
+      "synthetic local HTTP responses"
+    ],
+    "owner_issue": "https://github.com/nolanmak/tabagent/issues/61",
+    "test_plan": "Run cargo test -p augmentagent-cli --bin augmentagent tabagent_handoff on native Linux and macOS; record OS, architecture and result.",
+    "status": "unverified"
+  },
+  {
+    "id": "cli:web-tool",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hidden MCP server for web search, page fetch and the per-conversation provider pin, attached to turns whose model cannot run native web tools; credentials reach the child only through its environment.",
+    "macos_target": "Hidden MCP server for web search, page fetch and the per-conversation provider pin, attached to turns whose model cannot run native web tools; credentials reach the child only through its environment.",
+    "prerequisites": [
+      "Rust CLI",
+      "synthetic vendor responses"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2202",
+    "test_plan": "Run cargo test -p augmentagent-cli --bin augmentagent web:: on native Linux and macOS; record OS, architecture and result.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:newsletter",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent newsletter; record its command-specific effects and authorization.",
@@ -983,6 +1052,20 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
     "test_plan": "Run augmentagent person --help on both hosts, then add a synthetic behavior/guard test for this command.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:chat",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "augmentagent chat metrics [--since] [--platform] [--split primer] prints p50/p90 per chat-turn phase from the local chat_turn_metrics table, and `chat metrics prune --days N` deletes old rows; read-only otherwise, no provider requests and no message text.",
+    "macos_target": "The same table, report and prune on macOS against the daemon database.",
+    "prerequisites": [
+      "Rust CLI",
+      "Local daemon database with recorded chat turns; synthetic rows for offline tests"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3406",
+    "test_plan": "Run cargo test --locked -p augmentagent-cli --bin augmentagent chat_metrics:: on Linux and macOS; paste redacted live `chat metrics --since <date>` output in #3406 before marking verified.",
     "status": "unverified",
     "evidence": null
   },
@@ -1210,6 +1293,20 @@
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
     "test_plan": "Run augmentagent serve --help on both hosts, then add a synthetic behavior/guard test for this command. Interactive Slack surface in serve (#1287): cargo test -p augmentagent-cli --test slack_serve_cli (the built serve, Slack only, against a local fake Web API and Socket Mode WebSocket; debug-build turn stub, no reasoner) and --bin augmentagent -- slack_serve:: on both hosts; serve under launchd with the tokens in the login Keychain still needs a real-Mac check (#1246, #1300). Conversation harness in serve (#1288): cargo test -p augmentagent-cli --test slack_serve_cli (sessions, DM thread, cancel, owner file over the built serve with the debug fake agent) and --bin augmentagent -- surface_conformance_tests:: discord_voice_session_tests:: on both hosts. Approvals on Slack in serve (#1289): cargo test -p augmentagent-cli --test slack_serve_cli (Slack-only serve posts a card for a pending Slack contact reply and an approve click sends it once through the real ReplyApprover against a mock Composio via the debug-only AUGMENTAGENT_TEST_COMPOSIO_BASE) and --bin augmentagent -- slack_approval_tests:: approval_routing:: on both hosts; Discord redraw of a Slack-decided card is covered only by the shared sync tests, not a live Discord. Contact sends in serve (#1290): cargo test -p augmentagent-cli --bin augmentagent -- slack_approval_tests:: (the real ReplyApprover sends a Slack reply once as the owner in its thread with as_user, records status_source slack/discord by deciding surface and a Slack self-send, retries a failed send once, refuses without a known owner account) and --test slack_serve_cli on both hosts. Notification routing (#1295): cargo test -p augmentagent-cli --bin augmentagent -- notify_tests:: on both hosts (producer registry completeness, per-class Discord/Slack routing, Slack-only, one surface failing).",
     "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:session",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: ends terminal Claude/Codex sessions (app-*.scope, never augmentagent*) idle over 72 h holding over 2 GiB; journals and reports each with a resume command.",
+    "macos_target": "Equivalent on macOS needs a different session/terminal model (no cgroups or /proc); not implemented.",
+    "prerequisites": [
+      "Rust CLI",
+      "Synthetic candidates; no live processes"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3497",
+    "test_plan": "Unit tests cover the eligibility matrix, /proc stat parsing, tree discovery, the 3-per-pass cap, journal rows, dry run and notification flag.",
+    "status": "gap",
     "evidence": null
   },
   {
@@ -1494,6 +1591,20 @@
     "evidence": null
   },
   {
+    "id": "installer:install-autoship-worker-host.sh",
+    "source": "scripts/install-autoship-worker-host.sh",
+    "linux_baseline": "Linux install-autoship-worker-host.sh installs the worker-only host's managed timers (worker updater, autopr-health, disk prune, stale-PR sweep, Discord relay) on the pinned build; it refuses unless the host role is worker-only.",
+    "macos_target": "Mac is not a worker-only host; the installer refuses off worker-only and a launchd equivalent is not implemented.",
+    "prerequisites": [
+      "feature-specific runtime",
+      "private test home"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3043",
+    "test_plan": "Run scripts/tests/install-autoship-worker-host.test.sh against stubbed systemd in a disposable home; implement a launchd schedule before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
     "id": "installer:install-autoupdate.sh",
     "source": "scripts/install-autoupdate.sh",
     "linux_baseline": "Linux install-autoupdate.sh installs or removes its matching component.",
@@ -1596,19 +1707,19 @@
     "evidence": null
   },
   {
-    "id": "installer:install-model-router.py",
-    "source": "scripts/install-model-router.py",
-    "linux_baseline": "Linux installs the pinned 9Router service and preserves its account data on reinstall.",
-    "macos_target": "Mac installs the same pinned router as a private LaunchAgent with loopback-only access and retained credentials.",
+    "id": "installer:install-omniroute.sh",
+    "source": "scripts/install-omniroute.sh",
+    "linux_baseline": "Explicit opt-in pinned OmniRoute systemd user installer; direct routing remains default.",
+    "macos_target": "Launchd service variant deferred by #1656; Linux-only entry point refuses macOS installation.",
     "prerequisites": [
-      "Node.js 22 or later",
-      "Python 3",
-      "pinned 9Router source and lockfile",
-      "signed-in launchd user session"
+      "Linux systemd user session",
+      "supported Node/npm",
+      "Secret Service keyring",
+      "private disposable test home"
     ],
-    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1257",
-    "test_plan": "Run model_router_install_test on native Mac and Linux with a synthetic pinned build, then verify real launchd health and account routing.",
-    "status": "in_progress",
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1656",
+    "test_plan": "Run scripts/tests/omniroute_install_test.py on the mini and CI with disposable host fixtures; add a launchd variant before claiming macOS service parity.",
+    "status": "gap",
     "evidence": null
   },
   {
@@ -1782,20 +1893,6 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1250",
     "test_plan": "Run scheduled_sync_installers_test for uninstall-finance-sync.sh in a disposable home, then verify two real Mac triggers and sleep/wake behavior.",
-    "status": "in_progress",
-    "evidence": null
-  },
-  {
-    "id": "installer:uninstall-model-router.sh",
-    "source": "scripts/uninstall-model-router.sh",
-    "linux_baseline": "Linux disables and removes the optional model-router user service without deleting accounts.",
-    "macos_target": "Mac stops and removes only the router LaunchAgent and retains private account and credential state.",
-    "prerequisites": [
-      "signed-in launchd user session",
-      "private test home"
-    ],
-    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1257",
-    "test_plan": "Run model-router-uninstall.test.sh on Mac and Linux and verify an installed service stops without modifying account data.",
     "status": "in_progress",
     "evidence": null
   },
@@ -1998,8 +2095,8 @@
     "evidence": null
   },
   {
-    "id": "route:dashboard:GET:/",
-    "source": "src/dashboard.ts",
+    "id": "route:web/fragments:GET:/",
+    "source": "src/web/fragments.ts",
     "linux_baseline": "Linux dashboard serves GET / with its current auth and response contract.",
     "macos_target": "Mac dashboard serves GET / with equivalent auth and response contract.",
     "prerequisites": [
@@ -2008,6 +2105,188 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise GET / in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:GET:/web/palette",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/palette with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/palette with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/palette in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:GET:/web/threads",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/threads with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/threads with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/threads in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/threads",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/threads with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/threads with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/threads in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/threads/:id/rename",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/threads/:id/rename with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/threads/:id/rename with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/threads/:id/rename in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/threads/:id/set",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/threads/:id/set with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/threads/:id/set with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/threads/:id/set in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:GET:/web/threads/:id/log",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/threads/:id/log with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/threads/:id/log with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/threads/:id/log in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/threads/:id/reset-session",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/threads/:id/reset-session with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/threads/:id/reset-session with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/threads/:id/reset-session in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/threads/:id/turns",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/threads/:id/turns with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/threads/:id/turns with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/threads/:id/turns in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/turns/:id/cancel",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/turns/:id/cancel with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/turns/:id/cancel with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/turns/:id/cancel in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/turns/:id/loop",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/turns/:id/loop with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/turns/:id/loop with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/turns/:id/loop in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:GET:/web/approvals",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/approvals with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/approvals with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/approvals in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/approvals/:id",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/approvals/:id with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/approvals/:id with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/approvals/:id in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/approvals/:id/fill",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/approvals/:id/fill with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/approvals/:id/fill with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/approvals/:id/fill in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },
@@ -2162,6 +2441,20 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise GET /api/oauth/googledrive/status in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:dashboard:GET:/api/auth/mode",
+    "source": "src/dashboard.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/auth/mode with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/auth/mode with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2806",
+    "test_plan": "Exercise GET /api/auth/mode in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },
@@ -2698,6 +2991,34 @@
     "evidence": null
   },
   {
+    "id": "route:dashboard:GET:/health/box",
+    "source": "src/dashboard.ts",
+    "linux_baseline": "Linux dashboard serves GET /health/box with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /health/box with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic resource-status.json"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "test/boxHealth.test.js covers fresh, stale, missing and malformed status files and the state-dir rule; render the page against a synthetic file on each platform.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:dashboard:GET:/api/box-health",
+    "source": "src/dashboard.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/box-health with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/box-health with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic resource-status.json"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "test/boxHealth.test.js covers fresh, stale, missing and malformed status files and the state-dir rule; render the page against a synthetic file on each platform.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:dashboard:POST:/api/slack/workspaces/:teamId/subscribe",
     "source": "src/dashboard.ts",
     "linux_baseline": "Linux dashboard serves POST /api/slack/workspaces/:teamId/subscribe with its current auth and response contract.",
@@ -2964,6 +3285,20 @@
     "evidence": null
   },
   {
+    "id": "route:modelRouterRoutes:POST:/model-accounts/accounts/:id/test",
+    "source": "src/modelRouterRoutes.ts",
+    "linux_baseline": "Linux dashboard serves POST /model-accounts/accounts/:id/test with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /model-accounts/accounts/:id/test with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /model-accounts/accounts/:id/test in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:modelRouterRoutes:POST:/model-accounts/complete",
     "source": "src/modelRouterRoutes.ts",
     "linux_baseline": "Linux dashboard serves POST /model-accounts/complete with its current auth and response contract.",
@@ -2974,6 +3309,20 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise POST /model-accounts/complete in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:modelRouterRoutes:POST:/model-accounts/claude/setup-token",
+    "source": "src/modelRouterRoutes.ts",
+    "linux_baseline": "Linux dashboard serves POST /model-accounts/claude/setup-token with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /model-accounts/claude/setup-token with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /model-accounts/claude/setup-token in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },
@@ -3072,20 +3421,6 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise POST /webhooks/socialapi in a native Mac and Linux dashboard fixture, including unauthorized access.",
-    "status": "unverified",
-    "evidence": null
-  },
-  {
-    "id": "sidecar:9router",
-    "source": "sidecars/9router/README.md",
-    "linux_baseline": "Linux can provision and operate the 9router sidecar.",
-    "macos_target": "Mac can provision, operate and recover the 9router sidecar with the same contract.",
-    "prerequisites": [
-      "sidecar-specific runtime",
-      "private socket/state"
-    ],
-    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1257",
-    "test_plan": "Run 9router synthetic contract and managed-service lifecycle on native Mac and Linux.",
     "status": "unverified",
     "evidence": null
   },
@@ -3408,6 +3743,34 @@
     "evidence": null
   },
   {
+    "id": "unit:augmentagent-crm-tags.service",
+    "source": "systemd/augmentagent-crm-tags.service",
+    "linux_baseline": "Linux has the augmentagent-crm-tags.service systemd job with its current start/schedule and recovery behavior.",
+    "macos_target": "Mac has a managed launchd equivalent of augmentagent-crm-tags.service with matching user-visible behavior.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Install the equivalent of augmentagent-crm-tags.service in a disposable Mac home; check trigger, status, logs, restart and recovery against Linux.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-crm-tags.timer",
+    "source": "systemd/augmentagent-crm-tags.timer",
+    "linux_baseline": "Linux has the augmentagent-crm-tags.timer systemd job with its current start/schedule and recovery behavior.",
+    "macos_target": "Mac has a managed launchd equivalent of augmentagent-crm-tags.timer with matching user-visible behavior.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Install the equivalent of augmentagent-crm-tags.timer in a disposable Mac home; check trigger, status, logs, restart and recovery against Linux.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "unit:augmentagent-tone-refresh.service",
     "source": "systemd/augmentagent-tone-refresh.service",
     "linux_baseline": "Linux has the augmentagent-tone-refresh.service systemd job with its current start/schedule and recovery behavior.",
@@ -3562,6 +3925,20 @@
     "evidence": null
   },
   {
+    "id": "cli:registry",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: archives idle Claude transcripts with symlinks, trims tool caches to a 6 GiB cap and moves safety copies to the archive volume with keep-3/30-day retention.",
+    "macos_target": "Same rules on macOS; the open-file check reads /proc and skips everything when it is unavailable.",
+    "prerequisites": [
+      "Rust CLI",
+      "Synthetic dirs; no live archive"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3495",
+    "test_plan": "Unit tests cover archive-day derivation, the session move with symlinks, open-file and dry-run skips, the mount refusal, cache trimming and backup retention.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:deploy",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Pre-deploy snapshots, restore and retention.",
@@ -3628,7 +4005,7 @@
       "Synthetic housekeeping directories"
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1406",
-    "test_plan": "Verify 04:37 daily schedule and catch-up behavior, synthetic cleanup, active-build protection and service install/uninstall on each platform.",
+    "test_plan": "Verify hourly (:37) schedule and catch-up behavior, synthetic cleanup, active-build protection and service install/uninstall on each platform.",
     "status": "gap",
     "evidence": null
   },
@@ -3643,7 +4020,7 @@
       "Synthetic housekeeping directories"
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1406",
-    "test_plan": "Verify 04:37 daily schedule and catch-up behavior, synthetic cleanup, active-build protection and service install/uninstall on each platform.",
+    "test_plan": "Verify hourly (:37) schedule and catch-up behavior, synthetic cleanup, active-build protection and service install/uninstall on each platform.",
     "status": "gap",
     "evidence": null
   },
@@ -3745,10 +4122,430 @@
     "evidence": null
   },
   {
+    "id": "route:web/routes:GET:/api/web/approvals",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/approvals with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/approvals with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/approvals in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:GET:/api/web/brain/graph",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/brain/graph with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/brain/graph with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/brain/graph in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:GET:/api/web/events",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/events with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/events with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/events in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:GET:/api/web/threads",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/threads with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/threads with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/threads in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:GET:/api/web/threads/:id/messages",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/threads/:id/messages with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/threads/:id/messages with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/threads/:id/messages in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:PATCH:/api/web/threads/:id",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves PATCH /api/web/threads/:id with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves PATCH /api/web/threads/:id with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise PATCH /api/web/threads/:id in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:POST:/api/web/approvals/:id",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/approvals/:id with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/approvals/:id with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /api/web/approvals/:id in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:POST:/api/web/approvals/:id/fill",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/approvals/:id/fill with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/approvals/:id/fill with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /api/web/approvals/:id/fill in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:POST:/api/web/threads",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/threads with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/threads with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /api/web/threads in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:POST:/api/web/threads/:id/reset-session",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/threads/:id/reset-session with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/threads/:id/reset-session with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /api/web/threads/:id/reset-session in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:POST:/api/web/threads/:id/turns",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/threads/:id/turns with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/threads/:id/turns with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /api/web/threads/:id/turns in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:POST:/api/web/turns/:id/cancel",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/turns/:id/cancel with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/turns/:id/cancel with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /api/web/turns/:id/cancel in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/uploads:POST:/api/web/uploads",
+    "source": "src/web/uploads.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/uploads with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/uploads with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /api/web/uploads in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/uploads:DELETE:/api/web/uploads/:id",
+    "source": "src/web/uploads.ts",
+    "linux_baseline": "Linux dashboard serves DELETE /api/web/uploads/:id with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves DELETE /api/web/uploads/:id with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise DELETE /api/web/uploads/:id in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/brainPage:GET:/brain",
+    "source": "src/web/brainPage.ts",
+    "linux_baseline": "Linux dashboard serves GET /brain with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /brain with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /brain in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/api/people",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/api/people/:slug",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people/:slug with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people/:slug with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people/:slug in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/api/people/events",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people/events with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people/events with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people/events in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/api/people/export",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people/export with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people/export with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people/export in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/api/people/stats",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people/stats with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people/stats with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people/stats in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/people",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /people with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /people with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /people in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/people/:slug",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /people/:slug with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /people/:slug with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /people/:slug in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/relationships",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /relationships with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /relationships with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /relationships in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/people/stats",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /people/stats with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /people/stats with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /people/stats in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:PATCH:/api/people/:slug",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves PATCH /api/people/:slug with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves PATCH /api/people/:slug with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise PATCH /api/people/:slug in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:POST:/people/:slug",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves POST /people/:slug with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /people/:slug with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /people/:slug in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/replay:GET:/web/turns/:id/replay",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/replay with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/replay with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/replay in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/replay:GET:/web/turns/:id/replay/:rec/frames/:file",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/replay/:rec/frames/:file with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/replay/:rec/frames/:file with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/replay/:rec/frames/:file in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/activity:GET:/web/turns/:id/activity",
+    "source": "src/web/activity.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/activity with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/activity with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/activity in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/live:GET:/web/turns/:id/live",
+    "source": "src/web/live.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/live with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/live with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/live in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:auto-pr-worker",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux runs opted-in auto-ship in an independent process, retaining active work across serving-daemon updates.",
-    "macos_target": "Equivalent independent worker lifetime under launchd; current macOS deployments retain the embedded loop and serialized builds.",
+    "macos_target": "Equivalent independent worker lifetime under launchd: ensure-autopr-worker.sh installs the com.nolanmak.augmentagent.autopr LaunchAgent (#2275); the daemon no longer hosts an embedded loop on any OS.",
     "prerequisites": [
       "Rust CLI",
       "Native service manager"
@@ -3773,6 +4570,62 @@
     "evidence": null
   },
   {
+    "id": "unit:augmentagent-liveness.service",
+    "source": "scripts/systemd/augmentagent-liveness.service",
+    "linux_baseline": "Linux runs scripts/augmentagent-liveness.sh as a oneshot that restarts the daemon when it is active but its log has gone silent.",
+    "macos_target": "Equivalent launchd check that restarts a wedged daemon; ensure-autopr-worker.sh installs none on macOS.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1253",
+    "test_plan": "Run scripts/tests/augmentagent_liveness_test.py and scripts/tests/autopr_worker_install_test.py on Linux. Implement and verify a launchd equivalent before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-liveness.timer",
+    "source": "scripts/systemd/augmentagent-liveness.timer",
+    "linux_baseline": "Linux checks daemon liveness 10 minutes after boot and every 5 minutes after that.",
+    "macos_target": "Equivalent launchd schedule for the liveness check; ensure-autopr-worker.sh installs none on macOS.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1253",
+    "test_plan": "Run scripts/tests/augmentagent_liveness_test.py and scripts/tests/autopr_worker_install_test.py on Linux. Implement and verify a launchd equivalent before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "cli:trust",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Owner-only trusted-contacts config (#1833): add/sync from wiki identities on a TTY, explicit-flag add, list, remove, confirm, and per-contact and global pause/resume over store state.",
+    "macos_target": "The same config writer, trust state and pause controls on macOS.",
+    "prerequisites": [
+      "Rust CLI",
+      "Synthetic trusted-contacts.toml and temporary SQLite store"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1833",
+    "test_plan": "Run scripts/cargo-managed.sh test -p augmentagent-cli --test trust_cli and scripts/cargo-managed.sh test -p augmentagent-autonomy on both hosts. Native verification remains unrecorded.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:autonomy",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Trusted-contact autonomy gate (#1833): `autonomy explain` dry-runs the planner and gate for a stored message with no side effects; the AutonomyBroker decorator auto-executes allowlisted actions for confirmed trusted senders and posts a Discord notice with Undo.",
+    "macos_target": "The same explain output, gate decisions and broker auto-execution on macOS.",
+    "prerequisites": [
+      "Rust CLI",
+      "Synthetic trusted-contacts.toml and temporary SQLite store"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1833",
+    "test_plan": "Run scripts/cargo-managed.sh test -p augmentagent-autonomy on both hosts. Native verification remains unrecorded.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:team-coverage",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Report teammate coverage decisions, record owner reviews, and evaluate the shadow rollout gate.",
@@ -3783,6 +4636,220 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1702",
     "test_plan": "Run scripts/cargo-managed.sh test -p augmentagent-cli --test team_coverage_cli and scripts/cargo-managed.sh test -p augmentagent-store --test team_coverage_store on both hosts. Native verification remains unrecorded.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:stale-pr-sweep",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux runs augmentagent stale-pr-sweep from a systemd timer every 2 minutes; it finishes and merges stale pull requests independently of the auto-ship worker.",
+    "macos_target": "Mac exposes the same command; a launchd schedule is not installed, so it runs by hand only.",
+    "prerequisites": [
+      "Rust CLI",
+      "GitHub CLI",
+      "Reasoner CLI"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run augmentagent stale-pr-sweep --dry-run true on both hosts; add a launchd schedule before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "installer:install-stale-prs.sh",
+    "source": "scripts/install-stale-prs.sh",
+    "linux_baseline": "Linux install-stale-prs.sh installs the augmentagent-stale-prs systemd timer (every 2 minutes).",
+    "macos_target": "Mac install-stale-prs.sh installs nothing and says so; a launchd equivalent is not implemented.",
+    "prerequisites": [
+      "feature-specific runtime",
+      "private test home"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1245",
+    "test_plan": "Run install-stale-prs.sh against stubbed systemd in a disposable home; implement and verify a launchd schedule before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "installer:uninstall-stale-prs.sh",
+    "source": "scripts/uninstall-stale-prs.sh",
+    "linux_baseline": "Linux uninstall-stale-prs.sh removes the augmentagent-stale-prs systemd timer and service.",
+    "macos_target": "Mac uninstall-stale-prs.sh is a no-op because nothing is installed there.",
+    "prerequisites": [
+      "feature-specific runtime",
+      "private test home"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1245",
+    "test_plan": "Run uninstall-stale-prs.sh against stubbed systemd in a disposable home; check the units are removed and unrelated services are untouched.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "route:web/attachments:GET:/web/turns/:id/attachments/:n",
+    "source": "src/web/attachments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/attachments/:n with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/attachments/:n with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/attachments/:n in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:GET:/web/alerts",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/alerts with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/alerts with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/alerts in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/alerts/:id",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/alerts/:id with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/alerts/:id with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/alerts/:id in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:GET:/web/approvals/:id/conversation",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/approvals/:id/conversation with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/approvals/:id/conversation with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/approvals/:id/conversation in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:resource",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Every 5 minutes: free space per watched volume, alert levels, owner alerts on a change, autoship intake marker, resource-status.json.",
+    "macos_target": "Same levels and status file on macOS (statvfs is portable; /proc-based swap and offenders are Linux-only and report empty).",
+    "prerequisites": [
+      "Rust CLI",
+      "Synthetic state dir; no live notification"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "Unit tests cover levels, crossings, hysteresis, markers and failed writes; run resource watch --json on each platform.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-resource-watch.service",
+    "source": "scripts/systemd/augmentagent-resource-watch.service",
+    "linux_baseline": "Every 5 minutes: free space per watched volume, alert levels, owner alerts on a change, autoship intake marker, resource-status.json.",
+    "macos_target": "Equivalent launchd 5-minute schedule; the systemd unit itself is Linux-only.",
+    "prerequisites": [
+      "User service manager",
+      "Rust CLI"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "Verify the 5-minute schedule, catch-up after sleep, and that the unit starts with an unmounted volume.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-resource-watch.timer",
+    "source": "scripts/systemd/augmentagent-resource-watch.timer",
+    "linux_baseline": "Every 5 minutes: free space per watched volume, alert levels, owner alerts on a change, autoship intake marker, resource-status.json.",
+    "macos_target": "Equivalent launchd 5-minute schedule; the systemd unit itself is Linux-only.",
+    "prerequisites": [
+      "User service manager",
+      "Rust CLI"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3493",
+    "test_plan": "Verify the 5-minute schedule, catch-up after sleep, and that the unit starts with an unmounted volume.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "cli:worktrees",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: removes Autoship worktrees whose PR is merged or closed, with nothing unpushed, a clean tree, 14 days idle and nothing running in them.",
+    "macos_target": "Same CLI behavior on macOS (git and gh only; the live check reads /proc and keeps everything when it is unavailable).",
+    "prerequisites": [
+      "Rust CLI",
+      "git",
+      "gh",
+      "Synthetic repos"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3496",
+    "test_plan": "Unit tests cover the keep/remove matrix, PR lookup parsing, pushed and clean checks on real repos, and idle time ignoring build output; dry-run on each platform.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/draftingFetches:GET:/api/web/drafting-fetches",
+    "source": "src/web/draftingFetches.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/drafting-fetches with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/drafting-fetches with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic tool-audit log"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/drafting-fetches in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/draftingFetches:GET:/web/drafting-fetches",
+    "source": "src/web/draftingFetches.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/drafting-fetches with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/drafting-fetches with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic tool-audit log"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/drafting-fetches in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:mirrors",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Hourly: channel git mirrors keep fetch/transfer.unpackLimit=1, gc, and re-shallow over a size cap; never rewrites a mirror with local work or the ops archive.",
+    "macos_target": "Same CLI behavior on macOS (git-only); native evidence has not been recorded.",
+    "prerequisites": [
+      "Rust CLI",
+      "git",
+      "Synthetic repos; no live mirrors"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3494",
+    "test_plan": "Unit tests build real origin/mirror repos in a tempdir: config drift, lock skip, re-shallow under cap, still over cap, rewritten origin, local commits and dirty tree kept, ops-archive excluded.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/routes:GET:/api/web/threads/:id/model",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/threads/:id/model with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/threads/:id/model with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic model-selection file"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/threads/:id/model in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   }

@@ -152,7 +152,7 @@ pub(super) async fn evaluate(
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let (ok, out, error) = run("git", args, root).await?;
+    let (ok, out, error) = workspace::preparation_git(root, args).await?;
     anyhow::ensure!(ok, "episode Git operation failed: {error}");
     Ok(out.trim().to_string())
 }
@@ -274,7 +274,7 @@ pub(super) async fn session_for(
         .await?;
     restore_best(root, workflow.id(), best).await?;
     // Reset is never a verifier waiver. Verify the exact restored commit again.
-    verification_gate(root, &workflow.audit_logger()).await?;
+    verification_gate(root, &workflow.audit_logger()).await.for_workflow(workflow).await??;
     acceptance::verify_candidate(root, &prepared.baseline, &workflow.audit_logger()).await?;
     workflow
         .transition(
@@ -315,6 +315,7 @@ pub(super) async fn session_for(
                 "scope_dispatch",
                 &details.to_string(),
             )?;
+            workflow.require_fresh_issue(root).await?;
             let plan = augmentagent_channel_core::native_session::FreshBuilderSessions::new().scope(reasoner.call(&opts,&format!("Re-scope repair for this immutable contract and candidate. Read source and return the smallest implementation plan; do not weaken verifiers.\n{prompt}"))).await?;
             details["plan"] = serde_json::json!(truncate(&plan, 16000));
             workflow.checkpoint_episode_dispatch(

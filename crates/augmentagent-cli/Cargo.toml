@@ -10,11 +10,36 @@ repository.workspace = true
 name = "augmentagent"
 path = "src/main.rs"
 
+# Auto-ship acceptance harness. It includes socialapi_compose_identity.rs via
+# #[path] with a stub social_card_row, so that module's unit tests must run
+# only in the main binary. CI selects bins with `--bins`, which ignores
+# `test = false`, so `harness = false` also builds it without cfg(test):
+# `cargo test --bins` then just runs the observation's main().
+[[bin]]
+name = "autoship_case"
+path = "src/bin/autoship_case.rs"
+test = false
+harness = false
+
+# Scheduled-sync log rotation (#1431). Same shape: it includes log_rotate.rs
+# via #[path], so a harness build would report that module's unit tests and
+# never print the observation.
+[[bin]]
+name = "autoship_sync_log_rotation"
+path = "src/bin/autoship_sync_log_rotation.rs"
+test = false
+harness = false
+
 [dependencies]
+futures = { workspace = true }
 tempfile = "3"
+syn = { version = "2.0.117", features = ["full", "visit"] }
+proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
 augmentagent-finance = { path = "../augmentagent-finance" }
+augmentagent-sd-listen = { path = "../augmentagent-sd-listen" }
 augmentagent-phone = { path = "../augmentagent-phone" }
 augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-autonomy = { path = "../augmentagent-autonomy" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
 augmentagent-channel-reddit = { path = "../augmentagent-channel-reddit" }
 augmentagent-channel-email = { path = "../augmentagent-channel-email" }
@@ -61,6 +86,8 @@ augmentagent-docs = { path = "../augmentagent-docs" }
 
 async-trait = { workspace = true }
 serenity = { workspace = true }
+# Same version the phone crate uses: the TabAgent handoff webhook listener.
+axum = "0.8"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 clap = { workspace = true }
@@ -74,6 +101,7 @@ chrono = { workspace = true }
 cron = { workspace = true }
 chrono-tz = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = "0.1.20"
 uuid = { workspace = true }
 dashmap = { workspace = true }
 sha2 = "0.10.9"
@@ -101,6 +129,7 @@ rusqlite = { workspace = true }
 # is the idiomatic Rust snapshot crate; `tempfile` gives the test an isolated
 # sqlite db path so probe output is deterministic on a fresh box.
 [dev-dependencies]
+augmentagent-test-support = { path = "../augmentagent-test-support" }
 wiremock.workspace = true
 # #1215 — paused tokio time drives the scripted-day loop test.
 tokio = { workspace = true, features = ["test-util"] }
@@ -115,7 +144,6 @@ mockito = "1"
 # #1287 — the serve end-to-end test plays Slack's Socket Mode WebSocket.
 # Same version the workspace already resolves (serenity, the Slack crate).
 tokio-tungstenite = "0.21"
-futures = { workspace = true }
 # Phone callback signatures in the offline daemon adapter test.
 hmac = "0.12"
 sha1 = "0.10"

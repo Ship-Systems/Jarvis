@@ -2,7 +2,10 @@ name: Model router
 on:
   pull_request:
     paths:
-      - 'crates/augmentagent-channel-core/**'
+      - 'README.md'
+      - 'docs/**'
+      - 'scripts/**'
+      - 'crates/**'
       - 'crates/augmentagent-approval-discord/**'
       - 'crates/augmentagent-cli/**'
       - 'scripts/runpod-adapter/**'
@@ -12,25 +15,31 @@ on:
       - 'views/model-*'
       - 'test/modelRouter*'
       - 'scripts/*model-router*'
+      - 'scripts/*omniroute*'
+      - 'scripts/lib/omniroute_install.py'
+      - 'scripts/tests/omniroute_install_test.py'
       - 'scripts/*runpod-adapter*'
       - 'scripts/lib/install-launchd-plist.sh'
       - 'scripts/macos_parity_inventory.py'
       - 'docs/macos-parity-inventory.json'
       - 'scripts/tests/model_router*'
       - 'scripts/tests/runpod_adapter_install_test.py'
-      - 'scripts/tests/run_model_router_image_fixture.py'
       - 'scripts/tests/verify_codex_redirect.py'
       - 'scripts/tests/test_verify_codex_redirect.py'
-      - 'sidecars/9router/**'
       - '.github/workflows/model-router.yml'
       - "scripts/ci-contract.py"
       - "scripts/ci-contract.json"
       - "scripts/ci-contract-sync.py"
       - "scripts/tests/ci_contract_test.py"
+      - "scripts/ci-pinned-tools.py"
+      - "scripts/tests/ci_pinned_tools_test.py"
   push:
     branches: [main]
     paths:
-      - 'crates/augmentagent-channel-core/**'
+      - 'README.md'
+      - 'docs/**'
+      - 'scripts/**'
+      - 'crates/**'
       - 'crates/augmentagent-approval-discord/**'
       - 'crates/augmentagent-cli/**'
       - 'scripts/runpod-adapter/**'
@@ -40,21 +49,29 @@ on:
       - 'views/model-*'
       - 'test/modelRouter*'
       - 'scripts/*model-router*'
+      - 'scripts/*omniroute*'
+      - 'scripts/lib/omniroute_install.py'
+      - 'scripts/tests/omniroute_install_test.py'
       - 'scripts/*runpod-adapter*'
       - 'scripts/lib/install-launchd-plist.sh'
       - 'scripts/macos_parity_inventory.py'
       - 'docs/macos-parity-inventory.json'
       - 'scripts/tests/model_router*'
       - 'scripts/tests/runpod_adapter_install_test.py'
-      - 'scripts/tests/run_model_router_image_fixture.py'
       - 'scripts/tests/verify_codex_redirect.py'
       - 'scripts/tests/test_verify_codex_redirect.py'
-      - 'sidecars/9router/**'
       - '.github/workflows/model-router.yml'
       - "scripts/ci-contract.py"
       - "scripts/ci-contract.json"
       - "scripts/ci-contract-sync.py"
       - "scripts/tests/ci_contract_test.py"
+      - "scripts/ci-pinned-tools.py"
+      - "scripts/tests/ci_pinned_tools_test.py"
+  schedule:
+    # Nightly backstop for macOS batching (docs/ci/macos-batching.md): the
+    # macOS leg waits for its Linux leg, so two close pushes can reach the
+    # batching group out of order and leave the newer commit without a run.
+    - cron: '23 9 * * *'
 permissions:
   contents: read
 # Superseded PR heads cancel; non-PR runs retain distinct queue slots.
@@ -67,11 +84,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # A single entry on purpose: the check name keeps its
+        # `(ubuntu-latest)` suffix. The macOS leg is the `installer-macos` job.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer/1"
 
       - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer/2"
@@ -93,10 +114,69 @@ jobs:
 
       - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer/10"
 
+      - name: Optional OmniRoute installer contracts
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer/11"
+
+  # The trigger paths cover all of docs/, scripts/ and crates/ for the Linux
+  # checks. On a pull request the macOS leg runs only when a file its steps
+  # exercise on macOS changed (docs/ci/macos-batching.md, "Path filters").
+  # Pushes and the nightly run have no base and always run it.
+  mac-paths:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.paths.outputs.macos }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # Diff against the merge base, as GitHub path filters do.
+          fetch-depth: 0
+      - id: paths
+        env:
+          MACOS_PATHS_BASE: ${{ github.event.pull_request.base.sha }}
+          MACOS_PATHS_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/mac-paths/1"
+
+  installer-macos:
+    # Mirrors `installer`; scripts/tests/ci_contract_test.py fails if they
+    # drift. Starts only after the Linux leg passes for the same commit, and
+    # on a pull request only when `mac-paths` found a macOS-relevant change.
+    name: installer (macos-latest)
+    needs: [installer, mac-paths]
+    if: needs.mac-paths.outputs.macos == 'true'
+    runs-on: macos-latest
+    # macOS batching (docs/ci/macos-batching.md): on main one run of this job
+    # is in progress and at most one waits; a newer push replaces the waiting
+    # one. The workflow-level policy cancels a pull request's superseded runs.
+    concurrency:
+      group: "${{ github.workflow }}-installer-macos-${{ github.event.pull_request.number || github.ref }}"
+      cancel-in-progress: false
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/1"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/2"
+        if: runner.os == 'macOS'
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/3"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/4"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/5"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/6"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/7"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/8"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/9"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/10"
+      - name: Optional OmniRoute installer contracts
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/11"
+
   dashboard:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -111,36 +191,19 @@ jobs:
 
       - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/dashboard/6"
 
-  adapters:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: 1.94.1
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/adapters/3"
 
-      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/adapters/4"
-
-      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/adapters/5"
-
-      - name: Pin each Discord model and exercise the audited tool probe
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/adapters/6"
-
-      - name: Switch one Discord channel through Qwen, GLM, and Codex
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/adapters/7"
-
+  # Preserve the required job identity across retirement: the collector also
+  # considers base-revision jobs. These checks replace the removed image build.
   pinned-gateway:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Build pinned 9Router with the reconciliation patch
+        with:
+          persist-credentials: false
+      - name: Verify retired provisioners stay absent
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/pinned-gateway/1"
-
-      - name: Exercise account failover, request identity and media refusal
+      - name: Verify pinned optional gateway installer
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/pinned-gateway/2"
 
   codex-redirect:
@@ -148,6 +211,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -165,5 +230,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Exercise private adapter deployment with paused synthetic routes
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/adapter-compose/1"

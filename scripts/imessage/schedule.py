@@ -14,6 +14,8 @@ LABEL = "org.augmentagent.imessage-sync"
 JOBS = {
     "sync": (LABEL, "sync.py", "imessage-sync.log"),
     "send": ("org.augmentagent.imessage-send", "send.py", "imessage-send.log"),
+    "owner": ("org.augmentagent.imessage-owner", "owner_capture.py", "imessage-owner.log"),
+    "update": ("org.augmentagent.mac-update", "update.py", "mac-update.log"),
 }
 
 
@@ -40,7 +42,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, epilog="Pass exporter options after --. See docs/IMESSAGE.md.")
     ap.add_argument("--uninstall", action="store_true")
     ap.add_argument("--job", choices=sorted(JOBS), default="sync",
-                    help="sync exports history; send delivers approved replies (#1305)")
+                    help="sync exports history; send delivers approved replies (#1305); "
+                         "update keeps this checkout on origin/main (#2417)")
     ap.add_argument("--interval", type=int, default=30, metavar="MINUTES")
     ap.add_argument("--every-seconds", type=int, default=15,
                     help="send job only: how often to check the agent outbox")
@@ -62,6 +65,10 @@ def main():
         from send import parser as send_parser
         parsed = send_parser().parse_args(sync_args)
         sync_args += ["--db", str(parsed.db), "--state-dir", str(parsed.state_dir)]
+    if not args.uninstall and args.job == "owner":
+        from owner_capture import parser as owner_parser
+        parsed = owner_parser().parse_args(sync_args)
+        sync_args += ["--db", str(parsed.db)]
     domain = f"gui/{os.getuid()}"
     service = f"{domain}/{label}"
     plist = Path.home() / f"Library/LaunchAgents/{label}.plist"
@@ -76,7 +83,7 @@ def main():
     plist.parent.mkdir(parents=True, exist_ok=True)
     log_dir = Path.home() / "Library/Logs/augmentagent"
     log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    interval_s = args.every_seconds if args.job == "send" else None
+    interval_s = args.every_seconds if args.job in ("send", "owner") else None
     plist.write_bytes(plistlib.dumps(
         make_plist(sync_args, args.interval, job=args.job, interval_s=interval_s)))
     subprocess.run(["launchctl", "enable", service], check=True)

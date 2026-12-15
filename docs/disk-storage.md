@@ -14,11 +14,23 @@ reconciles storage, then holds the build/prune lease until COMMAND exits.
 Without overrides, the wrapper enrolls a dedicated session-cache parent and
 chooses a stable child per worktree. On this Linux host it prefers the writable
 `/mnt/build` volume, falling back to the user cache directory when unavailable.
-Set `AUGMENTAGENT_BUILD_PARENT` to place that
+Set `AUGMENTAGENT_BUILD_VOLUME` to place gate, session, verifier and VM scratch
+output on one owned volume; see [relocation and production rollout](build-volume.md).
+`AUGMENTAGENT_BUILD_PARENT` can independently place that
 parent on a build volume, `CARGO_TARGET_DIR` for a specific cache, or
 `AUGMENTAGENT_STORAGE_BIN` for a supporting binary during bootstrap.
 Do not start an external `CARGO_TARGET_DIR=... cargo ...` build outside this
-wrapper. The wrapper contains test temporary files under the target's `tmp/` on the
+wrapper (#1754). `disk build` refuses a `--target-dir` inside its child command,
+because Cargo would write to that directory instead of the leased one. In Claude
+Code, the project hook `scripts/cargo-target-guard.py` blocks bare `cargo` with
+`CARGO_TARGET_DIR=`/`CARGO_BUILD_TARGET_DIR=` or `--target-dir`; prefix
+`AUGMENTAGENT_ALLOW_UNMANAGED_TARGET=1` only to bootstrap the storage commands.
+Whatever slips past (other clients, `bash -c`, exported variables) is listed by
+`augmentagent disk status`: Cargo caches directly inside a volume that holds a
+managed build parent, owned by no registration, marker, or housekeeping root.
+`disk status --unmanaged [--json]` prints only that list, with size, idle days,
+and an `augmentagent disk register --root DIR --abandoned` suggestion; `disk prune`
+prints the count. Nothing adopts or deletes them automatically. The wrapper contains test temporary files under the target's `tmp/` on the
 measured filesystem and reclaims scratch before its next admission. It defaults
 dev/test debuginfo to zero and strips provider secrets
 from build subprocesses using the gate policy. It also finds the deployed
@@ -40,10 +52,83 @@ their private scratch-image ownership and aggregate growth reservations; they
 check the configured admission/free-space floor before and during execution.
 The bridge, descendant supervisor, and QEMU share the locked descriptor, so
 canceling a model cannot unlock storage before its build descendants exit.
+Managed `disk build` commands also inherit the actual global, target and
+reservation lock descriptions through `JARVIS_STORAGE_LEASE_FD` and
+`JARVIS_STORAGE_LEASE_FDS`. Trusted brokers must forward that exact descriptor
+set to their supervisor and VM, rather than reopening lock paths. Canceling the
+manager cannot release a surviving descendant's inherited exclusions; failed
+spawn closes the exported duplicates without retaining a nonexistent worker.
+
+Python brokers must explicitly forward the open descriptors through each
+`subprocess.Popen` hop; its default descriptor handling closes them even when
+lease environment metadata is inherited:
+
+```python
+raw = (os.environ.get("JARVIS_STORAGE_LEASE_FDS")
+       or os.environ.get("JARVIS_STORAGE_LEASE_FD", ""))
+fds = tuple(int(value) for value in raw.split(",") if value)
+child = subprocess.Popen(argv, pass_fds=fds)
+```
+
+This example inherits the matching environment as well. A broker that constructs
+its own child environment must preserve the descriptor metadata with those same
+open descriptions. Missing or stale descriptors must refuse launch; clearing the
+metadata or reopening lock paths does not preserve the original lease. Exercise
+broker tests through the managed wrapper, including controller death and
+verification that the lease stays held until descendant cleanup completes.
+
+For managed `disk build` commands, export ownership commits when the OS spawn
+succeeds, before waiting for the worker. Cancellation while waiting preserves
+that export. A later failed spawn cannot reset an earlier worker's ownership.
+
 Repository `cargo-managed.sh` tool requests map to managed Cargo inside the VM;
 they never execute a candidate-controlled host wrapper. Deterministic host gates
 and explicit host/legacy builders retain verified target leases and parent-proof
 checks. No model output can opt into the narrower admission path.
+
+Shared CI admission (`admit_ci`) boots the build VM, so it waits up to 300 s for
+the deployment exclusion and the build lease instead of failing on the first
+busy attempt (#1816). Each attempt takes both or neither, so a waiting CI run
+never holds the deployment lock while the build lease is busy. On timeout it
+defers with the busy lock's existing `retry CI admission` text.
+
+Isolated shared CI also records a private cleanup hold before its supervisor
+starts. The hold binds the exact source, controller and target directories to
+the resource identity observed at admission, before the command is released.
+An immutable admission receipt is separate from the mutable completion result.
+A damaged completion keeps CI unverified, while intact original admission and
+a matching live kernel proof can still establish safe storage cleanup.
+A completed process or cleanup log alone does not release that ownership:
+normal completion verifies the same kernel scope is quiescent first. A
+resource refusal before admission can release unused storage only when the
+supervisor has reaped its descendants and never received the launch token.
+
+One shared implementation backs the whole of admission. channel-core owns the
+per-user coordination directory, the admission lock taken inside it and the
+physical-directory leases that live in it (`storage_coordination`, published as
+`storage_leases`), the mandatory CI cleanup reconciliation that lock performs
+(`build_storage_ci_holds`), the growth-reservation ledger layered on it
+(`storage_reservations`) and the ownership fence for controller-private source
+checkouts (`storage_checkout`). An Autoship capacity path outside the CLI
+therefore admits against the same namespace, the same ledger and the same
+cleanup authority instead of starting a second one. The CLI re-exports those
+types rather than defining its own, and keeps only what is specific to it:
+the build gate's disk inventory, the committed Git export, the independently
+pinned harness overlay and contract validation. Every admission still
+reconciles abandoned holds using the original admission proof. Sharing
+admission does not enroll native retained sessions or make ephemeral
+reservation files durable across reboot.
+
+If teardown cannot be proven, CI preserves its source checkout, controller and
+supervisor receipts. The hold survives controller descriptor loss. Every new
+managed storage admission reconciles abandoned holds under the existing
+allocation lock, using the original resource identity and kernel evidence.
+Missing, corrupt, replaced or foreign ownership/admission evidence defers builds and pruning; it
+does not trigger code repair, spend a model call, or change shipping allowance.
+Do not delete hold files, inherited locks or retained checkouts to make an
+admission succeed. Recovery must establish the original correlation and
+positive teardown evidence. The normal updater and worker must use the
+compatible storage implementation before these holds are written.
 
 For ad hoc session names, opt a dedicated build parent into discovery once:
 
@@ -95,8 +180,15 @@ final floor, before consuming the remaining reserve.
 A refused admission remains an infrastructure failure. `disk-reconcile.json`
 records the last admission's measured before/after space and cleanup results.
 `disk-prune-last.json` records periodic cleanup outcomes and fresh filesystem readings.
-The daily pruner and pressure-triggered health reconciliation use the same
-exclusion and report deferral when a build owns the lease. The updater uses
+Periodic pruning serializes maintenance passes with `disk-prune.lock`. Each
+target must independently yield its physical target/profile leases and pass
+the existing compiler checks before cleanup; busy targets are reported and
+skipped while unrelated idle targets can be reclaimed. Pressure-triggered
+health reconciliation retains the same physical target exclusions and
+per-filesystem reservation accounting. Public `disk prune --json` reports a
+`pruned` or `deferred` outcome per root, the explanatory verdict in `detail`,
+and `freed_bytes`. A mixed pass completes successfully while naming busy roots.
+The updater uses
 `disk build` for release builds once the deployed binary
 supports it, and never falls back to deleting a cache outside the pruner's lease.
 
@@ -119,22 +211,49 @@ the disk, admission still refuses rather than lowering the reserve. Reclaimed
 dependencies can make the next build slower, but do not require relocating or
 replacing the deployed executable.
 
+For a specific build admission, pressure cleanup considers only filesystems
+containing that writer's monitored target, profile, and scratch paths. A release
+build blocked on the root filesystem does not pressure-delete warm Cargo caches
+on an unrelated build volume, even if that volume is also below the same
+threshold. Multiple monitored filesystems remain independently eligible, and
+unknown or empty filesystem scope refuses cleanup. Discovering `disk prune`
+continues proactive pressure cleanup across all owned build filesystems. A
+filesystem with no eligible cache still refuses admission; this does not change
+the free-space floor, growth reservation, ownership, or live-build exclusions.
+
 The same pass retires registered Autoship worktrees under
 `.self-improve-worktrees` after 24 hours without writes. It holds the fresh,
 resume, and per-PR run locks, requires HEAD to be reachable from `origin/main`,
 and requires a clean tracked, untracked, and ignored-file inventory. Git locks,
 process references (including working directories), and unavailable evidence
 keep the checkout. Compiler inventory and readable process status/command lines
-are mandatory. For these reproducible resources only, permission-denied
-ptrace handles (`exe`, `cwd`, `fd`) from non-dumpable login/key agents are
-optional; otherwise normal SSH sessions would freeze all cleanup. Visible
-references still protect resources, and rollback snapshot retention retains
-its stricter all-reference policy. Removal uses `git worktree remove` without force and retains
+are mandatory. Permission-denied ptrace handles (`exe`, `cwd`, `fd`) from
+non-dumpable login/key agents are optional; otherwise normal SSH sessions
+would freeze all cleanup. Visible references still protect resources, and
+rollback snapshot retention applies the same reference policy (#1753). Removal uses `git worktree remove` without force and retains
 branches. External or unrecognized worktrees, unmerged commits (including
 squash-merged heads without ancestry proof), dirty work, and ignored private
 files are preserved; a deleted remote branch alone is not proof of safety.
 
-## Updates during auto-ship (Linux)
+## Updates during auto-ship
+
+Auto-ship runs only in the `augmentagent auto-pr-worker` process (#2275). The
+daemon never hosts the loop on any OS, and `AUGMENTAGENT_AUTOPR_EXTERNAL` is
+deprecated: it is accepted, ignored and logged as a warning. Remove it from
+`.env` and unit files.
+
+On macOS, `install-autostart.sh` and the updater provision the
+`com.nolanmak.augmentagent.autopr` LaunchAgent with the same command, working
+directory, daemon environment, dry-run setting and logs as the Linux unit below.
+launchd restarts it on any non-zero exit, including 75 when it loads a new
+executable, and leaves a disabled worker's exit 0 stopped. An unchanged plist is
+not reloaded, so an update tick never interrupts a running worker. The native VM
+policy selection is Linux-only and is not applied to the macOS worker. Until a
+Mac's daemon restarts onto this build, an older daemon can still hold the
+auto-ship supervisor lock; the new worker then exits with an error and launchd
+retries it until the lock is free.
+
+On Linux:
 
 The updater provisions `augmentagent-autopr.service` and a daemon drop-in without
 changing its ExecStart. The independently managed worker uses the daemon's
@@ -144,15 +263,13 @@ CPU/memory/task budget across both processes. The worker inherits the daemon's
 run-resource delegation so native builds keep their per-run limits.
 Provisioning enables the worker but
 does not start it alongside a legacy embedded loop: first startup is ordered
-after the daemon restart. The initial legacy run may still defer this migration.
+after the daemon restart.
 
 After migration, a daemon restart leaves the worker and its child processes
-alive. The updater bypasses in-flight restart deferral only after verifying the
-actual daemon's external-worker mode, process birth identity, separate service
-cgroup, and ownership of every held fresh/resume run lock. Unknown or legacy
-owners retain the existing restart deferral. The worker detects an executable
-replacement but finishes its active run and persists accounting before reloading
-between runs. A supervisor lock prevents two new workers from polling at once.
+alive. The updater never defers a daemon restart for an auto-ship run (#2271);
+a held fresh/resume run lock only keeps the gate-cache trim away. The worker
+detects an executable replacement but finishes its active run and persists
+accounting before reloading between runs. A supervisor lock prevents two new workers from polling at once.
 
 `disk build` exits 75 for contention, 73 for capacity/budget refusal, and 76 when
 preflight cannot establish safety. The updater logs these as distinct deferrals,
@@ -170,12 +287,26 @@ The helper creates a consistent compressed SQLite copy, optional release binary,
 and ownership manifest. It runs retention around creation. Snapshot allocation
 shares the build lease and reserves space for simultaneous plain/compressed
 copies, the binary, and the final free-space floor. The storage budget
-`AUGMENTAGENT_DEPLOY_MAX_GB` defaults to 8 GiB; admission conservatively reserves
-the uncompressed input plus binary. The newest `AUGMENTAGENT_DEPLOY_KEEP`
-snapshots (default two) and snapshots younger than 48 hours are retained. If
-protected data exhausts the budget, creation refuses rather than growing it.
-Retention orders snapshots by the manifest creation date; pinning or unpinning
-does not change which rollback points count as newest.
+`AUGMENTAGENT_DEPLOY_MAX_GB` (default 8 GiB) is checked against the new
+snapshot's exact size once it is written, not an estimate (#1815).
+
+Retention keeps the newest `AUGMENTAGENT_DEPLOY_KEEP` (default two) snapshots
+*per source database*; each manifest records `source_db`. Manifests written
+before that form one legacy group, which stops holding keep slots once that
+many tagged snapshots are newer than all of it; a group whose database file is
+gone stops too. While under budget, snapshots younger than 48 hours are also
+retained. Over budget, the budget wins: unpinned, unreferenced snapshots
+outside the keep slots are evicted oldest first until the total fits, and
+nothing is evicted if even that would not fit. Creation evicts only after the
+new copy is complete, so a failed copy never costs a rollback point. Forensic
+evidence counts toward the budget and is never evicted for it. When protected
+material alone fills the budget, `deploy snapshot` refuses, names each blocker
+(`pinned`, `referenced`, `reference probe unavailable`, `forensic evidence`,
+`newest for its database`, `newest legacy snapshot`), and tells agents to
+report it rather than unpin or raise the cap; `autopr-health` raises
+`snapshot-budget` for the owner. Retention orders snapshots by the manifest
+creation date; pinning or unpinning does not change which rollback points
+count as newest.
 
 ```sh
 augmentagent deploy pin SNAPSHOT --reason 'current rollback point'
@@ -184,7 +315,13 @@ augmentagent deploy prune --dry-run --json
 ```
 
 Pins, running executables, open files, command arguments, and service references
-prevent expiry. Unreadable reference evidence keeps candidates. Unknown folders
+prevent expiry. Unreadable reference evidence keeps candidates; the one
+exception is the permission wall the kernel puts around non-dumpable login/key
+agents (`sshd`, `ssh-agent`, `(sd-pam)`), whose `exe`/`cwd`/`fd` are denied even
+to their own user while their status and command line stay readable (#1753).
+Each kept snapshot says why: `kept: pinned`, `kept: referenced`, or
+`kept: reference probe unavailable (<first blocker>; +N more)`. A pin is
+reported ahead of the others. Over budget with nothing evictable, prune prints one `kept:` line per blocker and `over budget: … nothing evictable`. Unknown folders
 under the snapshot root are preserved. Stray backup deletion still requires
 `--strays --yes`.
 

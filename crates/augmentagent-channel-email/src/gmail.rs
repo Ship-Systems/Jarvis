@@ -115,6 +115,19 @@ pub trait GmailApi: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// #2332 — the image attachments of one message, as (lower-case
+    /// extension, bytes), at most `max`, for the drafter to look at. Best
+    /// effort: a failure yields fewer images, never an error. The default
+    /// returns none so test fakes need not model attachments.
+    async fn image_attachments(
+        &self,
+        _entity_id: &str,
+        _message_id: &str,
+        _max: usize,
+    ) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+
     /// Create a reply draft. Returns the draft ID.
     async fn create_draft(
         &self,
@@ -141,6 +154,59 @@ pub trait GmailApi: Send + Sync {
         let _ = cc;
         self.create_draft(entity_id, to, subject, body, thread_id)
             .await
+    }
+
+    /// Create the draft of a queued compose attempt (#2388), stamping
+    /// `compose_key` into the [`COMPOSE_KEY_HEADER`] MIME header so a later
+    /// attempt at the same compose adopts this draft instead of writing a
+    /// second one. Default impl drops the key and delegates to
+    /// [`create_draft`], so test fakes keep compiling.
+    async fn create_keyed_draft(
+        &self,
+        entity_id: &str,
+        to: &str,
+        subject: &str,
+        body: &str,
+        thread_id: Option<&str>,
+        compose_key: &str,
+    ) -> Result<String, GmailError> {
+        let _ = compose_key;
+        self.create_draft(entity_id, to, subject, body, thread_id).await
+    }
+
+    /// The drafts that could be the compose `identity` describes (#2388) —
+    /// narrowing only, see [`DraftCandidate::could_be`]. Default impl finds
+    /// nothing, so a fake that doesn't model drafts reconciles as `Absent`.
+    async fn find_compose_drafts(
+        &self,
+        entity_id: &str,
+        identity: &ComposeIdentity<'_>,
+    ) -> Result<Vec<DraftCandidate>, GmailError> {
+        let _ = (entity_id, identity);
+        Ok(Vec::new())
+    }
+
+    /// Whether the compose `identity` describes already has a draft in the
+    /// mailbox (#2388). A candidate is adopted only when it carries exactly
+    /// this compose's [`COMPOSE_KEY_HEADER`] value: matching recipients and
+    /// subject are how candidates are found, never why one is reused.
+    async fn reconcile_compose_draft(
+        &self,
+        entity_id: &str,
+        identity: &ComposeIdentity<'_>,
+    ) -> DraftReconciliation {
+        let key = compose_key(identity);
+        let found = match self.find_compose_drafts(entity_id, identity).await {
+            Ok(found) => found,
+            Err(e) => return DraftReconciliation::LookupFailed(e.to_string()),
+        };
+        let mut keyed: Vec<DraftCandidate> =
+            found.into_iter().filter(|c| c.compose_key.as_deref() == Some(key.as_str())).collect();
+        match keyed.len() {
+            0 => DraftReconciliation::Absent,
+            1 => DraftReconciliation::Adopted(keyed.remove(0)),
+            _ => DraftReconciliation::Ambiguous(keyed),
+        }
     }
 
     /// Replace an existing draft's content. Returns the NEW draft id — the
@@ -237,6 +303,12 @@ impl ComposioClient {
         let email = crate::google::email_of(entity_id)?;
         let built = self.google.get_or_init(|| {
             crate::google::GoogleGmail::from_env()
+                .map(|g| match &self.rate_limit_store {
+                    // #1833 D12 — the daemon's store also receives each
+                    // Gmail-direct message's sender authentication.
+                    Some(store) => g.with_sender_auth_store(Arc::clone(store)),
+                    None => g,
+                })
                 .map(Arc::new)
                 .map_err(|e| e.to_string())
         });
@@ -839,6 +911,7 @@ impl ComposioClient {
                         body,
                         thread_id,
                         attachments: &local,
+                        compose_key: None,
                     },
                 )
                 .await;
@@ -850,7 +923,8 @@ impl ComposioClient {
         let mut args = serde_json::json!({
             "recipient_email": first,
             "subject": subject,
-            "body": body,
+            "body": crate::draft_body::plaintext(body),
+            "is_html": false,
         });
         if !rest.is_empty() {
             args["extra_recipients"] = serde_json::json!(rest);
@@ -928,6 +1002,7 @@ impl ComposioClient {
                         body,
                         thread_id,
                         attachments: &local,
+                        compose_key: None,
                     },
                 )
                 .await;
@@ -988,9 +1063,39 @@ impl ComposioClient {
         max_pages: u32,
         sleep_between_pages: Option<Duration>,
     ) -> Result<Vec<Email>, GmailError> {
+        let hits = self
+            .fetch_paged_hits(entity_id, query, max_total, max_pages, sleep_between_pages)
+            .await?;
+        Ok(hits.into_iter().map(|h| h.email).collect())
+    }
+
+    /// [`GmailApi::fetch_with_query`] that keeps each message's Gmail labels
+    /// (#2040), so `gmail search` can tell an unsent draft from a sent reply.
+    pub async fn search_hits(
+        &self,
+        entity_id: &str,
+        query: &str,
+        max_total: u32,
+    ) -> Result<Vec<SearchHit>, GmailError> {
+        if let Some(route) = self.google_route(entity_id) {
+            let (g, email) = route?;
+            return g.search_hits(&email, query, max_total).await;
+        }
+        self.fetch_paged_hits(entity_id, query, max_total, 10, None)
+            .await
+    }
+
+    async fn fetch_paged_hits(
+        &self,
+        entity_id: &str,
+        query: &str,
+        max_total: u32,
+        max_pages: u32,
+        sleep_between_pages: Option<Duration>,
+    ) -> Result<Vec<SearchHit>, GmailError> {
         const PAGE_SIZE: u32 = 20;
 
-        let mut collected: Vec<Email> = Vec::new();
+        let mut collected: Vec<SearchHit> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut page_token: Option<String> = None;
 
@@ -1018,12 +1123,13 @@ impl ComposioClient {
             let returned = msgs.len();
 
             let mut new_this_page = 0usize;
-            for m in msgs {
+            for mut m in msgs {
+                let labels = std::mem::take(&mut m.label_ids);
                 if let Some(email) = m.into_email(entity_id) {
                     // Dedup by message id: a repeated message never gets added
                     // twice, no matter how many times Composio re-serves it.
                     if seen.insert(email.message_id.clone()) {
-                        collected.push(email);
+                        collected.push(SearchHit { email, labels });
                         new_this_page += 1;
                         if collected.len() >= max_total as usize {
                             break;
@@ -1269,6 +1375,157 @@ fn thread_subject(messages: &[Email]) -> ThreadSubject {
         .copied()
         .unwrap_or(first);
     ThreadSubject::Original(oldest.subject.clone())
+}
+
+// ----- #2388: compose identity, its key, and draft reconciliation ----------
+
+/// The MIME header a queued compose stamps its idempotency key into, so a
+/// retried attempt recognises the draft it already created.
+pub const COMPOSE_KEY_HEADER: &str = "X-AugmentAgent-Compose-Key";
+
+/// How many candidate drafts a lookup considers — the walk is per-draft on
+/// the Google transport.
+pub(crate) const MAX_DRAFT_CANDIDATES: usize = 10;
+
+/// Everything that decides whether two queued compose attempts are the same
+/// draft (#2388).
+#[derive(Debug, Clone, Copy)]
+pub struct ComposeIdentity<'a> {
+    pub entity_id: &'a str,
+    /// The thread the compose replies on; `None` for a fresh compose.
+    pub thread_id: Option<&'a str>,
+    pub to: &'a str,
+    pub subject: &'a str,
+    pub body: &'a str,
+}
+
+/// `sha256(entity, thread?, recipients, subject, sha256(body))`, hex — the
+/// value a queued compose puts in [`COMPOSE_KEY_HEADER`]. The body rides in
+/// as its own digest, so the key never carries draft text into a MIME header
+/// or a log line; fields are length-prefixed and an absent thread gets its
+/// own tag, so no two identities collide by concatenation; recipients and
+/// subject are normalised, so the same compose re-queued from differently
+/// formatted headers keys the same.
+pub fn compose_key(identity: &ComposeIdentity<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    hash_field(&mut h, identity.entity_id.trim());
+    if let Some(thread) = compose_thread(identity) {
+        h.update([1u8]);
+        hash_field(&mut h, thread);
+    } else {
+        h.update([0u8]);
+    }
+    hash_field(&mut h, &compose_recipients(identity.to).join(","));
+    hash_field(&mut h, &normalize_subject(identity.subject));
+    let body = Sha256::digest(crate::draft_body::plaintext(identity.body).as_bytes());
+    hash_field(&mut h, &hex::encode(body));
+    hex::encode(h.finalize())
+}
+
+fn hash_field(h: &mut sha2::Sha256, value: &str) {
+    use sha2::Digest;
+    h.update((value.len() as u64).to_be_bytes());
+    h.update(value.as_bytes());
+}
+
+/// The identity's thread, or `None` when it names none — a blank thread id
+/// is no thread, not a thread called "".
+fn compose_thread<'a>(identity: &ComposeIdentity<'a>) -> Option<&'a str> {
+    identity.thread_id.map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// Recipients in the form two equivalent compose attempts agree on: bare
+/// addresses, lower-cased, sorted and de-duplicated.
+fn compose_recipients(to: &str) -> Vec<String> {
+    let mut addrs: Vec<String> = split_recipients(to).iter().map(|a| a.to_lowercase()).collect();
+    addrs.sort();
+    addrs.dedup();
+    addrs
+}
+
+/// The provider-side narrowing for a candidate search: `None` when the
+/// identity names a thread, because neither transport can query drafts by
+/// thread. A hint only — both transports re-check every candidate with
+/// [`DraftCandidate::could_be`], so ignoring it stays correct, just slower.
+pub(crate) fn compose_candidate_query(identity: &ComposeIdentity<'_>) -> Option<String> {
+    if compose_thread(identity).is_some() {
+        return None;
+    }
+    let mut terms: Vec<String> = compose_recipients(identity.to).iter().map(|a| format!("to:{a}")).collect();
+    let subject = normalize_subject(identity.subject);
+    if !subject.is_empty() {
+        terms.push(format!("subject:\"{}\"", subject.replace('"', "")));
+    }
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// A draft a compose-key lookup is considering adopting (#2388).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftCandidate {
+    pub draft_id: String,
+    /// The thread the draft replies on; `None` for a standalone draft (Gmail
+    /// gives those a thread of their own, `threadId` == message id).
+    pub thread_id: Option<String>,
+    /// `To` and `Subject` as the provider returned them.
+    pub to: String,
+    pub subject: String,
+    /// The [`COMPOSE_KEY_HEADER`] value the draft carries, when it has one.
+    pub compose_key: Option<String>,
+}
+
+impl DraftCandidate {
+    /// Whether this draft is worth reading the compose key of: it sits on the
+    /// identity's thread, or — for a compose with no thread — goes to the same
+    /// recipients under the same subject. Narrowing only; adoption needs the
+    /// exact key, because a draft matching on subject and recipients may well
+    /// be one the owner typed.
+    pub fn could_be(&self, identity: &ComposeIdentity<'_>) -> bool {
+        match compose_thread(identity) {
+            Some(thread) => self.thread_id.as_deref() == Some(thread),
+            None => {
+                compose_recipients(&self.to) == compose_recipients(identity.to) && normalize_subject(&self.subject) == normalize_subject(identity.subject)
+            }
+        }
+    }
+}
+
+/// What a compose-key lookup found in the mailbox (#2388).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftReconciliation {
+    /// No draft carries this compose key: the attempt may create one.
+    Absent,
+    /// Exactly one draft carries it: adopt it instead of drafting a second
+    /// copy of the same compose.
+    Adopted(DraftCandidate),
+    /// Several drafts carry it — retrying cannot make the mailbox
+    /// unambiguous, so the attempt stops and a human picks.
+    Ambiguous(Vec<DraftCandidate>),
+    /// The mailbox could not be searched, so whether a draft already exists
+    /// is unknown: creating one risks the duplicate the key exists to stop.
+    LookupFailed(String),
+}
+
+/// One `GMAIL_LIST_DRAFTS` / `drafts.get` entry as a [`DraftCandidate`], or
+/// `None` when it carries no draft id to adopt. The message decodes through
+/// [`FetchMessage`], which already reads `payload.headers` case-insensitively
+/// and degrades leniently on Composio response drift.
+pub(crate) fn draft_candidate(draft: &serde_json::Value) -> Option<DraftCandidate> {
+    let draft_id = draft.get("id").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty())?.to_string();
+    let message: FetchMessage = draft.get("message").cloned().and_then(|m| serde_json::from_value(m).ok()).unwrap_or_default();
+    let header = |name: &str, top: &Option<String>| message.header(name).or_else(|| top.clone()).unwrap_or_default();
+    Some(DraftCandidate {
+        draft_id,
+        // A standalone draft's thread is its own message: treat it as no
+        // thread, the way `get_draft_thread_id` does.
+        thread_id: match (&message.message_id, &message.thread_id) {
+            (Some(m), Some(t)) if m != t => Some(t.clone()),
+            _ => None,
+        },
+        to: header("To", &message.to),
+        subject: header("Subject", &message.subject),
+        compose_key: message.header(COMPOSE_KEY_HEADER),
+    })
 }
 
 #[cfg(test)]
@@ -1973,6 +2230,41 @@ mod tests {
     // ---- #439: multi-recipient / cc / bcc land as the array params Composio
     // actually accepts, not a comma-joined `recipient_email` string ----
 
+    // ---- #2332: image attachments for the drafter ----
+
+    #[test]
+    fn draft_image_ext_takes_only_formats_the_models_open() {
+        let meta = |name: Option<&str>, mime: Option<&str>| AttachmentMeta {
+            filename: name.map(str::to_string),
+            mime_type: mime.map(str::to_string),
+            attachment_id: Some("A1".into()),
+        };
+        assert_eq!(draft_image_ext(&meta(Some("Plan.PNG"), Some("image/png"))).as_deref(), Some("png"));
+        assert_eq!(draft_image_ext(&meta(Some("photo.jpeg"), None)).as_deref(), Some("jpeg"));
+        assert_eq!(draft_image_ext(&meta(Some("scan.jpg"), Some("application/octet-stream"))).as_deref(), Some("jpg"));
+        // No usable name: the type decides.
+        assert_eq!(draft_image_ext(&meta(None, Some("image/webp"))).as_deref(), Some("webp"));
+        assert_eq!(draft_image_ext(&meta(Some("noext"), Some("IMAGE/GIF; name=x"))).as_deref(), Some("gif"));
+        // Not an image, an unsupported image, or a name that lies about its type.
+        assert_eq!(draft_image_ext(&meta(Some("r.pdf"), Some("application/pdf"))), None);
+        assert_eq!(draft_image_ext(&meta(Some("IMG_1.HEIC"), Some("image/heic"))), None);
+        assert_eq!(draft_image_ext(&meta(Some("logo.svg"), Some("image/svg+xml"))), None);
+        assert_eq!(draft_image_ext(&meta(Some("report.png"), Some("application/pdf"))), None);
+        assert_eq!(draft_image_ext(&meta(None, None)), None);
+    }
+
+    #[tokio::test]
+    async fn image_attachments_downloads_nothing_for_a_message_without_images() {
+        let resp = r#"{"successful":true,"data":{"messageId":"m1","attachmentList":[{"attachmentId":"A1","filename":"r.pdf","mimeType":"application/pdf"}]}}"#;
+        // The capturing server answers one request: a second (a download)
+        // would fail the listing-only expectation by yielding an image.
+        let (addr, captured) = spawn_capturing_http(resp).await;
+        let client = ComposioClient::new("ak_fake".into()).with_base_url(format!("http://{addr}"));
+        assert!(client.image_attachments("entity-x", "m1", 4).await.is_empty());
+        let raw = captured.await.expect("request captured");
+        assert!(raw.contains("GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID"), "{raw}");
+    }
+
     // ---- #937: list_attachments / get_attachment_file / download_url ----
 
     #[tokio::test]
@@ -2068,6 +2360,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn draft_legacy_breaks_are_plaintext_newlines_on_the_wire() {
+        let (addr, captured) = spawn_capturing_http(r#"{"successful":true,"data":{"id":"synthetic-draft"}}"#).await;
+        let client = ComposioClient::new("synthetic".into()).with_base_url(format!("http://{addr}"));
+        client.create_draft_with_attachment("synthetic-account", "recipient@example.test", "Synthetic reply",
+            "Hello,<br/><br />First & second < quarter.", Some("synthetic-thread"), &[],
+            &["copy@example.test".into()], &[]).await.unwrap();
+        let request = captured.await.unwrap();
+        let body = request.split_once("\r\n\r\n").unwrap().1;
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(value["arguments"]["body"], "Hello,\n\nFirst & second < quarter.");
+        assert_eq!(value["arguments"]["thread_id"], "synthetic-thread");
+        assert_eq!(value["arguments"]["cc"], serde_json::json!(["copy@example.test"]));
+    }
+
+    #[tokio::test]
     async fn create_draft_splits_to_into_recipient_email_and_extra_recipients() {
         let resp = r#"{"successful":true,"data":{"response_data":{"id":"DRAFT439"}}}"#;
         let (addr, captured) = spawn_capturing_http(resp).await;
@@ -2119,6 +2426,8 @@ mod tests {
         assert!(args.get("extra_recipients").is_none());
         assert!(args.get("cc").is_none());
         assert!(args.get("bcc").is_none());
+        // #2388: only a queued compose stamps a compose key.
+        assert!(args.get("extra_headers").is_none());
     }
 
     #[tokio::test]
@@ -2131,6 +2440,60 @@ mod tests {
         assert!(matches!(err, GmailError::Invalid(_)), "got: {err}");
     }
 
+    // ---- #2388: the compose key on the Composio transport ----
+
+    #[tokio::test]
+    async fn a_queued_compose_draft_stamps_its_key_as_an_extra_header() {
+        let resp = r#"{"successful":true,"data":{"response_data":{"id":"d-keyed"}}}"#;
+        let (addr, captured) = spawn_capturing_http(resp).await;
+        let client = ComposioClient::new("ak_fake".into()).with_base_url(format!("http://{addr}"));
+
+        let id = client.create_keyed_draft("entity-x", "dana@example.com", "Ground floor", "Body text", Some("t-1"), "key-abc").await;
+        assert_eq!(id.expect("a keyed draft must be created"), "d-keyed");
+
+        let raw = captured.await.expect("request captured");
+        let json_start = raw.find("\r\n\r\n").expect("has body") + 4;
+        let v: serde_json::Value = serde_json::from_str(&raw[json_start..]).expect("json body");
+        assert_eq!(v["arguments"]["extra_headers"][COMPOSE_KEY_HEADER], "key-abc");
+        assert_eq!(v["arguments"]["thread_id"], "t-1");
+    }
+
+    #[tokio::test]
+    async fn a_composio_listing_adopts_only_the_draft_whose_key_header_matches() {
+        let identity = ComposeIdentity { entity_id: "entity-x", thread_id: Some("t-1"), to: "Dana Example <dana@example.com>", subject: "Ground floor", body: "Body text" };
+        // The listing holds this compose's key on another thread, an unkeyed
+        // draft on the target thread, and the draft actually written for it.
+        let key = compose_key(&identity);
+        let draft = |id: &str, thread: &str, k: Option<&str>| {
+            let mut headers = vec![
+                serde_json::json!({"name": "To", "value": "dana@example.com"}),
+                serde_json::json!({"name": "Subject", "value": "Ground floor"}),
+            ];
+            if let Some(k) = k {
+                headers.push(serde_json::json!({"name": COMPOSE_KEY_HEADER, "value": k}));
+            }
+            serde_json::json!({"id": id, "message": {"id": format!("m-{id}"), "threadId": thread, "payload": {"headers": headers}}})
+        };
+        let listing = serde_json::json!({"successful": true, "data": {"drafts": [
+            draft("d-elsewhere", "t-9", Some(&key)),
+            draft("d-unkeyed", "t-1", None),
+            draft("d-keyed", "t-1", Some(&key)),
+        ]}})
+        .to_string();
+        // The shared mock takes a `&'static str`; the key is computed, so the
+        // body cannot be a literal — one small leak per test run.
+        let addr = spawn_repeating_http(200, Box::leak(listing.into_boxed_str()), "").await;
+        let client = ComposioClient::new("ak_fake".into()).with_base_url(format!("http://{addr}"));
+
+        match client.reconcile_compose_draft("entity-x", &identity).await {
+            DraftReconciliation::Adopted(c) => {
+                assert_eq!(c.draft_id, "d-keyed");
+                assert_eq!(c.thread_id.as_deref(), Some("t-1"));
+            }
+            other => panic!("the keyed draft on the target thread must be adopted, got {other:?}"),
+        }
+    }
+
     // ---- #331: dedup + timestamp regressions ----
     //
     // Composio returned the same message (one messageId) across pages while
@@ -2140,6 +2503,33 @@ mod tests {
     // asserts: (1) the result is deduped to a single message, (2) the loop
     // terminates (token-advance guard, not the page cap), and (3) the
     // `messageTimestamp` field populates Email.date.
+    #[tokio::test]
+    async fn search_hits_keep_gmail_labels_so_a_draft_is_not_a_sent_reply() {
+        // #2040: a saved reply draft and a sent reply looked identical in
+        // `gmail search`; Composio returns `labelIds`, which must survive.
+        let body = r#"{"data":{"messages":[
+            {"id":"D1","from":"me@example.com","subject":"Re: invite","messageText":"draft","labelIds":["DRAFT"]},
+            {"id":"S1","from":"me@example.com","subject":"Re: invite","messageText":"sent","labelIds":["SENT","IMPORTANT"]},
+            {"id":"X1","from":"a@example.com","subject":"invite","messageText":"odd","labelIds":"INBOX"}
+        ]}}"#;
+        let addr = spawn_repeating_http(200, body, "").await;
+        let client = ComposioClient::new("ak_fake".into()).with_base_url(format!("http://{addr}"));
+        let hits = client.search_hits("entity-x", "subject:invite", 3).await.unwrap();
+        let got: Vec<(&str, bool, Vec<&str>)> = hits
+            .iter()
+            .map(|h| (h.email.message_id.as_str(), h.is_draft(), h.labels.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("D1", true, vec!["DRAFT"]),
+                ("S1", false, vec!["SENT", "IMPORTANT"]),
+                ("X1", false, vec![]),
+            ],
+            "labels kept per hit; a malformed labelIds is empty, not a failed decode"
+        );
+    }
+
     #[tokio::test]
     async fn fetch_with_query_dedups_repeated_message_and_parses_timestamp() {
         let body = r#"{"data":{"messages":[{"id":"MSG1","from":"me@example.com","subject":"Invoice #35","messageTimestamp":"2026-01-17T21:11:09Z","messageText":"hi"}],"nextPageToken":"STUCK_CURSOR"}}"#;
@@ -2188,6 +2578,25 @@ mod tests {
         assert_eq!(emails[0].message_id, "MSG9");
         // The epoch-ms number is stringified into date (parse_date_ms handles it).
         assert_eq!(emails[0].date, "1737147069000");
+    }
+
+    /// #1833 D12 — Composio-backed mail never gets a sender-auth record,
+    /// even when the payload carries a Google header: the gate sees `None`
+    /// and returns `sender_unauthenticated`.
+    #[tokio::test]
+    async fn composio_account_none() {
+        use std::sync::Arc;
+        let body = r#"{"data":{"messages":[{"id":"MSGC","from":"jane@work.example.test","subject":"hi","messageTimestamp":"2026-01-17T21:11:09Z","messageText":"hi","payload":{"headers":[{"name":"Authentication-Results","value":"mx.google.com; dmarc=pass header.from=work.example.test"}]}}]}}"#;
+        let addr = spawn_repeating_http(200, body, "").await;
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(db.path()).unwrap());
+        let client = ComposioClient::new("ak_fake".into())
+            .with_base_url(format!("http://{addr}"))
+            .with_rate_limit_store(Arc::clone(&store));
+        let emails = client.fetch_with_query("entity-composio", "in:inbox", 1).await.unwrap();
+        assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].message_id, "MSGC");
+        assert_eq!(store.email_sender_auth("MSGC").unwrap(), None);
     }
 
     #[tokio::test]
@@ -2987,6 +3396,36 @@ struct FetchMessage {
         deserialize_with = "de_lenient_attachments"
     )]
     attachment_list: Vec<AttachmentMeta>,
+    /// Gmail label ids (`DRAFT`, `SENT`, `INBOX`, ...) (#2040). Lenient for
+    /// the #331 reason: an odd shape yields no labels, never a failed decode.
+    #[serde(default, alias = "label_ids", deserialize_with = "de_lenient_labels")]
+    label_ids: Vec<String>,
+}
+
+/// A search result with the Gmail labels attached to it (#2040). `Email` has
+/// no label field, so search keeps them alongside: without them a saved draft
+/// reply in a thread reads exactly like a sent one.
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub email: Email,
+    pub labels: Vec<String>,
+}
+
+impl SearchHit {
+    /// Saved in Drafts and never sent.
+    pub fn is_draft(&self) -> bool {
+        self.labels.iter().any(|l| l == "DRAFT")
+    }
+}
+
+fn de_lenient_labels<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_array()
+        .map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect())
+        .unwrap_or_default())
 }
 
 /// One entry of Composio's `attachmentList` (#811 labels, #937 download).
@@ -3291,8 +3730,69 @@ impl FetchMessage {
     }
 }
 
+/// Smaller images are almost always icons, signature logos or tracking
+/// pixels, which tell the drafter nothing.
+const MIN_DRAFT_IMAGE_BYTES: usize = 5 * 1024;
+
+/// The extension to save an image attachment under, when it is a format the
+/// models can open: from the file name, else from an `image/<subtype>` type.
+pub(crate) fn draft_image_ext(meta: &AttachmentMeta) -> Option<String> {
+    use augmentagent_channel_core::images::PromptImages;
+    let mime = meta.mime_type.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let from_name = meta
+        .filename
+        .as_deref()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|ext| PromptImages::supports(ext));
+    if let Some(ext) = from_name {
+        // A named image, unless the provider says it is something else.
+        return (mime.is_empty() || mime.starts_with("image/") || mime == "application/octet-stream")
+            .then_some(ext);
+    }
+    mime.strip_prefix("image/")
+        .map(|subtype| subtype.split(';').next().unwrap_or_default().trim().to_string())
+        .filter(|ext| PromptImages::supports(ext))
+}
+
 #[async_trait]
 impl GmailApi for ComposioClient {
+    async fn image_attachments(
+        &self,
+        entity_id: &str,
+        message_id: &str,
+        max: usize,
+    ) -> Vec<(String, Vec<u8>)> {
+        let listed = match self.list_attachments(entity_id, message_id).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::debug!("image attachments not listed: {error}");
+                return Vec::new();
+            }
+        };
+        let mut images = Vec::new();
+        for meta in listed {
+            if images.len() >= max {
+                break;
+            }
+            let (Some(ext), Some(id)) = (draft_image_ext(&meta), meta.attachment_id.as_deref()) else {
+                continue;
+            };
+            let name = meta.filename.clone().unwrap_or_else(|| format!("image.{ext}"));
+            match self.fetch_attachment_bytes(entity_id, message_id, id, &name).await {
+                Ok((bytes, _))
+                    if bytes.len() >= MIN_DRAFT_IMAGE_BYTES
+                        && bytes.len() as u64 <= augmentagent_channel_core::images::PromptImages::MAX_BYTES =>
+                {
+                    images.push((ext, bytes));
+                }
+                Ok((bytes, _)) => tracing::debug!("image attachment skipped: {} bytes", bytes.len()),
+                Err(error) => tracing::debug!("image attachment not fetched: {error}"),
+            }
+        }
+        images
+    }
+
     async fn fetch_unread(
         &self,
         entity_id: &str,
@@ -3425,6 +3925,73 @@ impl GmailApi for ComposioClient {
     ) -> Result<String, GmailError> {
         self.create_draft_with_attachment(entity_id, to, subject, body, thread_id, &[], cc, &[])
             .await
+    }
+
+    /// `GMAIL_CREATE_EMAIL_DRAFT` has no raw-MIME input, so the compose key
+    /// goes in as an `extra_headers` argument. A tool shape that drops it
+    /// degrades to pre-#2388 behaviour (the lookup finds nothing and the
+    /// compose is drafted), never to a wrong adoption.
+    async fn create_keyed_draft(
+        &self,
+        entity_id: &str,
+        to: &str,
+        subject: &str,
+        body: &str,
+        thread_id: Option<&str>,
+        compose_key: &str,
+    ) -> Result<String, GmailError> {
+        if let Some(route) = self.google_route(entity_id) {
+            let (g, email) = route?;
+            let spec = crate::google::DraftSpec { to, subject, body, thread_id, compose_key: Some(compose_key), ..Default::default() };
+            return g.create_draft(&email, spec).await;
+        }
+        // A queued compose carries no attachments and no Cc, so this builds
+        // the narrow argument set create_draft_with_attachment does not.
+        let recipients = split_recipients(to);
+        let (first, rest) = recipients.split_first().ok_or_else(|| GmailError::Invalid(format!("no recipient address in {to:?}")))?;
+        let mut args = serde_json::json!({
+            "recipient_email": first,
+            "subject": subject,
+            "body": crate::draft_body::plaintext(body),
+            "is_html": false,
+            "extra_headers": { COMPOSE_KEY_HEADER: compose_key },
+        });
+        if !rest.is_empty() {
+            args["extra_recipients"] = serde_json::json!(rest);
+        }
+        if let Some(t) = thread_id {
+            args["thread_id"] = serde_json::Value::String(t.to_string());
+        }
+        let v = self.execute("GMAIL_CREATE_EMAIL_DRAFT", entity_id, args).await?;
+        find_string_field(&v, &["draft_id", "draftId", "id"])
+            .ok_or_else(|| GmailError::Decode(format!("missing draft id in response: {v}")))
+    }
+
+    /// `GMAIL_LIST_DRAFTS` in verbose mode is the only Composio tool that
+    /// returns a draft's headers, which is where the compose key lives.
+    async fn find_compose_drafts(
+        &self,
+        entity_id: &str,
+        identity: &ComposeIdentity<'_>,
+    ) -> Result<Vec<DraftCandidate>, GmailError> {
+        if let Some(route) = self.google_route(entity_id) {
+            let (g, email) = route?;
+            return g.compose_draft_candidates(&email, identity).await;
+        }
+        // No inline user_id — see resolve_thread_id for why.
+        let mut args = serde_json::json!({ "max_results": 100, "verbose": true });
+        if let Some(q) = compose_candidate_query(identity) {
+            args["query"] = serde_json::Value::String(q);
+        }
+        let v = self.execute("GMAIL_LIST_DRAFTS", entity_id, args).await?;
+        let listed = v.pointer("/data/drafts").and_then(serde_json::Value::as_array);
+        Ok(listed
+            .into_iter()
+            .flatten()
+            .filter_map(draft_candidate)
+            .filter(|c| c.could_be(identity))
+            .take(MAX_DRAFT_CANDIDATES)
+            .collect())
     }
 
     async fn send_draft(

@@ -68,7 +68,33 @@ struct CloseFrontMatter {
 #[derive(Debug, Default, Deserialize)]
 struct IdentitiesBlock {
     #[serde(default)]
-    instagram: Option<String>,
+    instagram: Option<Handles>,
+}
+
+/// #1796: `instagram: handle` and `instagram: [a, b]` are both valid; the
+/// feed follows the first handle, as before.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Handles {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Handles {
+    /// #1887: a list may lead with a blank or bare `@` entry, so take the
+    /// first entry that still has something left after normalising.
+    fn first_usable(self) -> Option<String> {
+        match self {
+            Handles::One(h) => normalize_handle(&h),
+            Handles::Many(v) => v.iter().map(String::as_str).find_map(normalize_handle),
+        }
+    }
+}
+
+/// Strip surrounding whitespace and the `@` sigil; `None` when nothing is left.
+fn normalize_handle(raw: &str) -> Option<String> {
+    let handle = raw.trim().trim_start_matches('@').trim();
+    (!handle.is_empty()).then(|| handle.to_string())
 }
 
 /// Walk `layout.people_dir()`, returning every page that is BOTH `close:
@@ -103,12 +129,7 @@ pub fn close_instagram_contacts(layout: &WikiLayout) -> Vec<CloseContact> {
         match serde_yaml_ng::from_str::<CloseFrontMatter>(yaml) {
             Ok(fm) => {
                 if fm.close {
-                    if let Some(handle) = fm
-                        .identities
-                        .instagram
-                        .map(|h| h.trim_start_matches('@').to_string())
-                        .filter(|h| !h.is_empty())
-                    {
+                    if let Some(handle) = fm.identities.instagram.and_then(Handles::first_usable) {
                         out.push(CloseContact {
                             slug,
                             instagram_handle: handle,
@@ -373,6 +394,50 @@ mod tests {
         assert_eq!(contacts[0].slug, "tony");
         // @ stripped
         assert_eq!(contacts[0].instagram_handle, "tony_ig");
+    }
+
+    #[test]
+    fn a_close_contact_with_a_list_of_handles_is_not_skipped() {
+        // #1796: list-shaped `instagram:` used to fail the whole page.
+        let dir = tempfile::tempdir().unwrap();
+        let layout = WikiLayout::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(layout.people_dir()).unwrap();
+        write_page(
+            &layout.people_dir(),
+            "jenna",
+            "kind: person\nclose: true\nidentities:\n  instagram: [\"@first_ig\", second_ig]",
+        );
+        let contacts = close_instagram_contacts(&layout);
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].instagram_handle, "first_ig");
+    }
+
+    #[test]
+    fn a_list_of_handles_skips_blank_entries() {
+        // #1887: a leading `@`-only / blank entry used to drop the whole page.
+        for (slug, list, want) in [
+            ("ava", "[\"@\", \"real_ig\"]", Some("real_ig")),
+            ("ben", "[\"\", \"real_ig\"]", Some("real_ig")),
+            ("cleo", "[\" @ \", \" @real_ig \"]", Some("real_ig")),
+            ("dana", "[\"@first_ig\", second_ig]", Some("first_ig")),
+            ("elia", "[\"@\", \"\"]", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let layout = WikiLayout::new(dir.path().to_path_buf());
+            std::fs::create_dir_all(layout.people_dir()).unwrap();
+            write_page(
+                &layout.people_dir(),
+                slug,
+                &format!("kind: person\nclose: true\nidentities:\n  instagram: {list}"),
+            );
+            let contacts = close_instagram_contacts(&layout);
+            assert_eq!(
+                contacts.first().map(|c| c.instagram_handle.as_str()),
+                want,
+                "{slug}: {list}"
+            );
+            assert_eq!(contacts.len(), usize::from(want.is_some()), "{slug}: {list}");
+        }
     }
 
     #[test]

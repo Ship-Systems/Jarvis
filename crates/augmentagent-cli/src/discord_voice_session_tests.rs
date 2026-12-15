@@ -8,13 +8,43 @@ use std::sync::Mutex;
 
 #[test]
 fn voice_socket_defaults_to_private_user_runtime_and_requires_absolute_path() {
-    assert_eq!(resolve_discord_voice_socket(false, None, None).unwrap(), None);
-    assert_eq!(resolve_discord_voice_socket(true, None, Some("/run/user/1000".into())).unwrap(),
+    assert_eq!(resolve_discord_voice_socket(false, None, None, "linux").unwrap(), None);
+    assert_eq!(resolve_discord_voice_socket(true, None, Some("/run/user/1000".into()), "linux").unwrap(),
         Some(PathBuf::from("/run/user/1000/augmentagent/discord-voice.sock")));
     assert_eq!(resolve_discord_voice_socket(true, Some("/private/voice.sock".into()),
-        Some("/run/user/1000".into())).unwrap(), Some(PathBuf::from("/private/voice.sock")));
-    assert!(resolve_discord_voice_socket(true, None, None).is_err());
-    assert!(resolve_discord_voice_socket(true, Some("relative.sock".into()), None).is_err());
+        Some("/run/user/1000".into()), "linux").unwrap(), Some(PathBuf::from("/private/voice.sock")));
+    assert!(resolve_discord_voice_socket(true, None, None, "linux").is_err());
+    assert!(resolve_discord_voice_socket(true, Some("relative.sock".into()), None, "linux").is_err());
+    assert!(resolve_discord_voice_socket(true, Some("relative.sock".into()), None, "macos").is_err());
+}
+
+/// launchd gives macOS agents no `XDG_RUNTIME_DIR`, so voice resolves to the
+/// owner-private runtime dir the other macOS sidecars already share.
+#[test]
+fn voice_socket_falls_back_to_the_private_runtime_dir_on_macos() {
+    let uid = unsafe { libc::getuid() };
+    assert_eq!(resolve_discord_voice_socket(true, None, None, "macos").unwrap(),
+        Some(PathBuf::from(format!("/tmp/augmentagent-{uid}/discord-voice.sock"))));
+    assert_eq!(resolve_discord_voice_socket(true, None, Some("/run/user/501".into()), "macos").unwrap(),
+        Some(PathBuf::from("/run/user/501/augmentagent/discord-voice.sock")));
+    assert!(resolve_discord_voice_socket(true, None, None, "linux").is_err());
+    assert_eq!(resolve_discord_voice_socket(false, None, None, "macos").unwrap(), None);
+}
+
+#[test]
+fn voice_socket_rejects_paths_over_the_platform_limit() {
+    let path_of = |len: usize| format!("/tmp/{}.sock", "v".repeat(len - "/tmp/.sock".len()));
+    let over_both = path_of(120);
+    assert_eq!(over_both.len(), 120);
+    for (os, limit) in [("macos", "104"), ("linux", "108")] {
+        let error = resolve_discord_voice_socket(true, Some(over_both.clone().into()), None, os)
+            .unwrap_err().to_string();
+        assert!(error.contains(limit), "{os}: {error}");
+    }
+    let over_macos = path_of(105);
+    assert!(resolve_discord_voice_socket(true, Some(over_macos.clone().into()), None, "macos").is_err());
+    assert_eq!(resolve_discord_voice_socket(true, Some(over_macos.clone().into()), None, "linux").unwrap(),
+        Some(PathBuf::from(over_macos)));
 }
 
 struct McpCaptureFixture(Arc<Mutex<Vec<(Option<serde_json::Value>, Vec<String>)>>>);
@@ -31,7 +61,9 @@ impl Reasoner for McpCaptureFixture {
 #[tokio::test]
 async fn active_voice_binding_injects_tool_only_into_its_owner_conversation_turn() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let root = tempfile::tempdir().unwrap();
+    // Unix socket names must fit even when managed build TMPDIR is long.
+    let root = tempfile::Builder::new().prefix("voice-")
+        .tempdir_in(std::fs::canonicalize("/tmp").unwrap()).unwrap();
     let socket = root.path().join("sidecar.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let sidecar = tokio::spawn(async move {
@@ -63,7 +95,8 @@ async fn active_voice_binding_injects_tool_only_into_its_owner_conversation_turn
         conversation_store: None,
         conversation_scheduler: Arc::new(augmentagent_approval_discord::conversation::ConversationScheduler::new()),
         voice_enabled: true,
-        phone_tools: std::sync::OnceLock::new(), voice_tools: std::sync::OnceLock::new(), final_spoken_turns: dashmap::DashMap::new(),
+        phone_tools: std::sync::OnceLock::new(), voice_tools: std::sync::OnceLock::new(), running_text_turns: Default::default(),
+        final_spoken_turns: dashmap::DashMap::new(),
     };
     handler.attach_voice_tools(Arc::clone(&service));
     let mut ctx = augmentagent_approval_discord::AuditCtx {
@@ -143,6 +176,7 @@ async fn voice_flag_preserves_unbound_qwen_and_glm_text_routes() {
         conversation_store: Some(Arc::clone(&store)),
         conversation_scheduler: Arc::new(augmentagent_approval_discord::conversation::ConversationScheduler::new()),
         voice_enabled: true, phone_tools: std::sync::OnceLock::new(), voice_tools: std::sync::OnceLock::new(),
+        running_text_turns: Default::default(),
         final_spoken_turns: dashmap::DashMap::new(),
     };
     for channel in [2, 3] {
@@ -202,6 +236,7 @@ async fn guild_text_uses_one_native_session_and_bootstraps_history_only_once() {
         conversation_scheduler: Arc::new(augmentagent_approval_discord::conversation::ConversationScheduler::new()),
         voice_enabled: true,
         phone_tools: std::sync::OnceLock::new(), voice_tools: std::sync::OnceLock::new(),
+        running_text_turns: Default::default(),
         final_spoken_turns: dashmap::DashMap::new(),
     };
     let mut ctx = augmentagent_approval_discord::AuditCtx {
@@ -273,6 +308,7 @@ async fn uncertain_native_turn_is_persisted_and_blocks_replay() {
         conversation_scheduler: Arc::new(augmentagent_approval_discord::conversation::ConversationScheduler::new()),
         voice_enabled: true,
         phone_tools: std::sync::OnceLock::new(), voice_tools: std::sync::OnceLock::new(),
+        running_text_turns: Default::default(),
         final_spoken_turns: dashmap::DashMap::new(),
     };
     let mut ctx = augmentagent_approval_discord::AuditCtx {
@@ -331,6 +367,7 @@ async fn failed_turn_without_native_id_is_not_replayed_after_restart() {
             conversation_scheduler: Arc::new(augmentagent_approval_discord::conversation::ConversationScheduler::new()),
             voice_enabled: true,
             phone_tools: std::sync::OnceLock::new(), voice_tools: std::sync::OnceLock::new(),
+            running_text_turns: Default::default(),
             final_spoken_turns: dashmap::DashMap::new(),
         };
         assert!(handler.answer_turn(&ctx, "", "must not replay").await.is_err());
@@ -341,6 +378,7 @@ async fn failed_turn_without_native_id_is_not_replayed_after_restart() {
         conversation_store: Some(Arc::new(Store::open(root.join("data.db")).unwrap())),
         conversation_scheduler: Arc::new(augmentagent_approval_discord::conversation::ConversationScheduler::new()),
         voice_enabled: true, phone_tools: std::sync::OnceLock::new(), voice_tools: std::sync::OnceLock::new(),
+        running_text_turns: Default::default(),
         final_spoken_turns: dashmap::DashMap::new(),
     };
     let next = augmentagent_approval_discord::AuditCtx { session_id: "2:2".into(), ..ctx };

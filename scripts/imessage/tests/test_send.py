@@ -2,6 +2,7 @@
 
 chat.db is synthetic, osascript is a fake runner and the agent is a fake, so
 the suite runs anywhere without Messages, Full Disk Access or a real send.
+A macOS-only argument probe runs a pure AppleScript that never addresses Messages.
 """
 import json
 import os
@@ -91,12 +92,47 @@ class FakeRunner:
         return subprocess.CompletedProcess(cmd, self.returncode, "", self.stderr)
 
 
-def item(body="see you at 8", target=PHONE, kind="handle", item_id=5):
+def item(body="see you at 8", target=PHONE, kind="handle", item_id=5, service="iMessage"):
     return {"id": item_id, "target": target, "target_kind": kind,
-            "service": "iMessage", "body": body}
+            "service": service, "body": body}
 
 
 class SenderTests(unittest.TestCase):
+    def test_option_like_bodies_are_passed_after_the_option_terminator(self):
+        self.con.execute("INSERT INTO chat VALUES (4, 'any;-;owner@example.invalid', 'owner@example.invalid')")
+        self.con.commit()
+        rowid = 2
+        for kind, target in [("handle", "owner@example.invalid"),
+                             ("chat_guid", "any;-;owner@example.invalid")]:
+            for body in ["- synthetic report", "--synthetic", "--"]:
+                with self.subTest(kind=kind, body=body):
+                    def runner(cmd, **kwargs):
+                        self.assertEqual(cmd[3:], ["--", body, target])
+                        insert(self.con, rowid, 4, body)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    agent = FakeAgent([item(body=body, target=target, kind=kind)])
+                    self.sender(agent, runner).run_once()
+                    self.assertEqual(agent.completed[0]["status"], "sent")
+                    rowid += 1
+
+    @unittest.skipUnless(sys.platform == "darwin", "pure osascript argv probe requires macOS")
+    def test_leading_hyphen_reaches_a_pure_applescript_run_handler(self):
+        body = "- synthetic report"
+        self.con.execute("INSERT INTO chat VALUES (4, 'any;-;owner@example.invalid', 'owner@example.invalid')")
+        self.con.commit()
+        # Preserve the sender's actual CLI argv layout, substituting a pure
+        # argument-returning script. Never issue an AppleEvent to Messages.
+        pure_script = "on run argv\nreturn item 1 of argv\nend run"
+        def runner(cmd, **kwargs):
+            result = subprocess.run([cmd[0], "-e", pure_script, *cmd[3:]], **kwargs)
+            if result.returncode == 0:
+                self.assertEqual(result.stdout.strip(), body)
+                insert(self.con, 2, 4, body)
+            return result
+        agent = FakeAgent([item(body=body, target="owner@example.invalid")])
+        self.sender(agent, runner).run_once()
+        self.assertEqual(agent.completed[0]["status"], "sent")
+
     def test_expired_dispatch_lease_never_calls_messages(self):
         expired = item()
         expired["send_by_ms"] = 1
@@ -302,6 +338,48 @@ class SenderTests(unittest.TestCase):
         self.assertEqual(cmd[-1], GROUP_GUID)
         self.assertEqual(agent.completed[0]["status"], "sent")
 
+    def test_handle_uses_the_account_of_the_items_service(self):
+        # #2283: SMS and RCS go through their own account, never iMessage.
+        for rowid, service in enumerate(["iMessage", "SMS", "RCS"], start=2):
+            with self.subTest(service=service):
+                body = f"hello {service}"
+                agent = FakeAgent([item(body=body, service=service, item_id=rowid)])
+                runner = FakeRunner(effect=lambda b=body, r=rowid: insert(self.con, r, 1, b))
+                self.sender(agent, runner).run_once()
+                script = runner.calls[0][0][2]
+                self.assertIn(f"service type = {service}\n", script)
+                self.assertIn("participant", script)
+                self.assertEqual(agent.completed[0]["status"], "sent")
+
+    def test_item_without_service_is_sent_as_imessage(self):
+        it = item()
+        del it["service"]
+        agent = FakeAgent([it])
+        runner = FakeRunner(effect=lambda: insert(self.con, 2, 1, "see you at 8"))
+        self.sender(agent, runner).run_once()
+        self.assertIn("service type = iMessage\n", runner.calls[0][0][2])
+        self.assertEqual(agent.completed[0]["status"], "sent")
+
+    def test_unknown_service_is_refused_without_calling_messages(self):
+        agent = FakeAgent([item(service="Jabber")])
+        runner = FakeRunner()
+        self.sender(agent, runner).run_once()
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(agent.completed[0]["status"], "failed")
+        self.assertEqual(agent.completed[0]["reason"], "invalid outbox item")
+
+    def test_failed_sms_send_is_reported_once_and_never_retried(self):
+        # At most once holds for SMS: a relay error recorded in chat.db is
+        # reported as failed and the item is not sent again.
+        agent = FakeAgent([item(service="SMS")])
+        runner = FakeRunner(effect=lambda: insert(self.con, 2, 1, "see you at 8", sent=0, error=22))
+        sender = self.sender(agent, runner)
+        sender.run_once()
+        sender.run_once()
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual([c["status"] for c in agent.completed], ["failed"])
+        self.assertEqual(agent.completed[0]["error_code"], 22)
+
     def test_processes_items_until_queue_is_empty_up_to_limit(self):
         agent = FakeAgent([item(item_id=i, body=f"m{i}") for i in range(1, 5)])
         rowid = {"n": 10}
@@ -428,6 +506,15 @@ class SendCliTests(unittest.TestCase):
         self.assertEqual(plist["ProgramArguments"][2:], args)
         self.assertEqual(plist["StartInterval"], 15)
         self.assertTrue(plist["StandardOutPath"].endswith("imessage-send.log"))
+
+    def test_schedule_builds_mac_update_job(self):
+        import schedule
+        with tempfile.TemporaryDirectory() as home:
+            plist = schedule.make_plist([], 5, home, job="update")
+        self.assertEqual(plist["Label"], "org.augmentagent.mac-update")
+        self.assertTrue(plist["ProgramArguments"][1].endswith("update.py"))
+        self.assertEqual(plist["StartInterval"], 300)
+        self.assertTrue(plist["StandardOutPath"].endswith("mac-update.log"))
 
     def test_schedule_keeps_the_export_job_unchanged(self):
         import schedule

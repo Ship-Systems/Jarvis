@@ -66,7 +66,7 @@ class AdapterTests(unittest.TestCase):
    def format_image(argv,**kwargs):
     fd=int(argv[-1].split('/')[-1]);header=bytearray(1024)
     import struct
-    struct.pack_into('<I',header,4,capacity//4096);struct.pack_into('<I',header,24,2);header[56:58]=b'\x53\xef'
+    struct.pack_into('<I',header,4,capacity//4096);struct.pack_into('<I',header,12,capacity//4096);struct.pack_into('<I',header,24,2);header[56:58]=b'\x53\xef'
     os.pwrite(fd,header,1024)
    with patch.object(adapter.subprocess,'run',side_effect=format_image) as formatter:
     adapter.ensure_cache(image,capacity,lease);inode=image.stat().st_ino
@@ -75,6 +75,105 @@ class AdapterTests(unittest.TestCase):
     with self.assertRaisesRegex(vm.Unavailable,'capacity changed'):adapter.ensure_cache(image,capacity*2,lease)
     image.chmod(0o644)
     with self.assertRaisesRegex(vm.Unavailable,'identity'):adapter.ensure_cache(image,capacity,lease)
+ def test_directory_mode_uses_rmtree_not_mke2fs(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(os.path.realpath(d));cache=root/'cache';capacity=64*1024*1024
+   class Lease:
+    fds=[4,5];floor=0
+    def check(self):pass
+   lease=Lease()
+   with patch.object(adapter.subprocess,'run',side_effect=AssertionError('mke2fs ran in directory mode')):
+    adapter.ensure_cache(cache,capacity,lease,directory=True)
+    self.assertTrue(cache.is_dir());self.assertEqual(stat.S_IMODE(cache.stat().st_mode),0o700)
+    (cache/'target').mkdir();(cache/'target/kept').write_bytes(b'x'*4096);(cache/'target/kept').chmod(0o640);inode=cache.stat().st_ino
+    adapter.ensure_cache(cache,capacity,lease,directory=True)
+    self.assertEqual(cache.stat().st_ino,inode);self.assertEqual(stat.S_IMODE((cache/'target/kept').stat().st_mode),0o640,'the cache was chmodded')
+    adapter.discard_cache(cache,lease,directory=True)
+    self.assertTrue((cache/'target/kept').exists(),'discard must be a no-op for a directory cache')
+    (cache/'target/big').write_bytes(os.urandom(capacity))
+    adapter.ensure_cache(cache,capacity,lease,directory=True)
+    self.assertEqual(list(cache.iterdir()),[],'an over-budget directory was not reset with rmtree')
+    (cache/'kept').write_bytes(b'x')
+    adapter.ensure_cache(cache,capacity,lease,directory=True,reset=True)
+    self.assertEqual(list(cache.iterdir()),[],'a reset after ENOSPC kept the old contents')
+    with patch.object(adapter,'directory_usage',return_value=None):
+     (cache/'kept').write_bytes(b'x');adapter.ensure_cache(cache,capacity,lease,directory=True)
+     self.assertEqual(list(cache.iterdir()),[],'a walk that hit its bound must count as over budget')
+    cache.chmod(0o755)
+    with self.assertRaisesRegex(vm.Unavailable,'identity'):adapter.ensure_cache(cache,capacity,lease,directory=True)
+   self.assertEqual(adapter.directory_usage(root,limit_entries=0),None)
+ def test_v2_execute_selects_directory_mode_and_v1_keeps_the_image(self):
+  for version,expected in [(2,{'directory':True}),(1,{})]:
+   with self.subTest(version=version),tempfile.TemporaryDirectory() as d:
+    request=self.fixture(Path(d));request.update(operation='step',id='x/y/1',build_cache=str(Path(d)/'cache'),cache_bytes=67108864)
+    runtime=type('Runtime',(),{})();runtime.config={'version':2} if version==2 else {'memory_mb':512}
+    seen=[]
+    with patch.object(vm.Runtime,'load',return_value=runtime),patch.object(adapter,'ensure_cache',side_effect=lambda *a,**k:seen.append(k)):
+     adapter.execute(request,run=lambda *a,**k:{'exit_code':0,'stdout':'','stderr':''})
+    self.assertEqual(seen,[expected])
+ def test_a_nearly_full_cache_is_reformatted_before_the_vm_boots(self):
+  # The persistent cache only ever grew: once full, every build failed with
+  # ENOSPC and the gate retried hourly forever ("disk full", main never green).
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d);image=root/'cache.img';capacity=64*1024*1024
+   class Lease:
+    fds=[4,5];floor=0
+    def check(self):pass
+   lease=Lease();free_blocks=[capacity//4096]
+   def format_image(argv,**kwargs):
+    fd=int(argv[-1].split('/')[-1]);header=bytearray(1024)
+    import struct
+    struct.pack_into('<I',header,4,capacity//4096);struct.pack_into('<I',header,12,free_blocks[0]);struct.pack_into('<I',header,24,2);header[56:58]=b'\x53\xef'
+    os.pwrite(fd,header,1024)
+   with patch.object(adapter.subprocess,'run',side_effect=format_image) as formatter:
+    free_blocks[0]=(capacity//4096)//20   # 5% free, like the host's 630 MB of 12 GiB
+    adapter.ensure_cache(image,capacity,lease);first=image.stat().st_ino
+    free_blocks[0]=capacity//4096
+    adapter.ensure_cache(image,capacity,lease)
+    self.assertEqual(formatter.call_count,2,'a nearly full cache is recreated, not reused')
+    with open(image,'rb') as f:f.seek(1024);fresh=f.read(1024)
+    self.assertEqual(adapter.cache_free_bytes(fresh),capacity,'the recreated cache starts empty')
+    adapter.ensure_cache(image,capacity,lease)
+    self.assertEqual(formatter.call_count,2,'a roomy cache is reused')
+ def test_a_cache_full_build_resets_the_cache_and_retries_once(self):
+  for failure in [{'exit_code':101,'stdout':'','stderr':'error: failed to write: No space left on device (os error 28)'},
+                  vm.Unavailable('VM build cache is full')]:
+   with tempfile.TemporaryDirectory() as d:
+    request=self.fixture(Path(d));image=Path(d)/'cache.img';image.write_bytes(b'x');image.chmod(0o600)
+    request.update(operation='step',id='platform/platform/3',build_cache=str(image),cache_bytes=67108864)
+    calls=[];ensured=[]
+    def run(*a,**k):
+     calls.append(1)
+     if len(calls)==1:
+      self.assertTrue(image.exists())
+      if isinstance(failure,Exception):raise failure
+      return failure
+     self.assertFalse(image.exists(),'the full cache was discarded before the retry')
+     return {'exit_code':0,'stdout':'','stderr':''}
+    with patch.object(vm.Runtime,'load',return_value=object()),patch.object(adapter,'ensure_cache',side_effect=lambda *a:ensured.append(1)):
+     result=adapter.execute(request,run=run)
+    self.assertEqual(result['status'],'passed',result);self.assertEqual(len(calls),2);self.assertEqual(len(ensured),2)
+    self.assertEqual(result.get('cache_reset'),'full')
+ def test_a_second_cache_full_failure_is_reported_not_looped(self):
+  with tempfile.TemporaryDirectory() as d:
+   request=self.fixture(Path(d));image=Path(d)/'cache.img'
+   request.update(operation='step',id='platform/platform/3',build_cache=str(image),cache_bytes=67108864)
+   calls=[]
+   def run(*a,**k):
+    calls.append(1);return {'exit_code':101,'stdout':'','stderr':'No space left on device'}
+   with patch.object(vm.Runtime,'load',return_value=object()),patch.object(adapter,'ensure_cache'):
+    result=adapter.execute(request,run=run)
+   self.assertEqual(len(calls),2);self.assertEqual(result['status'],'failed')
+ def test_an_ordinary_failure_keeps_the_cache(self):
+  with tempfile.TemporaryDirectory() as d:
+   request=self.fixture(Path(d));image=Path(d)/'cache.img';image.write_bytes(b'x')
+   request.update(operation='step',id='x/y/1',build_cache=str(image),cache_bytes=67108864)
+   calls=[]
+   def run(*a,**k):
+    calls.append(1);return {'exit_code':101,'stdout':'','stderr':'test result: FAILED. 1 failed'}
+   with patch.object(vm.Runtime,'load',return_value=object()),patch.object(adapter,'ensure_cache'):
+    result=adapter.execute(request,run=run)
+   self.assertEqual(len(calls),1);self.assertTrue(image.exists());self.assertEqual(result['status'],'failed')
  def test_cache_refuses_symlink_and_missing_target_admission(self):
   with tempfile.TemporaryDirectory() as d:
    root=Path(d);image=root/'cache.img'
@@ -135,6 +234,27 @@ class BuildVMExtensionTests(unittest.TestCase):
   return {'state':root/'state','git_objects':root/'objects','runner':b'pinned runner','contract':b'pinned contract'}
  def openssl(self,argv,**kwargs):
   Path(argv[argv.index('-keyout')+1]).write_bytes(b'fixture-key');Path(argv[argv.index('-out')+1]).write_bytes(b'fixture-cert');return subprocess.CompletedProcess(argv,0)
+ def test_gvisor_build_cache_is_a_private_directory_bound_read_write(self):
+  class Stop(Exception):pass
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(os.path.realpath(d));self.setup(root);cache=root/'cache';cache.mkdir(mode=0o700)
+   image=root/'cache.img';image.write_bytes(b'');image.chmod(0o600)
+   v2=vm.Runtime();v2.config={'version':2,'gvisor_dir':'/x','gvisor_manifest':{},'launcher_sha256':'0'*64,'memory_mb':512}
+   seen={}
+   def prepare(spec):seen['spec']=spec;raise Stop()
+   (root/'bundle-dir').mkdir(mode=0o700)
+   with patch.object(vm.subprocess,'run',side_effect=self.openssl),patch.object(vm.sandbox,'prepare',side_effect=prepare), \
+     patch.object(vm.sandbox,'new_private_dir',return_value=root/'bundle-dir'),patch.object(vm.sandbox,'trusted_owners',return_value=None),self.assertRaises(Stop):
+    vm.run(v2,root/'workspace',['true'],{},scratch_dir=root/'scratch',build_cache=str(cache))
+   self.assertIn(('/build-cache',str(cache),False),seen['spec'].mounts);self.assertIsNone(seen['spec'].build_cache)
+   for bad in (image,root/'missing'):
+    with self.subTest(cache=bad),self.assertRaisesRegex(vm.Unavailable,'invalid build cache directory'):
+     vm.run(v2,root/'workspace',['true'],{},scratch_dir=root/'scratch',build_cache=str(bad))
+   cache.chmod(0o750)
+   with self.assertRaisesRegex(vm.Unavailable,'invalid build cache directory'):
+    vm.run(v2,root/'workspace',['true'],{},scratch_dir=root/'scratch',build_cache=str(cache))
+   with self.assertRaisesRegex(vm.Unavailable,'invalid build cache image'):
+    vm.run(self.runtime(root),root/'workspace',['true'],{},scratch_dir=root/'scratch',build_cache=str(cache))
  def test_ci_mounts_are_explicit_and_controller_bundle_is_readonly(self):
   class Stop(Exception):pass
   with tempfile.TemporaryDirectory() as d:
@@ -161,7 +281,7 @@ class BuildVMExtensionTests(unittest.TestCase):
    class Process:
     pid=999999
     def __init__(self,argv,**kwargs):
-     self.calls=0;self.returncode=None;cleanup=Path(argv[3]);cleanup.write_text('all-descendants-reaped\n')
+     self.calls=0;self.returncode=None;cleanup=Path(argv[3]);cleanup.write_text('all-descendants-reaped\n');cleanup.chmod(0o600)
      result=cleanup.parent/'control/outcome.json';result.write_text('{"exit_code":0,"stdout":"finished","stderr":""}');result.chmod(0o600)
     def wait(self,timeout):
      self.calls+=1

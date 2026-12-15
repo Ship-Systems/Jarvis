@@ -26,6 +26,33 @@ class Denied(ValueError):
     """An operation is outside the declared profile."""
 
 
+class CommandTimeout(RuntimeError):
+    """Execution failure; neither a profile refusal nor preflight readiness."""
+
+    def __init__(self):
+        super().__init__('JARVIS_EXECUTION:command_timeout The isolated build command reached its '
+                         'execution time limit. Inspect current work and prior results before '
+                         'deciding whether to retry.')
+
+
+class SupervisorFailure(RuntimeError):
+    """The isolated supervisor failed after verified descendant cleanup."""
+
+    def __init__(self):
+        super().__init__('JARVIS_EXECUTION:supervisor_failure The isolated execution supervisor failed. '
+                         'Descendant cleanup was verified. Inspect retained work and execution '
+                         'evidence before deciding whether to retry.')
+
+
+class CleanupUnverified(RuntimeError):
+    """An executed command has no verified descendant-cleanup receipt."""
+
+    def __init__(self):
+        super().__init__('JARVIS_EXECUTION:cleanup_unverified The isolated command stopped without '
+                         'verified descendant cleanup. Preserve retained execution and storage '
+                         'ownership; establish cleanup before starting another build.')
+
+
 class Readiness(Denied):
     """Public diagnostics contain fixed categories, never configuration."""
     MESSAGES = {
@@ -49,8 +76,9 @@ class Readiness(Denied):
                                 'bounds (see docs/BUILD-VM.md).',
     }
 
-    def __init__(self, category, path=None, detail=''):
+    def __init__(self, category, path=None, detail='', observation=None):
         self.category = category
+        self.observation = observation or {}
         # Only operator-provisioned paths and sizes are substituted, never secrets.
         message = self.MESSAGES[category].format(path=path if path is not None else '(not configured)', detail=detail)
         super().__init__('JARVIS_READINESS:' + category + ' ' + message)
@@ -76,6 +104,118 @@ def process_start_time(pid):
     return stat_line.rsplit(')', 1)[1].split()[19]
 
 
+def proc_is_own_namespace():
+    """Whether /proc describes this process's pid namespace (#2799).
+
+    Without it a live owner could look exited, so nothing is reclaimed.
+    """
+    try:
+        return os.readlink('/proc/self') == str(os.getpid())
+    except OSError:
+        return False
+
+
+def process_gone(pid, start_time):
+    """Whether the process identified by pid and start time has provably exited.
+
+    A reused pid (different start time) or a zombie is gone. An unreadable
+    entry is unknown, never gone.
+    """
+    try:
+        stat_line = Path(f'/proc/{pid}/stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:
+        return False
+    fields = stat_line.rsplit(')', 1)[1].split()
+    return fields[19] != start_time or fields[0] in ('Z', 'X')
+
+
+def session_in_use(path):
+    """Whether any process of this user may still use files under path (#2799).
+
+    It counts as in use if the path itself, or something beneath it, is named by
+    an argument (qemu `file=`/`path=` options, the supervisor's receipt) or by
+    the process's cwd, root or an open descriptor. A lookalike path that merely
+    carries the session's name is a different directory (#2803). An unreadable
+    process counts as in use.
+    """
+    paths = {str(path), os.path.realpath(path)}
+    prefixes = tuple(value + '/' for value in paths)
+    def inside(value):
+        return value in paths or value.startswith(prefixes)
+    def argument_paths(arg):
+        # qemu names images and shares as `file=`/`path=` members of a
+        # comma-separated option list and doubles the commas inside a value.
+        for member in arg.replace(',,', '\0').split(','):
+            member = member.replace('\0', ',')
+            yield member
+            _, assigned, value = member.partition('=')
+            if assigned:
+                yield value
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return True
+    uid, me = os.getuid(), os.getpid()
+    for entry in entries:
+        if not entry.isdecimal() or int(entry) == me:
+            continue
+        base = f'/proc/{entry}'
+        try:
+            if os.stat(base).st_uid != uid:
+                continue
+            args = Path(base, 'cmdline').read_bytes().decode('utf-8', 'surrogateescape').split('\0')
+            if any(inside(value) for arg in args for value in argument_paths(arg)):
+                return True
+            links = []
+            for name in ('cwd', 'root'):
+                try:
+                    links.append(os.readlink(f'{base}/{name}'))
+                except FileNotFoundError:
+                    pass
+            for descriptor in os.listdir(f'{base}/fd'):
+                try:
+                    links.append(os.readlink(f'{base}/fd/{descriptor}'))
+                except FileNotFoundError:
+                    pass
+            if any(inside(link.removesuffix(' (deleted)')) for link in links):
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # The process exited while being inspected.
+        except PermissionError:
+            # /proc hands out cwd, root and descriptors only to a matching
+            # credential, which the VM processes this bridge starts always
+            # share. A process it cannot inspect could not have entered the
+            # session's private directory either, so it holds nothing (#2803).
+            continue
+        except OSError:
+            return True
+    return False
+
+
+class BuildDirectory:
+    """Explicit lifetime; unknown cleanup suppresses every cleanup callback."""
+    def __init__(self, *, prefix, dir, keep):
+        import tempfile
+        self.name = tempfile.mkdtemp(prefix=prefix, dir=dir)
+        self.keep = keep
+
+    def __enter__(self):
+        return self.name
+
+    def __exit__(self, *_):
+        self.cleanup()
+
+    def cleanup(self):
+        import shutil
+        if not self.keep():
+            try:
+                shutil.rmtree(self.name)
+            except FileNotFoundError:
+                pass
+
+
 class BuildScratch:
     """One bridge session's VM build files under the configured scratch root (#1036).
 
@@ -83,7 +223,8 @@ class BuildScratch:
     the owner record (for the daemon's stale-session sweep), a sparse ext4
     build-cache image that the guest mounts for the Cargo target directory and
     Cargo home (so a session's later builds are incremental), and `tmp/` for
-    each command's snapshot and VM control files. Closing the session removes it.
+    each command's snapshot and VM control files. Closing removes it only when
+    no command has unverified cleanup.
 
     Disk safety: a new session is admitted only if the volume keeps
     HEADROOM_BYTES free after reserving its whole image and every other
@@ -94,6 +235,13 @@ class BuildScratch:
     SESSION_PREFIX = 'jarvis-vm-session-'
     COMPUTE_SESSION_PREFIX = 'jarvis-vm-session-compute-'
     IMAGE_NAME = 'build-cache.img'
+    # gVisor (D10): a per-session directory with the same budgets, checked by a
+    # bounded walk. Hitting either bound counts as over budget.
+    CACHE_DIR_NAME = 'build-cache'
+    USAGE_NAME = 'build-cache.usage'
+    WALK_ENTRIES = 2_000_000
+    WALK_SECONDS = 30
+    CLEANUP_MARKER = 'cleanup-pending'
     # One checkout's debug target for a couple of workspace crates is ~9-10 GiB
     # (the burn-down target holding channel-core and cli test builds is 9.4 GiB),
     # plus ~0.8 GiB of Cargo home.
@@ -123,6 +271,169 @@ class BuildScratch:
         self.limits_error = self._seed_limits(limits) if limits is not None else None
         self.statvfs = os.statvfs
         self.session = None
+        self.directory_mode = False
+
+    @staticmethod
+    def _private_bytes(directory, name, limit):
+        descriptor=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=directory)
+        with os.fdopen(descriptor,'rb') as stream:
+            info=os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                    or info.st_nlink!=1 or info.st_mode&0o077 or info.st_size>limit):
+                raise ValueError('cleanup evidence is not private')
+            data=stream.read(limit+1)
+            if len(data)>limit:raise ValueError('cleanup evidence exceeds bound')
+            return data
+
+    def _check_cleanup(self, root_fd, reconcile=False):
+        for name in os.listdir(root_fd):
+            if not name.startswith(self.SESSION_PREFIX):continue
+            try:
+                session=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
+            except (FileNotFoundError,NotADirectoryError):continue
+            try:
+                try:raw=self._private_bytes(session,self.CLEANUP_MARKER,4096)
+                except FileNotFoundError:continue
+                record={};inflight=False
+                try:
+                    record=json.loads(raw)
+                    if not isinstance(record,dict):raise ValueError('invalid cleanup record')
+                    relative=Path(record['receipt'])
+                    if (type(record.get('version')) is not int or record['version']!=1 or len(relative.parts)!=3 or relative.parts[0]!='tmp'
+                            or not relative.parts[1].startswith('jarvis-vm-build-') or relative.parts[2]!='cleanup-complete'):
+                        raise ValueError('invalid cleanup receipt binding')
+                    inflight=record.get('phase')=='inflight'
+                    descriptors=[];parent=session
+                    try:
+                        for component in relative.parts[:-1]:
+                            parent=os.open(component,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=parent)
+                            descriptors.append(parent)
+                            info=os.fstat(parent)
+                            if info.st_uid!=os.getuid() or info.st_mode&0o077:raise ValueError('untrusted cleanup parent')
+                        valid=self._private_bytes(parent,relative.name,64)==b'all-descendants-reaped\n'
+                    finally:
+                        for descriptor in reversed(descriptors):os.close(descriptor)
+                    if valid:
+                        if reconcile:
+                            os.unlink(self.CLEANUP_MARKER,dir_fd=session);os.fsync(session)
+                        continue
+                except (OSError,ValueError,KeyError,TypeError):pass
+                # A healthy concurrent command is busy, not a failed cleanup.
+                try:
+                    owner=json.loads(self._private_bytes(session,'owner.json',4096))
+                    live=(type(owner['pid']) is int and owner['pid']>0 and isinstance(owner['start_time'],str)
+                          and owner['start_time'].isdecimal() and process_start_time(owner['pid'])==owner['start_time'])
+                except (OSError,ValueError,KeyError,TypeError):live=False
+                if inflight and live:raise Readiness('build_storage_busy')
+                raise CleanupUnverified()
+            except Readiness:
+                raise
+            except (OSError,ValueError,KeyError,TypeError):
+                raise CleanupUnverified() from None
+            finally:os.close(session)
+
+    def _reclaim_abandoned(self, root_fd):
+        """Release holds left by a bridge that died mid-command (#2799).
+
+        The reasoner watchdog kills the whole provider tree. The VM supervisor
+        can die before writing its receipt, so the marker stays without one
+        and every later build was refused forever. A hold is released only
+        when its recorded owner has provably exited and no process of this
+        user still references the session. A live owner, or any surviving
+        qemu or supervisor, keeps the hold. The caller holds the root lock
+        exclusively.
+        """
+        import shutil
+        if not proc_is_own_namespace():
+            return
+        for name in os.listdir(root_fd):
+            if not name.startswith(self.SESSION_PREFIX):
+                continue
+            if self.session is not None and name == self.session.name:
+                continue
+            try:
+                session=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
+            except OSError:
+                continue
+            try:
+                if os.fstat(session).st_uid!=os.getuid():
+                    continue
+                record=json.loads(self._private_bytes(session,self.CLEANUP_MARKER,4096))
+                if not isinstance(record,dict) or record.get('version')!=1 or record.get('phase') not in ('inflight','unverified'):
+                    continue
+                owner=json.loads(self._private_bytes(session,'owner.json',4096))
+                pid,start=owner['pid'],owner['start_time']
+                if not (type(pid) is int and pid>0 and isinstance(start,str) and start.isdecimal()):
+                    continue
+                if not process_gone(pid,start):
+                    continue
+            except (OSError,ValueError,KeyError,TypeError):
+                continue
+            finally:
+                os.close(session)
+            path=self.root/name
+            if session_in_use(path):
+                continue
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                continue  # A remaining marker still holds; _check_cleanup reports it.
+            print('Jarvis tool bridge released a build session abandoned by an exited bridge.',
+                  file=sys.stderr, flush=True)
+
+    def check_cleanup(self):
+        import fcntl
+        root_fd=self._open_root()
+        try:
+            fcntl.flock(root_fd,fcntl.LOCK_EX)
+            self._reclaim_abandoned(root_fd)
+            self._check_cleanup(root_fd,reconcile=True)
+        finally:os.close(root_fd)
+
+    def cleanup_pending(self):
+        if self.session is None:
+            return False
+        try:
+            (self.session/self.CLEANUP_MARKER).lstat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Unreadable ownership is unknown, never evidence of cleanup.
+            return True
+
+    def command_cleanup(self, receipt=None, unverified=False):
+        import fcntl
+        root_fd=self._open_root()
+        try:
+            fcntl.flock(root_fd,fcntl.LOCK_EX)
+            session=os.open(self.session.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
+            created=False
+            try:
+                if receipt is None:
+                    os.unlink(self.CLEANUP_MARKER,dir_fd=session)
+                else:
+                    relative=Path(receipt).relative_to(self.session)
+                    flags=os.O_WRONLY|os.O_NOFOLLOW|os.O_CLOEXEC
+                    flags|=os.O_TRUNC if unverified else os.O_CREAT|os.O_EXCL
+                    descriptor=os.open(self.CLEANUP_MARKER,flags,0o600,dir_fd=session)
+                    created=not unverified
+                    with os.fdopen(descriptor,'w') as stream:
+                        json.dump({'version':1,'phase':'unverified' if unverified else 'inflight','receipt':str(relative)},stream)
+                        stream.flush();os.fsync(stream.fileno())
+                os.fsync(session)
+            except BaseException:
+                if created:
+                    # The marker did not commit and vm.run has not been called.
+                    # Roll back only this new reservation, never an existing
+                    # hold or a failed post-launch cleanup update.
+                    try:
+                        os.unlink(self.CLEANUP_MARKER,dir_fd=session);os.fsync(session)
+                    except OSError:
+                        pass  # If storage itself refuses cleanup, retain it.
+                raise
+            finally:os.close(session)
+        finally:os.close(root_fd)
 
     def _seed_limits(self, limits):
         """Seed the per-session limits from the daemon's policy. Return an error
@@ -197,6 +508,7 @@ class BuildScratch:
             os.close(storage)
 
     def _require_space(self, root_fd):
+        self._check_cleanup(root_fd)
         # #1092: fail closed before touching the volume when the operator limits
         # are out of range; no session or image is created.
         if self.limits_error:
@@ -209,6 +521,15 @@ class BuildScratch:
             try:
                 info = os.stat(f'{name}/{self.IMAGE_NAME}', dir_fd=root_fd, follow_symlinks=False)
             except OSError:
+                # A directory cache counts its last walked usage and may grow to its cap.
+                try:
+                    directory = os.stat(f'{name}/{self.CACHE_DIR_NAME}', dir_fd=root_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(directory.st_mode):
+                    used = self._read_usage(root_fd, name)
+                    allocated += used
+                    outstanding += max(self.cache_bytes - used, 0)
                 continue
             if stat.S_ISREG(info.st_mode):
                 used = info.st_blocks * 512
@@ -226,7 +547,43 @@ class BuildScratch:
             raise Readiness('build_scratch_space', self.root,
                 f'{free / gib:.1f} GiB free; needs {needed / gib:.1f} GiB: {self.headroom_bytes / gib:.0f} GiB '
                 f'headroom, {outstanding / gib:.1f} GiB other sessions may still grow, '
-                f'{retained / gib:.1f} GiB reserved for compute, {self.cache_bytes / gib:.0f} GiB for this cache')
+                f'{retained / gib:.1f} GiB reserved for compute, {self.cache_bytes / gib:.0f} GiB for this cache',
+                observation={'available_bytes': free, 'required_bytes': needed})
+        return {'available_bytes': free, 'required_bytes': needed}
+
+    def preflight(self, admission_bytes=0):
+        """Read-only forecast; actual admission still rechecks under its lease."""
+        import fcntl
+        root_fd = self._open_root()
+        try:
+            # #2799: recover an abandoned hold before judging readiness, but
+            # only with exclusive ownership; a busy root is checked as before.
+            try:
+                fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                try:
+                    self._reclaim_abandoned(root_fd)
+                finally:
+                    fcntl.flock(root_fd, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(root_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Readiness('build_storage_busy') from None
+            observed = self._require_space(root_fd)
+            vfs = self.statvfs(root_fd)
+            free = vfs.f_bavail * vfs.f_frsize
+            # A newly allocated cache must not consume the space required by
+            # the shared build gate on the next command in this model turn.
+            required = max(observed['required_bytes'], admission_bytes + self.cache_bytes)
+            if free < required:
+                raise Readiness('build_storage_reserve',
+                    observation={'available_bytes': free, 'required_bytes': required})
+            return {'ready': True, 'builds_required': True,
+                    'available_bytes': free, 'required_bytes': required}
+        finally:
+            os.close(root_fd)
 
     def open(self):
         import secrets
@@ -234,7 +591,8 @@ class BuildScratch:
         root_fd = self._open_root()
         try:
             if self.session is not None:
-                if not self.cache.is_file():
+                self._check_cleanup(root_fd)
+                if not (self.cache.is_dir() if self.directory_mode else self.cache.is_file()) or self.cache.is_symlink():
                     raise Readiness('build_scratch_unavailable', self.session)
                 return self.session
             import fcntl
@@ -242,6 +600,7 @@ class BuildScratch:
             # new image must not interleave with another session's. Released
             # when root_fd closes.
             fcntl.flock(root_fd, fcntl.LOCK_EX)
+            self._reclaim_abandoned(root_fd)
             self._require_space(root_fd)
             prefix = self.COMPUTE_SESSION_PREFIX if self.compute_profile else self.SESSION_PREFIX
             name = prefix + secrets.token_hex(8)
@@ -255,16 +614,20 @@ class BuildScratch:
                     with os.fdopen(owner, 'w') as stream:
                         json.dump({'pid': os.getpid(), 'start_time': process_start_time(os.getpid())}, stream)
                     os.mkdir('tmp', 0o700, dir_fd=session_fd)
-                    image = os.open(self.IMAGE_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600,
-                                    dir_fd=session_fd)
-                    try:
-                        os.ftruncate(image, self.cache_bytes)
-                    finally:
-                        os.close(image)
+                    if self.directory_mode:
+                        # Normal modes: the worker is the service user and owns what it writes (D3).
+                        os.mkdir(self.CACHE_DIR_NAME, 0o700, dir_fd=session_fd)
+                    else:
+                        image = os.open(self.IMAGE_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600,
+                                        dir_fd=session_fd)
+                        try:
+                            os.ftruncate(image, self.cache_bytes)
+                        finally:
+                            os.close(image)
                 finally:
                     os.close(session_fd)
                 # Compute owns its deadline-bound supervised formatter.
-                if not self.compute_profile:
+                if not self.compute_profile and not self.directory_mode:
                     mke2fs = shutil.which('mke2fs', path='/usr/sbin:/sbin:/usr/bin:/bin')
                     if not mke2fs:
                         raise Denied('build cache filesystem tool (mke2fs) is not installed')
@@ -292,7 +655,72 @@ class BuildScratch:
 
     @property
     def cache(self):
-        return self.session / self.IMAGE_NAME
+        return self.session / (self.CACHE_DIR_NAME if self.directory_mode else self.IMAGE_NAME)
+
+    def cache_usage(self):
+        """Bytes under the cache directory, or None when the walk hit a bound. Follows no symlinks."""
+        import time
+        deadline = time.monotonic() + self.WALK_SECONDS
+        entries = used = 0
+        stack = [str(self.cache)]
+        while stack:
+            try:
+                with os.scandir(stack.pop()) as listing:
+                    for entry in listing:
+                        entries += 1
+                        if entries > self.WALK_ENTRIES or time.monotonic() > deadline:
+                            return None
+                        info = entry.stat(follow_symlinks=False)
+                        used += info.st_blocks * 512
+                        if stat.S_ISDIR(info.st_mode):
+                            stack.append(entry.path)
+            except FileNotFoundError:
+                continue
+        return used
+
+    def _read_usage(self, root_fd, name):
+        try:
+            data = self._private_bytes_at(root_fd, f'{name}/{self.USAGE_NAME}')
+            used = int(data)
+            return used if used >= 0 else self.cache_bytes
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError):
+            return self.cache_bytes
+
+    def _private_bytes_at(self, root_fd, relative):
+        session_name, name = relative.split('/')
+        session = os.open(session_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
+        try:
+            return self._private_bytes(session, name, 64)
+        finally:
+            os.close(session)
+
+    def _record_usage(self, used):
+        temporary = self.session / (self.USAGE_NAME + '.tmp')
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            stream.write(str(self.cache_bytes if used is None else used))
+        os.replace(temporary, self.session / self.USAGE_NAME)
+
+    def check_cache_budget(self):
+        """Before a launch: a directory cache over budget (or too big to walk) refuses the build."""
+        used = self.cache_usage()
+        self._record_usage(used)
+        if used is None or used > self.cache_bytes:
+            raise Readiness('build_cache_full', self.cache, 'the session build cache directory is over budget')
+
+    def reset_cache_if_over_budget(self):
+        """After a run: reset only this session's own directory when it ended over budget."""
+        import shutil
+        used = self.cache_usage()
+        if used is not None and used <= self.cache_bytes:
+            self._record_usage(used)
+            return False
+        shutil.rmtree(self.cache)
+        os.mkdir(self.cache, 0o700)
+        self._record_usage(0)
+        return True
 
     @property
     def tmp(self):
@@ -300,7 +728,7 @@ class BuildScratch:
 
     def close(self):
         import shutil
-        if self.session is not None:
+        if self.session is not None and not self.cleanup_pending():
             shutil.rmtree(self.session, ignore_errors=True)
             self.session = None
 
@@ -311,8 +739,9 @@ class CommandStorage:
     Descendant supervisors inherit the locked descriptor. Closing our copy
     cannot release it while a canceled VM is still being reaped.
     """
-    def __init__(self, config, scratch):
+    def __init__(self, config, scratch, read_only=False):
         self.config, self.scratch, self.fd = config, Path(scratch), None
+        self.read_only = read_only
         self.fds = []
         self.identities = {}
 
@@ -339,7 +768,15 @@ class CommandStorage:
                 # pretend to publish a Rust storage reservation.
                 deadline = time.monotonic() + 300
                 for name in ('disk-update.lock', path.name):
-                    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+                    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+                    if not self.read_only:
+                        flags |= os.O_CREAT
+                    try:
+                        fd = os.open(name, flags, 0o600, dir_fd=parent)
+                    except FileNotFoundError:
+                        if self.read_only:
+                            continue  # Actual admission still creates/rechecks the lease.
+                        raise
                     self.fds.append(fd)
                     info = os.fstat(fd)
                     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -351,10 +788,10 @@ class CommandStorage:
                             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                             break
                         except BlockingIOError:
-                            if time.monotonic() >= deadline:
+                            if self.read_only or time.monotonic() >= deadline:
                                 raise Readiness('build_storage_busy')
                             time.sleep(0.1)
-                self.fd = self.fds[-1]
+                self.fd = self.fds[-1] if self.fds else None
                 # The global build descriptor remains first in the supervisor
                 # protocol; both descriptions survive controller cancellation.
                 self.fds.reverse()
@@ -375,8 +812,10 @@ class CommandStorage:
                 raise Denied('storage lease inode changed')
         required = self.config['floor_bytes'] if required is None else required
         vfs = os.statvfs(self.scratch)
-        if vfs.f_bavail * vfs.f_frsize < required:
-            raise Readiness('build_storage_reserve')
+        available = vfs.f_bavail * vfs.f_frsize
+        if available < required:
+            raise Readiness('build_storage_reserve',
+                observation={'available_bytes': available, 'required_bytes': required})
 
     def __exit__(self, *_):
         # Close only: inherited supervisor/QEMU copies retain both locks.
@@ -594,8 +1033,8 @@ MAX_REQUEST_BYTES = 24 * 1024 * 1024
 #    bytes, or MAX_WALK_ENTRIES entries, whichever comes first. Running out
 #    returns the hits so far with a note telling the model to narrow the path.
 # 2. Match: Python's re has no timeout, so matching runs in a disposable child
-#    that is killed after GREP_MATCH_SECONDS of wall clock (1.5 s plus kill and
-#    reap keeps a pathological match under 2 s). The wall clock includes child
+#    that is killed when its GREP_MATCH_SECONDS wait expires. Startup, kill and
+#    reap add scheduling overhead to the reply. The wait includes child
 #    startup and time spent waiting for a CPU, so the error is worded by the
 #    child's CPU time. If it used at least GREP_CPU_BOUND_SHARE of the wall time,
 #    the pattern is at fault. Otherwise the host was busy: retry or narrow the path.
@@ -719,6 +1158,32 @@ def literal_command_argv(command):
     return argv
 
 
+TABAGENT_READS = frozenset('mcp__tabagent__' + leaf for leaf in (
+    'page_snapshot', 'page_markdown', 'page_text', 'page_find', 'extract_table', 'extract_links'))
+TABAGENT_REPEATABLE = frozenset('mcp__tabagent__' + leaf for leaf in (
+    'act_click', 'act_type', 'act_press', 'act_select', 'act_check', 'act_hover',
+    'act_scroll', 'act_fill', 'form_fill', 'nav_goto', 'tabs', 'dialog_handle',
+    # nolanmak/tabagent#61: a second solve after CAPTCHA_UNSOLVED, or a new
+    # handoff after the owner cancelled one, is a new, intended action.
+    'captcha_solve', 'auth_handoff'))
+# A server's `toolTimeouts` may give named tools a longer wait than the 120 s
+# default cap (TabAgent's auth_handoff waits for a person). Codex's own
+# tool_timeout_sec for this bridge is raised to match (codex_tools.rs).
+MCP_TOOL_TIMEOUT_MAX = 2400
+
+
+def repeatable_operation(name):
+    """Mutations whose identical repeat is a new, intended action (#2519).
+
+    Clicking the same ref after a scroll, scrolling twice or pressing a key
+    again are ordinary browser steps, so a completed or failed receipt must
+    not refuse or replace them. They stay journaled, so an unanswered
+    (`started`) one still requires reconciliation. form_submit is excluded:
+    an identical repeat is most likely a real double submission.
+    """
+    return name in TABAGENT_REPEATABLE
+
+
 def read_only_operation(name, arguments):
     """Known read contracts, not server-supplied advisory annotations.
 
@@ -730,6 +1195,10 @@ def read_only_operation(name, arguments):
     # Their own permission hooks and operation contracts still apply on invocation.
     if name in ('Read', 'Glob', 'Grep', 'LS', 'WebSearch', 'WebFetch', 'ToolSearch'):
         return True
+    # #2202: the Jarvis web tools only read. Explicit names, like the memory
+    # tools below; mcp__web__set_provider writes a pin and stays a mutation.
+    if name in ('mcp__web__search', 'mcp__web__fetch'):
+        return True
     # Browser jobs are asynchronous. Caching a status read as an external
     # mutation freezes the first "running" receipt forever. Keep the exact
     # status contract live; start/cancel/resume retain mutation protection.
@@ -737,6 +1206,16 @@ def read_only_operation(name, arguments):
         return (arguments.get('operation') == 'status'
                 and isinstance(arguments.get('taskId'), str)
                 and set(arguments) == {'operation', 'taskId'})
+    # #2519: TabAgent page reads observe the live page. A second identical
+    # read after the page changes is a new observation, not a replayed
+    # effect. Explicit names; navigation and actions stay mutations.
+    if name in TABAGENT_READS:
+        return True
+    if name == 'mcp__tabagent__nav_wait':
+        # for=fn runs page JavaScript (the Jarvis proxy refuses it too).
+        return isinstance(arguments.get('for'), str) and arguments['for'] != 'fn'
+    if name == 'mcp__tabagent__tabs':
+        return arguments == {'action': 'list'}
     # These are explicit query contracts in augmentagent-mcp-memory, not
     # arbitrary server annotations or a prefix-based read exemption.
     if name in ('mcp__memory__memory_search', 'mcp__memory__memory_recent',
@@ -970,7 +1449,8 @@ class HandoffJournal:
     def execute(self, name, arguments, action):
         with self.locked():
             state = self.load()
-            for row in reversed(state['operations']):
+            # A repeatable action has no earlier receipt to return or retry.
+            for row in ([] if repeatable_operation(name) else reversed(state['operations'])):
                 if same_operation(row, name, arguments):
                     if row['status'] in ('not_applied', 'refused'):
                         break  # proven not run; preserve this row and append a new attempt
@@ -1023,10 +1503,13 @@ class HandoffJournal:
             if phase == 'PreToolUse':
                 if matching or any(row['status'] == 'started' for row in state['operations']):
                     raise ReconciliationRequired('unfinished primary operation requires reconciliation')
-                if any(row['status'] == 'failed' and same_operation(row, name, arguments)
+                # The primary saw its own earlier result; repeating a browser
+                # UI step is intended. Unanswered rows still block above.
+                repeatable = repeatable_operation(name)
+                if not repeatable and any(row['status'] == 'failed' and same_operation(row, name, arguments)
                        for row in state['operations']):
                     raise ReconciliationRequired('failed primary operation requires reconciliation before a retry')
-                if external_operation(name, arguments) and any(
+                if not repeatable and external_operation(name, arguments) and any(
                         same_operation(row, name, arguments)
                         and row['status'] == 'completed' for row in state['operations']):
                     raise CompletedOperation('external operation already completed for this request; use its prior receipt instead of repeating it')
@@ -1118,6 +1601,12 @@ class Policy:
                 self.hooks.append((matcher, command))
         self.read_roots = self._roots(config.get('read_roots', []))
         self.write_roots = self._roots(config.get('write_roots', []))
+        # #2217: a scratch-workspace profile. Its allowlisted host commands
+        # still run in the kernel sandbox with no network, but may write
+        # inside the policy's write roots, and they receive a fixed minimal
+        # environment instead of the profile's integration environment.
+        # Every other profile keeps read-only host commands.
+        self.workspace_shell = config.get('workspace_shell', False) is True
         self.write_files = set()
         for filename in config.get('write_files', []):
             path = Path(filename)
@@ -1745,6 +2234,15 @@ class Policy:
             if argv[2] not in {'search', 'list-attachments', 'get-attachment', 'accounts',
                                'compose', 'update-draft'}:
                 raise Denied('this Gmail operation is not available through the approval-gated agent')
+        if name == 'augmentagent' and len(argv) > 1 and argv[1] == 'wiki':
+            # #2940: `attach <image> <page-key>` is the only wiki operation a
+            # turn may run, and it copies a file, so its image is held to the
+            # same scope as a Read — inside the workspace, or one allowed
+            # attachment of this turn.
+            if len(argv) < 4 or argv[2] != 'attach':
+                raise Denied('this wiki operation is not available through the approval-gated agent')
+            if not self._read_allowance(os.path.abspath(os.path.join(str(self.cwd), argv[3]))):
+                self._relative(argv[3])
         inputs = {'--body-file', '--reply-to-body-file', '--attach', '--attachment',
                   '--input', '-F', '--body-file'}
         outputs = {'--out', '--output'}
@@ -1774,6 +2272,30 @@ class Policy:
         """The command's process (host or VM) is about to start."""
         self._command_started = True
 
+    def preflight_builds(self):
+        builds = any(tokens and (Path(tokens[0]).name in ('cargo', 'npm', 'npx')
+                     or tokens[0] in ('scripts/cargo-managed.sh', './scripts/cargo-managed.sh'))
+                     for tokens, _ in self.command_patterns)
+        if not builds:
+            return {'ready': True, 'builds_required': False}
+        if self.build_runner is None:
+            raise Readiness('build_vm_unavailable')
+        if self.build_runner == 'host':
+            return {'ready': True, 'builds_required': True}
+        admission = 0
+        if self.command_storage is not None:
+            floor = self.command_storage.get('floor_bytes')
+            admission = self.command_storage.get('admission_bytes')
+            if type(floor) is not int or type(admission) is not int or floor < 0 or admission < floor:
+                raise Denied('invalid command storage policy')
+        report = self._scratch.preflight(admission)
+        if self.command_storage is not None:
+            # Observe existing global leases without creating files or waiting
+            # behind another build before the model has even been admitted.
+            with CommandStorage(self.command_storage, self._scratch.root, read_only=True):
+                pass
+        return report
+
     def run_command(self, command, timeout=None):
         # #1041: the runner is decided before anything executes. It leads the
         # outcome, so truncation cannot drop it, and it is attached to any
@@ -1788,7 +2310,10 @@ class Policy:
         if timeout is None:
             timeout = self.build_timeout if build else COMMAND_TIMEOUT_DEFAULT
         try:
+            if runner == 'vm':self._scratch.check_cleanup()
             if runner == 'vm' and self.command_storage is not None:
+                if self._scratch.session is None:
+                    self.preflight_builds()
                 with CommandStorage(self.command_storage, self._scratch.root) as storage:
                     self._active_command_storage = storage
                     try:
@@ -1829,6 +2354,9 @@ class Policy:
             snapshot = BuildSnapshot(self, directory / 'workspace') if build else None
             run_cwd = snapshot.root if snapshot else self.cwd
             run_env = dict(self.environment)
+            workspace_shell = self.workspace_shell and not service and not build
+            if workspace_shell:
+                run_env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': str(self.cwd), 'LANG': 'C.UTF-8'}
             runtime_reads = [str(resolved_executable)]
             dependency_roots = []
             if Path(argv[0]).name == 'git':
@@ -1931,7 +2459,8 @@ class Policy:
             policy_file = directory / 'policy.json'
             policy_file.write_text(json.dumps({'cwd': str(run_cwd),
                 'read_roots': [str(run_cwd), *dependency_roots] if snapshot else [str(p) for p in self.read_roots],
-                'write_roots': [str(run_cwd)] if snapshot else [],
+                'write_roots': [str(run_cwd)] if snapshot else (
+                    [str(p) for p in self.write_roots] if workspace_shell else []),
                 'runtime_reads': runtime_reads}))
             policy_file.chmod(0o600)
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
@@ -1988,12 +2517,20 @@ class Policy:
         import tempfile
         # Refused before any process starts: never fall back to /tmp or the host.
         scratch = self._scratch
-        scratch.open()
         vm = self._vm_helper()
+        # The runtime version alone picks the session cache: an image (KVM) or a directory (gVisor).
+        try:
+            scratch.directory_mode = vm.sandbox.version(vm.private_json(Path(self.build_vm_config))) == vm.sandbox.GVISOR
+        except (OSError, ValueError, AttributeError):
+            scratch.directory_mode = False
+        scratch.open()
         try:
             runtime = vm.Runtime.load(Path(self.build_vm_config))
-            artifacts = [runtime.config[key] for key in ('qemu', 'kernel', 'busybox', 'firmware',
-                'data_dir', 'library_dir', 'module_dir')] + runtime.config['modules']
+            if runtime.config.get('version', 1) == 2:  # gVisor pins its dir, not QEMU's artifacts
+                artifacts = [runtime.config['gvisor_dir']]
+            else:
+                artifacts = [runtime.config[key] for key in ('qemu', 'kernel', 'busybox', 'firmware',
+                    'data_dir', 'library_dir', 'module_dir')] + runtime.config['modules']
             if any(Path(path).resolve() == root or root in Path(path).resolve().parents
                    for path in artifacts for root in self.write_roots):
                 raise Denied('VM runtime artifacts must be outside model-writable scopes')
@@ -2025,7 +2562,7 @@ class Policy:
                     # An install can repair a missing or changed dependency tree;
                     # do not require a matching linked-checkout lock first.
                     dependencies = self.local_node_dependencies(self.cwd)
-            with tempfile.TemporaryDirectory(prefix='jarvis-vm-build-', dir=scratch.tmp) as temporary:
+            with BuildDirectory(prefix='jarvis-vm-build-', dir=scratch.tmp,keep=scratch.cleanup_pending) as temporary:
                 snapshot = BuildSnapshot(self, Path(temporary) / 'workspace')
                 view = Policy({'cwd': str(snapshot.root), 'read_roots': [str(snapshot.root)],
                     'allowed_tools': ['Read']})
@@ -2043,13 +2580,37 @@ class Policy:
                     # once per session) and the target directory across its
                     # commands, so later builds are incremental.
                     build_cache = str(scratch.cache)
+                    if scratch.directory_mode:
+                        scratch.check_cache_budget()
                     build_environment = {
                         'CARGO_NET_OFFLINE': 'true' if {'--offline', '--frozen'} & set(guest) else 'false'}
                 downloads = {}
+                cleanup_receipt=Path(temporary)/'cleanup-complete'
+                scratch.command_cleanup(cleanup_receipt)
                 self.mark_command_started()
-                result = vm.run(runtime, snapshot.root, guest, build_environment, timeout=timeout,
-                    node_workspaces=[] if install else dependencies, download_info=downloads,
-                    scratch_dir=str(scratch.tmp), build_cache=build_cache, storage_lease=self._active_command_storage)
+                try:
+                    result = vm.run(runtime, snapshot.root, guest, build_environment, timeout=timeout,
+                        node_workspaces=[] if install else dependencies, download_info=downloads,
+                        scratch_dir=str(scratch.tmp), build_cache=build_cache, storage_lease=self._active_command_storage,
+                        cleanup_receipt=cleanup_receipt,
+                        # #3259: outside the session, which close() deletes.
+                        failure_evidence=str(scratch.root / 'supervisor-failures'))
+                except vm.CleanupUnverified:
+                    try:scratch.command_cleanup(cleanup_receipt,unverified=True)
+                    except (OSError,ValueError):pass  # The existing marker still holds storage.
+                    raise
+                except BaseException:
+                    # Every actual post-launch exit of vm.run requires proof;
+                    # other failures are either pre-launch or already reaped.
+                    scratch.command_cleanup()
+                    if build_cache is not None and scratch.directory_mode:
+                        try:scratch.reset_cache_if_over_budget()
+                        except OSError:pass  # The next launch's walk still refuses an over-budget cache.
+                    raise
+                else:
+                    scratch.command_cleanup()
+                    if build_cache is not None and scratch.directory_mode:
+                        scratch.reset_cache_if_over_budget()
                 if initial_manifests is not None and initial_manifests != self.node_manifest_state():
                     raise Denied('dependency manifests changed during build; retry before syncing sources')
                 snapshot.sync()
@@ -2057,7 +2618,7 @@ class Policy:
                     # Never install guest-produced executables into the host
                     # checkout. Retain this bridge's private dependency copy and
                     # mount it read-only for subsequent build/test commands.
-                    owner = tempfile.TemporaryDirectory(prefix='jarvis-node-install-', dir=scratch.tmp)
+                    owner = BuildDirectory(prefix='jarvis-node-install-', dir=scratch.tmp,keep=scratch.cleanup_pending)
                     try:
                         roots = []
                         for relative, source in self.local_node_dependencies(snapshot.root):
@@ -2080,6 +2641,14 @@ class Policy:
                         owner.cleanup()
                         raise
                 return result
+        except vm.ExecutionFailed as exc:
+            raise SupervisorFailure() from exc
+        except vm.CleanupUnverified as exc:
+            raise CleanupUnverified() from exc
+        except vm.CommandTimedOut as exc:
+            # Only the controller deadline type gets this public category.
+            # Guest error prose and arbitrary runtime failures stay sanitized.
+            raise CommandTimeout() from exc
         except vm.Unavailable as exc:
             if str(exc) == 'VM build cache is full':
                 raise Readiness('build_cache_full', scratch.cache, 'the session build cache image is full') from exc
@@ -2427,6 +2996,12 @@ class Remote:
         self.timeout = min(float(config.get('timeout', 30)), 120)
         if self.timeout <= 0:
             raise Denied('invalid MCP timeout')
+        declared = config.get('toolTimeouts', {})
+        if not isinstance(declared, dict) or not all(
+                isinstance(key, str) and type(value) in (int, float) and value > 0
+                for key, value in declared.items()):
+            raise Denied('invalid MCP tool timeouts')
+        self.tool_timeouts = {key: min(float(value), MCP_TOOL_TIMEOUT_MAX) for key, value in declared.items()}
         if config.get('type', 'stdio') == 'http':
             from urllib.parse import urlparse
             parsed = urlparse(config.get('url', ''))
@@ -2452,22 +3027,27 @@ class Remote:
     def notify(self, method, params):
         self.exchange({'jsonrpc': '2.0', 'method': method, 'params': params}, False)
 
+    def tool_timeout(self, leaf):
+        return self.tool_timeouts.get(leaf, self.timeout)
+
     def request(self, method, params):
+        timeout = self.tool_timeout(params.get('name')) if method == 'tools/call' else None
         self.sequence += 1
         message = {'jsonrpc': '2.0', 'id': self.sequence, 'method': method, 'params': params}
-        reply = self.exchange(message, True)
+        reply = self.exchange(message, True, timeout)
         if reply.get('id') != self.sequence or 'error' in reply or not isinstance(reply.get('result'), dict):
             raise Denied('MCP returned an invalid or failed response')
         return reply['result']
 
-    def exchange(self, message, expect_response):
+    def exchange(self, message, expect_response, timeout=None):
         import time
         import select
+        timeout = self.timeout if timeout is None else timeout
         data = (json.dumps(message) + '\n').encode()
         if self.process is None:
             from urllib.error import URLError
             try:
-                return self.http(data, expect_response)
+                return self.http(data, expect_response, timeout)
             except TimeoutError as error:
                 raise Readiness('mcp_timeout') from error
             except URLError as error:
@@ -2479,7 +3059,7 @@ class Remote:
         self.process.stdin.write(data)
         if not expect_response:
             return None
-        deadline = time.monotonic() + self.timeout
+        deadline = time.monotonic() + timeout
         while True:
             if b'\n' in self.buffer:
                 line, self.buffer = self.buffer.split(b'\n', 1)
@@ -2506,7 +3086,7 @@ class Remote:
             if len(self.buffer) > MAX_FILE_BYTES:
                 raise Denied('MCP response exceeds size limit')
 
-    def http(self, data, expect_response):
+    def http(self, data, expect_response, timeout=None):
         import urllib.request
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -2518,7 +3098,8 @@ class Remote:
         if self.session is not None:
             headers['Mcp-Session-Id'] = self.session
         request = urllib.request.Request(self.config['url'], data=data, headers=headers, method='POST')
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=self.timeout) as response:
+        with urllib.request.build_opener(NoRedirect()).open(
+                request, timeout=self.timeout if timeout is None else timeout) as response:
             session = response.headers.get('Mcp-Session-Id')
             if session:
                 self.session = session
@@ -2717,7 +3298,19 @@ class Server:
                 return {'isError': True, 'content': [{'type': 'text', 'text':
                     'An earlier operation has an uncertain outcome. Use read-only tools to inspect current state. '
                     'Do not repeat or start external changes until that outcome is reconciled.'}]}
-            except (Readiness, SearchLimit) as error:
+            except (CommandTimeout, CleanupUnverified, SupervisorFailure) as error:
+                return {'isError': True, 'content': [{'type': 'text',
+                        'text': runner_prefix(error) + str(error)}]}
+            except Readiness as error:
+                content = [{'type': 'text', 'text': runner_prefix(error) + str(error)}]
+                numbers = {key: value for key, value in error.observation.items()
+                           if key in ('available_bytes', 'required_bytes')
+                           and type(value) is int and 0 <= value <= 2**64-1}
+                if numbers:
+                    content.append({'type': 'text', 'text': 'JARVIS_READINESS_EVIDENCE:' +
+                                    json.dumps({'category': error.category, **numbers}, sort_keys=True)})
+                return {'isError': True, 'content': content}
+            except SearchLimit as error:
                 return {'isError': True, 'content': [{'type': 'text', 'text': runner_prefix(error) + str(error)}]}
             except (Denied, KeyError, TypeError, UnicodeError, OSError, ValueError,
                     RecursionError, MemoryError) as error:
@@ -2926,7 +3519,27 @@ def serve(config_path):
 
 if __name__ == '__main__':
     import sys
-    if len(sys.argv) == 3 and sys.argv[1] in ('--handoff-status', '--handoff-reconcile'):
+    if len(sys.argv) == 3 and sys.argv[1] == '--inspect-build-readiness':
+        policy = None
+        try:
+            policy = Policy(json.loads(Path(sys.argv[2]).read_text()))
+            print(json.dumps(policy.preflight_builds()))
+        except Readiness as error:
+            numbers = {key: value for key, value in error.observation.items()
+                       if key in ('available_bytes', 'required_bytes')
+                       and type(value) is int and 0 <= value <= 2**64-1}
+            print(json.dumps({'ready': False, 'category': error.category, **numbers}))
+        except Exception as error:
+            # #2532: name the real failure. Only a Denied carries its fixed
+            # message; any other exception reports its type alone, so no
+            # path or value from the environment leaves the bridge.
+            detail = (f'Denied: {error.args[0]}' if type(error) is Denied and error.args
+                      and isinstance(error.args[0], str) else type(error).__name__)
+            print(json.dumps({'ready': False, 'category': 'mcp_start', 'detail': detail[:200]}))
+        finally:
+            if policy is not None:
+                policy.close()
+    elif len(sys.argv) == 3 and sys.argv[1] in ('--handoff-status', '--handoff-reconcile'):
         try:
             journal = HandoffJournal(sys.argv[2])
             if sys.argv[1] == '--handoff-status':

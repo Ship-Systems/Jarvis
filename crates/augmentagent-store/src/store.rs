@@ -1,6 +1,12 @@
 #[path = "loop_memory.rs"]
 mod loop_memory;
 pub use loop_memory::{LoopFinding, LoopOccurrence};
+#[path = "loop_options.rs"]
+mod loop_options;
+pub use loop_options::{loop_delivery_footer, LoopOptions};
+#[path = "wiki_touches.rs"]
+mod wiki_touches;
+pub use wiki_touches::{WikiTouch, WIKI_TOUCH_KINDS, WIKI_TOUCH_RETENTION_MS};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -110,6 +116,108 @@ pub struct InterruptedDiscordTurn {
 pub struct SurfaceTurnState {
     pub status: SurfaceTurnStatus,
     pub resolution: Option<SurfaceTurnResolution>,
+}
+
+/// #2387 — where one durably queued Gmail compose stands. `Queued` is the
+/// only claimable state; `Retrying` is an attempt a worker owns until it
+/// records an outcome (#2553). `Landed`, `GaveUp` and `Unknown` are terminal:
+/// a sweep never attempts them again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeQueueStatus {
+    Queued,
+    Retrying,
+    Landed,
+    GaveUp,
+    Unknown,
+}
+
+impl ComposeQueueStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Retrying => "retrying",
+            Self::Landed => "landed",
+            Self::GaveUp => "gave_up",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Public so a caller reading the column through its own query rejects a
+    /// value this build cannot act on rather than guessing.
+    pub fn parse(value: &str) -> StoreResult<Self> {
+        Ok(match value {
+            "queued" => Self::Queued,
+            "retrying" => Self::Retrying,
+            "landed" => Self::Landed,
+            "gave_up" => Self::GaveUp,
+            "unknown" => Self::Unknown,
+            other => {
+                return Err(StoreError::InvalidInput(format!(
+                    "unknown compose queue status {other}"
+                )))
+            }
+        })
+    }
+
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Self::Queued | Self::Retrying)
+    }
+}
+
+/// #2387 — one parked compose in the durable retry queue. `payload` is the
+/// serialized draft, opaque to the store; `retry_after_ms` is the upstream
+/// retry-after boundary, not a poll interval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeQueueRow {
+    pub entity: String,
+    pub payload: String,
+    pub retry_after_ms: i64,
+    pub attempt: i64,
+    pub idem_key: String,
+    pub status: ComposeQueueStatus,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// #2387 — a compose to park when in-loop retries are exhausted. Lands as
+/// `queued` with `attempt` 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewComposeQueueEntry {
+    pub entity: String,
+    pub payload: String,
+    pub retry_after_ms: i64,
+    pub idem_key: String,
+}
+
+const COMPOSE_QUEUE_COLS: &str = "entity, payload, retry_after, attempt, idem_key, status, created_at, updated_at";
+
+fn row_to_compose_queue(r: &rusqlite::Row) -> rusqlite::Result<ComposeQueueRow> {
+    let status: String = r.get(5)?;
+    Ok(ComposeQueueRow {
+        entity: r.get(0)?,
+        payload: r.get(1)?,
+        retry_after_ms: r.get(2)?,
+        attempt: r.get(3)?,
+        idem_key: r.get(4)?,
+        status: ComposeQueueStatus::parse(&status).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.to_string().into())
+        })?,
+        created_at_ms: r.get(6)?,
+        updated_at_ms: r.get(7)?,
+    })
+}
+
+/// #2387 — a compare-and-swap whose expected status is terminal would have to
+/// reopen a settled compose, which is a caller bug rather than a lost race, so
+/// it is refused instead of reported as a missed swap.
+fn reject_terminal_expectation(idem_key: &str, expected: ComposeQueueStatus) -> StoreResult<()> {
+    if expected.is_retryable() {
+        return Ok(());
+    }
+    Err(StoreError::InvalidInput(format!(
+        "compose queue row {idem_key} is terminal in {}; terminal rows are never reattempted",
+        expected.as_str()
+    )))
 }
 
 /// #900 — an interrupted ShadowNote sync pass, persisted after every page so
@@ -366,9 +474,21 @@ impl Store {
     ) -> StoreResult<()> {
         let chat = turn.conversation();
         if chat.account().platform().as_str() == "discord" {
-            return Err(StoreError::InvalidInput(
-                "Discord native turns are not resolved through the surface API".into(),
-            ));
+            // #1774 — a host signal stopping the provider is the one
+            // resolution Discord takes from a live process (same record as
+            // the #1396 startup pass). Anything else keeps inspect-first.
+            if !matches!(resolution, SurfaceTurnResolution::Interrupted) {
+                return Err(StoreError::InvalidInput(
+                    "Discord native turns are not resolved through the surface API".into(),
+                ));
+            }
+            if chat.thread_id().is_none() {
+                return self.interrupt_discord_turn(
+                    chat.account().account_id(),
+                    chat.conversation_id(),
+                    turn.turn_id(),
+                );
+            }
         }
         let cols = params![
             chat.account().platform().as_str(),
@@ -502,22 +622,46 @@ impl Store {
         };
         let now = now_millis();
         for turn in &turns {
-            tx.execute(
-                "UPDATE discord_native_turns SET status = 'uncertain', finished_at_ms = ?4 \
-                 WHERE guild_id = ?1 AND channel_id = ?2 AND turn_id = ?3 AND status = 'pending'",
-                params![turn.guild_id, turn.channel_id, turn.turn_id, now],
-            )?;
-            tx.execute(
-                "INSERT INTO surface_turn_resolutions \
-                 (platform, account_id, conversation_id, thread_id, turn_id, resolution, resolved_at_ms) \
-                 VALUES ('discord', ?1, ?2, '', ?3, ?4, ?5) \
-                 ON CONFLICT(platform, account_id, conversation_id, thread_id, turn_id) DO NOTHING",
-                params![turn.guild_id, turn.channel_id, turn.turn_id,
-                    SurfaceTurnResolution::Interrupted.as_str(), now],
-            )?;
+            close_discord_turn_interrupted(&tx, &turn.guild_id, &turn.channel_id, &turn.turn_id, now)?;
         }
         tx.commit()?;
         Ok(turns)
+    }
+
+    /// #1774 — close one `pending` Discord turn as interrupted, from the live
+    /// process that claimed it, when a host signal stopped its provider. Same
+    /// record as the #1396 startup pass: `uncertain` plus an `interrupted`
+    /// resolution, so the turn stays consumed but no longer blocks the
+    /// channel. Refused for a turn that is not pending.
+    pub fn interrupt_discord_turn(
+        &self,
+        guild_id: &str,
+        channel_id: &str,
+        turn_id: &str,
+    ) -> StoreResult<()> {
+        let mut guard = self.conn.lock().expect("store mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !close_discord_turn_interrupted(&tx, guild_id, channel_id, turn_id, now_millis())? {
+            return Err(StoreError::InvalidInput("Discord native turn is not pending".into()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// #1774 — whether this Discord channel turn was closed as interrupted
+    /// (a host signal stopped its provider, or the #1396 startup pass).
+    pub fn discord_turn_interrupted(&self, channel_id: &str, turn_id: &str) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let found: Option<i64> = guard
+            .query_row(
+                "SELECT 1 FROM surface_turn_resolutions WHERE platform = 'discord' \
+                 AND conversation_id = ?1 AND thread_id = '' AND turn_id = ?2 \
+                 AND resolution = ?3 LIMIT 1",
+                params![channel_id, turn_id, SurfaceTurnResolution::Interrupted.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Only the native runner that claimed a pending turn can resolve it.
@@ -659,6 +803,28 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Self::migrate(&conn)?;
+        crate::imessage_owner::install_guards(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// #1833 — open `path` strictly read-only: no WAL switch, no
+    /// migrations, no guards, nothing written to the file. Tables a newer
+    /// build adds but the file lacks (the autonomy tables) exist as empty
+    /// TEMP tables. For dry-run diagnostics against the live store
+    /// (`augmentagent autonomy explain`).
+    pub fn open_read_only(path: impl AsRef<Path>) -> StoreResult<Self> {
+        let path = path.as_ref();
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        crate::autonomy::migrate_temp(&conn)?;
+        // After the TEMP tables exist: from here nothing can be written.
+        conn.pragma_update(None, "query_only", true)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
@@ -998,12 +1164,18 @@ impl Store {
         crate::delivery::migrate(conn)?;
         // #1286 / #1230 — owner binding, control conversations, rejection audit.
         crate::owner::migrate(conn)?;
+        // #2284 — owner messages for channels that never index them.
+        crate::owner_reply::migrate(conn)?;
         crate::phone::migrate(conn)?;
+        // #3406 — per-call timing for chat turns.
+        crate::chat_metrics::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
+        crate::web_chat::migrate(conn)?;
         // #1287 — live listener health reported by interactive surfaces.
         crate::surface_health::migrate(conn)?;
         // #1289 — approval-card pointers per surface.
         crate::approval_cards::migrate(conn)?;
+        crate::imessage_owner::migrate(conn)?;
         crate::approval_history::migrate(conn)?;
         crate::document_signatures::migrate(conn)?;
         // #1299 — the daemon's own start report (credential backend, notices).
@@ -1140,6 +1312,10 @@ impl Store {
         // are comma-joined bare-address lists; NULL on rows from flows that
         // never set an envelope (auto-triage replies, non-gmail platforms),
         // which keep the pre-#473 from-based behavior.
+        // Legacy databases may predate the dashboard recipient override.
+        if !column_exists(conn, "actions", "recipientEmail")? {
+            conn.execute("ALTER TABLE actions ADD COLUMN recipientEmail TEXT", [])?;
+        }
         if !column_exists(conn, "actions", "toEmails")? {
             conn.execute("ALTER TABLE actions ADD COLUMN toEmails TEXT", [])?;
         }
@@ -1224,6 +1400,12 @@ impl Store {
                 [],
             )?;
         }
+        // #1721: NULL means the source adapter never stated whether the
+        // conversation is a group or a 1:1 — every legacy row, and every row
+        // from an adapter that cannot classify. Coverage fails closed on it.
+        if !column_exists(conn, "emails", "conversationKind")? {
+            conn.execute("ALTER TABLE emails ADD COLUMN conversationKind TEXT", [])?;
+        }
         // #472: NULL means legacy guard evidence must be fetched again.
         if !column_exists(conn, "emails", "retryGuardContext")? {
             conn.execute("ALTER TABLE emails ADD COLUMN retryGuardContext TEXT", [])?;
@@ -1231,6 +1413,8 @@ impl Store {
         // #1699 — after retryGuardContext: the backfill reads it.
         crate::recipients::migrate(conn)?;
         crate::team_coverage::migrate(conn)?;
+        // #1833 — trusted-contact autonomy state and D12 sender auth.
+        crate::autonomy::migrate(conn)?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS email_guard_observations (
             id INTEGER PRIMARY KEY, message_id TEXT NOT NULL, action_id TEXT NOT NULL,
             attempt_n INTEGER NOT NULL, guard TEXT NOT NULL, disposition TEXT NOT NULL,
@@ -1560,6 +1744,17 @@ impl Store {
              )",
             [],
         )?;
+        // #1763 — owner defaults (cover every person and group chat) and
+        // persistent per-chat exclusions, the WhatsApp twin of #1687/#1740.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS whatsapp_contact_defaults (\
+                 outbound INTEGER PRIMARY KEY CHECK(outbound IN (0,1)),\
+                 enabled  INTEGER NOT NULL CHECK(enabled IN (0,1)));\
+             CREATE TABLE IF NOT EXISTS whatsapp_contact_denials (\
+                 outbound INTEGER NOT NULL CHECK(outbound IN (0,1)),\
+                 chat_jid TEXT NOT NULL,\
+                 PRIMARY KEY(outbound, chat_jid));",
+        )?;
 
         // #104 — user-defined scheduled tasks (`/loop`). Channel-agnostic:
         // `channel` is the surface the loop was created from (`discord` today)
@@ -1582,7 +1777,8 @@ impl Store {
                  fail_count     INTEGER NOT NULL DEFAULT 0,\
                  created_at_ms  INTEGER NOT NULL,\
                  updated_at_ms  INTEGER NOT NULL,\
-                 expires_at_ms  INTEGER\
+                 expires_at_ms  INTEGER,\
+                 declared_key   TEXT\
              )",
             [],
         )?;
@@ -1592,6 +1788,8 @@ impl Store {
             [],
         )?;
         loop_memory::migrate(conn)?;
+        loop_options::migrate(conn)?;
+        wiki_touches::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
         // migrate cleanly with `None` (run forever until manually stopped).
         if !column_exists(conn, "user_loops", "expires_at_ms")? {
@@ -1600,6 +1798,14 @@ impl Store {
                 [],
             )?;
         }
+        if !column_exists(conn, "user_loops", "declared_key")? {
+            conn.execute("ALTER TABLE user_loops ADD COLUMN declared_key TEXT", [])?;
+        }
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_loops_owner_declared_key \
+                ON user_loops(owner, declared_key) WHERE declared_key IS NOT NULL",
+            [],
+        )?;
         // #231 — cron-style scheduling. When `cron_expr` is set,
         // `interval_secs` is ignored and `tz` is required for next-firing
         // computation. Both nullable so existing interval-only rows
@@ -1819,6 +2025,44 @@ impl Store {
                  holder         TEXT NOT NULL,\
                  expires_at_ms  INTEGER NOT NULL\
              )",
+            [],
+        )?;
+        // #2285 — what the daily sweep has already shown the model or the
+        // owner, so each item surfaces once. `state` is `offered` (the model
+        // passed on it), `surfaced`, `done` or `snoozed` (back after
+        // `snooze_until_ms`). `ref` is the short id printed on the notice;
+        // `item_at_ms` is when the underlying message arrived.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS heartbeat_items (\
+                 item_key         TEXT PRIMARY KEY,\
+                 ref              TEXT NOT NULL,\
+                 source           TEXT NOT NULL,\
+                 state            TEXT NOT NULL,\
+                 summary          TEXT,\
+                 item_at_ms       INTEGER,\
+                 first_seen_ms    INTEGER NOT NULL,\
+                 updated_ms       INTEGER NOT NULL,\
+                 snooze_until_ms  INTEGER\
+             )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_heartbeat_items_ref ON heartbeat_items(ref)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS heartbeat_promises (\
+                 message_id     TEXT PRIMARY KEY,\
+                 message_at_ms  INTEGER NOT NULL,\
+                 promise_text   TEXT NOT NULL,\
+                 due_at_ms      INTEGER NOT NULL,\
+                 resolved_at_ms INTEGER\
+             )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_heartbeat_promises_due \
+                ON heartbeat_promises(due_at_ms) WHERE resolved_at_ms IS NULL",
             [],
         )?;
 
@@ -2106,6 +2350,20 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS platform_archive_state (\
                  platform      TEXT PRIMARY KEY,\
                  newest_entry  TEXT,\
+                 updated_at_ms INTEGER NOT NULL\
+             )",
+            [],
+        )?;
+
+        // #2608 — threads whose bundle exporter says the source store is
+        // missing messages it counted (disappearing-message chats). Replaced
+        // wholesale per platform on every poll, so a chat that catches up
+        // drops out. `missing` is NULL when the gap size is unknown.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS archive_incomplete_threads (\
+                 thread_id     TEXT PRIMARY KEY,\
+                 platform      TEXT NOT NULL,\
+                 missing       INTEGER,\
                  updated_at_ms INTEGER NOT NULL\
              )",
             [],
@@ -2606,6 +2864,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_emails_triage ON emails(triageResult);\
              CREATE INDEX IF NOT EXISTS idx_emails_seen ON emails(firstSeenAt);\
              CREATE INDEX IF NOT EXISTS idx_emails_platform ON emails(platform);\
+             CREATE INDEX IF NOT EXISTS idx_emails_pending_by_account ON emails(accountEntityId) WHERE platform='gmail' AND triageResult IS NULL;\
              CREATE INDEX IF NOT EXISTS idx_channel_subs_active_mode ON channel_subscriptions(active, mode);\
              CREATE INDEX IF NOT EXISTS idx_slack_workspaces_active ON slack_workspaces(active);\
              CREATE INDEX IF NOT EXISTS idx_drive_accounts_active ON drive_accounts(active);",
@@ -2701,6 +2960,8 @@ impl Store {
         )?;
 
         crate::imessage::migrate(conn)?;
+        crate::whatsapp_outbox::migrate(conn)?;
+        crate::draft_context_receipts::migrate(conn)?;
         crate::owner_alerts::migrate(conn)?;
         crate::alert_schedule::migrate(conn)?;
         crate::slack_contact::migrate(conn)?;
@@ -2708,12 +2969,173 @@ impl Store {
         crate::slack_ingest::migrate(conn)?;
         conn.execute_batch(include_str!("linkedin_archive.sql"))?;
 
+        // #2387 — durable Gmail compose queue: a compose parked when the
+        // in-loop 429 backoff (#1493) is exhausted. `retry_after` is the
+        // next-attempt boundary of a `queued` row; `retrying` is ownership of
+        // an attempt in flight (#2553), so one row is never swept twice at
+        // once however long that attempt takes. Plus the receipt
+        // that authorizes exactly one approval-card post per compose key. Mirrored
+        // in Node's initDb; additive and idempotent. The CHECK stops a status
+        // the sweep would not know whether to retry from reaching the file.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS gmail_compose_queue (\
+                 entity      TEXT NOT NULL,\
+                 payload     TEXT NOT NULL,\
+                 retry_after INTEGER NOT NULL,\
+                 attempt     INTEGER NOT NULL DEFAULT 0,\
+                 idem_key    TEXT NOT NULL UNIQUE,\
+                 status      TEXT NOT NULL CHECK (status IN ('queued', 'retrying', 'landed', 'gave_up', 'unknown')),\
+                 created_at  INTEGER NOT NULL,\
+                 updated_at  INTEGER NOT NULL\
+             );\
+             CREATE INDEX IF NOT EXISTS idx_gmail_compose_queue_due \
+                 ON gmail_compose_queue(status, retry_after);\
+             CREATE TABLE IF NOT EXISTS approval_card_post_receipts (\
+                 idem_key  TEXT PRIMARY KEY,\
+                 posted_at INTEGER NOT NULL\
+             );",
+        )?;
+
+        crate::merge_suggestions::migrate(conn)?;
+
         Ok(())
+    }
+
+    /// #2387 — park a throttled compose for a later attempt. `false` means
+    /// `idem_key` is already queued and the stored row wins, so a repeated
+    /// 429 for the same draft can neither add a second entry nor revive a row
+    /// that already landed or gave up.
+    pub fn enqueue_gmail_compose(&self, entry: &NewComposeQueueEntry, now_ms: i64) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let inserted = guard.execute(
+            &format!(
+                "INSERT INTO gmail_compose_queue ({COMPOSE_QUEUE_COLS}) \
+                 VALUES (?1, ?2, ?3, 0, ?4, 'queued', ?5, ?5) \
+                 ON CONFLICT(idem_key) DO NOTHING"
+            ),
+            params![entry.entity, entry.payload, entry.retry_after_ms, entry.idem_key, now_ms],
+        )?;
+        Ok(inserted == 1)
+    }
+
+    /// #2387 — the queued compose for `idem_key`, whatever state it is in.
+    pub fn gmail_compose(&self, idem_key: &str) -> StoreResult<Option<ComposeQueueRow>> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let sql = format!("SELECT {COMPOSE_QUEUE_COLS} FROM gmail_compose_queue WHERE idem_key = ?1");
+        Ok(guard.query_row(&sql, params![idem_key], row_to_compose_queue).optional()?)
+    }
+
+    /// #2387 — rows a sweep may attempt at `now_ms`: queued rows with their
+    /// retry-after boundary reached, oldest first; never terminal rows. #2553
+    /// — a `retrying` row belongs to the attempt that claimed it, so it is
+    /// never due again at any `now_ms`, however slow that attempt is; the
+    /// holder writing a retryable outcome is what requeues it.
+    pub fn due_gmail_composes(&self, now_ms: i64) -> StoreResult<Vec<ComposeQueueRow>> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = guard.prepare(&format!(
+            "SELECT {COMPOSE_QUEUE_COLS} FROM gmail_compose_queue \
+             WHERE status = 'queued' AND retry_after <= ?1 ORDER BY retry_after, idem_key"
+        ))?;
+        let rows = stmt.query_map(params![now_ms], row_to_compose_queue)?.collect::<rusqlite::Result<Vec<_>>>();
+        Ok(rows?)
+    }
+
+    /// #2387 — compare-and-swap a `queued` row into `retrying` for one
+    /// attempt, pushing `retry_after` to `now_ms + lease_ms` as the earliest
+    /// boundary that attempt may re-park itself at. Only the caller holding
+    /// the expected `(status, attempt)` of a row that is actually due wins.
+    /// #2553 — `retrying` is ownership rather than a lease, so a sweeper
+    /// reading the `(retrying, attempt + 1)` state the winner just wrote
+    /// loses whatever the clock says: the row is out of
+    /// [`Self::due_gmail_composes`] and out of reach of a competing claim
+    /// until its holder records an outcome, because a slow send that is still
+    /// in flight must not be authorized twice. `false` leaves the row
+    /// untouched. A terminal `expected` is rejected outright: no claim can
+    /// revive a settled compose, and a non-positive `lease_ms` is rejected
+    /// because it would hand the attempt a boundary already in the past.
+    pub fn claim_gmail_compose(
+        &self,
+        idem_key: &str,
+        expected: ComposeQueueStatus,
+        expected_attempt: i64,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> StoreResult<bool> {
+        reject_terminal_expectation(idem_key, expected)?;
+        if lease_ms <= 0 {
+            return Err(StoreError::InvalidInput(format!(
+                "compose queue claim of {idem_key} needs a positive lease, got {lease_ms}ms"
+            )));
+        }
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let claimed = guard.execute(
+            "UPDATE gmail_compose_queue \
+             SET status = 'retrying', attempt = attempt + 1, retry_after = ?4 + ?5, updated_at = ?4 \
+             WHERE idem_key = ?1 AND status = ?2 AND status = 'queued' AND attempt = ?3 \
+               AND retry_after <= ?4",
+            params![idem_key, expected.as_str(), expected_attempt, now_ms, lease_ms],
+        )?;
+        Ok(claimed == 1)
+    }
+
+    /// #2387 — compare-and-swap a row to its outcome under the same
+    /// `(status, attempt)` guard as [`Self::claim_gmail_compose`], but with no
+    /// due check: the owner of an attempt settles its own row while that row
+    /// is held out of the rotation. A `retry_after_ms` of `None` keeps the
+    /// stored boundary, so a re-park that wants a different next attempt
+    /// passes `Some`. A terminal `expected` is rejected, so `landed`,
+    /// `gave_up` and `unknown` are the last word on a compose whatever `next`
+    /// asks for. #2553 — `next` may not be `retrying`: ownership of an
+    /// attempt is granted only by [`Self::claim_gmail_compose`], so a
+    /// retryable failure hands the row back as `queued` at its chosen
+    /// boundary instead of leaving it owned by an attempt that is over.
+    pub fn transition_gmail_compose(
+        &self,
+        idem_key: &str,
+        expected: ComposeQueueStatus,
+        expected_attempt: i64,
+        next: ComposeQueueStatus,
+        retry_after_ms: Option<i64>,
+        now_ms: i64,
+    ) -> StoreResult<bool> {
+        reject_terminal_expectation(idem_key, expected)?;
+        if next == ComposeQueueStatus::Retrying {
+            return Err(StoreError::InvalidInput(format!(
+                "compose queue row {idem_key} cannot be transitioned into retrying; \
+                 only a claim takes ownership of an attempt"
+            )));
+        }
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let changed = guard.execute(
+            "UPDATE gmail_compose_queue \
+             SET status = ?4, retry_after = COALESCE(?5, retry_after), updated_at = ?6 \
+             WHERE idem_key = ?1 AND status = ?2 AND attempt = ?3",
+            params![idem_key, expected.as_str(), expected_attempt, next.as_str(), retry_after_ms, now_ms],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// #2387 — claim the single approval-card post allowed for `idem_key`,
+    /// across processes and reopens. A later caller gets `false` rather than
+    /// an error, so a retry that adopts an already-landed draft stays quiet
+    /// instead of posting a second card.
+    pub fn claim_approval_card_post(&self, idem_key: &str, now_ms: i64) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let inserted = guard.execute(
+            "INSERT INTO approval_card_post_receipts (idem_key, posted_at) VALUES (?1, ?2) \
+             ON CONFLICT(idem_key) DO NOTHING",
+            params![idem_key, now_ms],
+        )?;
+        Ok(inserted == 1)
     }
 
     /// Insert email if new. Returns `true` when the row did not previously exist.
     /// Matches Node `upsertEmail` behavior in src/db.ts: preserves firstSeenAt on re-seen messages.
     pub fn upsert_email(&self, email: &Email) -> StoreResult<bool> {
+        // #2218 — a message from a yolo thread is never stored.
+        if crate::yolo_threads::blocks_discord_row(&email.platform, email.thread_id.as_deref(), &email.kind) {
+            return Ok(false);
+        }
         let guard = self.conn.lock().expect("store mutex poisoned");
         let existed: Option<i64> = guard
             .query_row(
@@ -2815,7 +3237,30 @@ impl Store {
     /// now, so downstream freshness rendering ("facts as of …") reflects
     /// when the message was actually sent. Existing rows update like
     /// [`upsert_email`] and keep their original `firstSeenAt`.
+    /// Persist `email`'s recipients as the reply context a later reload
+    /// restores, for importers that store rows via [`Store::upsert_email_backfill`].
+    pub fn record_reply_recipients(&self, email: &Email) -> StoreResult<()> {
+        let context = serde_json::to_string(&(email.to.clone(), email.cc.clone(), email.attachments.clone()))
+            .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        guard.execute("UPDATE emails SET retryGuardContext = ?2 WHERE messageId = ?1", params![email.message_id, context])?;
+        Ok(())
+    }
+
+    /// Whether a message with this id is stored.
+    pub fn email_exists(&self, message_id: &str) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        Ok(guard
+            .query_row("SELECT 1 FROM emails WHERE messageId = ?1", params![message_id], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
     pub fn upsert_email_backfill(&self, email: &Email, first_seen_ms: i64) -> StoreResult<bool> {
+        // #2218 — a message from a yolo thread is never stored.
+        if crate::yolo_threads::blocks_discord_row(&email.platform, email.thread_id.as_deref(), &email.kind) {
+            return Ok(false);
+        }
         let guard = self.conn.lock().expect("store mutex poisoned");
         let existed: Option<i64> = guard
             .query_row(
@@ -3331,10 +3776,13 @@ impl Store {
     ) -> StoreResult<()> {
         let now = now_millis();
         let guard = self.conn.lock().expect("store mutex poisoned");
-        guard.execute(
+        let tx = rusqlite::Transaction::new_unchecked(&guard, rusqlite::TransactionBehavior::Immediate)?;
+        crate::imessage_owner::guard_action(&tx, action_id, true)?;
+        tx.execute(
             "UPDATE actions SET status = ?2, draftBody = COALESCE(?3, draftBody), errorMessage = COALESCE(?4, errorMessage), updatedAt = ?5 WHERE id = ?1",
             params![action_id, status.as_str(), draft_body, error_message, now],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3343,11 +3791,14 @@ impl Store {
     pub fn revise_pending_action(&self, action_id: &str, draft_body: &str) -> StoreResult<bool> {
         let now = now_millis();
         let guard = self.conn.lock().expect("store mutex poisoned");
-        let changed = guard.execute(
+        let tx = rusqlite::Transaction::new_unchecked(&guard, rusqlite::TransactionBehavior::Immediate)?;
+        crate::imessage_owner::guard_action(&tx, action_id, true)?;
+        let changed = tx.execute(
             "UPDATE actions SET draftBody = ?2, nextNudgeAtMs = ?3, updatedAt = ?4 \
              WHERE id = ?1 AND status = 'pending'",
             params![action_id, draft_body, now + NUDGE_INTERVAL_MS, now],
         )?;
+        tx.commit()?;
         Ok(changed == 1)
     }
 
@@ -3963,6 +4414,43 @@ impl Store {
         Ok(())
     }
 
+    /// Replace `platform`'s incomplete-thread set (#2608) with `threads`
+    /// (thread id, messages missing when known).
+    pub fn set_archive_incomplete_threads(
+        &self,
+        platform: &str,
+        threads: &[(String, Option<u64>)],
+    ) -> StoreResult<()> {
+        let mut guard = self.conn.lock().expect("store mutex poisoned");
+        let tx = guard.transaction()?;
+        tx.execute(
+            "DELETE FROM archive_incomplete_threads WHERE platform = ?1",
+            params![platform],
+        )?;
+        let now = now_millis();
+        for (thread, missing) in threads {
+            tx.execute(
+                "INSERT OR REPLACE INTO archive_incomplete_threads \
+                     (thread_id, platform, missing, updated_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![thread, platform, missing.map(|m| m as i64), now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Thread id → messages missing (None when unknown), every platform.
+    pub fn archive_incomplete_threads(
+        &self,
+    ) -> StoreResult<std::collections::BTreeMap<String, Option<u64>>> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = guard.prepare("SELECT thread_id, missing FROM archive_incomplete_threads")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.map(|m| m as u64)))
+        })?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     /// Archive freshness cursors, keyed by platform. A platform with no
     /// bundle reader is absent rather than reported stale.
     pub fn archive_newest_entries(
@@ -4540,11 +5028,23 @@ impl Store {
     /// Reserve initial card posting for one minute so the daemon cannot race
     /// the one-shot CLI. A failed post releases it; a crash expires the lease.
     pub fn create_imessage_compose(&self, email: &Email, body: &str) -> StoreResult<(String, Vec<String>)> {
-        if email.platform != "imessage" || email.kind != "compose" || body.trim().is_empty() {
-            return Err(StoreError::InvalidInput("invalid iMessage compose".into()));
+        self.create_compose("imessage", "imessage:", email, body)
+    }
+
+    /// #2829 — the same for a WhatsApp compose: an archive-shaped card
+    /// (`whatsapp-history:<jid>` thread) whose Approve hands the owner the
+    /// text to send, as an archive reply card does.
+    pub fn create_whatsapp_compose(&self, email: &Email, body: &str) -> StoreResult<(String, Vec<String>)> {
+        self.create_compose("whatsapp", "whatsapp-history:", email, body)
+    }
+
+    fn create_compose(&self, platform: &str, thread_prefix: &str, email: &Email, body: &str) -> StoreResult<(String, Vec<String>)> {
+        if email.platform != platform || email.kind != "compose" || body.trim().is_empty() {
+            return Err(StoreError::InvalidInput(format!("invalid {platform} compose")));
         }
-        let thread = email.thread_id.as_deref().filter(|s| s.starts_with("imessage:"))
-            .ok_or_else(|| StoreError::InvalidInput("invalid iMessage compose thread".into()))?;
+        let thread = email.thread_id.as_deref()
+            .filter(|s| s.len() > thread_prefix.len() && s.starts_with(thread_prefix))
+            .ok_or_else(|| StoreError::InvalidInput(format!("invalid {platform} compose thread")))?;
         let id = Uuid::new_v4().to_string();
         let now = now_millis();
         let context = serde_json::to_string(&(email.to.clone(),email.cc.clone(),email.attachments.clone()))
@@ -4552,15 +5052,19 @@ impl Store {
         let mut guard = self.conn.lock().expect("store mutex poisoned");
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let superseded = {
-            let mut q = tx.prepare("SELECT a.id FROM actions a JOIN emails e ON e.messageId=a.messageId
-                WHERE a.threadId=?1 AND e.platform='imessage' AND e.kind='compose'
-                AND a.status='pending' AND a.scheduledAtMs IS NULL ORDER BY a.createdAt,a.id")?;
+            // Every pending card on the conversation, reply cards included:
+            // the compose the owner just asked for is their reply now, so an
+            // older auto-drafted card would only be a duplicate (#1635 keeps
+            // the reverse: a new inbound never replaces an owner compose).
+            let mut q = tx.prepare("SELECT a.id FROM actions a
+                WHERE a.threadId=?1 AND a.status='pending' AND a.scheduledAtMs IS NULL
+                ORDER BY a.createdAt,a.id")?;
             let rows = q.query_map([thread], |r| r.get::<_,String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         tx.execute("INSERT INTO emails(messageId,threadId,fromEmail,subject,body,receivedAt,accountEntityId,firstSeenAt,platform,kind,retryGuardContext)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'imessage','compose',?9)",
-            params![email.message_id,thread,email.from,email.subject,redact::mask(&email.body).as_ref(),email.date,email.account_entity_id,now,context])?;
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?10,'compose',?9)",
+            params![email.message_id,thread,email.from,email.subject,redact::mask(&email.body).as_ref(),email.date,email.account_entity_id,now,context,platform])?;
         for old in &superseded {
             tx.execute("UPDATE actions SET status='superseded',errorMessage='superseded by follow-up compose',updatedAt=?2 WHERE id=?1 AND status='pending'",params![old,now])?;
         }
@@ -4723,7 +5227,8 @@ impl Store {
                     COALESCE(e.platform, ''), \
                     a.createdAt, \
                     e.accountEntityId, \
-                    a.messageId \
+                    a.messageId, \
+                    COALESCE(e.kind, '') \
                FROM actions a \
                LEFT JOIN emails e ON a.messageId = e.messageId \
               WHERE a.status = 'pending' \
@@ -4746,6 +5251,7 @@ impl Store {
                 created_at_ms: r.get(9)?,
                 account_entity_id: r.get(10)?,
                 message_id: r.get(11)?,
+                kind: r.get(12)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -4963,10 +5469,26 @@ impl Store {
         Ok(hit.is_some())
     }
 
+    /// Source-backed evidence of a sent reply in this Gmail account and thread.
+    pub fn gmail_thread_has_owner_send(&self, entity_id: &str, thread_id: &str) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM outbound_thread_log WHERE entity_id = ?1 AND thread_id = ?2
+                     UNION ALL
+                     SELECT 1 FROM self_sent_messages WHERE entity_id = ?1 AND thread_id = ?2
+                 )",
+                params![entity_id, thread_id],
+                |row| row.get(0),
+            )
+        })
+    }
+
     /// Load a single action row plus its email body. Used by the Discord
     /// event handler on approve/revise/skip clicks to reconstruct context.
     pub fn get_action_with_email(&self, action_id: &str) -> StoreResult<Option<ActionWithEmail>> {
         let guard = self.conn.lock().expect("store mutex poisoned");
+        crate::imessage_owner::guard_action(&guard, action_id, false)?;
         let row: Option<ActionWithEmail> = guard
             .query_row(
                 // #1412 — a compacted row's body lives only in `emails`.
@@ -5017,6 +5539,27 @@ impl Store {
                 },
             )
             .optional()?;
+        // #1764 — a WhatsApp archive group card goes to every member. Every
+        // repost (Revise, nudge, recompose) reloads this row, so restore the
+        // recipients stored at import; scoped so no other platform's `to`
+        // (which feeds Gmail reply routing) changes.
+        let mut row = row;
+        if let Some(r) = row.as_mut().filter(|r| {
+            r.email.platform == "whatsapp" && r.email.account_entity_id.as_deref() == Some("whatsapp-history")
+        }) {
+            let raw: Option<String> = guard
+                .query_row(
+                    "SELECT retryGuardContext FROM emails WHERE messageId = ?1",
+                    params![r.email.message_id],
+                    |q| q.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some((to, cc, _)) = raw.and_then(|raw| serde_json::from_str::<(String, String, Vec<String>)>(&raw).ok()) {
+                r.email.to = to;
+                r.email.cc = cc;
+            }
+        }
         Ok(row)
     }
 
@@ -5155,6 +5698,22 @@ impl Store {
         let mut stmt = guard.prepare(
             "SELECT id FROM actions \
               WHERE status IN ('pending', 'scheduled') AND draftId = ?1",
+        )?;
+        let ids = stmt
+            .query_map(params![draft_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Finds active action rows associated with a draft, including a row that
+    /// has already entered `sending`. The direct Gmail draft-send command uses
+    /// this after sending to record the card's thread in the self-send receipt.
+    pub fn find_active_action_ids_by_draft_id(&self, draft_id: &str) -> StoreResult<Vec<String>> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT id FROM actions \
+              WHERE status IN ('pending', 'scheduled', 'sending') AND draftId = ?1 \
+              ORDER BY createdAt DESC",
         )?;
         let ids = stmt
             .query_map(params![draft_id], |r| r.get::<_, String>(0))?
@@ -6001,65 +6560,192 @@ impl Store {
         Ok(())
     }
 
-    /// Opt a chat into outbound sends. Idempotent.
+    /// Opt a chat into outbound sends, lifting any denial. Idempotent.
     pub fn allow_whatsapp_outbound(&self, chat_jid: &str) -> StoreResult<()> {
-        let guard = self.conn.lock().expect("store mutex poisoned");
-        guard.execute(
-            "INSERT INTO whatsapp_outbound_allowlist (chat_jid, enabled_at_ms) \
-             VALUES (?1, ?2) ON CONFLICT(chat_jid) DO NOTHING",
-            params![chat_jid, now_millis()],
-        )?;
-        Ok(())
+        self.allow_whatsapp(true, chat_jid)
     }
 
+    /// Remove a chat's opt-in and record a denial that wins over the owner
+    /// defaults (#1763).
     pub fn deny_whatsapp_outbound(&self, chat_jid: &str) -> StoreResult<()> {
-        let guard = self.conn.lock().expect("store mutex poisoned");
-        guard.execute(
-            "DELETE FROM whatsapp_outbound_allowlist WHERE chat_jid = ?1",
-            params![chat_jid],
-        )?;
-        Ok(())
+        self.deny_whatsapp(true, chat_jid)
     }
 
     pub fn is_whatsapp_outbound_allowed(&self, chat_jid: &str) -> StoreResult<bool> {
-        let guard = self.conn.lock().expect("store mutex poisoned");
-        let n: i64 = guard.query_row(
-            "SELECT COUNT(*) FROM whatsapp_outbound_allowlist WHERE chat_jid = ?1",
-            params![chat_jid],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
+        self.is_whatsapp_allowed(true, chat_jid)
     }
 
-    /// Opt a chat into inbound triage. Per review feedback even *reading* a
-    /// chat requires explicit opt-in for ban-risk reasons. Idempotent.
+    /// Opt a chat into inbound triage, lifting any denial. Even *reading* a
+    /// chat requires an opt-in — this entry or the owner's defaults — for
+    /// ban-risk reasons. Idempotent.
     pub fn allow_whatsapp_inbound(&self, chat_jid: &str) -> StoreResult<()> {
-        let guard = self.conn.lock().expect("store mutex poisoned");
-        guard.execute(
-            "INSERT INTO whatsapp_inbound_allowlist (chat_jid, enabled_at_ms) \
-             VALUES (?1, ?2) ON CONFLICT(chat_jid) DO NOTHING",
-            params![chat_jid, now_millis()],
-        )?;
-        Ok(())
+        self.allow_whatsapp(false, chat_jid)
     }
 
     pub fn deny_whatsapp_inbound(&self, chat_jid: &str) -> StoreResult<()> {
+        self.deny_whatsapp(false, chat_jid)
+    }
+
+    pub fn is_whatsapp_inbound_allowed(&self, chat_jid: &str) -> StoreResult<bool> {
+        self.is_whatsapp_allowed(false, chat_jid)
+    }
+
+    /// Owner policy for existing and future WhatsApp chats, groups included
+    /// (#1763). Off until the owner turns it on; explicit denials still win.
+    pub fn set_whatsapp_contact_defaults(&self, inbound: bool, outbound: bool) -> StoreResult<()> {
         let guard = self.conn.lock().expect("store mutex poisoned");
         guard.execute(
-            "DELETE FROM whatsapp_inbound_allowlist WHERE chat_jid = ?1",
-            params![chat_jid],
+            "INSERT INTO whatsapp_contact_defaults(outbound, enabled) VALUES (0, ?1), (1, ?2) \
+             ON CONFLICT(outbound) DO UPDATE SET enabled = excluded.enabled",
+            params![inbound, outbound],
         )?;
         Ok(())
     }
 
-    pub fn is_whatsapp_inbound_allowed(&self, chat_jid: &str) -> StoreResult<bool> {
+    pub fn whatsapp_contact_default(&self, outbound: bool) -> StoreResult<bool> {
         let guard = self.conn.lock().expect("store mutex poisoned");
-        let n: i64 = guard.query_row(
-            "SELECT COUNT(*) FROM whatsapp_inbound_allowlist WHERE chat_jid = ?1",
+        Ok(guard.query_row(
+            "SELECT COALESCE((SELECT enabled FROM whatsapp_contact_defaults WHERE outbound = ?1), 0)",
+            params![outbound],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// `(explicit entries, denials)` for one direction, sorted.
+    pub fn list_whatsapp_policy(&self, outbound: bool) -> StoreResult<(Vec<String>, Vec<String>)> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let table = whatsapp_allowlist_table(outbound);
+        let collect = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> StoreResult<Vec<String>> {
+            let mut stmt = guard.prepare(sql)?;
+            let rows = stmt.query_map(p, |r| r.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        };
+        Ok((
+            collect(&format!("SELECT chat_jid FROM {table} ORDER BY chat_jid"), &[])?,
+            collect(
+                "SELECT chat_jid FROM whatsapp_contact_denials WHERE outbound = ?1 ORDER BY chat_jid",
+                &[&outbound],
+            )?,
+        ))
+    }
+
+    fn allow_whatsapp(&self, outbound: bool, chat_jid: &str) -> StoreResult<()> {
+        let mut guard = self.conn.lock().expect("store mutex poisoned");
+        let tx = guard.transaction()?;
+        tx.execute(
+            "DELETE FROM whatsapp_contact_denials WHERE outbound = ?1 AND chat_jid = ?2",
+            params![outbound, chat_jid],
+        )?;
+        tx.execute(
+            &format!(
+                "INSERT INTO {} (chat_jid, enabled_at_ms) VALUES (?1, ?2) ON CONFLICT(chat_jid) DO NOTHING",
+                whatsapp_allowlist_table(outbound)
+            ),
+            params![chat_jid, now_millis()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn deny_whatsapp(&self, outbound: bool, chat_jid: &str) -> StoreResult<()> {
+        let mut guard = self.conn.lock().expect("store mutex poisoned");
+        let tx = guard.transaction()?;
+        tx.execute(
+            &format!("DELETE FROM {} WHERE chat_jid = ?1", whatsapp_allowlist_table(outbound)),
             params![chat_jid],
+        )?;
+        tx.execute(
+            "INSERT INTO whatsapp_contact_denials (outbound, chat_jid) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            params![outbound, chat_jid],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn is_whatsapp_allowed(&self, outbound: bool, chat_jid: &str) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        Ok(guard.query_row(
+            &format!(
+                "SELECT NOT EXISTS(SELECT 1 FROM whatsapp_contact_denials WHERE outbound = ?1 AND chat_jid = ?2) \
+                 AND (EXISTS(SELECT 1 FROM {} WHERE chat_jid = ?2) \
+                      OR (?3 AND EXISTS(SELECT 1 FROM whatsapp_contact_defaults WHERE outbound = ?1 AND enabled = 1)))",
+                whatsapp_allowlist_table(outbound)
+            ),
+            params![outbound, chat_jid, whatsapp_default_coverable(chat_jid)],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// #1765 — Approve on a card with no sender: `pending → approved` with
+    /// [`MANUAL_SEND_PENDING`], the owner pastes the text, and the next archive
+    /// sync confirms it. `false` when the row was not pending (lost a race).
+    pub fn mark_manual_send_pending(&self, action_id: &str) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let n = guard.execute(
+            "UPDATE actions SET status = 'approved', errorMessage = ?2, updatedAt = ?3 \
+              WHERE id = ?1 AND status = 'pending'",
+            params![action_id, MANUAL_SEND_PENDING, now_millis()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// `(action id, approved text, approved at ms)` awaiting confirmation on a
+    /// thread — including ones already expired, so a paste whose archive
+    /// timestamp is inside the window still confirms when the archive was late.
+    pub fn manual_sends_pending_for_thread(&self, thread_id: &str) -> StoreResult<Vec<(String, String, i64)>> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT id, COALESCE(draftBody, ''), updatedAt FROM actions \
+              WHERE threadId = ?1 AND ((status = 'approved' AND errorMessage = ?2) \
+                                    OR (status = 'error' AND errorMessage IN (?3, ?4))) \
+              ORDER BY updatedAt",
+        )?;
+        let rows = stmt.query_map(params![thread_id, MANUAL_SEND_PENDING, MANUAL_SEND_UNCONFIRMED, crate::whatsapp_outbox::AUTO_SEND_UNCONFIRMED], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The owner's pasted message showed up in the archive: `approved → sent`
+    /// (or a late archive: expired `error → sent`).
+    pub fn confirm_manual_send(&self, action_id: &str) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let n = guard.execute(
+            "UPDATE actions SET status = 'sent', errorMessage = NULL, updatedAt = ?4 \
+              WHERE id = ?1 AND ((status = 'approved' AND errorMessage = ?2) \
+                              OR (status = 'error' AND errorMessage IN (?3, ?5)))",
+            params![action_id, MANUAL_SEND_PENDING, MANUAL_SEND_UNCONFIRMED, now_millis(), crate::whatsapp_outbox::AUTO_SEND_UNCONFIRMED],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Unconfirmed manual sends approved before `before_ms` become `error`
+    /// (never resent). Returns the ids. `updatedAt` keeps the approval time,
+    /// so a late archive can still confirm against the original window.
+    pub fn expire_manual_sends(&self, before_ms: i64) -> StoreResult<Vec<String>> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = guard.prepare(
+            "UPDATE actions SET status = 'error', errorMessage = CASE WHEN EXISTS \
+                (SELECT 1 FROM whatsapp_outbox w WHERE w.action_id = actions.id) THEN ?4 ELSE ?3 END \
+              WHERE status = 'approved' AND errorMessage = ?1 AND updatedAt < ?2 RETURNING id",
+        )?;
+        let rows = stmt.query_map(
+            params![MANUAL_SEND_PENDING, before_ms, MANUAL_SEND_UNCONFIRMED, crate::whatsapp_outbox::AUTO_SEND_UNCONFIRMED],
             |r| r.get(0),
         )?;
-        Ok(n > 0)
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// `(awaiting paste, expired unconfirmed)` WhatsApp-style manual sends,
+    /// for the owner's status view (#1765).
+    pub fn manual_send_counts(&self) -> StoreResult<(i64, i64)> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        Ok(guard.query_row(
+            "SELECT COALESCE(SUM(status = 'approved' AND errorMessage = ?1), 0), \
+                    COALESCE(SUM(status = 'error' AND errorMessage IN (?2, ?3)), 0) FROM actions",
+            params![MANUAL_SEND_PENDING, MANUAL_SEND_UNCONFIRMED, crate::whatsapp_outbox::AUTO_SEND_UNCONFIRMED],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 
     // --- tone profiles & examples (issue #73) ---
@@ -6808,7 +7494,7 @@ impl Store {
             "SELECT id, owner, channel, channel_ref, interval_secs, prompt, \
                     status, last_run_ms, last_status, fail_count, \
                     created_at_ms, updated_at_ms, expires_at_ms, \
-                    cron_expr, tz, model_profile, nag_until_ack, nag_cycle_ms \
+                    cron_expr, tz, model_profile, nag_until_ack, nag_cycle_ms, declared_key \
                FROM user_loops \
               WHERE owner = ?1 AND status != 'stopped' \
               ORDER BY created_at_ms DESC",
@@ -6829,7 +7515,7 @@ impl Store {
             "SELECT id, owner, channel, channel_ref, interval_secs, prompt, \
                     status, last_run_ms, last_status, fail_count, \
                     created_at_ms, updated_at_ms, expires_at_ms, \
-                    cron_expr, tz, model_profile, nag_until_ack, nag_cycle_ms \
+                    cron_expr, tz, model_profile, nag_until_ack, nag_cycle_ms, declared_key \
                FROM user_loops \
               WHERE status = 'active' \
               ORDER BY created_at_ms ASC",
@@ -6898,6 +7584,19 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    /// #2817 — hold a new loop's first run until `anchor_ms + interval`
+    /// (a one-time "remind me in 2 minutes"), instead of the next tick.
+    /// Only a loop that has never run is moved; returns true when it was.
+    pub fn delay_first_user_loop_run(&self, id: &str, anchor_ms: i64) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let n = guard.execute(
+            "UPDATE user_loops SET last_run_ms = ?2, updated_at_ms = ?3 \
+              WHERE id = ?1 AND last_run_ms IS NULL",
+            params![id, anchor_ms, now_millis()],
+        )?;
+        Ok(n == 1)
     }
 
     /// #1135 — open a nag cycle for a reminder loop. Stamps `nag_cycle_ms`
@@ -7008,7 +7707,9 @@ impl Store {
         reason: Option<&str>,
     ) -> StoreResult<bool> {
         let guard = self.conn.lock().expect("store mutex poisoned");
-        let n = guard.execute(
+        let tx = rusqlite::Transaction::new_unchecked(&guard, rusqlite::TransactionBehavior::Immediate)?;
+        crate::imessage_owner::guard_action(&tx, action_id, true)?;
+        let n = tx.execute(
             "UPDATE actions \
                 SET status = ?2, status_source = ?3, status_updated_at = ?4, \
                     updatedAt = ?4, \
@@ -7022,6 +7723,7 @@ impl Store {
                 reason,
             ],
         )?;
+        tx.commit()?;
         Ok(n == 1)
     }
 
@@ -7093,13 +7795,16 @@ impl Store {
     ) -> StoreResult<bool> {
         let now = now_millis();
         let guard = self.conn.lock().expect("store mutex poisoned");
-        let n = guard.execute(
+        let tx = rusqlite::Transaction::new_unchecked(&guard, rusqlite::TransactionBehavior::Immediate)?;
+        crate::imessage_owner::guard_action(&tx, action_id, true)?;
+        let n = tx.execute(
             "UPDATE actions \
                 SET status = 'sending', \
                     status_source = ?3, status_updated_at = ?4, updatedAt = ?4 \
               WHERE id = ?1 AND status = ?2",
             params![action_id, from_status.as_str(), source, now],
         )?;
+        tx.commit()?;
         Ok(n == 1)
     }
 
@@ -7309,18 +8014,32 @@ impl Store {
         now_ms: i64,
         limit: i64,
     ) -> StoreResult<Vec<(String, i64, i64, Option<String>)>> {
+        self.due_scheduled_actions_except_platform(now_ms, limit, None)
+    }
+
+    /// [`Self::due_scheduled_actions`] without rows of `platform`, filtered
+    /// before the limit (#1640 review): an engine that may not send Gmail
+    /// must not have its batch filled every tick by Gmail rows it skips.
+    pub fn due_scheduled_actions_except_platform(
+        &self,
+        now_ms: i64,
+        limit: i64,
+        excluded_platform: Option<&str>,
+    ) -> StoreResult<Vec<(String, i64, i64, Option<String>)>> {
         let guard = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = guard.prepare(
-            "SELECT id, scheduledAtMs, COALESCE(status_updated_at, createdAt), \
-                    threadId \
-               FROM actions \
-              WHERE status = 'scheduled' AND scheduledAtMs IS NOT NULL \
-                AND scheduledAtMs <= ?1 \
-              ORDER BY scheduledAtMs ASC \
+            "SELECT a.id, a.scheduledAtMs, COALESCE(a.status_updated_at, a.createdAt), \
+                    a.threadId \
+               FROM actions a \
+               LEFT JOIN emails e ON e.messageId = a.messageId \
+              WHERE a.status = 'scheduled' AND a.scheduledAtMs IS NOT NULL \
+                AND a.scheduledAtMs <= ?1 \
+                AND (?3 IS NULL OR COALESCE(e.platform, 'gmail') != ?3) \
+              ORDER BY a.scheduledAtMs ASC \
               LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![now_ms, limit], |r| {
+            .query_map(params![now_ms, limit, excluded_platform], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
@@ -7339,6 +8058,29 @@ impl Store {
     /// (engine fire-time guard, reconcile scheduled pass) bound the reply
     /// check to the row's own arming moment first. Notice pointers are left
     /// intact so the notice message can still be cleaned up afterwards.
+    /// #1640 — armed schedules on `thread_id` whose `emails.kind` is not
+    /// `excluded_kind`, with the moment each was armed. The iMessage replier
+    /// cancels these when the owner answers the thread by hand.
+    pub fn scheduled_actions_for_thread_except_kind(
+        &self,
+        thread_id: &str,
+        excluded_kind: &str,
+    ) -> StoreResult<Vec<(String, i64)>> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT a.id, COALESCE(a.status_updated_at, a.createdAt) FROM actions a \
+             LEFT JOIN emails e ON e.messageId = a.messageId \
+             WHERE a.threadId = ?1 AND a.status = 'scheduled' \
+               AND COALESCE(e.kind, '') != ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id, excluded_kind], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn mark_scheduled_superseded(
         &self,
         action_id: &str,
@@ -7444,15 +8186,21 @@ impl Store {
     /// `armed_at_ms` = `COALESCE(status_updated_at, createdAt)`, the same
     /// arming-moment bound the engine's fire-time guard uses, so a reply the
     /// owner sent BEFORE deliberately arming the schedule never cancels it.
+    ///
+    /// #2284 — a scheduled *compose* (`emails.kind = 'compose'`) is left out:
+    /// the owner started that text, so their own messages never cancel it
+    /// (#1635/#1640 keep the same rule on the per-channel paths).
     pub fn scheduled_actions_for_reconcile(
         &self,
     ) -> StoreResult<Vec<(String, String, i64)>> {
         let guard = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = guard.prepare(
-            "SELECT id, threadId, COALESCE(status_updated_at, createdAt) \
-               FROM actions \
-              WHERE status = 'scheduled' AND threadId IS NOT NULL \
-              ORDER BY createdAt ASC",
+            "SELECT a.id, a.threadId, COALESCE(a.status_updated_at, a.createdAt) \
+               FROM actions a \
+               LEFT JOIN emails e ON e.messageId = a.messageId \
+              WHERE a.status = 'scheduled' AND a.threadId IS NOT NULL \
+                AND COALESCE(e.kind, '') != 'compose' \
+              ORDER BY a.createdAt ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -8427,6 +9175,34 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// #3271 — give the SocialAPI DM rows of one conversation that are
+    /// labelled with a sender's numeric id (`<id> <socialapi:<network>:<id>>`,
+    /// subject `[… DM from <id>]`) that sender's `name` instead. The handle
+    /// is untouched. Rows from other senders, and rows already named, do not
+    /// match. Returns how many rows changed; the index re-reads them through
+    /// the `emails` update trigger.
+    pub fn relabel_socialapi_dm_sender(
+        &self,
+        conversation_id: &str,
+        sender_id: &str,
+        name: &str,
+    ) -> StoreResult<usize> {
+        let (id, name) = (sender_id.trim(), name.trim());
+        if conversation_id.is_empty() || id.is_empty() || name.is_empty() || name == id
+            || name.contains(['<', '>', '[', ']'])
+        {
+            return Ok(0);
+        }
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let prefix = format!("{id} <socialapi:");
+        let suffix = format!(":{id}>");
+        let n = guard.execute(
+            "UPDATE emails                 SET fromEmail = ?1 || substr(fromEmail, ?2),                     subject = CASE WHEN subject LIKE '[%DM from ' || ?3 || ']'                                    THEN substr(subject, 1, length(subject) - length(?3) - 1) || ?1 || ']'                                    ELSE subject END               WHERE platform = 'socialapi' AND threadId = ?4                 AND substr(fromEmail, 1, length(?5)) = ?5                 AND substr(fromEmail, -length(?6)) = ?6",
+            params![name, id.len() as i64 + 1, id, conversation_id, prefix, suffix],
+        )?;
+        Ok(n)
+    }
+
     /// True iff `(conversation_id, message_id)` is already in the
     /// `socialapi_seen_dms` ledger. Read-only counterpart of
     /// [`Store::record_seen_socialapi_dm`]: the DM source gates emission on
@@ -8628,6 +9404,38 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// #3274 — record the provider's connected accounts. Returns how many
+    /// were new. A new account takes `active` from the caller; a known one
+    /// keeps its `active` gate, so an account the owner disabled stays
+    /// disabled, and only its metadata follows the provider. An account
+    /// without an id is skipped. Accounts the provider no longer lists are
+    /// left alone: their handles still identify past outbound messages.
+    pub fn sync_socialapi_accounts(&self, accounts: &[SocialapiAccount], now_ms: i64) -> StoreResult<usize> {
+        let mut guard = self.conn.lock().expect("store mutex poisoned");
+        let tx = guard.transaction()?;
+        let mut added = 0;
+        for account in accounts.iter().filter(|a| !a.id.trim().is_empty()) {
+            let known: bool = tx
+                .query_row("SELECT 1 FROM socialapi_accounts WHERE id = ?1", params![account.id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if known {
+                tx.execute(
+                    "UPDATE socialapi_accounts SET platform = ?2, brand_id = COALESCE(?3, brand_id),                         display_name = COALESCE(?4, display_name),                         account_handle = COALESCE(?5, account_handle), updated_at_ms = ?6                       WHERE id = ?1",
+                    params![account.id, account.platform, account.brand_id, account.display_name, account.account_handle, now_ms],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO socialapi_accounts                         (id, brand_id, platform, display_name, account_handle, active, created_at_ms, updated_at_ms)                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    params![account.id, account.brand_id, account.platform, account.display_name, account.account_handle, account.active as i64, now_ms],
+                )?;
+                added += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
     }
 
     /// Toggle a SocialAPI.ai account's `active` gate. Returns the number of
@@ -8837,11 +9645,12 @@ fn row_to_whatsapp_device(r: &rusqlite::Row) -> rusqlite::Result<WhatsappDevice>
 
 /// The single `UserLoop` constructor. Both getters (`list_user_loops`,
 /// `list_active_user_loops`) map through here, so their `SELECT`s must list all
-/// 18 columns in this order; no other query builds a `UserLoop`.
-fn row_to_user_loop(r: &rusqlite::Row) -> rusqlite::Result<UserLoop> {
+/// 19 columns in this order; no other query builds a `UserLoop`.
+pub(crate) fn row_to_user_loop(r: &rusqlite::Row) -> rusqlite::Result<UserLoop> {
     Ok(UserLoop {
         id: r.get(0)?,
         owner: r.get(1)?,
+        declared_key: r.get(18)?,
         channel: r.get(2)?,
         channel_ref: r.get(3)?,
         interval_secs: r.get(4)?,
@@ -9017,6 +9826,9 @@ pub struct PendingActionRow {
     pub account_entity_id: Option<String>,
     /// The inbound's message id. #1701 — locates a Slack card in its thread.
     pub message_id: String,
+    /// `emails.kind` (empty when the join finds no email). #2284 — an
+    /// owner-started `compose` is never retired by the owner's own messages.
+    pub kind: String,
 }
 
 /// #48 — the three code-mode columns on `actions`, returned by
@@ -9385,6 +10197,30 @@ mod tests {
         assert_eq!(store.get_imessage_entries_seen("+14155550123").unwrap(), 42);
         store.set_imessage_entries_seen("+14155550123", 57).unwrap();
         assert_eq!(store.get_imessage_entries_seen("+14155550123").unwrap(), 57);
+    }
+
+    #[test]
+    fn discord_messages_from_a_yolo_thread_are_never_stored_by_either_writer() {
+        let (store, dir) = fresh_store();
+        let registry = crate::yolo_threads::Registry::new(dir.path().join("yolo-threads.json"));
+        registry.record(1001, 77, 1).unwrap();
+        crate::yolo_threads::override_path_for_this_thread(Some(registry.path().to_path_buf()));
+        let discord = |message_id: &str, channel: &str| {
+            let mut email = sample_email(message_id);
+            email.platform = "discord".into();
+            email.kind = "guild_channel".into();
+            email.thread_id = Some(channel.into());
+            email
+        };
+        // The live path and the history sync both go through these two calls.
+        assert!(!store.upsert_email(&discord("9001", "1001")).unwrap());
+        assert!(!store.upsert_email_backfill(&discord("9002", "1001"), 1).unwrap());
+        assert_eq!(store.email_first_seen_at("9001").unwrap(), None);
+        assert_eq!(store.email_first_seen_at("9002").unwrap(), None);
+        // The parent channel and other platforms are stored as before.
+        assert!(store.upsert_email(&discord("9003", "77")).unwrap());
+        assert!(store.upsert_email_backfill(&sample_email("9004"), 1).unwrap());
+        crate::yolo_threads::override_path_for_this_thread(None);
     }
 
     #[test]
@@ -11959,6 +12795,31 @@ mod tests {
         assert_eq!(ids, vec!["acc_a".to_string(), "acc_c".to_string()]);
     }
 
+    /// #3274 — the provider's account list fills the registry. A new
+    /// account starts active; an account the owner disabled stays disabled
+    /// and only its metadata follows the provider.
+    #[test]
+    fn sync_socialapi_accounts_adds_new_and_keeps_the_owners_disable() {
+        let (s, _f) = fresh_store();
+        let account = |id: &str, handle: &str| SocialapiAccount {
+            id: id.into(),
+            brand_id: None,
+            platform: "instagram".into(),
+            display_name: Some("Acme".into()),
+            account_handle: Some(handle.into()),
+            active: true,
+        };
+        assert_eq!(s.sync_socialapi_accounts(&[account("acc_a", "acme"), account("", "ghost")], 10).unwrap(), 1);
+        assert_eq!(s.active_socialapi_account_ids().unwrap(), vec!["acc_a".to_string()]);
+        assert_eq!(s.socialapi_account_handles().unwrap(), vec!["acme".to_string()]);
+        s.set_socialapi_account_active("acc_a", false, 20).unwrap();
+        assert_eq!(s.sync_socialapi_accounts(&[account("acc_a", "acme_renamed"), account("acc_b", "other")], 30).unwrap(), 1);
+        assert_eq!(s.active_socialapi_account_ids().unwrap(), vec!["acc_b".to_string()]);
+        let mut handles = s.socialapi_account_handles().unwrap();
+        handles.sort();
+        assert_eq!(handles, vec!["acme_renamed".to_string(), "other".to_string()]);
+    }
+
     #[test]
     fn list_and_disable_socialapi_accounts() {
         let (s, _f) = fresh_store();
@@ -12918,4 +13779,61 @@ mod finance_evidence_tests {
         assert_eq!(store.evidence_first_seen_at("plaid/sandbox/item").unwrap(), None);
         assert_eq!(store.evidence_first_seen_at("unknown-email").unwrap(), None);
     }
+}
+
+fn whatsapp_allowlist_table(outbound: bool) -> &'static str {
+    if outbound {
+        "whatsapp_outbound_allowlist"
+    } else {
+        "whatsapp_inbound_allowlist"
+    }
+}
+
+/// Owner defaults cover a person (`<digits>@s.whatsapp.net`, `<digits>@lid`)
+/// or a group (`<digits>[-<digits>]@g.us`) — never broadcast lists, status,
+/// newsletters or a malformed JID (#1763).
+pub fn whatsapp_default_coverable(chat_jid: &str) -> bool {
+    let Some((user, server)) = chat_jid.split_once('@') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match server {
+        "s.whatsapp.net" | "lid" => digits(user),
+        "g.us" => user.split('-').all(digits),
+        _ => false,
+    }
+}
+
+/// `actions.errorMessage` of an approved reply the owner still has to paste (#1765).
+pub const MANUAL_SEND_PENDING: &str = "manual send pending";
+/// Set when the archive never showed the pasted reply within the window.
+pub const MANUAL_SEND_UNCONFIRMED: &str = "manual send not confirmed in the archive; nothing was sent automatically";
+
+/// #1396/#1774 — the one write that closes a `pending` Discord turn as
+/// interrupted: `uncertain` (its tools may have run) plus an `interrupted`
+/// resolution, so it stays consumed but no longer blocks the channel.
+/// Returns whether a pending turn was closed.
+fn close_discord_turn_interrupted(
+    tx: &rusqlite::Transaction<'_>,
+    guild_id: &str,
+    channel_id: &str,
+    turn_id: &str,
+    now: i64,
+) -> StoreResult<bool> {
+    let changed = tx.execute(
+        "UPDATE discord_native_turns SET status = 'uncertain', finished_at_ms = ?4 \
+         WHERE guild_id = ?1 AND channel_id = ?2 AND turn_id = ?3 AND status = 'pending'",
+        params![guild_id, channel_id, turn_id, now],
+    )?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO surface_turn_resolutions \
+         (platform, account_id, conversation_id, thread_id, turn_id, resolution, resolved_at_ms) \
+         VALUES ('discord', ?1, ?2, '', ?3, ?4, ?5) \
+         ON CONFLICT(platform, account_id, conversation_id, thread_id, turn_id) DO NOTHING",
+        params![guild_id, channel_id, turn_id, SurfaceTurnResolution::Interrupted.as_str(), now],
+    )?;
+    Ok(true)
 }

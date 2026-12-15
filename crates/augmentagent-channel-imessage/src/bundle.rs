@@ -26,7 +26,7 @@ use augmentagent_store::Email;
 use serde::Deserialize;
 
 /// One conversation from `conversations/index.json`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Conversation {
     /// Stable chat identifier (phone/email for DMs, `chatNNN…` for groups).
     pub identifier: String,
@@ -46,13 +46,36 @@ pub struct Conversation {
     /// existed, so recall reports "unknown freshness" rather than failing.
     #[serde(default)]
     pub newest_entry: Option<String>,
+    /// Member handle → display name, when the exporter knows it (#1762).
+    #[serde(default)]
+    pub participant_names: BTreeMap<String, String>,
+    /// `<id>@lid` → E.164 handle (WhatsApp privacy ids, #1762). Unmapped
+    /// ids are absent, never guessed.
+    #[serde(default)]
+    pub identity: BTreeMap<String, String>,
+    /// `false` when the owner is no longer an active member (left the group).
+    #[serde(default)]
+    pub active: Option<bool>,
+    /// The exporter's source store cannot hold the whole chat: it counted
+    /// messages it never stored, e.g. disappearing-message replies (#2608).
+    /// Readers say "replies may be missing", not "they never replied".
+    #[serde(default)]
+    pub incomplete: bool,
+    /// How many messages the source counted but never stored, when known.
+    #[serde(default)]
+    pub missing_messages: Option<u64>,
 }
 
 impl Conversation {
-    /// DMs have a single participant; groups have several (or a `chatNNN…`
-    /// identifier when membership metadata is missing).
+    /// Modern groups can use UUID identifiers. Membership and the group
+    /// marker in the source chat GUID identify those as well as older chats.
     pub fn is_group(&self) -> bool {
-        self.identifier.starts_with("chat") || self.participants.len() > 1
+        self.identifier.starts_with("chat")
+            || self.participants.len() > 1
+            || self
+                .chat_guid
+                .as_deref()
+                .is_some_and(|guid| guid.split(';').nth(1) == Some("+"))
     }
 }
 
@@ -192,7 +215,7 @@ pub fn synthetic_imessage_email(conv: &Conversation, idx: usize, entry: &Message
         date: entry.timestamp.clone(),
         account_entity_id: Some("imessage".into()),
         platform: "imessage".into(),
-        kind: "dm".into(),
+        kind: if conv.is_group() { "group" } else { "dm" }.into(),
     }
 }
 
@@ -290,6 +313,7 @@ mod tests {
             service: "iMessage".into(),
             chat_guid: None,
             newest_entry: None,
+            ..Default::default()
         };
         assert!(group.is_group());
     }
@@ -304,6 +328,7 @@ mod tests {
             service: "iMessage".into(),
             chat_guid: None,
             newest_entry: None,
+            ..Default::default()
         };
         let entries = parse_entries(SAMPLE_MD);
         let email = synthetic_imessage_email(&conv, 1, &entries[1]);

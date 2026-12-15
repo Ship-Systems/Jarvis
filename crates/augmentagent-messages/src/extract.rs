@@ -5,14 +5,13 @@
 //! single place that knows those shapes. Unknown platforms get conservative
 //! defaults instead of guesses, and nothing here can panic on odd input.
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde::Serialize;
 
 use crate::handles::{self, ME};
 
 /// Bump when extraction output changes; `enqueue_stale` re-extracts rows
 /// indexed by an older version.
-pub const EXTRACTOR_VERSION: i64 = 2;
+pub const EXTRACTOR_VERSION: i64 = 3;
 
 /// The columns of an `emails` row the extractor reads.
 #[derive(Debug, Clone, Default)]
@@ -86,27 +85,7 @@ fn display_name(from: &str) -> Option<String> {
     non_empty(from[..open].trim().trim_matches('"'))
 }
 
-pub fn parse_ts_ms(raw: &str) -> Option<i64> {
-    let r = raw.trim();
-    if r.is_empty() {
-        return None;
-    }
-    if let Ok(t) = DateTime::parse_from_rfc3339(r) {
-        return Some(t.timestamp_millis());
-    }
-    if let Ok(t) = DateTime::parse_from_rfc2822(r) {
-        return Some(t.timestamp_millis());
-    }
-    if let Ok(t) = NaiveDateTime::parse_from_str(r, "%Y-%m-%d %H:%M:%S") {
-        return Some(t.and_utc().timestamp_millis());
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(r, "%Y-%m-%d") {
-        return d
-            .and_hms_opt(12, 0, 0)
-            .map(|t| t.and_utc().timestamp_millis());
-    }
-    r.parse::<i64>().ok().filter(|n| *n > 1_000_000_000_000)
-}
+pub use augmentagent_store::conversation_context::parse_source_timestamp_ms as parse_ts_ms;
 
 fn has_attachment(body: &str) -> bool {
     body.lines().any(|l| {
@@ -179,6 +158,27 @@ pub fn extract(row: &EmailRowView, owner: &OwnerHandles) -> IndexFields {
             if f.conv_kind == "dm" && !f.from_me {
                 f.counterpart_handle = Some(f.sender_handle.clone());
             }
+            // #3273 — the owner's own DM names the other party in its
+            // subject: "[Instagram DM to pat <socialapi:instagram:77>]".
+            if f.from_me {
+                if let Some(to) = row
+                    .subject
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.split_once(" DM to "))
+                    .map(|(_, to)| to.trim())
+                {
+                    let handle = to.rfind('<').filter(|_| to.ends_with('>'));
+                    f.conversation_title = match handle {
+                        Some(open) => non_empty(&to[..open]),
+                        None => non_empty(to),
+                    };
+                    if f.conv_kind == "dm" && handle.is_some() {
+                        f.counterpart_handle = Some(handles::canonical(to));
+                    }
+                }
+            }
         }
         _ => {
             f.conv_kind = match row.kind.as_str() {
@@ -241,8 +241,8 @@ fn imessage(row: &EmailRowView, f: &mut IndexFields) {
         .as_deref()
         .and_then(|t| t.strip_prefix("imessage:"))
         .unwrap_or("");
-    // Group chats carry a `chat…` identifier; rows store them as kind=dm.
-    let group = ident.starts_with("chat");
+    // Older group rows may still carry a legacy `chat…` identifier.
+    let group = row.kind == "group" || ident.starts_with("chat");
     f.conv_kind = if group { "group" } else { "dm" }.into();
     let title = row
         .subject
@@ -433,6 +433,20 @@ mod tests {
         );
         assert_eq!(f.conv_kind, "group");
         assert_eq!(f.counterpart_handle, None);
+    }
+
+    #[test]
+    fn imessage_group_detected_from_explicit_kind_with_opaque_identifier() {
+        let message = row(
+            "imessage",
+            "+14155550123",
+            "imessage:fixture-group",
+            "iMessage: Test group",
+            "group",
+        );
+        let f = extract(&message, &OwnerHandles::default());
+        assert_eq!(f.conv_kind, "group");
+        assert!(f.counterpart_handle.is_none());
     }
 
     #[test]
@@ -627,6 +641,34 @@ mod tests {
             &owner(),
         );
         assert_eq!(g.sender_handle, "instagram:77");
+    }
+
+    /// #3273 — the owner's own social DM: sent by the owner, to the person
+    /// its subject names.
+    #[test]
+    fn an_owner_social_dm_is_from_me_and_names_its_counterpart() {
+        let f = extract(
+            &row("socialapi", "me", "c1", "[Instagram DM to pat <socialapi:instagram:77>]", "dm"),
+            &owner(),
+        );
+        assert!(f.from_me);
+        assert_eq!(f.sender_handle, "me");
+        assert_eq!(f.conv_kind, "dm");
+        assert_eq!(f.conversation_title.as_deref(), Some("pat"));
+        assert_eq!(f.counterpart_handle.as_deref(), Some("instagram:77"));
+        // The counterpart is unknown when the subject carries no handle.
+        let g = extract(&row("socialapi", "me", "c1", "[Instagram DM to pat]", "dm"), &owner());
+        assert!(g.from_me);
+        assert_eq!(g.conversation_title.as_deref(), Some("pat"));
+        assert_eq!(g.counterpart_handle, None);
+        // An inbound row whose sender is literally named "to" is unchanged.
+        let h = extract(
+            &row("socialapi", "pat <socialapi:instagram:77>", "c1", "[Instagram DM from pat to go]", "dm"),
+            &owner(),
+        );
+        assert!(!h.from_me);
+        assert_eq!(h.conversation_title.as_deref(), Some("pat to go"));
+        assert_eq!(h.counterpart_handle.as_deref(), Some("instagram:77"));
     }
 
     #[test]

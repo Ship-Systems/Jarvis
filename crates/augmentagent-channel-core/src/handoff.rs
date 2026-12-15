@@ -797,7 +797,8 @@ mod tests {
         let started = std::time::Instant::now();
         let mut child = Command::new(std::env::var("CLAUDE_CLI").unwrap_or_else(|_| "claude".into()))
             .args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
-                "--allowedTools", "Write", "--system-prompt",
+                "--allowedTools", "Write", "--tools", "Write", "--setting-sources", "",
+                "--disable-slash-commands", "--system-prompt",
                 "You are a test harness. Follow the instruction exactly and keep replies to one word.",
                 "--model", "claude-haiku-4-5-20251001", "--settings", &hooks.settings_json])
             .current_dir(&workspace)
@@ -1055,9 +1056,20 @@ for line in sys.stdin:
         if let Some(path) = path_env { shell.env("PATH", path); }
         let started = std::time::Instant::now();
         let mut child = shell.spawn().unwrap();
-        child.stdin.take().unwrap().write_all(event.to_string().as_bytes()).unwrap();
+        let input_error=child.stdin.take().unwrap().write_all(event.to_string().as_bytes()).err();
         let output = child.wait_with_output().unwrap();
+        if let Some(error)=input_error {
+            assert!(error.kind()==std::io::ErrorKind::BrokenPipe && output.status.code()==Some(2),
+                "hook input failed: {error}; exit={:?}; stderr={}",output.status.code(),String::from_utf8_lossy(&output.stderr));
+        }
         (output.status.code(), started.elapsed(), String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+
+    #[test]
+    fn hook_runner_collects_early_refusal_after_stdin_closes() {
+        let event=json!({"synthetic":"x".repeat(1024*1024)});
+        let (code,_,stderr)=run_hook("exec 0<&-; printf 'synthetic refusal' >&2; exit 2",&event,None);
+        assert_eq!(code,Some(2));assert_eq!(stderr,"synthetic refusal");
     }
 
     fn primary_event(phase: &str, id: &str) -> Value {

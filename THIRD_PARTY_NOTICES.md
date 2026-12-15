@@ -14,6 +14,18 @@ Older Git commits and pull-request diffs can still contain the removed code.
 Removing it from the current tree does not remove those historical copies;
 see [the publication checklist](docs/PUBLISH.md) before promoting the repository.
 
-## Optional 9Router service
+## Optional OmniRoute service
 
-The model-account installer downloads and builds [9Router](https://github.com/decolua/9router), licensed under the [MIT license](https://github.com/decolua/9router/blob/17c4cc76877bd1755030a8414f8d0083f48dcccf/LICENSE). Its source and transitive dependencies retain their respective licenses in the installed runtime. The pinned dependency lock is in `sidecars/9router/`.
+The explicit gateway installer downloads the pinned [OmniRoute npm package](https://www.npmjs.com/package/omniroute), licensed under [MIT](https://github.com/diegosouzapw/OmniRoute/blob/v3.8.52/LICENSE). The version and sha512 integrity are in `scripts/omniroute.pin`. Its dependencies retain their respective licenses in the installed runtime; no gateway runtime is vendored into this repository.
+
+## Vendored htmx
+
+`public/vendor/` contains unmodified copies of [htmx](https://www.npmjs.com/package/htmx.org) and its [SSE extension](https://www.npmjs.com/package/htmx-ext-sse), both licensed under the BSD Zero Clause License. Versions and SRI hashes are in `public/vendor/VERSIONS.md`.
+
+## Vendored TabAgent replay player
+
+`public/vendor/tabagent-replay-player.js` is the standalone replay player built from [TabAgent](https://github.com/nolanmak/tabagent) (`@nolmak/tabagent`), licensed under MIT. Only a header comment naming the version and source commit was added. Version, commit and SRI hash are in `public/vendor/VERSIONS.md`.
+
+## Vendored keepos brain graph renderer
+
+`public/vendor/brain-graph/graph.js` and `graph.css` come from [keepos](https://github.com/edwardjones7/keepos) (`brain-graph/web/`), Copyright (c) 2026 Edward Jones, licensed under MIT; the license text is in `public/vendor/brain-graph/LICENSE`. `graph.js` carries small Jarvis patches marked `jarvis:`. Commit, patch list and SRI hashes are in `public/vendor/VERSIONS.md`.

@@ -15,7 +15,8 @@ VM_PROVISIONING = {
  'docker-daemon-images':'isolated Docker daemon and pinned image provisioning',
  'codex-global-runtime':'pinned Codex CLI in persistent writable job prefix',
  'browser-binary-runtime':'pinned browser binary provisioning outside registry-only transport',
- 'gitleaks-release':'hash-pinned gitleaks release artifact provisioning',
+ 'pinned-tool-release':'hash-pinned Linux runner tool-cache provisioning',
+ 'gitleaks-release':'hash-pinned gitleaks binary or source provisioning',
 }
 def vm_provisioning(command):
     requirements=command.get('vm_provisioning',[])
@@ -77,7 +78,7 @@ def condition(value,osname):
     if value=="runner.os == 'macOS'":return osname=='darwin'
     raise ValueError('unresolved job/step condition '+str(value))
 
-def host_setup(body):return bool(re.search(r'\b(sudo|apt-get|brew install)\b|playwright\s+install(?:-deps)?\b|--with-deps',body))
+def host_setup(body):return bool(re.search(r'\b(sudo|apt-get|brew install)\b|ci-apt-install\.py\b|playwright\s+install(?:-deps)?\b|--with-deps',body))
 
 def tool_prerequisites(steps,target):
     result=[]
@@ -108,7 +109,7 @@ def prerequisite_check(requirements,root):
         if requirement['kind']=='system_setup':
             # Verify declared apt packages read-only. Never sudo/install locally.
             bodies=requirement['body'].replace('\\\n',' ')
-            match=re.search(r'apt-get\s+(?:-[\w=]+\s+)*install\s+([^\n]+)',bodies)
+            match=re.search(r'(?:apt-get\s+(?:-[\w=]+\s+)*install\s+|python3\s+scripts/ci-apt-install\.py\s+)([^\n]+)',bodies)
             if not match:
                 if re.search(r'playwright\s+install(?:-deps)?\s+(?:--with-deps\s+)?chrome\b',bodies):
                     import shutil
@@ -241,6 +242,13 @@ def main():
         target=(root/working).resolve()
         if not target.is_relative_to(root):raise ValueError('shared CI prerequisite unavailable: work directory outside checkout')
     else:target=root
+    if sys.platform=='linux':
+        # Ubuntu 26.04 mounts /tmp as a small tmpfs. Keep real snapshot and
+        # maintenance reserve checks on the runner's disk, and mirror that
+        # placement in the controller's already-private per-job runtime.
+        runtime=Path(environment.get('RUNNER_TEMP',''))
+        if not runtime.is_absolute() or not runtime.is_dir():raise ValueError('shared CI prerequisite unavailable: runner temporary directory')
+        environment['TMPDIR']=str(runtime)
     if args.input_base:environment['CI_CONTRACT_BASE']=args.input_base
     if args.input_head:environment['CI_CONTRACT_HEAD']=args.input_head
     for key in ['CI_CONTRACT_BASE','CI_CONTRACT_HEAD']:

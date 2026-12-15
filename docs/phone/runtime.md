@@ -67,6 +67,9 @@ limits and duplicate-call protections still apply. Private DM entry is optional.
 | `TWILIO_ACCOUNT_SID` | Twilio account SID. |
 | `TWILIO_AUTH_TOKEN` | Twilio API authentication and callback-signature secret. |
 | `TWILIO_PHONE_NUMBER` | Operator's voice-capable Twilio caller number, in E.164 format. This is **not** the owner's destination. |
+| `AUGMENTAGENT_PHONE_INBOUND_PIN` | Optional secret of 4–12 decimal digits. Setting it enables incoming calls to `TWILIO_PHONE_NUMBER`; unset keeps incoming calls disabled. Never put it in chat, history or repository files. |
+| `AUGMENTAGENT_PHONE_INBOUND_PLATFORM` | Required with an inbound PIN: platform of an existing owner link, e.g. `discord`. Incoming calls continue in that account's bound control conversation. |
+| `AUGMENTAGENT_PHONE_INBOUND_ACCOUNT` | Required with an inbound PIN: exact account ID from that owner link, e.g. `dm:<bot-user-id>`. No chat is inferred from recent calls or display names. |
 | `AUGMENTAGENT_PHONE_PUBLIC_URL` | Stable public HTTPS origin, e.g. `https://phone.example.test`; no path, query, credentials or nonstandard port. |
 | `AUGMENTAGENT_PHONE_BIND` | Local proxy upstream, default `127.0.0.1:8878`; must be a loopback IP with a nonzero port. |
 | `AUGMENTAGENT_PHONE_VERIFICATION_KEY` | Separate secret of at least 32 bytes, used for keyed verification-code hashes. Keep stable across restarts; rotation invalidates outstanding challenges. |
@@ -106,6 +109,55 @@ Discord sender must match `DISCORD_ALLOWED_USER_ID`. Stored owner/control-chat
 bindings must match the mapping; the daemon does not infer or overwrite them.
 Restart after changing configured identity links or adding a new account.
 
+## Calling Jarvis directly
+
+The same Twilio number supports incoming and outgoing calls. Set the three
+`AUGMENTAGENT_PHONE_INBOUND_*` settings above through `augmentagent env set KEY VALUE`
+or the private service environment. CLI values take precedence for these three
+settings; CLI listings and write receipts mask the PIN. Restart to apply them.
+Select an existing owner link with a bound control conversation. Incoming calls
+prefer its private DM; otherwise they use its already-authorized control channel.
+Save your own caller number through that authenticated chat's existing number
+setup. Deploy the updated daemon before changing the Twilio number's routing.
+
+In Twilio Console → Phone Numbers → the number matching `TWILIO_PHONE_NUMBER` →
+Voice configuration, set **A call comes in** to a webhook using **HTTP POST**:
+
+```text
+https://<your-phone-origin>/phone/incoming
+```
+
+Set the number's **Call status changes** callback to **HTTP POST**:
+
+```text
+https://<your-phone-origin>/phone/incoming/status
+```
+
+These are number-level settings for incoming calls; outgoing calls retain their
+per-call callbacks. Forward the new paths through the TLS proxy as listed below.
+Twilio documents these settings in its
+[Voice webhooks](https://www.twilio.com/docs/usage/webhooks/voice-webhooks) and
+[TwiML request flow](https://www.twilio.com/docs/voice/twiml) documentation.
+
+Call Jarvis's number from your saved phone number and enter your PIN on the
+keypad when prompted. Jarvis then answers through the configured voice backend
+and uses the selected control chat's native session, tools and transcript
+delivery. Caller ID routes the call; the PIN authenticates it. Unknown, withheld
+or ambiguous caller numbers are rejected. Incoming calls never enroll a number
+or create owner/chat bindings.
+
+Each provider call gets one PIN attempt within the existing 15-second acceptance
+window; a wrong PIN or timeout hangs up. Callback retries preserve the original
+window and reservation. Incoming and outgoing calls share the one-active-call,
+three-attempts-per-ten-minutes and daily usage limits, maximum duration, shutdown
+cleanup and usage reconciliation. Number-level status callbacks without an event
+timestamp close the call immediately; the existing provider reconciliation
+worker retrieves authoritative final duration and end time.
+
+Qualification: run the offline inbound tests, then place a real call and verify
+PIN entry, two spoken turns, transcript delivery to the chosen chat, hangup and
+final usage. Offline tests do not establish live audio or public TLS readiness.
+
 ## Listener and proxy contract
 
 Terminate TLS at a stable reverse proxy/tunnel on the same host as the loopback
@@ -115,6 +167,10 @@ listener. Forward HTTP POST callbacks and WebSocket upgrades only for:
 - `/phone/accept/{call_id}`
 - `/phone/status/{call_id}`
 - `/phone/relay/{call_id}`
+- `/phone/relay-ended/{call_id}`
+- `/phone/incoming`
+- `/phone/incoming/{call_id}`
+- `/phone/incoming/status`
 
 Preserve the path, form fields and `X-Twilio-Signature`; support long-lived WSS
 connections. Signature verification uses the configured public origin, never
@@ -191,8 +247,10 @@ cargo clippy -p augmentagent-phone --all-targets --no-deps --locked -- -D warnin
 The runner produces `target/phone-offline/receipt.json` and per-suite logs. It
 rejects missing targets, zero/insufficient executed tests, skipped required tests
 and nonzero exits. Entire integration targets must be unfiltered; explicitly
-named CLI test modules may filter only unrelated tests in the shared binary. `.github/workflows/phone.yml` runs the required targets on
-Linux and macOS. A workflow definition is not a passing CI run; neither offline
+named CLI test modules may filter only unrelated tests in the shared binary. The `phone` job in `.github/workflows/rust.yml` runs the required targets on
+Linux for every PR; `channels (macos-latest)` in `.github/workflows/macos.yml`
+runs them on macOS batched on `main`, nightly, on demand, and on PRs
+that touch macOS-sensitive paths. A workflow definition is not a passing CI run; neither offline
 CI nor local sockets substitute for the issue's live acceptance matrix.
 
 ## Live qualification receipt format
@@ -537,8 +595,8 @@ on timeout/error. Authority, profile and agenda are rechecked each turn. Tokens 
 at sentence boundaries as they stream. The runtime acknowledgment (#1526)
 becomes a fallback after 1.5 s without speech instead of 250 ms.
 
-The model has exactly three tools, `dispatch_task(description)`,
-`lookup_fast(query)` and `end_call(reason, goodbye)` (#1557, below). Call authority (`authorize_call`) is re-checked before
+The model has exactly two tools, `dispatch_task(description)` and
+`lookup_fast(query)`. Call authority (`authorize_call`) is re-checked before
 every tool; any other tool name, a revoked call or a fourth call in one
 utterance gets a typed refusal and the turn still ends with `last:true`.
 
@@ -603,13 +661,15 @@ answered, the relay keeps at most one speculative fast-model answer per call:
 - An interruption, or an interim transcript while a turn is busy, drops the
   speculation.
 
-### Ending the call from the agent (#1557)
+### Ending the call on a spoken goodbye (#1557)
 
-`end_call(reason, goodbye)` takes `reason` ∈ `owner_goodbye`, `task_complete`,
-`owner_request` (anything else is a typed `invalid_arguments` refusal) and a
-goodbye cut to 120 characters (an empty one becomes a fixed line). The turn
-stops there: any buffered text is flushed, the goodbye is sent as the turn's
-single final `text` frame (`last:true`), and the relay sends one
+A final prompt that, lowercased with punctuation dropped, is exactly `bye`,
+`goodbye`, `bye bye`, `talk later`, `that's all`, `that's it thanks`,
+`hang up` or `end the call` ends the call as `owner_goodbye` with a fixed
+goodbye and no model call. Longer utterances ("goodbye for now, one more
+thing") go to the model as usual. The turn stops there: any buffered text is
+flushed, the goodbye is sent as the turn's single final `text` frame
+(`last:true`), and the relay sends one
 `{"type":"end","handoffData":"{\"reason\":…,\"call_id\":…}"}` as soon as a
 `tokensPlayed` debug event with `last:true` arrives, or 4 s after the goodbye
 was written, whichever is first. Without `AUGMENTAGENT_PHONE_DEBUG_EVENTS` the
@@ -617,17 +677,13 @@ was written, whichever is first. Without `AUGMENTAGENT_PHONE_DEBUG_EVENTS` the
 are dropped. The socket then ends with the internal reason `agent_end`
 (distinct from `peer_closed`/owner hang-up) and the usual stop and cleanup run.
 
-Goodbye shortcut: a final prompt that, lowercased with punctuation dropped,
-is exactly `bye`, `goodbye`, `bye bye`, `talk later`, `that's all`,
-`that's it thanks`, `hang up` or `end the call` ends the call as
-`owner_goodbye` with a fixed goodbye and no model call. Longer utterances
-("goodbye for now, one more thing") go to the model as usual. While a
-dispatched task is in flight the shortcut is off; if the model then calls
-`end_call`, "I'll text you the result." is spoken before its goodbye and the
-task's result still goes to chat exactly once.
+While a dispatched task is in flight, "I'll text you the result." is spoken
+before the goodbye and the task's result still goes to chat exactly once.
 
-`end_call` exists only in the fast layer. The native phone MCP tools and the
-post-call summary run (#1552, `FORBIDDEN_SUMMARY_TOOLS`) never expose it.
+No tool ends a call. The fast layer's two tools, the native phone MCP tools
+and the post-call summary run (#1552, `FORBIDDEN_SUMMARY_TOOLS`) never expose
+`end_call`; a model that asks for it gets a typed `tool_not_allowed` refusal
+and the turn still answers in words.
 
 Twilio returns `handoffData` as `HandoffData` on the signed `relay-ended`
 callback. A well-formed `{reason, call_id}` for this call is stored once in the

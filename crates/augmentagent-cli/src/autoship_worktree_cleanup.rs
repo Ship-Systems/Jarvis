@@ -33,7 +33,7 @@ pub fn prune(repo: &Path, dry_run: bool, refs: &References) -> Result<Vec<RootRe
     prune_at(repo, dry_run, refs, SystemTime::now(), &locks)
 }
 
-struct LaneLocks(Vec<std::fs::File>);
+pub(crate) struct LaneLocks(Vec<std::fs::File>);
 impl Drop for LaneLocks {
     fn drop(&mut self) {
         for file in &self.0 {
@@ -43,7 +43,7 @@ impl Drop for LaneLocks {
         }
     }
 }
-fn acquire(paths: &[PathBuf]) -> Result<Option<LaneLocks>> {
+pub(crate) fn acquire(paths: &[PathBuf]) -> Result<Option<LaneLocks>> {
     let mut locks = LaneLocks(Vec::new());
     let mut paths = paths.to_vec();
     paths.sort();
@@ -218,7 +218,11 @@ fn prune_at(
         }
         let target = path.join("target");
         let _target_lease = if target.exists() {
-            let lease = crate::storage_leases::TargetLeases::try_cache_roots(&[target], None)?;
+            let lease = crate::storage_leases::TargetLeases::try_cache_roots(
+                &[target],
+                None,
+                &crate::disk::profile_dirs,
+            )?;
             if lease.is_none() {
                 report.outcome = "kept: build target lease is active".into();
                 reports.push(report);

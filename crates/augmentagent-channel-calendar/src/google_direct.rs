@@ -36,6 +36,27 @@ impl GoogleTokens for augmentagent_channel_email::google::GoogleGmail {
     }
 }
 
+/// Per-call options for [`GoogleCalendar::call_with`] (#1833 C4). The
+/// default is exactly what [`GoogleCalendar::call`] has always done.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallOptions<'a> {
+    /// Send `If-Match: <etag>`; a 412 then surfaces as
+    /// [`CalendarError::PreconditionFailed`] (nothing was written).
+    pub if_match: Option<&'a str>,
+    /// Treat a non-GET whose outcome is unknown (transport error, 5xx,
+    /// unreadable 2xx body) as [`CalendarError::Unconfirmed`], as creates
+    /// already are. Such a write is never retried.
+    pub unconfirmed_writes: bool,
+}
+
+/// A successful call's body plus the resource's etag (`ETag` header, else
+/// the body's `etag` field).
+#[derive(Debug, Clone)]
+pub struct CallResponse {
+    pub body: serde_json::Value,
+    pub etag: Option<String>,
+}
+
 pub struct GoogleCalendar {
     http: reqwest::Client,
     base: String,
@@ -70,11 +91,29 @@ impl GoogleCalendar {
         query: &[(&str, &str)],
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, CalendarError> {
+        self.call_with(email, method, path, query, body, CallOptions::default())
+            .await
+            .map(|r| r.body)
+    }
+
+    /// [`Self::call`] with conditional-write and etag support (#1833 C4).
+    /// With default options it behaves exactly like `call`.
+    pub async fn call_with(
+        &self,
+        email: &str,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+        opts: CallOptions<'_>,
+    ) -> Result<CallResponse, CalendarError> {
         let token = self.tokens.access_token(email).await.map_err(|e| CalendarError::Google {
             message: format!("Google credential for {email}: {e}"),
         })?;
         let read = method == "GET";
-        let creating = method == "POST";
+        // An unknown-outcome write is Unconfirmed: creates always, other
+        // writes when the caller opts in.
+        let creating = method == "POST" || (opts.unconfirmed_writes && !read);
         let max_attempts = if read { 3 } else { 1 };
         let method_v = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|e| CalendarError::Invalid(format!("method {method}: {e}")))?;
@@ -90,6 +129,9 @@ impl GoogleCalendar {
             if let Some(b) = &body {
                 req = req.json(b);
             }
+            if let Some(etag) = opts.if_match {
+                req = req.header(reqwest::header::IF_MATCH, etag);
+            }
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) if attempt < max_attempts => {
@@ -104,13 +146,21 @@ impl GoogleCalendar {
             };
             let status = resp.status();
             if status.is_success() {
-                return resp.json::<serde_json::Value>().await.map_err(|e| {
+                let header_etag = resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body = resp.json::<serde_json::Value>().await.map_err(|e| {
                     if creating {
                         CalendarError::Unconfirmed(format!("calendar {method} {path}: unreadable response ({e})"))
                     } else {
                         CalendarError::Http(e)
                     }
-                });
+                })?;
+                let etag = header_etag
+                    .or_else(|| body.get("etag").and_then(|e| e.as_str()).map(str::to_string));
+                return Ok(CallResponse { body, etag });
             }
             let text = resp.text().await.unwrap_or_default();
             let detail = serde_json::from_str::<serde_json::Value>(&text)
@@ -122,6 +172,10 @@ impl GoogleCalendar {
             // access (scope or revoked consent): same remedy as 403.
             if status.as_u16() == 403 || status.as_u16() == 401 {
                 return Err(CalendarError::Forbidden { message });
+            }
+            // 412 only means "precondition failed" when we sent one.
+            if status.as_u16() == 412 && opts.if_match.is_some() {
+                return Err(CalendarError::PreconditionFailed { message });
             }
             if creating && status.is_server_error() {
                 return Err(CalendarError::Unconfirmed(message));
@@ -210,6 +264,27 @@ impl GoogleCalendar {
             "end": {"dateTime": end.to_rfc3339()},
             "attendees": draft.attendees.iter().map(|a| serde_json::json!({"email": a})).collect::<Vec<_>>(),
         });
+        // #2042 — a series needs an IANA zone on both ends (Google rejects a
+        // recurring event without one, and it keeps the local time across DST).
+        if !draft.recurrence.is_empty() {
+            let tz = draft
+                .time_zone
+                .as_deref()
+                .map(str::trim)
+                .filter(|z| !z.is_empty())
+                .ok_or_else(|| {
+                    CalendarError::Invalid("a recurring event needs a time zone (IANA name)".into())
+                })?;
+            if draft.recurrence.iter().any(|r| !r.starts_with("RRULE:") || r.contains(['\n', '\r'])) {
+                return Err(CalendarError::Invalid(format!(
+                    "recurrence must be RRULE lines, got {:?}",
+                    draft.recurrence
+                )));
+            }
+            body["start"]["timeZone"] = serde_json::Value::String(tz.to_string());
+            body["end"]["timeZone"] = serde_json::Value::String(tz.to_string());
+            body["recurrence"] = serde_json::json!(draft.recurrence);
+        }
         if let Some(desc) = &draft.description {
             body["description"] = serde_json::Value::String(desc.clone());
         }
@@ -318,12 +393,84 @@ mod tests {
             duration_minutes: 30,
             attendees: vec!["a@example.com".into(), "b@example.com".into()],
             description: None,
-            create_meeting_room: true,
+            create_meeting_room: true, recurrence: vec![], time_zone: None,
         };
         let created = client(&server).create_event("owner@example.com", "primary", &draft).await.unwrap();
         assert_eq!(created.id.as_deref(), Some("new1"));
         assert!(created.attendees.is_some());
         insert.assert_async().await;
+    }
+
+    /// #2042 AC3/AC6 — a recurring draft sends the RRULE and an IANA
+    /// timeZone on both ends; nothing else changes.
+    #[tokio::test]
+    async fn a_recurring_create_sends_recurrence_and_time_zone() {
+        let mut server = Server::new_async().await;
+        let insert = server
+            .mock("POST", "/calendars/primary/events")
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "summary": "1:1",
+                "start": {"dateTime": "2026-11-17T10:00:00-05:00", "timeZone": "America/New_York"},
+                "end": {"dateTime": "2026-11-17T10:30:00-05:00", "timeZone": "America/New_York"},
+                "attendees": [{"email": "sam@example.com"}],
+                "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=10"],
+            })))
+            .with_body(r#"{"id":"series1","htmlLink":"https://calendar.google.com/event?eid=s"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let draft = EventDraft {
+            summary: "1:1".into(),
+            start_datetime: "2026-11-17T10:00:00-05:00".into(),
+            duration_minutes: 30,
+            attendees: vec!["sam@example.com".into()],
+            description: None,
+            create_meeting_room: false,
+            recurrence: vec!["RRULE:FREQ=WEEKLY;COUNT=10".into()],
+            time_zone: Some("America/New_York".into()),
+        };
+        let created = client(&server).create_event("owner@example.com", "primary", &draft).await.unwrap();
+        assert_eq!(created.id.as_deref(), Some("series1"));
+        insert.assert_async().await;
+    }
+
+    /// #2042 — a one-off draft's body is unchanged: no recurrence, no zone.
+    #[tokio::test]
+    async fn a_one_off_create_has_no_recurrence_fields() {
+        let mut server = Server::new_async().await;
+        let insert = server
+            .mock("POST", "/calendars/primary/events")
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "summary": "x",
+                "start": {"dateTime": "2026-10-30T10:00:00-07:00"},
+                "end": {"dateTime": "2026-10-30T10:30:00-07:00"},
+                "attendees": [],
+            })))
+            .with_body(r#"{"id":"one1"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let draft = EventDraft {
+            summary: "x".into(), start_datetime: "2026-10-30T10:00:00-07:00".into(), duration_minutes: 30,
+            attendees: vec![], description: None, create_meeting_room: false, recurrence: vec![], time_zone: None,
+        };
+        client(&server).create_event("owner@example.com", "primary", &draft).await.unwrap();
+        insert.assert_async().await;
+    }
+
+    /// A recurring draft without a zone is refused before any request.
+    #[tokio::test]
+    async fn a_recurring_create_without_a_zone_is_refused() {
+        let server = Server::new_async().await;
+        let draft = EventDraft {
+            summary: "x".into(), start_datetime: "2026-10-30T10:00:00-07:00".into(), duration_minutes: 30,
+            attendees: vec![], description: None, create_meeting_room: false,
+            recurrence: vec!["RRULE:FREQ=DAILY".into()], time_zone: None,
+        };
+        let err = client(&server).create_event("owner@example.com", "primary", &draft).await.unwrap_err();
+        assert!(matches!(&err, CalendarError::Invalid(m) if m.contains("time zone")), "{err}");
     }
 
     #[tokio::test]
@@ -338,7 +485,7 @@ mod tests {
             .await;
         let draft = EventDraft {
             summary: "x".into(), start_datetime: "2026-10-30T10:00:00-07:00".into(), duration_minutes: 30,
-            attendees: vec![], description: None, create_meeting_room: false,
+            attendees: vec![], description: None, create_meeting_room: false, recurrence: vec![], time_zone: None,
         };
         let err = client(&server).create_event("owner@example.com", "primary", &draft).await.unwrap_err();
         assert!(matches!(err, CalendarError::Unconfirmed(_)), "{err}");
@@ -414,7 +561,7 @@ mod tests {
         let marker = format!("[TEST direct-gcal] {}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let draft = EventDraft {
             summary: marker.clone(), start_datetime: start, duration_minutes: 5,
-            attendees: vec![], description: Some("automated QA; deleted immediately".into()), create_meeting_room: true,
+            attendees: vec![], description: Some("automated QA; deleted immediately".into()), create_meeting_room: true, recurrence: vec![], time_zone: None,
         };
         let created = cal.create_event(&email, "primary", &draft).await.expect("create");
         let id = created.id.clone().unwrap();

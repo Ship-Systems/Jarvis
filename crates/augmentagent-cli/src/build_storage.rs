@@ -10,6 +10,10 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+// #1930 — the CI cleanup fence is shared storage authority, not a CLI-local
+// concern: it now lives beside the admission lock it gates in channel-core.
+pub(crate) use augmentagent_channel_core::build_storage_ci_holds as ci_holds;
+
 const MARKER: &str = ".augmentagent-target.json";
 const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
 pub const PARENT_LEASE_ENV: &str = "AUGMENTAGENT_BUILD_PARENT_LEASE";
@@ -32,16 +36,25 @@ impl Lease {
     /// Duplicates share the flock open description; unlike /proc reopening,
     /// they retain storage/prune exclusion if the controller dies first.
     pub fn inherited_files(&self) -> Result<Vec<std::fs::File>> {
-        let mut files = vec![self.file.try_clone()?];
-        files.extend(self.targets.inherited_files()?);
-        if let Some(exclusion) = &self.ci_update_exclusion {
-            files.push(exclusion.try_clone()?);
-        }
-        if let Some(reservation) = &self.reservation {
-            files.push(reservation.inherited_file()?);
-        }
-        self.exported.store(true, std::sync::atomic::Ordering::Release);
+        let files=self.uncommitted_files()?;
+        self.commit_export();
         Ok(files)
+    }
+
+    /// Prepare an internal command attempt; no handles have escaped to a worker.
+    fn uncommitted_files(&self)->Result<Vec<std::fs::File>> {
+        let mut files=vec![self.file.try_clone()?];
+        files.extend(self.targets.uncommitted_files()?);
+        if let Some(exclusion)=&self.ci_update_exclusion {files.push(exclusion.try_clone()?);}
+        if let Some(reservation)=&self.reservation {files.push(reservation.uncommitted_file()?);}
+        Ok(files)
+    }
+
+    /// Commit only after a worker exists. Never reset another export's state.
+    fn commit_export(&self) {
+        self.targets.commit_export();
+        if let Some(reservation)=&self.reservation {reservation.commit_export();}
+        self.exported.store(true,std::sync::atomic::Ordering::Release);
     }
 
     pub fn parent_proof(&self, target: &Path) -> Result<String> {
@@ -104,9 +117,11 @@ impl Lease {
     pub async fn protect_targets(&mut self, roots: &[PathBuf]) -> Result<()> {
         let until = tokio::time::Instant::now() + Duration::from_secs(300);
         loop {
-            if let Some(targets) =
-                crate::storage_leases::TargetLeases::try_cache_roots(roots, None)?
-            {
+            if let Some(targets) = crate::storage_leases::TargetLeases::try_cache_roots(
+                roots,
+                None,
+                &crate::disk::profile_dirs,
+            )? {
                 self.targets = targets;
                 return Ok(());
             }
@@ -134,9 +149,12 @@ impl Drop for Lease {
     }
 }
 
+/// How long a writer waits in line for the build lease before deferring.
+pub const LEASE_WAIT: Duration = Duration::from_secs(300);
+
 pub async fn acquire() -> Result<Lease> {
     let state = state_dir()?;
-    let until = tokio::time::Instant::now() + Duration::from_secs(300);
+    let until = tokio::time::Instant::now() + LEASE_WAIT;
     loop {
         if let Some(lock) = Lease::try_at(&state)? {
             return Ok(lock);
@@ -162,7 +180,7 @@ pub struct Target {
     pub shared: bool,
 }
 
-fn repo_id(repo: &Path) -> Result<PathBuf> {
+pub(crate) fn repo_id(repo: &Path) -> Result<PathBuf> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -357,11 +375,11 @@ pub fn manage_parent(repo: &Path, path: &Path, state: &Path) -> Result<()> {
     Ok(())
 }
 
-fn parent_targets(repo: &Path, state: &Path) -> Vec<Target> {
+fn parent_records(repo: &Path, state: &Path) -> Vec<Parent> {
     let Ok(entries) = std::fs::read_dir(state.join("build-parents")) else {
         return vec![];
     };
-    let mut targets = Vec::new();
+    let mut parents = Vec::new();
     for entry in entries.flatten() {
         let Some(parent) = std::fs::read(entry.path())
             .ok()
@@ -387,6 +405,18 @@ fn parent_targets(repo: &Path, state: &Path) -> Vec<Target> {
         {
             continue;
         }
+        parents.push(parent);
+    }
+    parents
+}
+
+pub fn managed_parents(repo: &Path, state: &Path) -> Vec<PathBuf> {
+    repo_id(repo).map(|repo| parent_records(&repo, state).into_iter().map(|p| p.path).collect()).unwrap_or_default()
+}
+
+fn parent_targets(repo: &Path, state: &Path) -> Vec<Target> {
+    let mut targets = Vec::new();
+    for parent in parent_records(repo, state) {
         let Ok(children) = std::fs::read_dir(&parent.path) else {
             continue;
         };
@@ -556,6 +586,8 @@ pub async fn watch_reserve_roots<T>(
     temp: Option<&Path>,
     future: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
+    // #2354: a deploy never stops a tick inside a build or verifier.
+    let _in_flight = crate::autoship_worker::in_flight();
     watch_with(future, || {
         let mut paths = target.map(monitored_paths).unwrap_or_default();
         if let Some(temp) = temp {
@@ -678,10 +710,26 @@ fn verify_parent_lease(_target: &Path, _proof: &str) -> Result<()> {
     bail!("nested managed builds require native parent-lease evidence; use cargo directly inside the enclosing managed build")
 }
 
+/// Launch a managed command with original storage descriptions, committing
+/// worker ownership at OS spawn while retaining pressure/cancellation watches.
 pub async fn run_command(target: &Path, command: &[String], lease: Option<&Lease>, update: bool) -> Result<()> {
+    run_command_with_cache(target, command, lease, update, compiler_cache_wrapper().as_deref()).await
+}
+
+async fn run_command_with_cache(
+    target: &Path,
+    command: &[String],
+    lease: Option<&Lease>,
+    update: bool,
+    wrapper: Option<&Path>,
+) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if lease.is_some() {
+        prestart_compiler_cache(wrapper);
+    }
     let scratch = std::fs::canonicalize(target)?.join(if update { ".augmentagent-update-tmp" } else { "tmp" });
     std::fs::create_dir_all(&scratch)?;
-    let mut process = tokio::process::Command::new(&command[0]);
+    let mut process = std::process::Command::new(&command[0]);
     process
         .args(&command[1..])
         .env_clear()
@@ -690,19 +738,39 @@ pub async fn run_command(target: &Path, command: &[String], lease: Option<&Lease
         .env("TMPDIR", &scratch)
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_PROFILE_TEST_DEBUG", "0")
-        .kill_on_drop(true)
         .process_group(0);
+    // These are real dup/fork-inherited open descriptions, never path reopens.
+    // Keep them alive until wait/cancellation has dropped this command. Trusted
+    // VM brokers can pass this same set through their supervisor to QEMU.
+    let inherited_files=lease.map(Lease::uncommitted_files).transpose()?.unwrap_or_default();
     if let Some(lease) = lease {
         process.env(PARENT_LEASE_ENV, lease.parent_proof(target)?);
+        let descriptors:Vec<_>=inherited_files.iter().map(AsRawFd::as_raw_fd).collect();
+        let first=descriptors.first().context("managed command storage descriptor missing")?;
+        process.env("JARVIS_STORAGE_LEASE_FD",first.to_string())
+            .env("JARVIS_STORAGE_LEASE_FDS",descriptors.iter().map(ToString::to_string).collect::<Vec<_>>().join(","));
+        unsafe {process.pre_exec(move || {
+            for fd in &descriptors {
+                let flags=libc::fcntl(*fd,libc::F_GETFD);
+                if flags<0 || libc::fcntl(*fd,libc::F_SETFD,flags & !libc::FD_CLOEXEC)<0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });}
     }
+    // Use the actual OS spawn boundary: async process wrapping may fail after
+    // a process was created. No await or fallible work separates spawn and the
+    // monotonic export commit. Failed spawn leaves all prior states untouched.
     let mut child = process.spawn()?;
+    if let Some(lease)=lease {lease.commit_export();}
     struct Group(u32);
     impl Drop for Group {
         fn drop(&mut self) {
             unsafe { libc::kill(-(self.0 as i32), libc::SIGKILL) };
         }
     }
-    let _group = Group(child.id().context("managed build has no pid")?);
+    let _group = Group(child.id());
     let completion = async {
         let parent_alive = async {
             loop {
@@ -713,7 +781,7 @@ pub async fn run_command(target: &Path, command: &[String], lease: Option<&Lease
             Ok::<(), anyhow::Error>(())
         };
         tokio::select! {
-            result = child.wait() => Ok(result?),
+            result = tokio::task::spawn_blocking(move ||child.wait()) => Ok(result??),
             _ = tokio::signal::ctrl_c() => bail!("managed build interrupted"),
             result = parent_alive => { result?; bail!("parent storage lease lost") },
         }
@@ -731,6 +799,46 @@ pub async fn run_command(target: &Path, command: &[String], lease: Option<&Lease
         bail!("managed build failed: {result}");
     }
     Ok(())
+}
+
+/// sccache's first client call daemonizes a long-lived server in its own
+/// session. Started from inside a managed command, that server inherits the
+/// exported lease descriptors and holds machine-wide build admission until it
+/// idles out, stalling every later managed build. Start it here instead, while
+/// the lease descriptors are still close-on-exec, so cargo's wrapped calls
+/// reuse a server that never held the lease. Best effort: a missing or failing
+/// cache must not block the build.
+fn prestart_compiler_cache(wrapper: Option<&Path>) {
+    let Some(wrapper) = wrapper else { return };
+    if wrapper.file_stem().and_then(|stem| stem.to_str()) != Some("sccache") {
+        return;
+    }
+    let _ = std::process::Command::new(wrapper)
+        .arg("--start-server")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// The rustc wrapper cargo will use for managed commands, if any: the
+/// environment overrides first, then the user's cargo configuration.
+fn compiler_cache_wrapper() -> Option<PathBuf> {
+    for key in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+        if let Ok(value) = std::env::var(key) {
+            return (!value.is_empty()).then(|| PathBuf::from(value));
+        }
+    }
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))?;
+    ["config.toml", "config"].iter().find_map(|name| {
+        let text = std::fs::read_to_string(home.join(name)).ok()?;
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "rustc-wrapper").then(|| PathBuf::from(value.trim().trim_matches('"')))
+        })
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -788,12 +896,53 @@ pub async fn admit(repo: &Path, target: &Path) -> Result<Lease> {
 // Serialize it with updater writes until that growth has a dedicated reservation.
 // Exclusion is acquired before normal admission, never while holding Admission.
 pub async fn admit_ci(repo: &Path, target: &Path) -> Result<Lease> {
-    let state = state_dir()?;
-    let exclusion = ci_update_exclusion(&state)?;
-    let mut lease = Lease::try_at(&state)?
-        .ok_or_else(|| crate::storage_reservations::Busy("build lease is held; retry CI admission".into()))?;
-    lease.ci_update_exclusion = Some(exclusion);
+    let lease = wait_ci_leases(&state_dir()?, LEASE_WAIT).await?;
     admit_with_lease(repo, target, None, lease).await
+}
+
+struct PrivateCiExclusion(Option<std::fs::File>);
+impl Drop for PrivateCiExclusion {
+    fn drop(&mut self) {
+        // No worker has received this description yet. An unrelated fork must
+        // not retain an unsuccessful admission's updater exclusion.
+        if let Some(file)=&self.0 {unsafe {libc::flock(file.as_raw_fd(),libc::LOCK_UN);}}
+    }
+}
+
+/// Shared CI boots the build VM, so it waits in line behind managed and
+/// deployment builds instead of failing on the first busy attempt. Each
+/// attempt is all-or-nothing: a busy build lease drops the update exclusion
+/// before sleeping, so a waiting CI run never blocks deploys. Only contention
+/// is retried; validation errors return at once. On timeout the error names
+/// whichever lock was busy on the last attempt.
+async fn wait_ci_leases(state: &Path, wait: Duration) -> Result<Lease> {
+    let until = tokio::time::Instant::now() + wait;
+    let mut announced = false;
+    loop {
+        let busy = match ci_update_exclusion(state) {
+            Ok(exclusion) => {
+                let mut private=PrivateCiExclusion(Some(exclusion));
+                match Lease::try_at(state)? {
+                    Some(mut lease) => {
+                        lease.ci_update_exclusion = private.0.take();
+                        return Ok(lease);
+                    }
+                    None => "build lease is held; retry CI admission",
+                }
+            },
+            Err(error) if error.downcast_ref::<crate::storage_reservations::Busy>().is_some() =>
+                "deployment build is active; retry CI admission",
+            Err(error) => return Err(error),
+        };
+        if tokio::time::Instant::now() >= until {
+            return Err(crate::storage_reservations::Busy(busy.into()).into());
+        }
+        if !announced {
+            announced = true;
+            tracing::info!(reason = busy, wait_secs = wait.as_secs(), "shared CI waiting in line for host build lease");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 fn ci_update_exclusion(state: &Path) -> Result<std::fs::File> {
@@ -812,10 +961,12 @@ fn ci_update_exclusion(state: &Path) -> Result<std::fs::File> {
         }
         return Err(error.into());
     }
+    let mut private=PrivateCiExclusion(Some(file));
+    let file=private.0.as_ref().unwrap();
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.sync_all()?;
     // File close only: the exported open description can outlive this controller.
-    Ok(file)
+    Ok(private.0.take().unwrap())
 }
 
 pub async fn admit_session(repo: &Path, target: &Path) -> Result<Lease> {
@@ -824,6 +975,28 @@ pub async fn admit_session(repo: &Path, target: &Path) -> Result<Lease> {
 
 fn update_paths(target: &Path) -> Vec<PathBuf> {
     vec![target.to_path_buf(), target.join("release"), target.join(".augmentagent-update-tmp")]
+}
+
+/// A deployment build writes to the checkout's own `target`. An autoship pin
+/// build (#3207) runs in `<pin root>/src`, a `git archive` export with no
+/// `target`, and writes to `<pin root>/target`; that pair is accepted too.
+/// `target` must already be canonical.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn update_target_check(repo: &Path, target: &Path) -> Result<()> {
+    let own = repo.join("target");
+    if std::fs::symlink_metadata(&own).is_ok() {
+        anyhow::ensure!(std::fs::canonicalize(&own)? == target,
+            "deployment builds must use the checkout target directory");
+        return Ok(());
+    }
+    let repo = std::fs::canonicalize(repo)?;
+    let pin_target = repo.parent().filter(|_| repo.file_name() == Some(std::ffi::OsStr::new("src")))
+        .map(|root| root.join("target"));
+    match pin_target.map(std::fs::canonicalize) {
+        Some(Ok(pin_target)) if pin_target == target => Ok(()),
+        Some(_) => anyhow::bail!("deployment builds must use the checkout target directory"),
+        None => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+    }
 }
 
 /// Release output is separate from auto-ship's gate cache. Account for the
@@ -835,8 +1008,7 @@ pub async fn admit_update(repo: &Path, target: &Path) -> Result<Lease> {
     {
         std::fs::create_dir_all(target)?;
         let target = std::fs::canonicalize(target)?;
-        anyhow::ensure!(std::fs::canonicalize(repo.join("target"))? == target,
-            "deployment builds must use the checkout target directory");
+        update_target_check(repo, &target)?;
         let state = state_dir()?;
         let mut lease = Lease::try_kind_at(&state, true)?
             .ok_or_else(|| crate::storage_reservations::Busy("another deployment build is active".into()))?;
@@ -1021,7 +1193,7 @@ fn reconcile_for(
     context: ReconcileContext<'_>, free_bytes: &dyn Fn(&Path) -> Option<u64>,
 ) -> Result<()> {
     let pressure = |required| crate::disk_pressure::reclaim(repo, required, context.held, false,
-        context.claims, free_bytes);
+        context.claims, free_bytes, Some(context.paths));
     reconcile_with_pressure(repo, target, state, floor_gb, cap_mb,
         ReconcileContext { ..context }, free_bytes, &pressure)
 }
@@ -1086,7 +1258,11 @@ fn reconcile_with_pressure(
     let remaining = crate::disk::disk_bytes(target);
     // Retain the root's small Cargo/ownership records even for an explicit
     // zero cap. Larger unprunable files must not silently defeat the budget.
-    let over_cap = !checkout_target && remaining > cap.saturating_add(1024 * 1024);
+    let available_after = readings.iter().zip(&reservations)
+        .map(|((_, free), reserved)| free.saturating_sub(*reserved)).min().unwrap_or(0);
+    let effective_cap = cap_for_free_space(remaining,
+        cap_mb.saturating_mul(1024 * 1024), available_after, reserve);
+    let over_cap = !checkout_target && remaining > effective_cap.saturating_add(1024 * 1024);
     let report = serde_json::json!({"at": chrono::Utc::now(), "target": target,
             "before_free_bytes": free, "after_free_bytes": after,
             "required_free_bytes": reserve, "admitted": refusal.is_none() && !over_cap && !reserved_busy,
@@ -1108,9 +1284,218 @@ fn reconcile_with_pressure(
     Ok(())
 }
 
+/// #1754 D1: `disk build` hands Cargo its leased target through
+/// `CARGO_TARGET_DIR`, which a `--target-dir` in the child argv silently
+/// overrides: the lease would cover one directory while Cargo writes another,
+/// unregistered one. Returns the offending argument.
+pub fn child_target_override(command: &[String]) -> Option<String> {
+    // Cargo's own arguments end at `--`; what follows goes to the program it runs.
+    command.iter().skip(1).take_while(|a| a.as_str() != "--")
+        .find(|a| a.as_str() == "--target-dir" || a.starts_with("--target-dir="))
+        .cloned()
+}
+
+/// A Cargo cache that housekeeping cannot see (#1754).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UnmanagedCache {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub idle_days: Option<f64>,
+}
+
+/// Cargo caches beside a managed build parent that nothing owns (#1754 D3).
+///
+/// Only volumes that already hold a managed build parent are scanned (the
+/// owner's declared build volumes), so caches of other projects elsewhere are
+/// never reported. A child is listed when it is a real directory with a Cargo
+/// layout that no registry record, ownership marker, managed parent, or
+/// housekeeping root (`known`) accounts for. Nothing here deletes or adopts.
+pub fn unmanaged_caches(state: &Path, known: &[PathBuf], measure: bool, now: SystemTime) -> Vec<UnmanagedCache> {
+    let records = |dir: &str| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(state.join(dir)) else { return vec![] };
+        entries.flatten()
+            .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
+            .filter_map(|v| v.get("path")?.as_str().map(PathBuf::from))
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .collect()
+    };
+    let parents = records("build-parents");
+    let owned = records("build-targets");
+    let known: Vec<PathBuf> = known.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+    let mut volumes: Vec<PathBuf> = parents.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+    volumes.sort();
+    volumes.dedup();
+    let mut found = Vec::new();
+    for volume in volumes {
+        let Ok(children) = std::fs::read_dir(&volume) else { continue };
+        for child in children.flatten() {
+            let path = child.path();
+            if std::fs::symlink_metadata(&path).map_or(true, |m| !m.is_dir() || m.file_type().is_symlink())
+                || parents.contains(&path)
+                || owned.contains(&path)
+                || known.contains(&path)
+                || path.join(MARKER).exists()
+                || path.join(".augmentagent-build-parent.json").exists()
+                || !known_cargo_layout(&path)
+            {
+                continue;
+            }
+            // Measuring walks the whole tree; a quick count skips it.
+            let idle_days = measure.then(|| newest_write(&path)).flatten()
+                .map(|t| now.duration_since(t).unwrap_or_default().as_secs_f64() / 86_400.0);
+            let bytes = if measure { crate::disk::disk_bytes(&path) } else { 0 };
+            found.push(UnmanagedCache { path, bytes, idle_days });
+        }
+    }
+    found.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #3207: an autoship pin root holds src/ (a git archive, no target/)
+    // beside its own target/.
+    #[test]
+    fn admit_update_accepts_pin_root_target_for_pin_source() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, target) = (t.path().join("src"), t.path().join("target"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let target = std::fs::canonicalize(&target).unwrap();
+        update_target_check(&src, &target).unwrap();
+        // The deploy checkout keeps its own target check.
+        update_target_check(t.path(), &target).unwrap();
+    }
+
+    #[test]
+    fn admit_update_still_refuses_unrelated_target() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, other) = (t.path().join("root/src"), t.path().join("elsewhere/target"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let other = std::fs::canonicalize(&other).unwrap();
+        assert!(update_target_check(&src, &other).is_err(), "pin source with a foreign target");
+        let checkout = t.path().join("checkout");
+        std::fs::create_dir_all(checkout.join("target")).unwrap();
+        assert!(update_target_check(&checkout, &other).is_err(), "checkout with a foreign target");
+        // A checkout named src with its own target/ never falls back to the parent.
+        let nested = t.path().join("nest/src");
+        std::fs::create_dir_all(nested.join("target")).unwrap();
+        std::fs::create_dir_all(t.path().join("nest/target")).unwrap();
+        let parent_target = std::fs::canonicalize(t.path().join("nest/target")).unwrap();
+        assert!(update_target_check(&nested, &parent_target).is_err());
+    }
+
+    // #1754 D1
+    #[test]
+    fn a_child_target_dir_override_is_named_in_either_form() {
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(child_target_override(&argv(&["cargo", "test", "--target-dir", "/x"])).as_deref(), Some("--target-dir"));
+        assert_eq!(child_target_override(&argv(&["cargo", "build", "--target-dir=/x"])).as_deref(), Some("--target-dir=/x"));
+        assert_eq!(child_target_override(&argv(&["cargo", "build", "-p", "augmentagent-cli"])), None);
+        assert_eq!(child_target_override(&argv(&["cargo", "run", "--", "--target-dir", "/x"])), None,
+            "arguments after `--` belong to the program cargo runs");
+    }
+
+    // #1754 D3
+    fn cargo_cache(dir: &Path) {
+        std::fs::create_dir_all(dir.join("debug/deps")).unwrap();
+        std::fs::write(dir.join("CACHEDIR.TAG"), CACHE_TAG).unwrap();
+        std::fs::write(dir.join("debug/deps/x.rlib"), vec![1; 4096]).unwrap();
+    }
+
+    fn managed_volume(t: &Path) -> (PathBuf, PathBuf) {
+        let volume = t.join("volume");
+        let parent = volume.join("session-targets");
+        std::fs::create_dir_all(&parent).unwrap();
+        let state = t.join("state");
+        std::fs::create_dir_all(state.join("build-parents")).unwrap();
+        let record = serde_json::json!({"version": 1, "path": std::fs::canonicalize(&parent).unwrap(), "repo": "/repo/.git"});
+        std::fs::write(state.join("build-parents").join(key(&parent)), record.to_string()).unwrap();
+        (std::fs::canonicalize(&volume).unwrap(), state)
+    }
+
+    fn listed(state: &Path, known: &[PathBuf]) -> Vec<String> {
+        let mut names: Vec<String> = unmanaged_caches(state, known, true, SystemTime::now()).into_iter()
+            .map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_unregistered_cache_beside_a_managed_parent_is_listed_with_its_size() {
+        let t = tempfile::tempdir().unwrap();
+        let (volume, state) = managed_volume(t.path());
+        cargo_cache(&volume.join("ad-hoc-target"));
+        let found = unmanaged_caches(&state, &[], true, SystemTime::now());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].path, volume.join("ad-hoc-target"));
+        assert!(found[0].bytes >= 4096);
+        assert!(found[0].idle_days.is_some_and(|d| d < 1.0));
+    }
+
+    #[test]
+    fn a_tagless_legacy_cache_is_listed_too() {
+        let t = tempfile::tempdir().unwrap();
+        let (volume, state) = managed_volume(t.path());
+        let legacy = volume.join("legacy-target");
+        std::fs::create_dir_all(legacy.join("debug/deps")).unwrap();
+        std::fs::create_dir_all(legacy.join("debug/.fingerprint")).unwrap();
+        std::fs::write(legacy.join(".rustc_info.json"), br#"{"rustc_fingerprint":1,"outputs":{}}"#).unwrap();
+        assert_eq!(listed(&state, &[]), vec!["legacy-target"]);
+    }
+
+    #[test]
+    fn owned_source_symlinked_and_non_cargo_children_are_not_listed() {
+        let t = tempfile::tempdir().unwrap();
+        let (volume, state) = managed_volume(t.path());
+        // Registered by a target record (any repository).
+        let registered = volume.join("registered-target");
+        cargo_cache(&registered);
+        std::fs::create_dir_all(state.join("build-targets")).unwrap();
+        std::fs::write(state.join("build-targets").join(key(&registered)),
+            serde_json::json!({"version": 1, "path": registered, "repo": "/other/.git", "worktree": null}).to_string()).unwrap();
+        // Carries an ownership marker.
+        let marked = volume.join("marked-target");
+        cargo_cache(&marked);
+        std::fs::write(marked.join(MARKER), "{}").unwrap();
+        // A housekeeping root already (gate cache, worktree target).
+        let discovered = volume.join("gate-target");
+        cargo_cache(&discovered);
+        // A source tree, a symlink to a cache, and a plain directory.
+        let source = volume.join("checkout");
+        cargo_cache(&source);
+        std::fs::write(source.join("Cargo.toml"), "[workspace]").unwrap();
+        let elsewhere = t.path().join("elsewhere-target");
+        cargo_cache(&elsewhere);
+        std::os::unix::fs::symlink(&elsewhere, volume.join("linked-target")).unwrap();
+        std::fs::create_dir_all(volume.join("notes")).unwrap();
+        // Children of the managed parent belong to its own discovery.
+        cargo_cache(&volume.join("session-targets/wt-1"));
+        assert!(listed(&state, &[discovered]).is_empty(), "{:?}", listed(&state, &[]));
+    }
+
+    #[test]
+    fn only_volumes_that_hold_a_managed_parent_are_scanned() {
+        let t = tempfile::tempdir().unwrap();
+        let (_volume, state) = managed_volume(t.path());
+        // A cache beside some other registered target (think ~/.cache) is not ours to report.
+        cargo_cache(&t.path().join("unrelated/other-project-target"));
+        assert!(listed(&state, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_quick_count_skips_measuring_sizes() {
+        let t = tempfile::tempdir().unwrap();
+        let (volume, state) = managed_volume(t.path());
+        cargo_cache(&volume.join("ad-hoc-target"));
+        let quick = unmanaged_caches(&state, &[], false, SystemTime::now());
+        assert_eq!(quick.len(), 1);
+        assert_eq!(quick[0].bytes, 0, "an unmeasured listing reports no size");
+        assert_eq!(quick[0].idle_days, None);
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn pressure_reclamation_admits_checkout_release_and_retains_its_binary() {
@@ -1437,6 +1822,31 @@ mod tests {
     }
     #[cfg(target_os = "linux")]
     #[test]
+    fn pressure_recovery_recomputes_effective_cache_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("repo");
+        repo(&r);
+        let target = t.path().join("cache");
+        let state = t.path().join("state");
+        let _lease = Lease::try_at(&state).unwrap().unwrap();
+        register(&r, &target, None, &state).unwrap();
+        // Protected output cannot be pruned. Reclaiming another owned cache
+        // restores this filesystem's headroom without changing these bytes.
+        let retained = target.join("retained-output");
+        std::fs::write(&retained, vec![1; 2 * 1024 * 1024]).unwrap();
+        let recovered = std::cell::Cell::new(false);
+        let paths = vec![target.clone()];
+        let claims = Default::default();
+        let result = reconcile_with_pressure(&r, &target, &state, 25.0, 20_000,
+            ReconcileContext { held: None, claims: &claims, paths: &paths, update: false },
+            &|_| Some(if recovered.get() { 30 << 30 } else { 1 << 30 }),
+            &|_| { recovered.set(true); Ok(Vec::new()) });
+        assert!(result.is_ok(), "recovered headroom must admit on the same pass: {result:?}");
+        assert_eq!(std::fs::metadata(retained).unwrap().len(), 2 * 1024 * 1024);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn unreclaimable_cache_bytes_refuse_admission_without_deleting_unknown_files() {
         let t = tempfile::tempdir().unwrap();
         let r = t.path().join("repo");
@@ -1504,6 +1914,51 @@ mod inherited_ci_storage_tests {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    /// sccache's first client call daemonizes a long-lived server. A server
+    /// spawned from inside a managed command inherits the exported lease
+    /// descriptors and holds machine-wide build admission until it idles out
+    /// (10 minutes by default), stalling every later managed build.
+    #[tokio::test]
+    async fn compiler_cache_server_started_by_managed_build_does_not_hold_admission() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let wrapper = tools.path().join("sccache");
+        augmentagent_test_support::write_executable(&wrapper, r#"#!/bin/sh
+pidfile="$(dirname "$0")/server.pid"
+if [ "$1" = "--start-server" ]; then
+  if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then exit 0; fi
+  # Like sccache, detach into a new session so the managed command's
+  # process-group cleanup does not reach the server.
+  # Like sccache, wait until the server is up before the client returns.
+  /usr/bin/python3 -I -c 'import os,sys,time; os.setsid(); open(sys.argv[1],"w").write(str(os.getpid())); time.sleep(30)' "$pidfile" </dev/null >/dev/null 2>&1 &
+  while [ ! -s "$pidfile" ]; do sleep 0.05; done
+fi
+exit 0
+"#).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        struct KillServer(PathBuf);
+        impl Drop for KillServer {
+            fn drop(&mut self) {
+                if let Ok(pid) = std::fs::read_to_string(&self.0) {
+                    if let Ok(pid) = pid.trim().parse::<i32>() { unsafe { libc::kill(pid, libc::SIGKILL) }; }
+                }
+            }
+        }
+        let _server = KillServer(tools.path().join("server.pid"));
+        let mut lease = Lease::try_at(state.path()).unwrap().unwrap();
+        lease.protect_targets(&[target.path().to_owned()]).await.unwrap();
+        // Stands in for cargo's first wrapped rustc call, which starts the server.
+        let command = vec![wrapper.display().to_string(), "--start-server".to_owned()];
+        run_command_with_cache(target.path(), &command, Some(&lease), false, Some(&wrapper)).await.unwrap();
+        drop(lease);
+        assert!(
+            Lease::try_at(state.path()).unwrap().is_some(),
+            "a long-lived compiler cache server must not keep build admission held",
+        );
+    }
+
     #[test]
     fn incidental_descriptors_do_not_extend_private_build_or_ci_exclusion() {
         let state = tempfile::tempdir().unwrap();
@@ -1547,6 +2002,88 @@ mod inherited_ci_storage_tests {
         }
     }
 
+    /// Shared CI boots the build VM; it waits in line behind a managed build
+    /// instead of failing on the first busy attempt.
+    #[tokio::test]
+    async fn ci_leases_wait_in_line_until_build_lease_is_released() {
+        let state = tempfile::tempdir().unwrap();
+        let build = Lease::try_at(state.path()).unwrap().unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(build);
+        });
+        let started = std::time::Instant::now();
+        let ci = wait_ci_leases(state.path(), Duration::from_secs(10)).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(400), "acquired while a build held the lease");
+        assert!(ci.ci_update_exclusion.is_some(), "CI must also exclude deployment builds");
+        assert!(Lease::try_at(state.path()).unwrap().is_none());
+        release.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ci_leases_wait_for_deployment_build_without_holding_build_lease() {
+        let state = tempfile::tempdir().unwrap();
+        let updater = Lease::try_kind_at(state.path(), true).unwrap().unwrap();
+        let path = state.path().to_path_buf();
+        let waiter = tokio::spawn(async move { wait_ci_leases(&path, Duration::from_secs(10)).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // While waiting on the deploy, CI must not sit on the build lease.
+        assert!(Lease::try_at(state.path()).unwrap().is_some(), "waiting CI held the build lease");
+        drop(updater);
+        let ci = waiter.await.unwrap().unwrap();
+        assert!(ci.ci_update_exclusion.is_some());
+    }
+
+    #[tokio::test]
+    async fn ci_leases_time_out_busy_and_hold_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let _build = Lease::try_at(state.path()).unwrap().unwrap();
+        let error = wait_ci_leases(state.path(), Duration::from_millis(600)).await
+            .err().expect("CI must not acquire while a build holds the lease");
+        assert!(error.downcast_ref::<crate::storage_reservations::Busy>().is_some(), "{error:#}");
+        assert!(error.to_string().contains("build lease is held; retry CI admission"), "{error:#}");
+        assert!(ci_update_exclusion(state.path()).is_ok(), "timed-out CI kept the update exclusion");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_ci_admission_releases_incidentally_inherited_update_exclusion() {
+        use std::os::fd::FromRawFd;
+        let state=tempfile::tempdir().unwrap();
+        let _build=Lease::try_at(state.path()).unwrap().unwrap();
+        // Stall actual CI admission after it acquires updater exclusion, so a
+        // duplicate of that exact open description can reproduce fork inheritance.
+        let admission=crate::storage_reservations::Admission::lock().unwrap();
+        let path=state.path().to_owned();
+        let waiter=std::thread::spawn(move || {
+            let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(wait_ci_leases(&path,Duration::ZERO))
+        });
+        let deadline=std::time::Instant::now()+Duration::from_secs(5);
+        let inherited=loop {
+            let mut found=None;
+            if let Ok(lock)=std::fs::metadata(state.path().join("disk-update.lock")) {
+                for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+                    let Ok(info)=std::fs::metadata(entry.path()) else {continue};
+                    if (info.dev(),info.ino())!=(lock.dev(),lock.ino()) {continue;}
+                    let fd=entry.file_name().to_string_lossy().parse::<i32>().unwrap();
+                    let duplicate=unsafe {libc::fcntl(fd,libc::F_DUPFD_CLOEXEC,3)};
+                    assert!(duplicate>=0,"duplicate held exclusion");
+                    found=Some(unsafe {std::fs::File::from_raw_fd(duplicate)});break;
+                }
+            }
+            if let Some(file)=found {break file;}
+            assert!(std::time::Instant::now()<deadline,"CI did not open updater exclusion");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(admission);
+        let error=waiter.join().unwrap().err().expect("busy build unexpectedly admitted CI");
+        assert!(error.downcast_ref::<crate::storage_reservations::Busy>().is_some());
+        assert!(ci_update_exclusion(state.path()).is_ok(),
+            "refused CI left updater exclusion held by an incidental child descriptor");
+        drop(inherited);
+    }
+
     #[test]
     fn ci_update_exclusion_rejects_symlinks_without_touching_target() {
         let state = tempfile::tempdir().unwrap();
@@ -1555,6 +2092,143 @@ mod inherited_ci_storage_tests {
         std::os::unix::fs::symlink(&target, state.path().join("disk-update.lock")).unwrap();
         assert!(ci_update_exclusion(state.path()).is_err());
         assert_eq!(std::fs::read_to_string(target).unwrap(), "unchanged");
+    }
+
+    /// Failed exec must ignore incidental fork/dup holders when no worker exists.
+    #[tokio::test]
+    async fn failed_managed_spawn_releases_exported_storage_descriptions() {
+        let state=tempfile::tempdir().unwrap();let cache=tempfile::tempdir().unwrap();
+        let mut lease=Lease::try_at(state.path()).unwrap().unwrap();
+        lease.ci_update_exclusion=Some(ci_update_exclusion(state.path()).unwrap());
+        lease.protect_targets(&[cache.path().to_owned()]).await.unwrap();
+        // Real dup descriptions reproduce an unrelated thread's fork/exec
+        // window, which must not keep a failed command's lease exported.
+        let incidental_global=lease.file.try_clone().unwrap();
+        let incidental_update=lease.ci_update_exclusion.as_ref().unwrap().try_clone().unwrap();
+        let target_fd=unsafe {libc::fcntl(lease.targets.directory_fd(cache.path()).unwrap(),libc::F_DUPFD_CLOEXEC,3)};
+        assert!(target_fd>=0);
+        let incidental_target=unsafe {<std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(target_fd)};
+        let missing=cache.path().join("missing-command").to_str().unwrap().to_owned();
+        assert!(run_command(cache.path(),&[missing],Some(&lease),false).await.is_err());
+        drop(lease);
+        assert!(Lease::try_at(state.path()).unwrap().is_some(),"failed spawn leaked global exclusion");
+        assert!(ci_update_exclusion(state.path()).is_ok(),"failed spawn leaked updater exclusion");
+        assert!(crate::storage_leases::TargetLeases::try_directory(cache.path()).unwrap().is_some(),"failed spawn leaked target exclusion");
+        drop((incidental_global,incidental_update,incidental_target));
+    }
+
+    /// Parent-proof refusal cannot commit an attempt that never reached spawn.
+    #[tokio::test]
+    async fn failed_managed_parent_proof_leaves_export_uncommitted() {
+        let state=tempfile::tempdir().unwrap();let cache=tempfile::tempdir().unwrap();
+        let unprotected=tempfile::tempdir().unwrap();
+        let mut lease=Lease::try_at(state.path()).unwrap().unwrap();
+        lease.protect_targets(&[cache.path().to_owned()]).await.unwrap();
+        let incidental=lease.file.try_clone().unwrap();
+        let error=run_command(unprotected.path(),&["/usr/bin/true".into()],Some(&lease),false).await.unwrap_err();
+        assert!(format!("{error:#}").contains("target is not protected"),"wrong refusal boundary: {error:#}");
+        drop(lease);
+        assert!(Lease::try_at(state.path()).unwrap().is_some(),"parent-proof failure exported global exclusion");
+        assert!(crate::storage_leases::TargetLeases::try_directory(cache.path()).unwrap().is_some());
+        drop(incidental);
+    }
+
+    /// A failed attempt must preserve descriptions explicitly exported earlier.
+    #[tokio::test]
+    async fn failed_managed_spawn_preserves_an_earlier_export() {
+        let state=tempfile::tempdir().unwrap();let cache=tempfile::tempdir().unwrap();
+        let mut lease=Lease::try_at(state.path()).unwrap().unwrap();
+        lease.ci_update_exclusion=Some(ci_update_exclusion(state.path()).unwrap());
+        lease.protect_targets(&[cache.path().to_owned()]).await.unwrap();
+        let worker=lease.inherited_files().unwrap();
+        let missing=cache.path().join("missing-command").to_str().unwrap().to_owned();
+        assert!(run_command(cache.path(),&[missing],Some(&lease),false).await.is_err());
+        drop(lease);
+        assert!(Lease::try_at(state.path()).unwrap().is_none());
+        assert!(ci_update_exclusion(state.path()).is_err());
+        assert!(crate::storage_leases::TargetLeases::try_directory(cache.path()).unwrap().is_none());
+        drop(worker);
+        assert!(Lease::try_at(state.path()).unwrap().is_some());
+        assert!(ci_update_exclusion(state.path()).is_ok());
+        assert!(crate::storage_leases::TargetLeases::try_directory(cache.path()).unwrap().is_some());
+    }
+
+    /// A real detached worker retains exclusions after its manager is canceled.
+    #[tokio::test]
+    async fn managed_command_exports_leases_before_manager_cancellation() {
+        let state=std::sync::Arc::new(tempfile::tempdir().unwrap());let cache=std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let mut lease=Lease::try_at(state.path()).unwrap().unwrap();
+        lease.ci_update_exclusion=Some(ci_update_exclusion(state.path()).unwrap());
+        lease.protect_targets(&[cache.path().to_owned()]).await.unwrap();
+        let ready=cache.path().join("descendant-ready");let stop=cache.path().join("stop-descendant");
+        struct Stop {path:PathBuf,state:std::sync::Arc<tempfile::TempDir>,cache:std::sync::Arc<tempfile::TempDir>}
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _=std::fs::write(&self.path,b"stop");
+                // A panic must not remove/recycle fixture inodes while the
+                // detached child still owns their exported leases. Its own
+                // hard deadline is 15s; wait for all three actual exclusions.
+                let deadline=std::time::Instant::now()+Duration::from_secs(20);
+                loop {
+                    let owner=Lease::try_at(self.state.path()).ok().flatten();
+                    let updater=ci_update_exclusion(self.state.path()).ok();
+                    let target=crate::storage_leases::TargetLeases::try_directory(self.cache.path()).ok().flatten();
+                    if owner.is_some() && updater.is_some() && target.is_some() {return;}
+                    if std::time::Instant::now()>=deadline {
+                        // Preserve private test evidence rather than unlinking
+                        // a possibly live namespace. This is a fixture failure.
+                        eprintln!("test child storage cleanup did not finish; preserving {} and {}",self.state.path().display(),self.cache.path().display());
+                        std::mem::forget(self.state.clone());std::mem::forget(self.cache.clone());return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        let _stop=Stop {path:stop.clone(),state:state.clone(),cache:cache.clone()};
+        let code=r#"
+import os,sys,time
+from pathlib import Path
+ready,stop=map(Path,sys.argv[1:])
+def publish(value):
+    pending=ready.with_name(ready.name+'.pending')
+    pending.write_text(value)
+    os.replace(pending,ready)
+fds=[int(value) for value in os.environ.get('JARVIS_STORAGE_LEASE_FDS','').split(',') if value]
+if len(fds)<4:
+    publish('missing exported storage descriptors')
+    raise SystemExit(86)
+assert os.environ.get('JARVIS_STORAGE_LEASE_FD')==str(fds[0])
+for fd in fds: os.fstat(fd)
+if os.fork()==0:
+    os.setsid()
+    publish(str(os.getpid()))
+    deadline=time.monotonic()+15
+    while not stop.exists() and time.monotonic()<deadline: time.sleep(0.005)
+    os._exit(0)
+while True: time.sleep(1)
+"#;
+        let command=vec!["/usr/bin/python3".into(),"-I".into(),"-c".into(),code.into(),ready.to_str().unwrap().into(),stop.to_str().unwrap().into()];
+        let target=cache.path().to_path_buf();
+        let task=tokio::spawn(async move {run_command(&target,&command,Some(&lease),false).await});
+        let deadline=std::time::Instant::now()+Duration::from_secs(5);
+        while !ready.exists() && !task.is_finished() && std::time::Instant::now()<deadline {tokio::time::sleep(Duration::from_millis(5)).await;}
+        let actual=std::fs::read_to_string(&ready).unwrap_or_else(|_|"no ready child".into());
+        task.abort();let _=task.await;
+        assert!(actual.parse::<u32>().is_ok(),"actual managed command did not receive its storage descriptors: {actual}");
+        assert!(Lease::try_at(state.path()).unwrap().is_none(),"manager cancellation released the descendant's global exclusion");
+        assert!(ci_update_exclusion(state.path()).is_err(),"manager cancellation released the descendant's updater exclusion");
+        assert!(crate::storage_leases::TargetLeases::try_directory(cache.path()).unwrap().is_none(),"manager cancellation released the descendant's physical target");
+        std::fs::write(&stop,b"stop").unwrap();
+        let deadline=std::time::Instant::now()+Duration::from_secs(5);
+        loop {
+            if let Some(lease)=Lease::try_at(state.path()).unwrap() {
+                assert!(ci_update_exclusion(state.path()).is_ok());
+                assert!(crate::storage_leases::TargetLeases::try_directory(cache.path()).unwrap().is_some());
+                drop(lease);break;
+            }
+            assert!(std::time::Instant::now()<deadline,"original descendant did not release storage after stopping");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]
@@ -1610,3 +2284,7 @@ os._exit(0)
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "build_volume_relocation_tests.rs"]
+mod build_volume_relocation_tests;

@@ -5,7 +5,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::recipients::Recipients;
-use crate::{Store, StoreResult};
+use crate::{ConversationKind, Email, Store, StoreResult};
 
 /// One stored message on a thread, as the coverage rule needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +17,15 @@ pub struct ThreadMessage {
     pub body: String,
     /// `None` = unknown recipients; the rule fails closed on it.
     pub recipients: Option<Recipients>,
+    /// The triage agent's verdict on this message (`reply` / `flag` /
+    /// `skip` / …), or `None` when it was never triaged.
+    pub triage: Option<String>,
 }
+
+/// #1721 — chat platforms with no id shape that tells a group thread from a
+/// 1:1 (unlike Slack `D…` channels or negative Telegram chat ids). Their rows
+/// must carry the verdict the source adapter stated; nothing infers it.
+pub const CLASSIFIED_CHAT_PLATFORMS: [&str; 2] = ["instagram", "socialapi"];
 
 /// A coverage decision. `mode` is `shadow` (logged only) or `on` (retired).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +83,7 @@ impl Store {
         let guard = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = guard.prepare(
             "SELECT messageId, fromEmail, COALESCE(receivedAt, ''), COALESCE(body, ''), \
-                    toAddrs, ccAddrs \
+                    toAddrs, ccAddrs, triageResult \
                FROM emails \
               WHERE threadId = ?1 \
                 AND (accountEntityId = ?2 \
@@ -87,11 +95,12 @@ impl Store {
         let rows = stmt.query_map(params![thread_id, account_entity_id], |r| {
             let to: Option<String> = r.get(4)?;
             let cc: Option<String> = r.get(5)?;
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, to, cc))
+            let triage: Option<String> = r.get(6)?;
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, to, cc, triage))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (message_id, from, received_at, body, to, cc) = row?;
+            let (message_id, from, received_at, body, to, cc, triage) = row?;
             // Unparseable recipient JSON is unknown, never empty.
             let parse = |raw: Option<String>| {
                 raw.and_then(|r| serde_json::from_str::<Vec<String>>(&r).ok())
@@ -100,7 +109,8 @@ impl Store {
                 (Some(to), Some(cc)) => Some(Recipients { to, cc }),
                 _ => None,
             };
-            out.push(ThreadMessage { message_id, from, received_at, body, recipients });
+            let triage = triage.filter(|t| !t.is_empty());
+            out.push(ThreadMessage { message_id, from, received_at, body, recipients, triage });
         }
         Ok(out)
     }
@@ -207,6 +217,45 @@ impl Store {
 }
 
 impl Store {
+    /// #1721 — [`Store::upsert_email`] plus the source adapter's group/1:1
+    /// verdict on the row's conversation. `None` leaves the row unclassified
+    /// and never clears a verdict an earlier ingest already stamped.
+    pub fn upsert_email_with_conversation_kind(
+        &self,
+        email: &Email,
+        kind: Option<ConversationKind>,
+    ) -> StoreResult<bool> {
+        let is_new = self.upsert_email(email)?;
+        if let Some(kind) = kind {
+            let guard = self.conn.lock().expect("store mutex poisoned");
+            guard.execute(
+                "UPDATE emails SET conversationKind = ?2 WHERE messageId = ?1",
+                params![email.message_id, kind.as_str()],
+            )?;
+        }
+        Ok(is_new)
+    }
+
+    /// #1721 — whether a card's own inbound row clears the group gate for
+    /// `platform`. On a [`CLASSIFIED_CHAT_PLATFORMS`] member only a stored
+    /// `group` verdict clears it: absent, legacy, malformed and `one_to_one`
+    /// rows fail closed. Other platforms keep their id-shape rules.
+    pub fn clears_group_gate(&self, platform: &str, message_id: &str) -> StoreResult<bool> {
+        if !CLASSIFIED_CHAT_PLATFORMS.contains(&platform) {
+            return Ok(true);
+        }
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<Option<String>> = guard
+            .query_row(
+                "SELECT conversationKind FROM emails WHERE messageId = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let kind = raw.flatten().as_deref().and_then(ConversationKind::parse);
+        Ok(kind == Some(ConversationKind::Group))
+    }
+
     /// #1701 — where a stored Slack message sits: its thread root (`thread_ts`,
     /// or its own `ts` when top-level) and whether it is a reply inside a
     /// thread. `None` for anything not in the Slack ingest ledger.

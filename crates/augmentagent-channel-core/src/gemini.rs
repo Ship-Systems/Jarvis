@@ -262,6 +262,10 @@ impl GeminiCliReasoner {
             return Ok(response);
         }
 
+        // #1774 — a host kill is not a gemini failure.
+        if let Some(signal) = crate::reasoner::interrupted_by_signal(&status) {
+            return Err(crate::reasoner::interrupted_error("gemini", signal));
+        }
         let code = error_obj
             .as_ref()
             .and_then(|e| e.get("code"))
@@ -322,15 +326,11 @@ impl Reasoner for GeminiCliReasoner {
 mod tests {
     use super::*;
     use crate::providers::ModelTier;
-    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
 
     fn stub(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
         let path = dir.path().join(name);
-        let mut f = std::fs::File::create(&path).unwrap();
-        writeln!(f, "#!/usr/bin/env bash").unwrap();
-        f.write_all(body.as_bytes()).unwrap();
-        drop(f);
+        augmentagent_test_support::write_executable(&path, format!("#!/usr/bin/env bash\n{body}")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path.to_string_lossy().into_owned()
     }
@@ -350,6 +350,7 @@ mod tests {
             audit_notifier: None,
             session_id: None,
             handoff_path: None,
+            full_mode: false,
         }
     }
 

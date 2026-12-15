@@ -96,12 +96,12 @@ async fn live_native_disposable_scope_build_verify_review_and_seed() -> Result<(
     // identity. Readiness, source selection and specification use real models.
     let grounded_readiness = match acceptance::readiness::assess(&root, &issue, &mut guard).await? {
         acceptance::readiness::Decision::Ready(evidence) => evidence,
-        acceptance::readiness::Decision::Dependency(reason) => anyhow::bail!("routine arithmetic fixture incorrectly requires an external decision: {reason}"),
+        acceptance::readiness::Decision::Deferred(reason) => anyhow::bail!("routine arithmetic fixture readiness was deferred: {reason}"),
     };
     // Production scoper selects actual immutable source, then independently
     // authors the contract and verifier. No scripted reviewer stands in here.
     let scope=acceptance::scope_original(&root,&repository,&guard,&format!(
-        "Scope issue #840: {requirement} Preserve this criterion verbatim. The only implementation change needed is arithmetic.py. Declare arithmetic.py and rules.rs as allowed FILE paths (rules.rs is reserved for a later diagnostic and must not change in this repair). Supply a pinned Python behavior adapter that prints JSON results for mixed-sign and zero integer inputs; put expected results only in the controller black_box oracle, never child assertions. Do not request Rust builds: Rust files are supporting fixture evidence only.\nGrounded readiness evidence:\n{grounded_readiness}\n{}",acceptance::CONTRACT_PROMPT)).await?;
+        "Scope issue #840: {requirement} Preserve this criterion verbatim. The only implementation change needed is arithmetic.py. Declare arithmetic.py and rules.rs as allowed FILE paths (rules.rs is reserved for a later diagnostic and must not change in this repair). Supply a pinned Python behavior adapter that prints JSON results for mixed-sign and zero integer inputs; put expected results only in the controller black_box oracle, never child assertions. Do not request Rust builds: Rust files are supporting fixture evidence only.\nGrounded readiness evidence:\n{grounded_readiness}\nProduce the verdict header and implementation specification; executable contract preparation follows separately.")).await?;
     let builder =
         augmentagent_channel_core::build_pinned(Codex).context("native Codex unavailable")?;
     // Match fresh production dispatch: native-session observation does not
@@ -129,7 +129,7 @@ async fn live_native_disposable_scope_build_verify_review_and_seed() -> Result<(
             .baseline_result(&prepared.baseline.receipts)?,
         crate::autoship_contract::BaselineResult::Reproduced
     );
-    guard.bind_acceptance(&prepared)?;
+    guard.bind_acceptance(&prepared,&control)?;
     let mut opts = fix_opts(root.clone());
     opts.audit_logger = Some(guard.audit_logger());
     let session = augmentagent_channel_core::native_session::FreshBuilderSessions::new();
@@ -159,7 +159,7 @@ async fn live_native_disposable_scope_build_verify_review_and_seed() -> Result<(
     assert_eq!(std::fs::read_to_string(root.join("rules.rs"))?,"pub fn checks_complete(done: usize, total: usize) -> bool { total > 0 && done == total }\n");
     git(&root, &["add", "."]).await?;
     git(&root, &["commit", "-qm", "native builder candidate"]).await?;
-    shared_ci::fixture::scope(&root, verification_gate(&root, &guard.audit_logger())).await??;
+    shared_ci::fixture::scope(&root, verification_gate(&root, &guard.audit_logger())).await?.for_workflow(&mut guard).await??;
     let mut reference =
         acceptance::verify_and_persist_candidate(&root, &prepared, &control, &[root.clone()], &guard.audit_logger())
             .await?;
@@ -298,7 +298,7 @@ async fn live_native_final_adjudicator_resolves_synthetic_contradiction() -> Res
     anyhow::ensure!(std::env::var("AUGMENTAGENT_AUTOPR_REVIEWERS").as_deref()==Ok("codex"), "probe requires pinned Codex");
     let state=PathBuf::from(std::env::var_os("XDG_STATE_HOME").context("isolated state required")?).canonicalize()?;
     anyhow::ensure!(state.starts_with(Path::new("/tmp").canonicalize()?) && workflow::path().starts_with(&state), "probe state must be isolated under /tmp");
-    let fixture=tempfile::Builder::new().prefix("autoship-adjudicator-").tempdir_in("/tmp")?;
+    let fixture=augmentagent_test_support::canonical_tempdir("autoship-adjudicator-")?;
     let root=fixture.path();
     git(root,&["init","-q","-b","disposable"]).await?;
     git(root,&["config","user.name","Disposable Autoship Probe"]).await?;
@@ -374,7 +374,7 @@ def record(path, key, value):
 "#;
     let mut sessions=BTreeSet::new();
     for repaired in [false,true] {
-        let fixture=tempfile::Builder::new().prefix("autoship-writer-replay-").tempdir_in("/tmp")?;
+        let fixture=augmentagent_test_support::canonical_tempdir("autoship-writer-replay-")?;
         let root=fixture.path().join("source"); std::fs::create_dir(&root)?;
         git(&root,&["init","-q","-b","disposable"]).await?;
         git(&root,&["config","user.name","Disposable Autoship Probe"]).await?;

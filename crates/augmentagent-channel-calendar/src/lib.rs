@@ -9,11 +9,16 @@
 //! nightly sweep, recurrence collapse, multi-calendar, and backfill.
 
 pub mod alerts;
+pub mod candidates;
 pub mod channel;
 pub mod filter;
 pub mod gcal;
 pub mod google_direct;
+pub mod outlook;
+pub mod guest;
 pub mod recurrence;
+pub mod repeat;
+pub mod reschedule;
 pub mod rsvp;
 pub mod trigger;
 pub mod types;
@@ -23,6 +28,10 @@ pub mod types;
 pub const PLATFORM: &str = "gcal";
 
 pub use alerts::{AlertCandidate, AlertSink};
+pub use candidates::{
+    connected_google_calendar_accounts, Candidate, CandidateSet, CandidateWindow, EventRef,
+    WindowSource, MAX_CANDIDATES,
+};
 pub use channel::{
     poll_window, synthetic_attendee_email, CalendarChannel, CalendarChannelConfig,
     PollOutcome,
@@ -32,9 +41,13 @@ pub use gcal::{
     ensure_organizer_accepted, CalendarApi, CalendarError, ComposioCalendarClient,
     CreatedEvent, EventDraft, RsvpResponse,
 };
+pub use google_direct::{CallOptions, CallResponse, GoogleCalendar, GoogleTokens};
+pub use outlook::OutlookCalendarClient;
+pub use guest::GuestOutcome;
+pub use reschedule::{RescheduleOutcome, RescheduleRequest, RESCHEDULE_CARD_KIND};
 pub use rsvp::{InviteDecision, RsvpRequest};
 pub use trigger::{CalendarTrigger, HOT_LOOKAHEAD_HOURS, HOT_LOOKBACK_HOURS};
 pub use types::{
-    render_meeting_body, truncate, CalendarEvent, EventTime, MeetingAttendee, RawAttendee,
+    join_url, render_meeting_body, truncate, CalendarEvent, EventTime, MeetingAttendee, RawAttendee,
     MeetingPayload, GCAL_FIELD_ALLOWLIST,
 };

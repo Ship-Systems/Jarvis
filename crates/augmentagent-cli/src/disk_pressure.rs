@@ -37,6 +37,7 @@ pub fn reclaim(
     dry_run: bool,
     claims: &crate::storage_reservations::Claims,
     free_bytes: &dyn Fn(&Path) -> Option<u64>,
+    admission_paths: Option<&[std::path::PathBuf]>,
 ) -> Result<Vec<RootReport>> {
     let procs = crate::disk::build_procs();
     let mut refs = crate::snapshot_refs::collect_rebuildable();
@@ -71,20 +72,51 @@ pub fn reclaim(
             &std::env::var("AUGMENTAGENT_PRUNE_TARGET_DIRS").unwrap_or_default(),
         ),
     );
-    reports.extend(reclaim_roots(
+    let headroom = |path: &Path| {
+        Ok(free_bytes(path).context("cannot measure pressure filesystem")?
+            .saturating_sub(claims.reserved_on(path)?))
+    };
+    let reclaimed = if let Some(paths) = admission_paths {
+        reclaim_roots_for_paths(&roots, paths, required, held, dry_run,
+            procs.as_deref(), &refs, &headroom)?
+    } else {reclaim_roots(
         &roots,
         required,
         held,
         dry_run,
         procs.as_deref(),
         &refs,
-        &|path| {
-            Ok(free_bytes(path)
-                .context("cannot measure pressure filesystem")?
-                .saturating_sub(claims.reserved_on(path)?))
-        },
-    )?);
+        &headroom,
+    )?};
+    reports.extend(reclaimed);
     Ok(reports)
+}
+
+/// An admission path usually names an output nobody has written yet, so the
+/// filesystem owing it headroom is the one holding its nearest existing
+/// ancestor. Naming that ancestor keeps a refusal diagnosable.
+fn admission_device(path: &Path) -> Result<u64> {
+    let mut candidate = Some(path);
+    while let Some(ancestor) = candidate {
+        if ancestor.exists() {
+            return crate::disk::device_id(ancestor).with_context(|| {
+                format!("cannot determine admission pressure filesystem for {}", ancestor.display())
+            });
+        }
+        candidate = ancestor.parent();
+    }
+    anyhow::bail!("admission path {} names no existing filesystem", path.display())
+}
+
+pub(crate) fn reclaim_roots_for_paths(
+    roots: &[Root], paths: &[std::path::PathBuf], required: u64,
+    held: Option<&TargetLeases>, dry_run: bool, procs: Option<&[BuildProc]>,
+    refs: &References, headroom: &dyn Fn(&Path) -> Result<u64>,
+) -> Result<Vec<RootReport>> {
+    let devices=paths.iter().map(|path|admission_device(path.as_path()))
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    anyhow::ensure!(!devices.is_empty(),"admission pressure requires a filesystem");
+    reclaim_scoped_roots(roots,required,held,dry_run,procs,refs,headroom,Some(&devices))
 }
 
 pub(crate) fn reclaim_roots(
@@ -95,6 +127,14 @@ pub(crate) fn reclaim_roots(
     procs: Option<&[BuildProc]>,
     refs: &References,
     headroom: &dyn Fn(&Path) -> Result<u64>,
+) -> Result<Vec<RootReport>> {
+    reclaim_scoped_roots(roots,required,held,dry_run,procs,refs,headroom,None)
+}
+
+fn reclaim_scoped_roots(
+    roots:&[Root], required:u64, held:Option<&TargetLeases>, dry_run:bool,
+    procs:Option<&[BuildProc]>, refs:&References, headroom:&dyn Fn(&Path)->Result<u64>,
+    devices:Option<&std::collections::BTreeSet<u64>>,
 ) -> Result<Vec<RootReport>> {
     let mut reports = Vec::new();
     let mut projected_freed = std::collections::BTreeMap::<u64, u64>::new();
@@ -111,6 +151,9 @@ pub(crate) fn reclaim_roots(
                 continue;
             }
             let device = std::fs::metadata(profile)?.dev();
+            if devices.is_some_and(|devices|!devices.contains(&device)) {
+                continue;
+            }
             let simulated = if dry_run {
                 projected_freed.get(&device).copied().unwrap_or(0)
             } else {
@@ -249,7 +292,9 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            Self::in_directory(tempfile::tempdir().unwrap())
+        }
+        fn in_directory(dir: tempfile::TempDir) -> Self {
             let target = dir.path().join("target");
             let deps = target.join("release/deps");
             std::fs::create_dir_all(&deps).unwrap();
@@ -295,6 +340,75 @@ mod tests {
         }
     }
 
+    /// A filesystem every Linux host mounts and no fixture can live on, so a
+    /// cross-filesystem scope is observable without a second writable mount
+    /// like `/dev/shm`, which a sandboxed runner need not offer. Scoping only
+    /// ever reads a path's device, so a read-only mount is evidence enough.
+    #[cfg(target_os="linux")]
+    const OTHER_FILESYSTEM: &str = "/proc/self";
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn admission_pressure_preserves_an_unrelated_filesystem_even_when_both_are_low() {
+        for dry_run in [true,false] {
+            let unrelated=Fixture::new();
+            let elsewhere=Path::new(OTHER_FILESYSTEM).join("future/output");
+            assert_ne!(admission_device(&elsewhere).unwrap(),
+                std::fs::metadata(&unrelated.root.path).unwrap().dev(),"fixture needs two filesystems");
+            let reports=reclaim_roots_for_paths(std::slice::from_ref(&unrelated.root),&[elsewhere],
+                65536,None,dry_run,Some(&[]),&unrelated.refs,&|_|Ok(0)).unwrap();
+            assert!(unrelated.deps.exists(),"reclaimed warm cache on a filesystem unused by this admission");
+            assert!(reports.is_empty(),"cleanup reported unrelated filesystem reclamation");
+            // The same deficit on the admission's own filesystem is reclaimed,
+            // so the preservation above is scoping rather than inaction.
+            let requested=Fixture::new();
+            let reports=reclaim_roots_for_paths(std::slice::from_ref(&requested.root),
+                &[requested.root.path.join("future/output")],65536,None,dry_run,Some(&[]),
+                &requested.refs,&|_|Ok(0)).unwrap();
+            assert!(reports.iter().any(|r|r.removed>0));
+            assert_eq!(requested.deps.exists(),dry_run);
+        }
+    }
+
+    #[test]
+    fn admission_pressure_rejects_an_unknown_or_empty_scope_before_cache_removal() {
+        let fixture=Fixture::new();
+        for paths in [Vec::new(),vec![std::path::PathBuf::new()]] {
+            assert!(reclaim_roots_for_paths(std::slice::from_ref(&fixture.root),&paths,
+                65536,None,false,Some(&[]),&fixture.refs,&|_|Ok(0)).is_err());
+            assert!(fixture.deps.exists());
+        }
+    }
+
+    #[test]
+    fn admission_scope_follows_a_future_output_to_its_containing_filesystem() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            admission_device(&fixture.root.path.join("release/deps/not/yet/written.rlib")).unwrap(),
+            std::fs::metadata(&fixture.root.path).unwrap().dev()
+        );
+        assert!(admission_device(Path::new("")).is_err());
+    }
+
+    /// A scope naming more than one filesystem must reclaim on every root it
+    /// covers, not stop at the first device it resolves.
+    #[cfg(target_os="linux")]
+    #[test]
+    fn admission_pressure_reclaims_each_explicitly_used_filesystem() {
+        let first=Fixture::new();
+        let second=Fixture::new();
+        let elsewhere=Path::new(OTHER_FILESYSTEM).to_path_buf();
+        assert_ne!(admission_device(&elsewhere).unwrap(),
+            admission_device(&first.root.path).unwrap(),"scope needs two filesystems");
+        let paths=vec![elsewhere,first.root.path.join("future/output"),second.root.path.clone()];
+        reclaim_roots_for_paths(&[first.root.clone(),second.root.clone()],&paths,
+            65536,None,false,Some(&[]),&first.refs,&|p|Ok(if p.starts_with(&first.root.path) {
+                if first.deps.exists(){0}else{65536}
+            } else if second.deps.exists(){0}else{65536})).unwrap();
+        assert!(!first.deps.exists());assert!(!second.deps.exists());
+        assert!(first.binary.exists());assert!(second.binary.exists());
+    }
+
     #[test]
     fn warm_release_cache_restores_headroom_without_removing_binary_or_unknown_files() {
         let f = Fixture::new();
@@ -318,9 +432,13 @@ mod tests {
     #[test]
     fn pressure_preserves_held_leases_and_unavailable_or_live_process_evidence() {
         let f = Fixture::new();
-        let lease = TargetLeases::try_cache_roots(std::slice::from_ref(&f.root.path), None)
-            .unwrap()
-            .unwrap();
+        let lease = TargetLeases::try_cache_roots(
+            std::slice::from_ref(&f.root.path),
+            None,
+            &crate::disk::profile_dirs,
+        )
+        .unwrap()
+        .unwrap();
         assert!(f
             .run(false, None, Some(&[]), &f.refs)
             .iter()

@@ -243,7 +243,12 @@ impl SlackTurnHandler for SlackConversationHarness {
             (Some(h), None) => h.history(turn).await,
             _ => String::new(),
         };
-        let outcome = TURN_ENV
+        // #3406 — a Slack text turn runs as a chat turn so its calls are timed.
+        let chat_turn = augmentagent_channel_core::chat_turn::begin_text_turn(
+            turn.prompt.trim(),
+            Some(Arc::clone(&self.store)),
+        );
+        let outcome = augmentagent_channel_core::chat_turn::within(chat_turn, TURN_ENV
             .scope(
                 env,
                 CONVERSATION_SELECTION.scope(
@@ -277,13 +282,22 @@ impl SlackTurnHandler for SlackConversationHarness {
                         },
                     ),
                 ),
-            )
+            ))
             .await;
         match outcome {
             Ok(SurfaceTurnOutcome::Answered(answer)) => Ok(Some(self.deliverable(&answer))),
             Ok(SurfaceTurnOutcome::Cancelled) => {
                 info!(turn = %turn.turn_id, "slack harness: turn cancelled by the owner");
                 Ok(reply(CANCELLED_REPLY))
+            }
+            // #1774 — a host signal (deploy restart) stopped the provider;
+            // the turn is already closed as interrupted.
+            Err(e) if matches!(
+                augmentagent_channel_core::reasoner::ReasonerError::find_in(&e),
+                Some(augmentagent_channel_core::reasoner::ReasonerError::Interrupted { .. })
+            ) => {
+                warn!(turn = %turn.turn_id, error = %e, "slack harness: turn interrupted by a host signal");
+                Ok(reply(INTERRUPTED_REPLY))
             }
             Err(e) if e.to_string().contains("uncertain") => {
                 warn!(turn = %turn.turn_id, error = %e, "slack harness: conversation session is uncertain");

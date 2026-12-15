@@ -262,11 +262,15 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
     }
 
     async fn handle_dm(&self, dm: Dm) -> anyhow::Result<Option<Dispatch>> {
+        // #1721 — `into_email` consumes the DM; the thread's group/1:1
+        // verdict is stamped on the stored row alongside it.
+        let conversation_kind = dm.conversation_kind;
         // Media-only DM → Discord flag card, NOT triage (#18). There's no
         // text for the reasoner; the user opens Instagram if they care.
         if dm.media_only {
             let email = dm.into_email(&self.ds_user_id);
-            self.store.upsert_email(&email)?;
+            self.store
+                .upsert_email_with_conversation_kind(&email, conversation_kind)?;
             if self.store.is_message_processed(&email.message_id)? {
                 return Ok(None);
             }
@@ -295,7 +299,8 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
         }
 
         let email = dm.into_email(&self.ds_user_id);
-        self.store.upsert_email(&email)?;
+        self.store
+            .upsert_email_with_conversation_kind(&email, conversation_kind)?;
         if self.store.is_email_complete(&email.message_id)? {
             return Ok(None);
         }
@@ -404,7 +409,13 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
                 //   code-mode does not double-gate.
                 let manifest = manifest_v1();
                 let system_prompt = code_mode_system(&manifest);
+                let shared_draft_context = augmentagent_channel_core::draft_workflow::prepare(
+                    &self.store, self.reasoner.as_ref(), &email,
+                    "Draft a response using relevant conversation and cross-platform evidence.",
+                    self.config.wiki_root.as_deref(),
+                ).await?;
                 let user_msg = code_mode_user_message(&email, "", "", "", "", "");
+                let user_msg = format!("{user_msg}\n\n{}", shared_draft_context.prompt());
                 // Opts mirror the classic `draft_opts` shape: same default
                 // permission mode, no allowed_tools / add_dirs — the Deno
                 // sandbox is the tool surface, not the host claude CLI's
@@ -453,7 +464,7 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
                         self.store.as_ref(),
                         message_ctx.clone(),
                         ts_source.clone(),
-                    );
+                    ).with_draft_context(Some(&shared_draft_context));
                     if let Err(e) =
                         code_mode::run_program(&ts_source, &manifest, &dispatcher).await
                     {
@@ -489,6 +500,7 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
                             "instagram code-mode attempt failed: {cme}; invoking self-repair"
                         );
                         let failure_ctx = FailureCtx {
+                            draft_context: Some(&shared_draft_context),
                             reasoner: self.reasoner.as_ref(),
                             opts: code_mode_opts.clone(),
                             user_msg: user_msg.clone(),
@@ -607,6 +619,7 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
                 let draft_opts =
                     draft_opts(skill_system, self.config.wiki_root.clone());
                 let draft_prompt = draft_user_message(&email, "", "", "", "", "");
+                let draft_prompt = format!("{draft_prompt}\n\n{}", shared_draft_context.prompt());
                 let draft = match self.reasoner.call(&draft_opts, &draft_prompt).await
                 {
                     Ok(s) => s.trim().to_string(),
@@ -625,6 +638,8 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
                     }
                 };
 
+                let draft = shared_draft_context.guard_draft(&draft);
+
                 if self.config.dry_run {
                     let action_id = self.store.log_action(
                         &email.message_id,
@@ -635,6 +650,7 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
                         Some(&draft),
                         ActionStatus::DryRun,
                     )?;
+                anyhow::ensure!(shared_draft_context.attach(&self.store, &action_id)?, "Could not attach draft evidence receipt");
                     self.store
                         .mark_email_processed(&email.message_id, TriageResult::Reply)?;
                     println!(
@@ -643,6 +659,7 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
                     );
                     if let Some(record) = pending_classic_record {
                         let failure_ctx = FailureCtx {
+                            draft_context: Some(&shared_draft_context),
                             reasoner: self.reasoner.as_ref(),
                             opts: code_mode_opts.clone(),
                             user_msg: user_msg.clone(),
@@ -678,8 +695,10 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
                     Some(&draft),
                     ActionStatus::Pending,
                 )?;
+                anyhow::ensure!(shared_draft_context.attach(&self.store, &action_id)?, "Could not attach draft evidence receipt");
                 if let Some(record) = pending_classic_record.as_ref() {
                     let failure_ctx = FailureCtx {
+                            draft_context: Some(&shared_draft_context),
                         reasoner: self.reasoner.as_ref(),
                         opts: code_mode_opts.clone(),
                         user_msg: user_msg.clone(),
@@ -789,6 +808,8 @@ impl<A: InstagramApi + 'static> InboundSource for InstagramDmTrigger<A> {
                     "thread_id": d.thread_id,
                     "peer_name": d.peer_name,
                     "peer_pk": d.peer_pk,
+                    "sender_name": d.sender_name,
+                    "sender_pk": d.sender_pk,
                     "text": d.text,
                     "media_only": d.media_only,
                 }),
@@ -906,6 +927,11 @@ mod tests {
             _opts: &ReasonerOpts,
             _u: &str,
         ) -> anyhow::Result<String> {
+            // Evidence selection is tested independently; keep the existing
+            // triage/draft script focused on the adapter's transport behavior.
+            if _opts.system_prompt.starts_with("You select evidence for a messaging draft") {
+                return Ok(r#"{"action":"ready","facts":[],"gaps":[]}"#.into());
+            }
             Ok(self
                 .responses
                 .lock()
@@ -1003,10 +1029,12 @@ mod tests {
             thread_id: format!("t-{id}"),
             peer_name: "Tony Siu".into(),
             peer_pk: "123".into(),
+            sender_name: "Tony Siu".into(),
             sender_pk: "123".into(),
             text: "hey, got a minute?".into(),
             timestamp_ms: 1_715_900_000_000,
             media_only: false,
+            conversation_kind: Some(augmentagent_store::ConversationKind::OneToOne),
         }
     }
 

@@ -231,14 +231,14 @@ fn resumed_reviews_recover_latest_findings_without_minting_approval() {
 }
 
 #[tokio::test]
-async fn approved_ready_pr_survives_pending_checks_failed_merge_and_head_change() {
+async fn approved_ready_pr_preserves_review_but_never_replays_uncertain_merge() {
     const CHILD: &str = "AUTOSHIP_PROGRESS_FIXTURE";
     if std::env::var_os(CHILD).is_none() {
-        let dir = tempfile::Builder::new().prefix("autoship-sweep-test-").tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-sweep-test-").unwrap();
         let root = dir.path();
         let gh = root.join("gh.py");
-        std::fs::write(&gh, r#"#!/usr/bin/env python3
-import json, os, pathlib, sys, time
+        augmentagent_test_support::write_executable(&gh, r#"#!/usr/bin/env python3
+import base64, importlib.util, json, os, pathlib, sys, time, urllib.parse
 root=pathlib.Path(os.environ['AUTOSHIP_PROGRESS_FIXTURE'])
 a=sys.argv[1:]
 with (root/'calls').open('a') as f: f.write(json.dumps(a)+'\n')
@@ -246,24 +246,68 @@ s=json.loads((root/'scenario').read_text())
 if a[:2]==['pr','list']:
     assert 'is:draft' not in a
     print(json.dumps([dict(number=20,headRefName='agent-fix/issue-10',headRefOid=s['head'],isDraft=s['draft'],isCrossRepository=False,mergeable='MERGEABLE',body='Automated self-improvement for #10.\n- complexity (scoping pass): medium')]))
-elif a[:2]==['repo','view']: print('fixture-owner/project')
+elif a[:2]==['repo','view']: print('WRITE' if 'viewerPermission' in a else 'fixture-owner/project')
+elif a[:2]==['api','user']: print('fixture-owner')
+elif a[:2]==['api','repos/fixture-owner/project/issues/10']: print(json.dumps(dict(number=10,state='open',labels=[])))
 elif a[:2]==['pr','view']:
     if '--jq' in a or '-q' in a: print(s['head'])
-    else: print(json.dumps(dict(id='PR_fixture20',number=20,baseRefName='main',state='MERGED' if (root/'merged').exists() else 'OPEN',headRefOid=s['head'])))
+    else: print(json.dumps(dict(id='PR_fixture20',number=20,url='https://github.com/fixture-owner/project/pull/20',baseRefName='main',headRefName='agent-fix/issue-10',isCrossRepository=False,headRepositoryOwner=dict(login='fixture-owner'),author=dict(login='fixture-owner'),title='Fix synthetic addition',body='Automated self-improvement for #10.\n- complexity (scoping pass): medium',closingIssuesReferences=[],labels=[],mergeable='MERGEABLE',isDraft=s['draft'],state='MERGED' if (root/'merged').exists() else 'OPEN',headRefOid=s['head'])))
 elif a[:2]==['issue','view']: print(json.dumps(dict(body='Fix synthetic addition',author=dict(login='fixture-owner'))))
 elif a[:2]==['pr','diff']: print('src/synthetic.rs')
 elif a[:2]==['pr','checks']:
-    print(json.dumps([dict(name='rust',state=s['checks']),dict(name='CodeRabbit',state='FAILURE')])); sys.exit(1)
+    rows=[dict(name='rust',state=s['checks'])]
+    if '--required' not in a: rows.append(dict(name='CodeRabbit',state='FAILURE'))
+    print(json.dumps(rows)); sys.exit(0 if s['checks']=='SUCCESS' else 8)
+
 elif a[:2]==['api','graphql']:
     fields=dict(value.split('=',1) for i,value in enumerate(a) if i>0 and a[i-1]=='-f')
+    if fields['query'].startswith('query AutoshipViewer'):
+        print(json.dumps(dict(data=dict(viewer=dict(login='fixture-owner')))))
+        sys.exit(0)
+    if fields['query'].startswith('query AutoshipDirectMergePolicy'):
+        print(json.dumps(dict(data=dict(repository=dict(mergeQueue=None)))))
+        sys.exit(0)
+    assert fields['query'].startswith('mutation ')
     assert fields['head']==s['head']
     if s['fail_merge']: sys.exit(1)
     (root/'merged').write_text(s['head'])
-    print(json.dumps(dict(data=dict(mergePullRequest=dict(clientMutationId=fields['request'],pullRequest=dict(id='PR_fixture20',number=20,state='MERGED',headRefOid=s['head'],mergeCommit=dict(oid='e'*40),mergedBy=dict(login='fixture-owner')))))))
+    print(json.dumps(dict(data=dict(mergePullRequest=dict(clientMutationId=fields['request'],pullRequest=dict(id='PR_fixture20',number=20,state='MERGED',headRefOid=s['head'],mergedAt=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),mergeCommit=dict(oid='e'*40,message=fields['body']),mergedBy=dict(login='fixture-owner')))))))
 elif a[0]=='api' and '/rules/branches/main' in a[1]: print(json.dumps([dict(type='required_status_checks',ruleset_id=1,parameters=dict(strict_required_status_checks_policy=True,required_status_checks=[dict(context='rust')]))]))
 elif a[0]=='api' and '/rulesets/1' in a[1]: print(json.dumps(dict(enforcement='active',bypass_actors=[])))
 elif a[0]=='api' and '/git/ref/heads/main' in a[1]: print(s['base'])
 elif a[0]=='api' and '/issues/' in a[1]: print(json.dumps(dict(state='open')))
+elif a[0]=='api' and any(part in a[1] for part in ['/contents/','/actions/','/pulls/20']):
+    policy=json.loads((root/'hosted-policy.json').read_text())
+    spec=importlib.util.spec_from_file_location('fixture_hosted_policy',root/'hosted-reader.py')
+    reader=importlib.util.module_from_spec(spec);spec.loader.exec_module(reader)
+    path=urllib.parse.urlsplit(a[1]).path
+    repository='fixture-owner/project'
+    workflow_paths=sorted(p for p,w in policy['contract']['workflows'].items() if w['role']=='validation')
+    if path.endswith('/pulls/20/files'):
+        print(json.dumps([dict(filename='src/synthetic.rs')]))
+    elif path.endswith('/pulls/20'):
+        print(json.dumps(dict(number=20,state='open',draft=s['draft'],changed_files=1,
+            head=dict(sha=s['head'],ref='agent-fix/issue-10'),
+            base=dict(sha=s['base'],ref='main',repo=dict(full_name=repository)))))
+    elif '/contents/' in path:
+        name=path.split('/contents/',1)[1]
+        print(json.dumps(dict(type='file',encoding='base64',content=base64.b64encode(policy['files'][name].encode()).decode())))
+    elif path.endswith('/actions/runs'):
+        # The repository inventory is fresh and complete for the exact head.
+        # GitHub can report queued while Linux passed and macOS waits.
+        runs=[dict(id=1000+i,run_attempt=1,status='queued',head_sha=s['head'],
+            event='pull_request',path=workflow,repository=dict(full_name=repository),pull_requests=[dict(number=20)])
+            for i,workflow in enumerate(workflow_paths)]
+        print(json.dumps(dict(total_count=len(runs),workflow_runs=runs)))
+    elif '/actions/runs/' in path and path.endswith('/jobs'):
+        run=int(path.split('/actions/runs/',1)[1].split('/')[0]);workflow=workflow_paths[run-1000]
+        names=reader.expected_jobs(policy['contract'],['src/synthetic.rs'],'pull_request').get(workflow,set())
+        jobs=[dict(id=run*100+i,run_id=run,run_attempt=1,head_sha=s['head'],name=name,
+            status='completed' if s['checks'] in ('SUCCESS','FAILURE') else 'queued',
+            conclusion={'SUCCESS':'success','FAILURE':'failure'}.get(s['checks'])) for i,name in enumerate(sorted(names),1)]
+        jobs.append(dict(id=run*100+99,run_id=run,run_attempt=1,head_sha=s['head'],name='Informational macOS',status='queued',conclusion=None))
+        print(json.dumps(dict(jobs=jobs)))
+    else: raise Exception('unexpected hosted evidence request '+repr(a))
 elif a[0]=='api': print('[]')
 elif a[:2]==['pr','edit']: time.sleep(30)
 elif a[:2]==['pr','ready']:
@@ -275,10 +319,27 @@ elif a[:2]==['pr','merge']:
 else: raise Exception('unexpected call '+repr(a))
 "#).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Serve the real pinned inventory through the same GitHub API reader
+        // used in production. No synthetic "CI passed" override is installed.
+        let policy_raw = include_str!("../../../scripts/ci-contract.json");
+        let policy: serde_json::Value = serde_json::from_str(policy_raw).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = serde_json::Map::new();
+        for path in policy["workflows"].as_object().unwrap().keys() {
+            files.insert(path.clone(), std::fs::read_to_string(source.join(path)).unwrap().into());
+        }
+        files.insert("scripts/ci-contract.json".into(), policy_raw.into());
+        files.insert("scripts/ci-contract.py".into(), include_str!("../../../scripts/ci-contract.py").into());
+        files.insert("scripts/ci-apt-install.py".into(), include_str!("../../../scripts/ci-apt-install.py").into());
+        files.insert("scripts/ci-pinned-tools.py".into(), include_str!("../../../scripts/ci-pinned-tools.py").into());
+        std::fs::write(root.join("hosted-policy.json"), serde_json::to_vec(&serde_json::json!({
+            "contract":policy,"files":files
+        })).unwrap()).unwrap();
+        std::fs::write(root.join("hosted-reader.py"), include_str!("../../../scripts/autoship-hosted-ci.py")).unwrap();
         std::fs::create_dir(root.join("home")).unwrap();
         std::fs::create_dir(root.join("cache")).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "self_improve::progress_tests::approved_ready_pr_survives_pending_checks_failed_merge_and_head_change", "--nocapture"])
+            .args(["--exact", "self_improve::progress_tests::approved_ready_pr_preserves_review_but_never_replays_uncertain_merge", "--nocapture"])
             .env("HOME", root.join("home"))
             .env("CARGO_TARGET_DIR", root.join("cache/builder"))
             .env("AUGMENTAGENT_GATE_TARGET_DIR", root.join("cache/gate"))
@@ -287,12 +348,13 @@ else: raise Exception('unexpected call '+repr(a))
             .env(CHILD, root).env("GH_BIN", gh)
             .env("AUGMENTAGENT_GH_OWNER", "fixture-owner")
             .env("AUGMENTAGENT_AUTOPR_AUTOMERGE", "1")
+            .env("AUGMENTAGENT_AUTOPR_DAILY_CAP", "5")
             .env("AUGMENTAGENT_AUTOPR_OPENED_FILE", root.join("opened.json"))
             .env("XDG_STATE_HOME", root.join("state"))
             .env_remove("DISCORD_WEBHOOK_URL")
             .output().unwrap();
         assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        assert!(root.join("merged").exists(), "child scenario must actually execute");
+        assert!(root.join("reconciliation-verified").exists(), "child scenario must actually execute");
         return;
     }
     let fixture_root = PathBuf::from(std::env::var_os(CHILD).unwrap());
@@ -328,16 +390,19 @@ else: raise Exception('unexpected call '+repr(a))
         review.recorded_verdict()
     };
     let mut workflow = workflow::WorkflowGuard::acquire(workflow::Start {
-        repo_root:&root, worktree:&root, repository:"fixture-owner/project", source_issue:Some(10),pr:Some(20),
+        repo_root:&root, worktree:&root, repository:"fixture-owner/project", source_issue:Some(10),pr:None,
         branch:"agent-fix/issue-10",contract:"synthetic arithmetic",environment:"fixture-bootstrap",
     }).await.unwrap().unwrap();
+    // The issue owns the contract; PR publication adds an alias to that workflow.
+    let publication = workflow.intent(crate::autoship_workflow::OperationKind::CreatePr).unwrap();
+    workflow.observe_remote(&publication,"github-pr:20",Some(20)).unwrap();
     let directories = acceptance::control_directories("fixture-owner/project",workflow.id()).unwrap();
     std::fs::create_dir_all(&directories.workflow_acceptance).unwrap();
     acceptance::persist_fixture_registration(&directories.workflow_acceptance,&prepared).unwrap();
     let mut receipt = acceptance::persist_historical_fixture_receipt(&root,&prepared,&directories.workflow_acceptance).await.unwrap();
     receipt.alignment = Some(alignment::persist_shipping_fixture(&root,&prepared,&directories.workflow_acceptance,&directories.repository_policy).await.unwrap());
     assert!(format!("{:#}",acceptance::assert_receipt_current(&root,&prepared,&receipt).await.unwrap_err()).contains("legacy in-process"));
-    workflow.bind_acceptance(&prepared).unwrap();
+    workflow.bind_acceptance_for_recovery(&prepared).unwrap();
     workflow.checkpoint(crate::autoship_workflow::Stage::Verify,"acceptance_passed","review_verified_candidate",0,&[serde_json::to_string(&receipt).unwrap()]).await.unwrap();
     workflow.record_review("scripted-independent-fixture",true,&serde_json::to_string(&verdict(&prepared).unwrap()).unwrap()).unwrap();
     workflow.finish().unwrap();
@@ -361,12 +426,56 @@ else: raise Exception('unexpected call '+repr(a))
     let mut receipt=acceptance::verify_and_persist_candidate(&candidate,&prepared,&directories.workflow_acceptance,&acceptance::worker_roots(&candidate), &test_resource_audit(&directories.workflow_acceptance)).await.unwrap();
     receipt.alignment=Some(alignment::persist_shipping_fixture(&candidate,&prepared,&directories.workflow_acceptance,&directories.repository_policy).await.unwrap());
     acceptance::assert_receipt_current(&candidate,&prepared,&receipt).await.unwrap();
-    workflow.bind_acceptance(&prepared).unwrap();
+    workflow.bind_acceptance(&prepared,&directories.workflow_acceptance).unwrap();
     workflow.checkpoint(crate::autoship_workflow::Stage::Verify,"migration_verified","review_verified_candidate",0,&[serde_json::to_string(&receipt).unwrap()]).await.unwrap();
     workflow.record_review("scripted-independent-migrated-fixture",true,&serde_json::to_string(&verdict(&prepared).unwrap()).unwrap()).unwrap();
     workflow.finish().unwrap();
     // A newly verified LGTM survives delayed checks and subsequent merge failure.
     record_opened_pr(&opened_prs_path(), 10, 20, &head, verdict(&prepared));
+    if std::env::var_os("AUTOSHIP_TARGETED_SWEEP").is_some() {
+        use crate::autoship_workflow::{WorkflowStore, Stage, submission::{Request, Target, Milestone}};
+        let mut store=WorkflowStore::open(&workflow::path()).unwrap();
+        let workflow_id=store.resolve_pr("fixture-owner/project",20).unwrap().unwrap();
+        let id=workflow_id.as_str();
+        store.submit_authorized("targeted","github:fixture-owner",&Request {repository:"fixture-owner/project".into(),target:Target::Pr(20),provider:None,until:Milestone::Merged},chrono::Utc::now().timestamp_millis()).unwrap();
+        let now=chrono::Utc::now().timestamp_millis();
+        let lease=store.claim(id,"fixture",now,60000).unwrap().unwrap();
+        let mut checkpoint=store.snapshot(id).unwrap().unwrap().checkpoint;
+        checkpoint.stage=Stage::AwaitChecks;checkpoint.next.eligible_at_ms=0;
+        store.checkpoint(&lease,&checkpoint,now).unwrap();store.release(&lease,now).unwrap();
+        let before_calls=store.snapshot(id).unwrap().unwrap().model_calls;
+        drop(store);
+        assert!(std::process::Command::new("git").args(["--git-dir",remote.to_str().unwrap(),"update-ref","refs/heads/main",&base]).status().unwrap().success());
+        std::fs::write(root.join("owner-note.txt"),"owner unsaved fixture").unwrap();
+        let owner_index=std::fs::read(root.join(".git/index")).unwrap();
+        let owner_head=run("git", &["rev-parse","HEAD"],&root).await.unwrap().1;
+        std::fs::write(fixture_root.join("calls"),"").unwrap();
+        scenario("PENDING",false,false,&head);
+        assert!(targeted::work_once(&root,id).await.unwrap().is_idle());
+        assert!(!fixture_root.join("merged").exists());
+        scenario("SUCCESS",false,false,&head);
+        let report=if std::env::var("AUTOSHIP_TARGETED_SWEEP").as_deref() == Ok("background") {
+            run_once(&root,false).await.unwrap()
+        } else { targeted::work_once(&root,id).await.unwrap() };
+        assert!(!report.is_idle(),"approved command did not reconcile: {}",report.message);
+        let store=WorkflowStore::open_read_only(&workflow::path()).unwrap().unwrap();
+        let state=store.snapshot(id).unwrap().unwrap();
+        assert_eq!(state.checkpoint.stage,Stage::Merged);
+        assert_eq!(state.model_calls,before_calls);
+        assert_eq!(store.merge_allowance(chrono::Utc::now().timestamp_millis(),5).unwrap().confirmed,1);
+        drop(store);
+        targeted::work_once(&root,id).await.unwrap();
+        let calls=std::fs::read_to_string(fixture_root.join("calls")).unwrap();
+        let calls:Vec<Vec<String>>=calls.lines().map(|s|serde_json::from_str(s).unwrap()).collect();
+        assert!(!calls.iter().any(|a|a.starts_with(&["pr".into(),"list".into()])),"targeted execution swept repository inventory");
+        assert_eq!(calls.iter().filter(|a|a.iter().any(|s|s.starts_with("query=mutation "))).count(),1);
+        assert_eq!(std::fs::read_to_string(root.join("owner-note.txt")).unwrap(),"owner unsaved fixture");
+        assert_eq!(std::fs::read(root.join(".git/index")).unwrap(),owner_index);
+        assert_eq!(run("git", &["rev-parse","HEAD"],&root).await.unwrap().1,owner_head);
+        std::fs::write(fixture_root.join("reconciliation-verified"),b"selected approved PR merged once without models").unwrap();
+        return;
+    }
+
     scenario("PENDING", false, false, &head);
     assert_eq!(merge_sweep(&root, false).await, 0);
     scenario("SUCCESS", false, true, &head);
@@ -375,7 +484,7 @@ else: raise Exception('unexpected call '+repr(a))
     assert_eq!(merge_sweep(&root, false).await, 0);
     let calls = std::fs::read_to_string(fixture_root.join("calls")).unwrap();
     assert!(calls.lines().any(|line| line.contains("--undo")), "failed draft merge restores draft state");
-    assert_eq!(ready_for_merge(&root, 20, None).await, None);
+    assert_eq!(ready_for_merge(&root, 20, None,||panic!("unknown draft state cannot dispatch")).await, None);
     scenario("SUCCESS", false, false, &"b".repeat(40));
     assert_eq!(merge_sweep(&root, false).await, 0);
     scenario("SUCCESS", false, false, &head);
@@ -389,8 +498,20 @@ else: raise Exception('unexpected call '+repr(a))
     let started = std::time::Instant::now();
     assert!(!write_optional_pr_note(&root, "20", "Optional reviewer observation").await);
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    assert_eq!(merge_sweep(&root, false).await, 1);
-    assert_eq!(std::fs::read_to_string(fixture_root.join("merged")).unwrap(), head);
+    assert_eq!(merge_sweep(&root, false).await, 0, "uncertain merge requires explicit reconciliation before another mutation");
+    assert!(!fixture_root.join("merged").exists());
+    let calls = std::fs::read_to_string(fixture_root.join("calls")).unwrap();
+    let mutations = calls.lines().filter(|line| {
+        let args:Vec<String>=serde_json::from_str(line).unwrap();
+        args.starts_with(&["api".into(),"graphql".into()])
+            && args.iter().any(|argument|argument.starts_with("query=mutation "))
+    }).count();
+    assert_eq!(mutations, 1, "all later sweeps must preserve the original pending mutation");
+    let allowance = merge_allowance_status().unwrap();
+    assert_eq!((allowance.confirmed, allowance.pending, allowance.remaining, allowance.available), (0, 1, 5, 4));
+    assert!(recorded_approval(opened_pr_for(&opened_prs_path(), 10).as_ref(), 20, Some(&head)).reviewed,
+        "waiting for reconciliation must retain reviewed evidence");
+    std::fs::write(fixture_root.join("reconciliation-verified"), b"pending retained; no replay").unwrap();
 }
 
 #[test]
@@ -416,4 +537,20 @@ fn coderabbit_never_controls_ci_or_internal_review_approval() {
     for removed in ["wait_for_rabbit(", "rabbit_blocks", "@coderabbitai review", "AUTOPR_REQUIRE_CODERABBIT"] {
         assert!(!production.contains(removed), "retired dependency: {removed}");
     }
+}
+
+#[test]
+fn targeted_approved_pr_finishes_without_rebuilding_or_repository_sweep() {
+    let output=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","self_improve::progress_tests::approved_ready_pr_preserves_review_but_never_replays_uncertain_merge","--nocapture"])
+        .env("AUTOSHIP_TARGETED_SWEEP","1").output().unwrap();
+    assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn background_queue_consumes_approved_command_without_rebuilding() {
+    let output=std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","self_improve::progress_tests::approved_ready_pr_preserves_review_but_never_replays_uncertain_merge","--nocapture"])
+        .env("AUTOSHIP_TARGETED_SWEEP","background").output().unwrap();
+    assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
 }

@@ -14,11 +14,40 @@ impl std::fmt::Display for EvidenceBudget {
     }
 }
 impl std::error::Error for EvidenceBudget {}
+
+/// Only immutable Git ancestry observations can request automatic integration.
+#[derive(Debug)]
+struct MainAdvanced {
+    candidate: String,
+    main: String,
+}
+impl std::fmt::Display for MainAdvanced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "main advanced beyond candidate; integrate current main before review; candidate={}; main={}", self.candidate, self.main)
+    }
+}
+impl std::error::Error for MainAdvanced {}
+/// A budget refusal keeps its meaning however many `context` layers or
+/// `source()` causes the review path wrapped it in, so classify on the whole
+/// chain and not the outer error (#1885: PR #1669 was held as missing reviewer
+/// capacity because of one). Only the typed errors count: an unrelated error
+/// whose message merely reads like a budget still requires review recovery.
+/// `anyhow`'s own downcast also reaches a budget attached as a context value.
+fn is_evidence_budget(error: &anyhow::Error) -> bool {
+    error.is::<EvidenceBudget>()
+        || error.is::<aligned::RequestBudgetExceeded>()
+        || error.chain().any(|cause| cause.is::<EvidenceBudget>() || cause.is::<aligned::RequestBudgetExceeded>())
+}
+
 fn unavailable_from_error(provider: augmentagent_channel_core::ProviderKind, error: anyhow::Error) -> IndependentReview {
-    IndependentReview::unavailable(if error.downcast_ref::<EvidenceBudget>().is_some() {
+    let advanced = error.downcast_ref::<MainAdvanced>()
+        .or_else(|| error.chain().find_map(|cause| cause.downcast_ref::<MainAdvanced>()));
+    IndependentReview::unavailable(if is_evidence_budget(&error) {
         ReviewUnavailable::EvidenceBudget { detail: format!("{error:#}") }
+    } else if let Some(advanced) = advanced {
+        ReviewUnavailable::MainAdvanced { candidate: advanced.candidate.clone(), main: advanced.main.clone(), detail: format!("{error:#}") }
     } else {
-        ReviewUnavailable::NoCapacity { reviewers: vec![provider], detail: format!("aligned review needs recovery: {error:#}") }
+        ReviewUnavailable::RecoveryRequired { detail: format!("aligned review by {} needs recovery: {error:#}", provider.name()) }
     })
 }
 
@@ -116,14 +145,105 @@ pub(super) async fn run_for_subject(
         Ok(provider) => provider,
         Err(why) => return IndependentReview::unavailable(why),
     };
+    let guard = context.workflow;
+    let head = git(&worktree, &["rev-parse", "HEAD"]).await.ok().map(|h| h.trim().to_owned());
+    let mut provider = provider;
+    if let (Some(guard), Some(head), false) = (guard, head.as_deref(), origin.is_imported()) {
+        provider = structured_review_fallback(guard, head, provider);
+    }
     match run_inner(
         provider, &authors, issue, worktree, criteria, context, origin,
     )
     .await
     {
         Ok(review) => review,
-        Err(error) => unavailable_from_error(provider, error),
+        Err(error) => {
+            let review = unavailable_from_error(provider, error);
+            if let (Some(guard), Some(head), Some(why)) = (guard, head.as_deref(), review.why_unavailable.as_ref()) {
+                if counts_toward_fallback(why) {
+                    record_structured_failure(guard, head, provider);
+                }
+            }
+            review
+        }
     }
+}
+
+/// #2420: which unavailable reviews count toward the alternate-reviewer
+/// fallback: output a different reviewer may produce validly or within budget.
+fn counts_toward_fallback(why: &ReviewUnavailable) -> bool {
+    matches!(why, ReviewUnavailable::RecoveryRequired { .. } | ReviewUnavailable::EvidenceBudget { .. })
+}
+
+/// #2385: durable count of structured reviews by `provider` that needed
+/// controller recovery on this exact head. Immutable keyed records, bounded.
+fn structured_failure_key(head: &str, provider: augmentagent_channel_core::ProviderKind, n: u32) -> String {
+    aligned::digest(&serde_json::to_vec(&("structured-review-failure-v1", head, provider.name(), n)).unwrap_or_default())
+}
+fn structured_failures(guard: &workflow::WorkflowGuard, head: &str, provider: augmentagent_channel_core::ProviderKind) -> u32 {
+    let mut n = 0;
+    while n < 16 && matches!(guard.scope_stage_response(&structured_failure_key(head, provider, n)), Ok(Some(_))) {
+        n += 1;
+    }
+    n
+}
+fn record_structured_failure(guard: &workflow::WorkflowGuard, head: &str, provider: augmentagent_channel_core::ProviderKind) {
+    let n = structured_failures(guard, head, provider);
+    let body = serde_json::json!({"version":1,"kind":"structured_review_failure","head":head,"provider":provider.name(),"n":n}).to_string();
+    if let Err(error) = guard.record_scope_stage_response(&structured_failure_key(head, provider, n), &body) {
+        warn!("structured review failure could not be recorded: {error:#}");
+    }
+}
+/// #2385: never livelock one head on a reviewer whose structured output keeps
+/// failing validation. After the bound, the alternate native reviewer with
+/// capacity and fewer failures serves instead, with an audited event.
+fn structured_review_fallback(
+    guard: &workflow::WorkflowGuard,
+    head: &str,
+    selected: augmentagent_channel_core::ProviderKind,
+) -> augmentagent_channel_core::ProviderKind {
+    structured_review_fallback_with(guard, head, selected, &reviewer_pool(), reviewer_status)
+}
+
+fn structured_review_fallback_with(
+    guard: &workflow::WorkflowGuard,
+    head: &str,
+    selected: augmentagent_channel_core::ProviderKind,
+    pool: &[augmentagent_channel_core::ProviderKind],
+    status: impl Fn(augmentagent_channel_core::ProviderKind) -> ReviewerStatus,
+) -> augmentagent_channel_core::ProviderKind {
+    let counts: Vec<_> = pool.iter().map(|p| (*p, structured_failures(guard, head, *p))).collect();
+    let count = |p| counts.iter().find(|(q, _)| *q == p).map_or(0, |(_, n)| *n);
+    let Some(alternate) = review_capacity::structured_fallback(pool, selected, count, &status) else {
+        // #2418: a due fallback that cannot switch must be visible, never
+        // indistinguishable from "not due yet".
+        if count(selected) >= review_capacity::STRUCTURED_FAILURES_BEFORE_FALLBACK {
+            let candidates: serde_json::Map<String, serde_json::Value> = pool.iter().filter(|p| **p != selected)
+                .map(|p| (p.name().to_owned(), serde_json::Value::from(match status(*p) {
+                    ReviewerStatus::Ready if count(*p) >= count(selected) => "no_fewer_failures",
+                    ReviewerStatus::Ready => "not_native",
+                    ReviewerStatus::Latched(_) => "latched",
+                    ReviewerStatus::NotConfigured(_) => "unconfigured",
+                }))).collect();
+            let payload = serde_json::json!({"actor":"controller","kind":"review_fallback_unavailable","head":head,
+                "from":selected.name(),"failures":count(selected),"candidates":candidates,
+                "bound":review_capacity::STRUCTURED_FAILURES_BEFORE_FALLBACK,"reason":"structured_review_validation"});
+            if let Err(error) = guard.audit_logger().record_controller(payload.clone()) {
+                warn!("review fallback audit unavailable: {error:#}");
+            }
+            warn!(head, fallback = %payload, "independent review fallback is due but no alternate reviewer can serve");
+        }
+        return selected;
+    };
+    let payload = serde_json::json!({"actor":"controller","kind":"review_fallback","head":head,
+        "from":selected.name(),"to":alternate.name(),"failures":{"from":count(selected),"to":count(alternate)},
+        "bound":review_capacity::STRUCTURED_FAILURES_BEFORE_FALLBACK,"reason":"structured_review_validation"});
+    if let Err(error) = guard.audit_logger().record_controller(payload.clone()) {
+        warn!("review fallback audit unavailable; keeping {}: {error:#}", selected.name());
+        return selected;
+    }
+    warn!(head, fallback = %payload, "independent review falls back to the alternate reviewer (review_fallback)");
+    alternate
 }
 
 async fn git_output(root:&Path,args:&[&str])->Result<(bool,String,String)> {
@@ -141,14 +261,50 @@ async fn git(root: &Path, args: &[&str]) -> Result<String> {
 
 #[path = "self_improve_review_plan.rs"]
 mod evidence_plan;
+/// #2451: #2421's worst-case model calls for one complete review attempt,
+/// the unit the per-binding review call budget is built from.
+pub(super) fn attempt_call_bound() -> u64 {
+    evidence_plan::worst_case_calls(evidence_plan::MAX_EVIDENCE_GROUPS_PER_ROLE)
+        .expect("the per-role evidence group cap is a small positive constant")
+}
+#[path="self_improve_review_source_ranges.rs"]
+mod source_ranges;
+#[path = "self_improve_review_group.rs"]
+mod group_execution;
 #[path = "self_improve_review_callers.rs"]
 mod caller_stream;
+
+/// Share the existing bounded immutable-blob transport with other controller
+/// evidence readers. The visitor gets exact UTF-8 bytes, never a working tree.
+pub(super) async fn visit_immutable_source<F>(root:&Path,head:&str,path:&str,mut visit:F)->Result<()>
+where F:FnMut(&str)->Result<()> {
+    anyhow::ensure!(requested_evidence::admitted_path(path),"immutable source path is not admitted");
+    let plan=caller_stream::Plan::named(root,head,path).await?;
+    let (_,_,size)=plan.single_source_identity()?;
+    let mut stream=plan.stream(root);let mut consumed=0usize;
+    while let Some(batch)=stream.next_batch().await? {
+        let mut ordered=batch.into_iter().map(|(key,body)| {
+            let range=key.rsplit_once("#bytes-").context("source stream lacks byte provenance")?.1;
+            let (start,end)=range.split_once('-').context("source stream range missing")?;
+            Ok((start.parse::<usize>()?,end.parse::<usize>()?,body))
+        }).collect::<Result<Vec<_>>>()?;
+        ordered.sort_by_key(|(start,_,_)|*start);
+        for (start,end,body) in ordered {
+            anyhow::ensure!(start==consumed && end>=start && end-start==body.len(),"immutable source stream has a gap or duplicate");
+            visit(&body)?;consumed=end;
+        }
+    }
+    anyhow::ensure!(consumed==size,"immutable source stream is incomplete");
+    Ok(())
+}
 #[path = "self_improve_review_adjudication.rs"]
 mod final_authority;
 #[path = "self_improve_adjudication_windows.rs"]
 mod adjudication_windows;
 #[path = "self_improve_requested_evidence.rs"]
 mod requested_evidence;
+#[path = "self_improve_review_symbols.rs"]
+mod source_items;
 
 const REGRESSION_REQUIREMENT: &str = "No newly demonstrated correctness, security or acceptance regression; report a reproducible example and concrete remedy.";
 
@@ -170,21 +326,36 @@ fn chunks(text: &str, budget: usize) -> Vec<&str> {
     result
 }
 
-fn supplied_shards(files:&BTreeMap<String,String>,diff:&str,callers:&str)->BTreeMap<String,String> {
-    let mut evidence_shards = BTreeMap::new();
-    for (path, body) in files {
-        for (i, chunk) in chunks(body, 96 * 1024).into_iter().enumerate() {
-            evidence_shards.insert(format!("source:{}#part-{i}",serde_json::to_string(path).expect("serialize source path")), chunk.to_owned());
+fn supplied_shards(files:&BTreeMap<String,String>,diff:&str,callers:&str,
+    identities:&BTreeMap<String,serde_json::Value>)->BTreeMap<String,String> {
+    let mut shards=BTreeMap::new();
+    for (path,body) in files {
+        let identity=identities.get(path).cloned().unwrap_or_else(||serde_json::json!({
+            "kind":"rendered_source_context","path":path,"rendered_sha256":aligned::digest(body.as_bytes()),"rendered_bytes":body.len()}));
+        let marker=if identity["kind"].as_str()==Some("candidate_regular_source") {"bytes"}else{"rendered-bytes"};
+        let identity=serde_json::to_string(&identity).expect("serialize owned source identity");
+        let mut offset=0usize;
+        for chunk in chunks(body,96*1024) {
+            let end=offset+chunk.len();shards.insert(format!("source:{identity}#{marker}-{offset}-{end}"),chunk.into());offset=end;
         }
     }
-    for (i, chunk) in chunks(diff, 96 * 1024).into_iter().enumerate() {
-        evidence_shards.insert(format!("context:diff:part-{i}"), chunk.to_owned());
-    }
-    for (i, chunk) in chunks(callers, 96 * 1024).into_iter().enumerate() {
-        evidence_shards.insert(format!("context:callers:part-{i}"), chunk.to_owned());
-    }
-    evidence_shards
+    for (i,body) in chunks(diff,96*1024).into_iter().enumerate() {shards.insert(format!("context:diff:part-{i}"),body.into());}
+    for (i,body) in chunks(callers,96*1024).into_iter().enumerate() {shards.insert(format!("context:callers:part-{i}"),body.into());}
+    shards
 }
+
+async fn snapshot_source_identity(root:&Path,head:&str,path:&str,bytes:usize)->Result<serde_json::Value> {
+    let tree=git(root,&["--literal-pathspecs","ls-tree","-z",head,"--",path]).await?;
+    let rows:Vec<_>=tree.split('\0').filter(|row|!row.is_empty()).collect();
+    anyhow::ensure!(rows.len()==1,"candidate source identity is not one tracked object");
+    let (metadata,name)=rows[0].split_once('\t').context("candidate source metadata missing")?;
+    let fields:Vec<_>=metadata.split_whitespace().collect();
+    anyhow::ensure!(fields.len()==3 && name==path,"candidate source identity changed");
+    let regular=matches!(fields[0],"100644"|"100755") && fields[1]=="blob";
+    Ok(serde_json::json!({"kind":if regular {"candidate_regular_source"}else{"candidate_nonregular_context"},
+        "path":path,"revision":head,"blob_oid":fields[2],"mode":fields[0],"bytes":bytes}))
+}
+
 fn controller_acceptance_context(prepared:&acceptance::PreparedAcceptance, reference:Option<&acceptance::CandidateReceiptReference>)->Result<serde_json::Value> {
     let candidate=if let Some(reference)=reference {
         let bytes=std::fs::read(&reference.artifact)?;
@@ -204,7 +375,10 @@ fn controller_acceptance_context(prepared:&acceptance::PreparedAcceptance, refer
     }))
 }
 fn add_controller_sources(shards:&mut BTreeMap<String,String>,prepared:&acceptance::PreparedAcceptance) {
-    for (path,body) in &prepared.proposal.files {
+    add_controller_source_files(shards,&prepared.proposal.files);
+}
+fn add_controller_source_files(shards:&mut BTreeMap<String,String>,files:&BTreeMap<String,String>) {
+    for (path,body) in files {
         for (index,chunk) in chunks(body,96*1024).into_iter().enumerate() {
             shards.insert(format!("controller_source:{}#part-{index}",serde_json::to_string(path).expect("source path")),chunk.into());
         }
@@ -300,9 +474,11 @@ fn immutable_write_findings_from_audit(root:&Path,prepared:&acceptance::Prepared
     Ok(findings)
 }
 
-pub(super) async fn diagnostic_call_bound(worktree:&Path, issue:&ReviewSubject<'_>, prepared:&acceptance::PreparedAcceptance)->Result<u64> {
+#[cfg(test)]
+pub(super) async fn diagnostic_call_bound(worktree:&Path, issue:&ReviewSubject<'_>, prepared:&acceptance::PreparedAcceptance,reference:&acceptance::CandidateReceiptReference)->Result<u64> {
     let snapshot=candidate_snapshot(worktree).await?;
-    let callers=complete_caller_evidence(worktree,&snapshot.head,&snapshot.diff).await?;
+    let caller_symbols=caller_discovery_symbols(worktree,&snapshot,Some(&prepared.proposal.files)).await?;
+    let (callers,caller_plan)=complete_or_streamed_callers(worktree,&snapshot.head,&caller_symbols).await?;
     let mut contract:BTreeMap<_,_>=prepared.proposal.contract.criteria.iter().map(|c|(c.id.clone(),c.requirement.clone())).collect();
     anyhow::ensure!(!contract.contains_key("REGRESSION"),"reserved criterion collision");
     contract.insert("REGRESSION".into(),REGRESSION_REQUIREMENT.into());
@@ -313,11 +489,35 @@ pub(super) async fn diagnostic_call_bound(worktree:&Path, issue:&ReviewSubject<'
     let rubric=review_calibration::active()?.prompt();
     let system_bytes=evidence_plan::ROLES.iter().map(|role|evidence_plan::system_prompt(*role,&rubric).len()).max().unwrap();
     let subject=format!("{}\n{}",issue.title,issue.body);
-    let controller=controller_acceptance_context(prepared,None)?;
+    let controller=controller_acceptance_context(prepared,Some(reference))?;
     let inputs=evidence_plan::Inputs {binding:&binding,issue:&subject,contract:&contract,prior:&[],system_bytes,controller_acceptance:Some(&controller)};
-    let mut shards=supplied_shards(&snapshot.files,&snapshot.diff,&callers);add_controller_sources(&mut shards,prepared);
-    let requests=inputs.pack(&shards)?;
-    evidence_plan::worst_case_calls(requests.len())
+    let caller_context=caller_plan.as_ref().map(|plan|plan.review_context()).unwrap_or(callers);
+    let mut shards=supplied_shards(&snapshot.files,&snapshot.diff,&caller_context,&snapshot.source_identities);add_controller_sources(&mut shards,prepared);
+    let requests=inputs.pack_initial(&shards,caller_plan.is_none())?;
+    planned_review_calls(worktree,&inputs,&requests,caller_plan.as_ref()).await
+}
+
+async fn complete_or_streamed_callers(worktree:&Path,head:&str,symbols:&BTreeSet<String>)->Result<(String,Option<caller_stream::Plan>)> {
+    match complete_caller_evidence_for_symbols(worktree,head,symbols).await {
+        Ok(inline)=>Ok((inline,None)),
+        Err(error) if error.downcast_ref::<EvidenceBudget>().is_some()=>{
+            let plan=caller_stream::Plan::collect_symbols(worktree,head,symbols.clone()).await?;
+            Ok((plan.manifest.clone(),Some(plan)))
+        }
+        Err(error)=>Err(error),
+    }
+}
+
+async fn planned_review_calls(worktree:&Path,inputs:&evidence_plan::Inputs<'_>,
+    requests:&[evidence_plan::Request],callers:Option<&caller_stream::Plan>)->Result<u64> {
+    let mut groups=requests.len();
+    if let Some(plan)=callers {
+        let mut stream=plan.stream(worktree);
+        while let Some(batch)=stream.next_batch().await? {
+            groups=groups.checked_add(inputs.pack_initial(&batch,false)?.len()).context("review group count overflow")?;
+        }
+    }
+    evidence_plan::worst_case_calls(groups)
 }
 
 struct CandidateSnapshot {
@@ -326,6 +526,59 @@ struct CandidateSnapshot {
     diff: String,
     required: BTreeSet<String>,
     files: BTreeMap<String, String>,
+    source_identities: BTreeMap<String,serde_json::Value>,
+}
+
+async fn caller_discovery_symbols(
+    root: &Path,
+    snapshot: &CandidateSnapshot,
+    controller_sources: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeSet<String>> {
+    // A rename may hide the old path in --name-only output. Inspect both
+    // sides as additions/deletions so removed APIs retain their callers.
+    let paths=git(root,&["diff","--no-renames","--name-only","-z",&snapshot.base,&snapshot.head,"--"]).await?;
+    let changed:BTreeSet<String>=paths.split('\0').filter(|path|!path.is_empty()).map(str::to_owned).collect();
+    if let Some(sources) = controller_sources {
+        for (path, body) in sources {
+            if !changed.contains(path) { continue; }
+            anyhow::ensure!(acceptance::harness_path(path)
+                && snapshot.files.get(path) == Some(body),
+                "caller discovery can exclude only unchanged registered dedicated verifier source");
+        }
+    }
+    let implementation: Vec<_> = changed.iter()
+        .filter(|path| !controller_sources.is_some_and(|sources| sources.contains_key(*path)))
+        .collect();
+    if implementation.is_empty() { return Ok(BTreeSet::new()); }
+    // Dedicated pinned harnesses are still delivered in the complete diff,
+    // full files, and controller_source evidence. Their main/test entrypoints
+    // do not define product APIs whose callers should be scanned repo-wide.
+    // Syntax spans identify the enclosing edited item, without treating every
+    // unchanged function in a module or a quoted fixture string as an API edit.
+    source_items::collect(root,&snapshot.base,&snapshot.head,&implementation).await
+}
+
+/// The reviewed evidence is the exact `base..head` diff. #2554: refs are
+/// shared across worktrees, so a sibling lane's fetch can fast-forward
+/// origin/main mid-review without touching this candidate. Main moving past
+/// the reviewed base is not a candidate change (merge freshness is enforced
+/// at merge time); a moved head, a dirty tree, or a main that no longer
+/// contains the reviewed base still invalidates the evidence.
+async fn ensure_candidate_unchanged(worktree: &Path, head: &str, base: &str) -> Result<()> {
+    let main = git(worktree, &["rev-parse", "origin/main"]).await?;
+    let main = main.trim();
+    let base_kept = main == base
+        || git_output(worktree, &["merge-base", "--is-ancestor", base, main]).await?.0;
+    anyhow::ensure!(
+        git(worktree, &["rev-parse", "HEAD"]).await?.trim() == head
+            && base_kept
+            && git(worktree, &["status", "--porcelain", "--untracked-files=all"])
+                .await?
+                .trim()
+                .is_empty(),
+        "candidate changed while reviews ran"
+    );
+    Ok(())
 }
 
 async fn candidate_snapshot(worktree: &Path) -> Result<CandidateSnapshot> {
@@ -347,10 +600,9 @@ async fn candidate_snapshot(worktree: &Path) -> Result<CandidateSnapshot> {
         .trim()
         .to_owned();
     let ancestor = git(&worktree, &["merge-base", &base, &head]).await?;
-    anyhow::ensure!(
-        ancestor.trim() == base,
-        "main advanced beyond candidate; integrate current main before review"
-    );
+    if ancestor.trim() != base {
+        return Err(MainAdvanced { candidate: head, main: base }.into());
+    }
     let diff = git(&worktree, &["diff", "--binary", &base, &head, "--"]).await?;
     let paths = git(
         &worktree,
@@ -364,6 +616,7 @@ async fn candidate_snapshot(worktree: &Path) -> Result<CandidateSnapshot> {
         .collect();
     anyhow::ensure!(!required.is_empty(), "candidate has no diff against main");
     let mut files = BTreeMap::new();
+    let mut source_identities=BTreeMap::new();
     for path in &required {
         let spec = format!("{head}:{path}");
         let (exists, content, _) = git_output(&worktree, &["show", &spec]).await?;
@@ -378,6 +631,10 @@ async fn candidate_snapshot(worktree: &Path) -> Result<CandidateSnapshot> {
                 git(&worktree, &["show", &old]).await?
             )
         };
+        let identity=if exists {snapshot_source_identity(worktree,&head,path,content.len()).await?} else {
+            serde_json::json!({"kind":"rendered_deleted_context","path":path,"base":base,"head":head,
+                "rendered_sha256":aligned::digest(content.as_bytes()),"rendered_bytes":content.len()})};
+        source_identities.insert(path.clone(),identity);
         files.insert(path.clone(), content);
     }
     Ok(CandidateSnapshot {
@@ -386,6 +643,7 @@ async fn candidate_snapshot(worktree: &Path) -> Result<CandidateSnapshot> {
         diff,
         required,
         files,
+        source_identities,
     })
 }
 
@@ -398,26 +656,29 @@ async fn caller_paths(worktree: &Path, head: &str, diff: &str) -> Result<(BTreeS
         .map(|line| format!("+{}", &line[1..]))
         .collect::<Vec<_>>()
         .join("\n");
+    let item_context = diff.lines().filter_map(|line| {
+        if let Some(context) = line.strip_prefix(' ') {
+            Some(format!("+{context}"))
+        } else if line.starts_with("@@") {
+            line.splitn(3, "@@").nth(2).map(|context| format!("+{context}"))
+        } else { None }
+    }).collect::<Vec<_>>().join("\n");
     let symbols: BTreeSet<_> = changed_symbols(diff)
         .into_iter()
         .chain(changed_symbols(&removed_as_added))
+        .chain(changed_symbols(&item_context))
         .collect();
+    caller_paths_for_symbols(worktree,head,&symbols).await.map(|paths|(symbols,paths))
+}
+async fn caller_paths_for_symbols(worktree:&Path,head:&str,symbols:&BTreeSet<String>)->Result<BTreeSet<String>> {
     let mut paths = BTreeSet::new();
-    for symbol in &symbols {
-        let (ok, output, error) = git_output(
-            worktree,
-            &[
-                "grep",
-                "-l",
-                "-z",
-                "--fixed-strings",
-                "-e",
-                symbol,
-                head,
-                "--",
-            ],
-        )
-        .await?;
+    for symbol in symbols {
+        // Crate-local items (see source_items::scoped_names) are searched in
+        // their declaring crate only; everything else stays repository-wide.
+        let (pattern, scope) = source_items::split_symbol(symbol);
+        let mut args = vec!["grep", "-l", "-z", "--fixed-strings", "-e", pattern, head, "--"];
+        if let Some(dir) = scope { args.push(dir); }
+        let (ok, output, error) = git_output(worktree, &args).await?;
         anyhow::ensure!(
             ok || error.trim().is_empty(),
             "caller lookup failed: {error}"
@@ -430,10 +691,17 @@ async fn caller_paths(worktree: &Path, head: &str, diff: &str) -> Result<(BTreeS
             paths.insert(path.to_owned());
         }
     }
-    Ok((symbols, paths))
+    Ok(paths)
 }
 async fn complete_caller_evidence(worktree: &Path, head: &str, diff: &str) -> Result<String> {
     let (symbols, paths)=caller_paths(worktree,head,diff).await?;
+    complete_caller_paths(worktree,head,&symbols,paths).await
+}
+async fn complete_caller_evidence_for_symbols(worktree:&Path,head:&str,symbols:&BTreeSet<String>)->Result<String> {
+    let paths=caller_paths_for_symbols(worktree,head,symbols).await?;
+    complete_caller_paths(worktree,head,symbols,paths).await
+}
+async fn complete_caller_paths(worktree:&Path,head:&str,symbols:&BTreeSet<String>,paths:BTreeSet<String>)->Result<String> {
     const MAX_CALLER_FILES: usize = 256;
     const MAX_CALLER_BYTES: usize = 8 * 1024 * 1024;
     if paths.len() > MAX_CALLER_FILES {
@@ -454,7 +722,10 @@ async fn complete_caller_evidence(worktree: &Path, head: &str, diff: &str) -> Re
     }
     Ok(serde_json::to_string(&serde_json::json!({
         "lookup": "All lexical matches for changed and removed Rust item names; not a semantic call graph",
-        "symbols": symbols, "full_files": files
+        "symbols": symbols.iter().map(|s| match source_items::split_symbol(s) {
+            (name, Some(dir)) => format!("{name} (crate-local: {dir})"),
+            (name, None) => name.to_owned(),
+        }).collect::<Vec<_>>(), "full_files": files
     }))?)
 }
 
@@ -507,13 +778,17 @@ async fn run_impl(
         !criteria.is_empty(),
         "acceptance criteria missing; scope before review"
     );
+    let snapshot=candidate_snapshot(&worktree).await?;
+    let caller_symbols=caller_discovery_symbols(&worktree,&snapshot,
+        context.acceptance_evidence.map(|(prepared,_)|&prepared.proposal.files)).await?;
     let CandidateSnapshot {
         head,
         base,
         diff,
         required,
         files,
-    } = candidate_snapshot(&worktree).await?;
+        source_identities,
+    } = snapshot;
     let mut contract: BTreeMap<String, String> =
         if let Some((prepared, reference)) = context.acceptance_evidence {
             if diagnostic {
@@ -544,8 +819,10 @@ async fn run_impl(
                 .map(|criterion| (criterion.id.clone(), criterion.requirement.clone()))
                 .collect()
         } else {
+            // #2464: a plan-bound workflow reviews against its plan criteria;
+            // hosted CI and this review are its proof.
             anyhow::ensure!(
-                context.workflow.is_none(),
+                context.workflow.is_none_or(|workflow| workflow.plan_mode()),
                 "production review requires executable acceptance evidence"
             );
             criteria
@@ -559,18 +836,15 @@ async fn run_impl(
         "reserved reviewer criterion collides with acceptance contract"
     );
     contract.insert("REGRESSION".into(), REGRESSION_REQUIREMENT.into());
-    let contract_hash = context
-        .acceptance_evidence
-        .map(|(_, receipt)| receipt.binding.contract_hash.clone())
-        .unwrap_or(aligned::digest(&serde_json::to_vec(&contract)?));
-    let (callers,caller_plan)=match complete_caller_evidence(&worktree,&head,&diff).await {
-        Ok(inline)=>(inline,None),
-        Err(error) if error.downcast_ref::<EvidenceBudget>().is_some()=>{
-            let plan=caller_stream::Plan::collect(&worktree,&head,&diff).await?;
-            (plan.manifest.clone(),Some(plan))
-        }
-        Err(error)=>return Err(error),
+    let plan_contract = context.workflow.filter(|workflow| workflow.plan_mode()).map(|workflow| workflow.binding().contract.clone());
+    let contract_hash = match context.acceptance_evidence {
+        Some((_, receipt)) => receipt.binding.contract_hash.clone(),
+        None => match plan_contract {
+            Some(plan) => plan,
+            None => aligned::digest(&serde_json::to_vec(&contract)?),
+        },
     };
+    let (callers,caller_plan)=complete_or_streamed_callers(&worktree,&head,&caller_symbols).await?;
     let rubric = review_calibration::active()?;
     let controller_context=context.acceptance_evidence.map(|(prepared,reference)|controller_acceptance_context(prepared,Some(reference))).transpose()?;
     let guarded_attempts=if let (Some(guard),Some((prepared,_)))=(context.workflow,context.acceptance_evidence) {immutable_write_findings(&worktree,guard,prepared).await?}else{Vec::new()};
@@ -608,22 +882,18 @@ async fn run_impl(
     // Large files are fully delivered in bounded shards. Coverage is the union
     // of successful shard requests, never a model-supplied percentage.
     let caller_context=caller_plan.as_ref().map(|plan|plan.review_context()).unwrap_or_else(||callers.clone());
-    let mut evidence_shards = supplied_shards(&files,&diff,&caller_context);
+    let mut evidence_shards = supplied_shards(&files,&diff,&caller_context,&source_identities);
     if let Some((prepared,_))=context.acceptance_evidence {add_controller_sources(&mut evidence_shards,prepared);}
     let subject=format!("{}\n{}",issue.title,issue.body);
     let rubric_prompt=rubric.prompt();
     let system_bytes=evidence_plan::ROLES.iter().map(|role|evidence_plan::system_prompt(*role,&rubric_prompt).len()).max().unwrap();
     let inputs=evidence_plan::Inputs {binding:&binding,issue:&subject,contract:&contract,prior:&prior,system_bytes,controller_acceptance:controller_context.as_ref()};
-    let requests=inputs.pack_scope(&evidence_shards,caller_plan.is_none())?;
+    let requests=inputs.pack_initial(&evidence_shards,caller_plan.is_none())?;
     if let Some(allow_shipping)=observation_priority {
         let workflow=context.workflow.context("diagnostic budget requires workflow")?;
         workflow.check_resource_policy()?;
-        let mut groups=requests.len();
-        if let Some(plan)=&caller_plan {
-            let mut stream=plan.stream(&worktree);
-            while let Some(batch)=stream.next_batch().await? { groups+=inputs.pack_scope(&batch,false)?.len(); }
-        }
-        if !workflow.reserve_canary_calls(evidence_plan::worst_case_calls(groups)?,allow_shipping)? {
+        let calls=planned_review_calls(&worktree,&inputs,&requests,caller_plan.as_ref()).await?;
+        if !workflow.reserve_canary_calls(calls,allow_shipping)? {
             return Err(review_canary::CanaryDeferred.into());
         }
     }
@@ -664,70 +934,24 @@ async fn run_impl(
         let mut stream=caller_plan.as_ref().map(|plan|plan.stream(&worktree));
         let mut batch_requests=requests.clone();
         let mut group_index=0usize;
-        loop {
+        'groups: loop {
         for original_request in &batch_requests {
-            let i=group_index; group_index+=1;
-            let fragment_key=aligned::digest(&serde_json::to_vec(&(&binding,role,&actor.provider,&actor.model,&opts.system_prompt,&original_request.coverage.prompt_hash))?);
-            let cached=cache_guard.map(|guard|guard.review_fragment(&fragment_key)).transpose()?.flatten();
-            let group=if let Some(raw)=cached {
-                let cached:CompletedGroup=serde_json::from_str(&raw)?;
-                anyhow::ensure!(cached.binding==binding && cached.original_hash==original_request.coverage.prompt_hash && cached.role==role,
-                    "review fragment binding mismatch");
-                for native_id in &cached.native_sessions {
-                    let mut actual=actor.clone(); actual.session_id=native_id.clone(); actual.independent_for(&builders,&origin)?;
-                }
-                anyhow::ensure!(!cached.native_sessions.is_empty(),"cached review lacks native observation");
-                cached
-            } else {
-            let mut group_hashes=Vec::new();
-            let mut group_sessions=Vec::new();
-            let mut group_recovered=BTreeMap::new();
-            let mut request=original_request.clone();
-            let mut group_review=evidence_plan::GroupReview::default();
-            for recovery_attempt in 0..=1 {
-                opts.session_id = Some(format!("{session}:group-{i}:recovery-{recovery_attempt}"));
-                opts.restrict_env = true;
-                anyhow::ensure!(git(&worktree,&["rev-parse","HEAD"]).await?.trim()==head,"candidate changed before evidence recovery");
-                let (raw,native_id)=augmentagent_channel_core::native_session::fresh_review_scope(provider,
-                    augmentagent_channel_core::model_router::native_reviewer_scope(provider,reasoner.call(&opts,&request.prompt))).await?;
-                let mut shard_actor=actor.clone();shard_actor.session_id=native_id.clone();
-                shard_actor.independent_for(&builders,&origin)?;
-                group_sessions.push(native_id);
-                let parsed=aligned::parse_review_pass_with_missing(&raw,&binding,shard_actor,role,request.coverage.clone(),&contract);
-                let (pass,missing)=match parsed {
-                    Ok(value)=>value,
-                    Err(error) if recovery_attempt==0=>{
-                        request=inputs.request(original_request.files.clone(),false,Some(serde_json::json!({"kind":"structured_review_correction","validation_error":truncate(&format!("{error:#}"),4000),"instruction":"Classify every finding with a nonempty typed repair target. Do not infer a code defect from missing evidence; return incomplete with exact missing_paths when necessary. Preserve all valid findings and the exact candidate binding."})))?;
-                        continue;
-                    }
-                    Err(error)=>return Err(error.context("bounded structured review correction exhausted")),
-                };
-                group_hashes.push(pass.coverage.prompt_hash.clone());
-                if group_review.observe(pass.completed,pass.findings).with_context(||format!("evidence group {i} still needs {missing:?}"))? { break; }
-                request=evidence_plan::recover(&inputs,&worktree,&head,original_request,&evidence_shards,&missing,group_review.pending()).await?;
+            // #2420: hard per-role cap; conclude from observed evidence.
+            if !evidence_plan::evidence_group_allowed(group_index) {
                 if let Some(workflow)=context.workflow {
-                    workflow.audit_logger().record_controller(serde_json::json!({"actor":"controller","kind":"review_evidence_recovery",
-                        "binding":binding,"group":i,"role":role,"request_hash":request.coverage.prompt_hash,
-                        "supplied_evidence":request.coverage.supplied_files,"missing_paths":missing}))?;
+                    workflow.audit_logger().record_controller(serde_json::json!({"actor":"controller","kind":"review_evidence_bounded",
+                        "binding":binding,"role":role,"groups_observed":group_index,
+                        "cap":evidence_plan::MAX_EVIDENCE_GROUPS_PER_ROLE,"decision":"conclude_with_observed_evidence"}))?;
                 }
-                for (path,body) in &request.files {
-                    if path.starts_with("__requested_source__:") {
-                        if let Some(old)=group_recovered.insert(path.clone(),body.clone()) {
-                            anyhow::ensure!(old==*body,"same immutable recovery path has different bytes");
-                        }
-                    }
-                }
+                warn!(role=?role,groups=group_index,"independent review evidence group cap reached; concluding role from observed evidence");
+                break 'groups;
             }
-            let findings=group_review.finish()?;
-            let finding_evidence=if findings.is_empty() {BTreeMap::new()}else{request.files};
-            let completed=CompletedGroup { binding:binding.clone(),role,original_hash:original_request.coverage.prompt_hash.clone(),
-                findings,request_hashes:group_hashes,native_sessions:group_sessions,recovered_files:group_recovered,finding_evidence };
-            if let Some(guard)=cache_guard {
-                guard.audit_health().await?;
-                guard.record_review_fragment(&fragment_key,&serde_json::to_string(&completed)?)?;
-            }
-            completed
-            };
+            let i=group_index; group_index+=1;
+            let group=group_execution::execute_cached_evidence_group(group_execution::EvidenceGroupInput {
+                root:&worktree,inputs:&inputs,original_request,evidence_shards:&evidence_shards,
+                actor:&actor,builders:&builders,origin:&origin,role,provider,opts:&opts,
+                group_index:i,workflow:context.workflow,
+            },&group_execution::NativeGroupTransport {reasoner:reasoner.as_ref()},cache_guard).await?;
             request_hashes.extend(group.request_hashes);
             native_sessions.extend(group.native_sessions);
             for (path,body) in group.recovered_files {
@@ -775,7 +999,7 @@ async fn run_impl(
         }
         let next=match &mut stream { Some(stream)=>stream.next_batch().await?,None=>None };
         let Some(batch)=next else {break;};
-        batch_requests=inputs.pack_scope(&batch,false)?;
+        batch_requests=inputs.pack_initial(&batch,false)?;
         }
         let mut findings = deduplicate_findings(findings)?;
         for finding in &mut findings {
@@ -901,18 +1125,7 @@ async fn run_impl(
     }
     // Check the immutable source again after model calls. A sibling push or
     // local edit invalidates the evidence rather than borrowing its approval.
-    anyhow::ensure!(
-        git(&worktree, &["rev-parse", "HEAD"]).await?.trim() == head
-            && git(&worktree, &["rev-parse", "origin/main"]).await?.trim() == base
-            && git(
-                &worktree,
-                &["status", "--porcelain", "--untracked-files=all"]
-            )
-            .await?
-            .trim()
-            .is_empty(),
-        "candidate changed while reviews ran"
-    );
+    ensure_candidate_unchanged(&worktree, &head, &base).await?;
     if let Some(guard) = context.workflow {
         let mut calibration_context=recovered_files.clone();
         calibration_context.extend(final_recovered_contexts);
@@ -965,10 +1178,27 @@ fn supplemental_context_matches(previous:&BTreeMap<String,String>,current:&BTree
     previous==current
 }
 
+/// Identical restatements merge. #2385: a reviewer that reuses an ID for
+/// different evidence (PR #2372 restated prior finding IDs) no longer fails
+/// the whole review: the later evidence keeps a deterministic distinct ID
+/// derived from its content, so no finding is hidden or merged away.
 fn deduplicate_findings(findings: Vec<aligned::Finding>) -> Result<Vec<aligned::Finding>> {
     let mut unique = BTreeMap::<String, aligned::Finding>::new();
-    for finding in findings {
+    for mut finding in findings {
         finding.validate()?;
+        if unique.get(&finding.id).is_some_and(|existing| {
+            existing.fingerprint().ok() != finding.fingerprint().ok()
+        }) {
+            let content = aligned::digest(&serde_json::to_vec(&(
+                &finding.criterion_id,
+                &finding.evidence_hash,
+                &finding.claim,
+                &finding.requested_change,
+                &finding.repair_target,
+            ))?);
+            finding.id = format!("{}~{}", finding.id, &content[..12]);
+            finding.validate()?;
+        }
         if let Some(existing) = unique.get_mut(&finding.id) {
             anyhow::ensure!(
                 existing.fingerprint()? == finding.fingerprint()?,
@@ -1017,6 +1247,294 @@ mod tests {
         fixture_git(path, &["add", "-A"]);
         fixture_git(path, &["commit", "-qm", "candidate"]);
         dir
+    }
+
+    #[tokio::test]
+    async fn main_fast_forward_during_review_is_not_a_candidate_change() {
+        // #2546: a sibling lane fetched origin/main (refs are shared across
+        // worktrees) while reviews ran. The reviewed base..head diff is
+        // unchanged, so the review must not be stranded.
+        let dir = candidate_fixture();
+        let path = dir.path();
+        let head = fixture_git(path, &["rev-parse", "HEAD"]);
+        let base = fixture_git(path, &["rev-parse", "origin/main"]);
+        ensure_candidate_unchanged(path, &head, &base).await.unwrap();
+        fixture_git(path, &["checkout", "-q", "--detach", &base]);
+        std::fs::write(path.join("sibling.rs"), "fn sibling() {}\n").unwrap();
+        fixture_git(path, &["add", "."]);
+        fixture_git(path, &["commit", "-qm", "sibling merge"]);
+        fixture_git(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        fixture_git(path, &["checkout", "-q", "--detach", &head]);
+        ensure_candidate_unchanged(path, &head, &base).await
+            .expect("main advancing past the reviewed base is not a candidate change");
+        // A rewritten main no longer contains the reviewed base: refuse.
+        fixture_git(path, &["checkout", "-q", "--orphan", "rewrite"]);
+        fixture_git(path, &["commit", "-qm", "rewritten main"]);
+        fixture_git(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        fixture_git(path, &["checkout", "-q", "--detach", &head]);
+        assert!(ensure_candidate_unchanged(path, &head, &base).await.is_err());
+        fixture_git(path, &["update-ref", "refs/remotes/origin/main", &base]);
+        // A moved head or a dirty tree is still a real change.
+        std::fs::write(path.join("untracked.rs"), "x").unwrap();
+        assert!(ensure_candidate_unchanged(path, &head, &base).await.is_err());
+        std::fs::remove_file(path.join("untracked.rs")).unwrap();
+        std::fs::write(path.join("source.rs"), "fn pushed() {}\n").unwrap();
+        fixture_git(path, &["commit", "-qam", "new head"]);
+        assert!(ensure_candidate_unchanged(path, &head, &base).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pinned_observer_entrypoint_does_not_expand_product_callers_but_edited_api_does() {
+        let dir=candidate_fixture();
+        let path=dir.path();
+        std::fs::write(path.join("api.rs"),"pub fn resolve_person() -> u32 {\n    1\n}\n").unwrap();
+        std::fs::write(path.join("caller.rs"),"fn caller() { resolve_person(); }\n").unwrap();
+        std::fs::write(path.join("unrelated.txt"),"main unrelated repo metadata\n").unwrap();
+        fixture_git(path,&["add","."]);fixture_git(path,&["commit","-qm","product and caller"]);
+        fixture_git(path,&["update-ref","refs/remotes/origin/main","HEAD"]);
+        std::fs::write(path.join("api.rs"),"pub fn resolve_person() -> u32 {\n    2\n}\n").unwrap();
+        let pin="src/bin/autoship_observer.rs";
+        std::fs::create_dir_all(path.join("src/bin")).unwrap();
+        std::fs::write(path.join(pin),"fn main() { resolve_person(); }\n").unwrap();
+        fixture_git(path,&["add","."]);fixture_git(path,&["commit","-qm","body edit and pinned observer"]);
+        let snapshot=candidate_snapshot(path).await.unwrap();
+        let pins=BTreeMap::from([(pin.into(),snapshot.files[pin].clone())]);
+        let symbols=caller_discovery_symbols(path,&snapshot,Some(&pins)).await.unwrap();
+        let paths=caller_paths_for_symbols(path,&snapshot.head,&symbols).await.unwrap();
+        assert!(!symbols.contains("main"),"a controller observer entrypoint is not a changed product API");
+        assert!(symbols.contains("resolve_person"),"body-only edits must collect the existing API's callers");
+        assert!(paths.contains("caller.rs"));
+        assert!(!paths.contains("unrelated.txt"));
+        assert!(snapshot.diff.contains("+fn main()"));
+        assert_eq!(snapshot.files[pin],pins[pin],"full review source still includes immutable observer bytes");
+        let mut changed_pin=pins.clone();changed_pin.insert(pin.into(),"changed source".into());
+        assert!(caller_discovery_symbols(path,&snapshot,Some(&changed_pin)).await.is_err());
+        let unregistered=BTreeMap::from([("api.rs".into(),snapshot.files["api.rs"].clone())]);
+        assert!(caller_discovery_symbols(path,&snapshot,Some(&unregistered)).await.is_err(),
+            "a product file cannot be excluded by claiming it is pinned verifier source");
+    }
+
+    #[test]
+    fn incomplete_group_is_review_recovery_not_provider_capacity() {
+        for depth in 0..3 {
+            let mut group = evidence_plan::GroupReview::default();
+            assert!(!group.observe(false, vec![]).unwrap());
+            let mut error = group.finish().unwrap_err();
+            for layer in 0..depth {
+                error = error.context(format!("private review context {layer}"));
+            }
+            let review = unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex, error);
+            let why = review.why_unavailable.as_ref().unwrap();
+            assert_eq!(why.code(), "review-recovery-required");
+            assert!(!why.permanent());
+            assert!(!why.headline().contains("capacity"));
+            assert!(!why.headline().contains("private review context"));
+            assert!(why.log_line().contains("incomplete group cannot authorize coverage"));
+            let plan = unreviewable_plan(71000, 70994, why, 1, false);
+            assert!(!plan.billed && plan.stand_down.is_none());
+            let comment = plan.wait_comment.unwrap();
+            assert!(comment.contains("No approval or code rejection"));
+            assert!(!comment.contains("reasoner-selftest"));
+        }
+    }
+
+    #[test]
+    fn exhausted_group_is_review_recovery_not_provider_capacity() {
+        let mut group = evidence_plan::GroupReview::default();
+        assert!(!group.observe(false, vec![]).unwrap());
+        let error = group.observe(false, vec![]).unwrap_err();
+        let review = unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex, error);
+        assert_eq!(review.why_unavailable.unwrap().code(), "review-recovery-required");
+    }
+
+    #[test]
+    fn oversized_review_wire_is_evidence_budget_not_provider_capacity() {
+        let binding=aligned::ReviewBinding {head:"a".repeat(40),base:"b".repeat(40),
+            environment_id:"environment".into(),contract_hash:"c".repeat(64),evidence_hash:"d".repeat(64)};
+        let files=BTreeMap::from([("large.rs".into(),"x".repeat(aligned::MAX_PROMPT_BYTES))]);
+        let error=aligned::review_request(&binding,"fixture",&BTreeMap::from([("C1".into(),"correct".into())]),"diff",files.keys().cloned().collect(),&files,&[]).unwrap_err();
+        let review=unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,error);
+        assert!(matches!(review.why_unavailable,Some(ReviewUnavailable::EvidenceBudget {..})),
+            "a deterministic request-size refusal cannot be reported as a missing provider");
+    }
+
+    #[test]
+    fn context_wrapped_budget_errors_stay_evidence_budget() {
+        let budgets:[fn()->anyhow::Error;2]=[
+            ||anyhow::Error::new(aligned::RequestBudgetExceeded),
+            ||anyhow::Error::new(EvidenceBudget("caller evidence".into()))];
+        for budget in budgets {
+            for depth in 0..3 {
+                let mut error=budget();
+                for layer in 0..depth {error=error.context(format!("review layer {layer}"));}
+                let review=unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,error);
+                let why=review.why_unavailable.as_ref().unwrap();
+                assert_eq!(why.code(),"review-evidence-budget",
+                    "a budget refusal wrapped in {depth} context layers is not missing reviewer capacity");
+                let ReviewUnavailable::EvidenceBudget {detail}=why else {unreachable!()};
+                for layer in 0..depth {assert!(detail.contains(&format!("review layer {layer}")),"the reported detail keeps every context layer");}
+            }
+        }
+        for depth in 0..3 {
+            let mut error=anyhow::anyhow!("provider down");
+            for layer in 0..depth {error=error.context(format!("review layer {layer}"));}
+            let review=unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,error);
+            assert_eq!(review.why_unavailable.as_ref().unwrap().code(),"review-recovery-required",
+                "an unrelated reviewer failure wrapped in {depth} context layers is not an evidence budget");
+        }
+    }
+
+    /// Reports its cause through `source` rather than an `anyhow` context
+    /// layer, which is the chain level `anyhow` downcasting cannot reach.
+    #[derive(Debug)]
+    struct SourcedFailure(Box<dyn std::error::Error+Send+Sync+'static>);
+    impl std::fmt::Display for SourcedFailure {
+        fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("review group failed") }
+    }
+    impl std::error::Error for SourcedFailure {
+        fn source(&self)->Option<&(dyn std::error::Error+'static)> { Some(&*self.0) }
+    }
+
+    #[test]
+    fn source_chained_budget_errors_stay_evidence_budget() {
+        // The budget is the typed `source()` of another error. An `anyhow`
+        // error boxed straight into a plain `dyn Error` no longer exposes its
+        // type, and matching its message instead is what QA refused on #1893.
+        type Boxed=Box<dyn std::error::Error+Send+Sync>;
+        let budgets:[fn()->Boxed;2]=[
+            ||Box::new(aligned::RequestBudgetExceeded),
+            ||Box::new(EvidenceBudget("caller evidence".into()))];
+        for budget in budgets {
+            let error=anyhow::Error::new(SourcedFailure(budget())).context("review group");
+            let review=unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,error);
+            assert_eq!(review.why_unavailable.as_ref().unwrap().code(),"review-evidence-budget",
+                "a budget refusal reported as the source of a review failure is not missing reviewer capacity");
+        }
+        let error=anyhow::Error::new(SourcedFailure(anyhow::anyhow!("provider down").into()));
+        let review=unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,error);
+        assert_eq!(review.why_unavailable.as_ref().unwrap().code(),"review-recovery-required",
+            "an unrelated reviewer failure is not an evidence budget whatever reports it");
+    }
+
+    /// Alternates the two kinds of wrapping the review path produces, so each
+    /// budget type is classified from every level it can occupy in the chain.
+    fn wrap_review_failure(error:anyhow::Error,level:usize)->anyhow::Error {
+        if level%2==0 {error.context(format!("review layer {level}"))}
+        else {anyhow::Error::new(SourcedFailure(error.into())).context(format!("review group {level}"))}
+    }
+
+    #[test]
+    fn every_budget_type_is_recognized_at_every_chain_level() {
+        let budgets:[fn()->anyhow::Error;2]=[
+            ||anyhow::Error::new(aligned::RequestBudgetExceeded),
+            ||anyhow::Error::new(EvidenceBudget("caller evidence".into()))];
+        for depth in 0..5 {
+            for budget in budgets {
+                let mut error=budget();
+                for level in 0..depth {error=wrap_review_failure(error,level);}
+                let review=unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,error);
+                assert_eq!(review.why_unavailable.as_ref().unwrap().code(),"review-evidence-budget",
+                    "a budget refusal {depth} chain levels down is not missing reviewer capacity");
+            }
+            let mut error=anyhow::anyhow!("provider down");
+            for level in 0..depth {error=wrap_review_failure(error,level);}
+            let review=unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,error);
+            assert_eq!(review.why_unavailable.as_ref().unwrap().code(),"review-recovery-required",
+                "an unrelated reviewer failure {depth} chain levels down is not an evidence budget");
+        }
+    }
+
+    #[test]
+    fn budget_carried_as_a_context_value_stays_evidence_budget() {
+        let budgets:[fn()->anyhow::Error;2]=[
+            ||anyhow::anyhow!("serialized review request refused").context(aligned::RequestBudgetExceeded),
+            ||anyhow::anyhow!("inline caller evidence refused").context(EvidenceBudget("bounded caller inventory".into()))];
+        for budget in budgets {
+            let review=unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,budget().context("review evidence"));
+            assert_eq!(review.why_unavailable.as_ref().unwrap().code(),"review-evidence-budget",
+                "a budget carried as an anyhow context value is not missing reviewer capacity");
+        }
+    }
+
+    /// Text that reads like a budget is not a budget: only the typed errors
+    /// are evidence budgets, so a provider failure that happens to render the
+    /// same message still requires review recovery without claiming a budget.
+    #[test]
+    fn budget_lookalike_messages_require_review_recovery() {
+        let lookalikes=[
+            EvidenceBudget("caller evidence".into()).to_string(),
+            aligned::RequestBudgetExceeded.to_string()];
+        for text in lookalikes {
+            for error in [
+                anyhow::anyhow!(text.clone()),
+                anyhow::anyhow!("provider down").context(text.clone()),
+                anyhow::Error::new(SourcedFailure(anyhow::anyhow!(text.clone()).into())).context("review group"),
+            ] {
+                let review=unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,error);
+                assert_eq!(review.why_unavailable.as_ref().unwrap().code(),"review-recovery-required",
+                    "an untyped error that only reads like {text:?} is not an evidence budget");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_does_not_hide_removed_rust_items_from_caller_lookup() {
+        let dir=candidate_fixture();let root=dir.path();
+        let common="// retained source context\n".repeat(50);
+        std::fs::write(root.join("original.rs"),format!("{common}pub fn kept() {{}}\npub fn removed_api() {{}}\n")).unwrap();
+        std::fs::write(root.join("consumer.rs"),"fn caller() { removed_api(); }\n").unwrap();
+        fixture_git(root,&["add","."]);fixture_git(root,&["commit","-qm","rename baseline"]);
+        fixture_git(root,&["update-ref","refs/remotes/origin/main","HEAD"]);
+        fixture_git(root,&["mv","original.rs","renamed.rs"]);
+        std::fs::write(root.join("renamed.rs"),format!("{common}pub fn kept() {{}}\n")).unwrap();
+        fixture_git(root,&["add","."]);fixture_git(root,&["commit","-qm","move and remove an API"]);
+        let snapshot=candidate_snapshot(root).await.unwrap();
+        assert_eq!(snapshot.required,BTreeSet::from(["renamed.rs".into()]),"fixture must exercise Git rename detection");
+        let symbols=caller_discovery_symbols(root,&snapshot,None).await.unwrap();
+        assert!(symbols.contains("removed_api"),"removed API must be discovered in the old path, not only the new path");
+        assert!(caller_paths_for_symbols(root,&snapshot.head,&symbols).await.unwrap().contains("consumer.rs"));
+    }
+
+    #[tokio::test]
+    #[ignore = "read-only packing replay requires an existing candidate and privately captured bound request; no native dispatch"]
+    async fn replay_readonly_caller_plan_from_bound_candidate() {
+        let root=PathBuf::from(std::env::var("AUTOSHIP_REPLAY_REPOSITORY").unwrap());
+        let input:serde_json::Value=serde_json::from_slice(&std::fs::read(std::env::var("AUTOSHIP_REPLAY_REQUEST").unwrap()).unwrap()).unwrap();
+        let binding:aligned::ReviewBinding=serde_json::from_value(input["binding"].clone()).unwrap();binding.validate().unwrap();
+        let paths=git(&root,&["diff","--name-only","-z",&binding.base,&binding.head,"--"]).await.unwrap();
+        let required:BTreeSet<String>=paths.split('\0').filter(|path|!path.is_empty()).map(str::to_owned).collect();
+        let mut files=BTreeMap::new();
+        for path in &required {
+            let (exists,body,_)=git_output(&root,&["show",&format!("{}:{path}",binding.head)]).await.unwrap();
+            assert!(exists,"this replay expects the published candidate's changed sources");files.insert(path.clone(),body);
+        }
+        let snapshot=CandidateSnapshot {head:binding.head.clone(),base:binding.base.clone(),
+            diff:git(&root,&["diff","--binary",&binding.base,&binding.head,"--"]).await.unwrap(),required,files,source_identities:BTreeMap::new()};
+        let mut pins=BTreeMap::new();
+        for (path,sha) in input["controller_acceptance"]["pinned_source_hashes"].as_object().unwrap() {
+            let body=git(&root,&["show",&format!("{}:{path}",binding.head)]).await.unwrap();
+            assert_eq!(aligned::digest(body.as_bytes()),sha.as_str().unwrap());pins.insert(path.clone(),body);
+        }
+        let symbols=caller_discovery_symbols(&root,&snapshot,Some(&pins)).await.unwrap();
+        let callers=complete_caller_evidence_for_symbols(&root,&binding.head,&symbols).await.unwrap();
+        let caller_data:serde_json::Value=serde_json::from_str(&callers).unwrap();
+        let mut shards=supplied_shards(&snapshot.files,&snapshot.diff,&callers,&snapshot.source_identities);add_controller_source_files(&mut shards,&pins);
+        let contract:BTreeMap<String,String>=serde_json::from_value(input["acceptance_criteria"].clone()).unwrap();
+        let prior:Vec<aligned::Finding>=serde_json::from_value(input["unresolved_findings"].clone()).unwrap();
+        // The original request was near 512 KiB including its actual system
+        // budget. A conservative 32 KiB system allowance tests extra headroom.
+        let inputs=evidence_plan::Inputs {binding:&binding,issue:input["issue"].as_str().unwrap(),contract:&contract,
+            prior:&prior,system_bytes:32*1024,controller_acceptance:Some(&input["controller_acceptance"])};
+        let requests=inputs.pack(&shards).unwrap();assert_eq!(requests.len(),1,"the published small change should have one coherent evidence group");
+        let result=serde_json::json!({"head":binding.head,"base":binding.base,"shipping_authority":false,
+            "symbols":symbols,"caller_files":caller_data["full_files"].as_object().unwrap().len(),
+            "caller_bytes":caller_data["full_files"].as_object().unwrap().values().map(|body|body.as_str().unwrap().len()).sum::<usize>(),
+            "request_bytes":requests[0].prompt.len(),"system_allowance_bytes":inputs.system_bytes,
+            "limit_bytes":aligned::MAX_PROMPT_BYTES,
+            "review_source_sha256":aligned::digest(include_bytes!("self_improve_review.rs")),
+            "item_parser_source_sha256":aligned::digest(include_bytes!("self_improve_review_symbols.rs"))});
+        let output=std::env::var("AUTOSHIP_REPLAY_PROOF").unwrap();std::fs::write(output,serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        println!("{result}");
     }
 
     #[tokio::test]
@@ -1081,6 +1599,240 @@ mod tests {
         fixture_git(dir.path(), &["checkout", "--detach", &candidate]);
         let err = candidate_snapshot(dir.path()).await.err().unwrap();
         assert!(err.to_string().contains("integrate current main"));
+    }
+
+    /// #2418: the #2386 counter end to end through the durable guard, in the
+    /// production shape (pool codex,cerebras,claude; cerebras unconfigured;
+    /// two codex structured failures on head b260fb89). The next review runs
+    /// on claude with an audited `review_fallback`; another head starts at
+    /// zero. When the bound is reached but no alternate can serve, that is
+    /// audited as `review_fallback_unavailable` instead of passing silently.
+    #[tokio::test]
+    async fn structured_failures_switch_reviewer_or_audit_why_not() {
+        use augmentagent_channel_core::ProviderKind::{Cerebras, Claude, Codex};
+        let dir=candidate_fixture();
+        let control=augmentagent_test_support::canonical_tempdir("review-fallback-control-").unwrap();
+        let state=control.path().join("workflow.db");
+        let guard=workflow::WorkflowGuard::acquire_fixture(&state,workflow::Start {
+            repo_root:dir.path(),worktree:dir.path(),repository:"owner/repo",source_issue:Some(2329),
+            pr:Some(2378),branch:"agent-fix/issue-2329",contract:"original owner contract",environment:"fixture",
+        }).await.unwrap().unwrap();
+        let head="b260fb89e6fc8217e132623cc63b41348890935e";
+        let pool=[Codex,Cerebras,Claude];
+        let ready=|p| match p {Cerebras=>ReviewerStatus::NotConfigured("no key".into()),_=>ReviewerStatus::Ready};
+        assert_eq!(structured_review_fallback_with(&guard,head,Codex,&pool,ready),Codex,"no failures yet");
+        record_structured_failure(&guard,head,Codex);
+        assert_eq!(structured_review_fallback_with(&guard,head,Codex,&pool,ready),Codex,"one failure is not the bound");
+        record_structured_failure(&guard,head,Codex);
+        assert_eq!(structured_review_fallback_with(&guard,head,Codex,&pool,ready),Claude,"the 3rd review runs on claude");
+        assert_eq!(structured_review_fallback_with(&guard,&"c".repeat(40),Codex,&pool,ready),Codex,"failures are per head");
+        let latched=|p| match p {Claude=>ReviewerStatus::Latched(None),other=>ready(other)};
+        assert_eq!(structured_review_fallback_with(&guard,head,Codex,&pool,latched),Codex);
+        let records:Vec<serde_json::Value>=std::fs::read_to_string(guard.audit_logger().path()).unwrap().lines()
+            .map(|line|serde_json::from_str(line).unwrap()).collect();
+        let fallback:Vec<_>=records.iter().filter(|r|r["kind"]=="review_fallback").collect();
+        assert_eq!(fallback.len(),1);
+        assert_eq!((fallback[0]["from"].as_str(),fallback[0]["to"].as_str(),fallback[0]["head"].as_str()),(Some("codex"),Some("claude"),Some(head)));
+        let unavailable:Vec<_>=records.iter().filter(|r|r["kind"]=="review_fallback_unavailable").collect();
+        assert_eq!(unavailable.len(),1,"a due fallback that cannot switch must be visible");
+        assert_eq!(unavailable[0]["from"].as_str(),Some("codex"));
+        assert_eq!(unavailable[0]["candidates"]["claude"].as_str(),Some("latched"));
+        assert_eq!(unavailable[0]["candidates"]["cerebras"].as_str(),Some("unconfigured"));
+    }
+
+    #[tokio::test]
+    async fn review_unavailability_checkpoint_retains_typed_cause_without_private_details() {
+        use crate::autoship_workflow::{WorkflowStore, Stage};
+        let dir=candidate_fixture();
+        let control=augmentagent_test_support::canonical_tempdir("review-cause-control-").unwrap();
+        let state=control.path().join("workflow.db");
+        let mut guard=workflow::WorkflowGuard::acquire_fixture(&state,workflow::Start {
+            repo_root:dir.path(),worktree:dir.path(),repository:"owner/repo",source_issue:Some(7),
+            pr:Some(42),branch:"fix/fixture",contract:"original owner contract",environment:"fixture",
+        }).await.unwrap().unwrap();
+        guard.checkpoint(Stage::Review,"verified","review",0,&["original-pin".into()]).await.unwrap();
+        let id=guard.id().to_owned();let store=WorkflowStore::open(&state).unwrap();
+        let before=store.snapshot(&id).unwrap().unwrap();
+        let why=ReviewUnavailable::RecoveryRequired {detail:"private reviewer response".into()};
+        checkpoint_unavailable_review(&mut guard,&why,chrono::Utc::now().timestamp_millis()).await.unwrap();
+        let after=store.snapshot(&id).unwrap().unwrap();
+        assert_eq!(after.checkpoint.stage,Stage::Held);
+        assert_eq!(after.checkpoint.next.reason,why.code(),"typed review cause was lost at the producer");
+        assert_eq!(after.checkpoint.next.action,"resume_preserved_work");
+        assert_eq!(after.checkpoint.binding,before.checkpoint.binding);
+        assert_eq!(after.checkpoint.evidence,before.checkpoint.evidence);
+        assert_eq!(after.model_calls,before.model_calls);
+        assert!(!serde_json::to_string(&store.progress_events(&id).unwrap()).unwrap().contains("private reviewer"));
+        guard.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn main_advance_is_typed_through_context_and_source_wrapping() {
+        for depth in 0..3 {
+            let dir = candidate_fixture();
+            let candidate = fixture_git(dir.path(), &["rev-parse", "HEAD"]);
+            fixture_git(dir.path(), &["checkout", "--detach", "origin/main"]);
+            std::fs::write(dir.path().join("new-main.rs"), "fn shipped() {}\n").unwrap();
+            fixture_git(dir.path(), &["add", "."]);
+            fixture_git(dir.path(), &["commit", "-qm", "main advances"]);
+            let main = fixture_git(dir.path(), &["rev-parse", "HEAD"]);
+            fixture_git(dir.path(), &["update-ref", "refs/remotes/origin/main", &main]);
+            fixture_git(dir.path(), &["checkout", "--detach", &candidate]);
+            let mut error = candidate_snapshot(dir.path()).await.err().unwrap();
+            for layer in 0..depth { error = wrap_review_failure(error, layer); }
+            let review = unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex, error);
+            let why = review.why_unavailable.unwrap();
+            assert_eq!(why.code(), "review-main-advanced");
+            assert!(!why.permanent());
+            assert!(why.log_line().contains(&candidate) && why.log_line().contains(&main));
+            assert!(!why.headline().contains(&candidate));
+            let bounded = candidate_snapshot(dir.path()).await.err().unwrap()
+                .context(EvidenceBudget("outer evidence limit".into()));
+            let denial = unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex, bounded);
+            assert_eq!(denial.why_unavailable.unwrap().code(), "review-evidence-budget",
+                "main integration cannot override an independently typed evidence limit");
+        }
+        let lookalike = unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex,
+            anyhow::anyhow!("main advanced beyond candidate; integrate current main before review"));
+        assert_eq!(lookalike.why_unavailable.unwrap().code(), "review-recovery-required");
+    }
+
+    #[tokio::test]
+    async fn main_advance_queues_original_workflow_without_resetting_work_or_charges() {
+        use crate::autoship_workflow::{WorkflowStore, ResourceCharge, Stage};
+        use crate::autoship_workflow::submission::{Request, Target, Milestone};
+        for command in [false, true] {
+            let dir = candidate_fixture();
+            let candidate = fixture_git(dir.path(), &["rev-parse", "HEAD"]);
+            fixture_git(dir.path(), &["checkout", "--detach", "origin/main"]);
+            std::fs::write(dir.path().join("new-main.rs"), "fn shipped() {}\n").unwrap();
+            fixture_git(dir.path(), &["add", "."]);
+            fixture_git(dir.path(), &["commit", "-qm", "main advances"]);
+            fixture_git(dir.path(), &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            fixture_git(dir.path(), &["checkout", "--detach", &candidate]);
+            let error = candidate_snapshot(dir.path()).await.err().unwrap();
+            let why = unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex, error)
+                .why_unavailable.unwrap();
+            let control = augmentagent_test_support::canonical_tempdir("main-advance-control-").unwrap();
+            let state = control.path().join("workflow.db");
+            let mut guard = workflow::WorkflowGuard::acquire_fixture(&state, workflow::Start {
+                repo_root: dir.path(), worktree: dir.path(), repository: "owner/repo", source_issue: Some(7),
+                pr: if command { Some(42) } else { None }, branch: "fix/fixture", contract: "original owner contract", environment: "fixture",
+            }).await.unwrap().unwrap();
+            guard.checkpoint(Stage::Review, "verified", "review", 0, &["original-immutable-pin".into()]).await.unwrap();
+            let id = guard.id().to_owned();
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut store = WorkflowStore::open(&state).unwrap();
+            let lease = guard.merge_lease().unwrap();
+            store.attach_pr_in_repo(&lease, "owner/repo", 42, now).unwrap();
+            assert_eq!(id, if command { "owner/repo/pr/42" } else { "owner/repo#7" });
+            store.charge(&lease, "original-paid-work", ResourceCharge {
+                model_calls: 7, tokens: 42, wall_ms: 10,
+            }, now).unwrap();
+            if command {
+                store.submit_authorized("original-command", "github:owner", &Request {
+                    repository: "owner/repo".into(), target: Target::Pr(42), provider: None, until: Milestone::Merged,
+                }, now).unwrap();
+            }
+            let before = store.snapshot(&id).unwrap().unwrap();
+            let allowance = serde_json::to_value(store.merge_allowance(now, 5).unwrap()).unwrap();
+            checkpoint_unavailable_review(&mut guard, &why, now).await.unwrap();
+            let after = store.snapshot(&id).unwrap().unwrap();
+            assert_eq!(after.checkpoint.stage, Stage::Reconcile, "a changed main must not require another owner resume");
+            assert_eq!(after.checkpoint.next.reason, "review_main_changed");
+            assert_eq!(after.checkpoint.next.action, "reconcile_main");
+            assert_eq!(after.checkpoint.next.eligible_at_ms, now + 300_000);
+            assert_eq!(after.checkpoint.binding, before.checkpoint.binding);
+            assert_eq!(after.checkpoint.evidence, before.checkpoint.evidence);
+            assert_eq!((after.model_calls, after.tokens), (7, 42));
+            assert_eq!(serde_json::to_value(store.merge_allowance(now, 5).unwrap()).unwrap(), allowance);
+            guard.finish().unwrap();
+            if command {
+                assert!(!store.command_queue_due("owner/repo", now + 299_999).unwrap());
+                assert!(store.command_queue_due("owner/repo", now + 300_000).unwrap());
+            } else { assert!(!store.has_command_jobs().unwrap()); }
+            assert_eq!(fixture_git(dir.path(), &["rev-parse", "HEAD"]), candidate);
+            assert!(!store.has_due_main_reconciliation(None, now + 299_999).unwrap());
+            assert!(store.has_due_main_reconciliation(None, now + 300_000).unwrap());
+            assert!(store.has_due_main_reconciliation(Some("owner/repo"), now + 300_000).unwrap());
+            assert!(!store.has_due_main_reconciliation(Some("owner/repo_extra"), now + 300_000).unwrap());
+            let pr = adoption::AdoptedPr { repository: "owner/repo".into(), pr: 42, source_issue: Some(7),
+                branch: "fix/fixture".into(), head: candidate.clone(), base: "main".into(), author: "owner".into(),
+                title: "fixture".into(), body: "original owner contract".into(), dependency: adoption::Dependency::Main };
+            let candidates = [pr];
+            assert!(adoption::episode_retries(&state, &candidates, now + 299_999).unwrap().is_empty());
+            let retries = adoption::episode_retries(&state, &candidates, now + 300_000).unwrap();
+            assert!(retries.contains(&42), "automatic source-issue selection must recognize this dependency wake");
+            let mut ledger = AttemptLedger::default();
+            ledger.mark(1, 7);
+            assert!(adoption::select_linked_with_retries(&candidates, &ledger, 1, &Default::default(), None, 0, &Default::default()).is_none());
+            assert_eq!(adoption::select_linked_with_retries(&candidates, &ledger, 1, &Default::default(), None, 0, &retries).unwrap().0, 42);
+            store.set_owner_pause(&id, "github:owner", 0, true, now).unwrap();
+            assert!(adoption::episode_retries(&state, &candidates, now + 300_000).unwrap().is_empty());
+            assert!(!store.has_due_main_reconciliation(None, now + 300_000).unwrap());
+            store.set_owner_pause(&id, "github:owner", 1, false, now).unwrap();
+            let lease = store.claim_productive(&id, "later-worker", now + 300_000, 100_000).unwrap().unwrap();
+            let mut unrelated = store.snapshot(&id).unwrap().unwrap().checkpoint;
+            unrelated.next.reason = "resume_started".into();
+            store.checkpoint(&lease, &unrelated, now + 300_000).unwrap();
+            store.release(&lease, now + 300_000).unwrap();
+            assert!(adoption::episode_retries(&state, &candidates, now + 300_000).unwrap().is_empty(),
+                "a generic reconcile action cannot bypass the same-day paid-attempt fence");
+            assert!(!store.has_due_main_reconciliation(None, now + 300_000).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn main_advance_does_not_bypass_owner_lease_publication_or_candidate_fences() {
+        use crate::autoship_workflow::{WorkflowStore, ResourceCharge, Stage, OperationKind};
+        for case in ["owner-pause", "stale-lease", "unknown-merge", "stale-candidate"] {
+            let dir = candidate_fixture();
+            let candidate = fixture_git(dir.path(), &["rev-parse", "HEAD"]);
+            fixture_git(dir.path(), &["checkout", "--detach", "origin/main"]);
+            std::fs::write(dir.path().join("new-main.rs"), "fn shipped() {}\n").unwrap();
+            fixture_git(dir.path(), &["add", "."]);
+            fixture_git(dir.path(), &["commit", "-qm", "main advances"]);
+            fixture_git(dir.path(), &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            fixture_git(dir.path(), &["checkout", "--detach", &candidate]);
+            let error = candidate_snapshot(dir.path()).await.err().unwrap();
+            let why = unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex, error)
+                .why_unavailable.unwrap();
+            if case == "stale-candidate" {
+                std::fs::write(dir.path().join("later.rs"), "fn preserved_later_work() {}\n").unwrap();
+                fixture_git(dir.path(), &["add", "."]);
+                fixture_git(dir.path(), &["commit", "-qm", "candidate advances after observation"]);
+            }
+            let expected_head = fixture_git(dir.path(), &["rev-parse", "HEAD"]);
+            let control = augmentagent_test_support::canonical_tempdir("main-advance-fences-").unwrap();
+            let state = control.path().join("workflow.db");
+            let mut guard = workflow::WorkflowGuard::acquire_fixture(&state, workflow::Start {
+                repo_root: dir.path(), worktree: dir.path(), repository: "owner/repo", source_issue: Some(7),
+                pr: Some(42), branch: "fix/fixture", contract: "original contract", environment: "fixture",
+            }).await.unwrap().unwrap();
+            guard.transition(Stage::Review, "verified", "review", 0).await.unwrap();
+            let id = guard.id().to_owned();
+            let lease = guard.merge_lease().unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut store = WorkflowStore::open(&state).unwrap();
+            store.charge(&lease, "original-work", ResourceCharge {model_calls: 3, tokens: 5, wall_ms: 10}, now).unwrap();
+            match case {
+                "owner-pause" => { store.set_owner_pause(&id, "github:owner", 0, true, now).unwrap(); }
+                "stale-lease" => {
+                    store.release(&lease, now).unwrap();
+                    store.claim_reconciliation(&id, "new-owner", now + 1, 100_000).unwrap().unwrap();
+                }
+                "unknown-merge" => { guard.intent(OperationKind::MergePr).unwrap(); }
+                _ => {}
+            }
+            let before = store.snapshot(&id).unwrap().unwrap();
+            assert!(checkpoint_unavailable_review(&mut guard, &why, now).await.is_err(), "{case}");
+            let after = store.snapshot(&id).unwrap().unwrap();
+            assert_eq!(after.checkpoint, before.checkpoint, "{case}");
+            assert_eq!((after.model_calls, after.tokens), (3, 5), "{case}");
+            assert_eq!(fixture_git(dir.path(), &["rev-parse", "HEAD"]), expected_head, "{case}");
+            if case == "owner-pause" { assert!(store.owner_control(&id).unwrap().unwrap().paused); }
+            if case == "unknown-merge" { assert_eq!(store.pending_operations(&id).unwrap().len(), 1); }
+        }
     }
 
     #[tokio::test]
@@ -1239,6 +1991,18 @@ mod tests {
         assert!(pieces.iter().all(|p| p.len() <= 17));
     }
 
+    /// #2420: evidence-budget failures on one head count toward the claude
+    /// fallback like structured-validation failures; capacity, latches and a
+    /// moved main do not (another reviewer cannot fix those).
+    #[test]
+    fn evidence_failures_count_toward_the_reviewer_fallback() {
+        assert!(counts_toward_fallback(&ReviewUnavailable::RecoveryRequired { detail: "x".into() }));
+        assert!(counts_toward_fallback(&ReviewUnavailable::EvidenceBudget { detail: "x".into() }));
+        assert!(!counts_toward_fallback(&ReviewUnavailable::NoCapacity { reviewers: vec![], detail: "x".into() }));
+        assert!(!counts_toward_fallback(&ReviewUnavailable::Latched { until: vec![] }));
+        assert!(!counts_toward_fallback(&ReviewUnavailable::ProvenanceUnknown));
+    }
+
     #[test]
     fn identical_finding_ids_cannot_hide_new_evidence() {
         let first = aligned::Finding {
@@ -1259,8 +2023,21 @@ mod tests {
         let mut linked=first.clone();linked.conflicts_with.insert("F2".into());linked.repair_rounds=2;
         let merged=deduplicate_findings(vec![first.clone(),linked]).unwrap();
         assert!(merged[0].conflicts_with.contains("F2"));assert_eq!(merged[0].repair_rounds,2);
+        // #2385 (PR #2372, 2026-11-21 01:29Z): a reviewer restated prior
+        // finding ID F1 with different evidence. The new evidence is kept
+        // under a deterministic distinct ID instead of failing the review.
         let mut changed = first.clone();
         changed.evidence_hash = "proof2".into();
-        assert!(deduplicate_findings(vec![first, changed]).is_err());
+        let kept = deduplicate_findings(vec![first.clone(), changed.clone()]).unwrap();
+        assert_eq!(kept.len(), 2, "neither restatement may be hidden");
+        assert!(kept.iter().any(|f| f == &first), "the first holder keeps its ID");
+        let renamed = kept.iter().find(|f| f.id != "F1").unwrap();
+        assert!(renamed.id.starts_with("F1~"), "{}", renamed.id);
+        assert_eq!(renamed.evidence_hash, "proof2");
+        let again = deduplicate_findings(vec![first.clone(), changed.clone()]).unwrap();
+        assert_eq!(kept, again, "renumbering is deterministic");
+        // The same restatement seen again merges with its renumbered copy.
+        let thrice = deduplicate_findings(vec![first, changed.clone(), changed]).unwrap();
+        assert_eq!(thrice.len(), 2);
     }
 }

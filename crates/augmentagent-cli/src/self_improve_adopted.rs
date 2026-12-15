@@ -7,26 +7,20 @@ use crate::autoship_workflow::{OperationKind, Stage, WorkflowStore};
 async fn discover(repo: &Path, dry_run: bool) -> Result<Vec<adoption::AdoptedPr>> {
     let repository = workflow::canonical_repository(repo).await?;
     let raw = complete_repository_inventory(repo, "pr", None,
-        "number,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,author,title,body,closingIssuesReferences")
+        "number,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,isCrossRepository,author,title,body,closingIssuesReferences")
         .await.context("source-less PR inventory must be complete before fair selection")?;
     let mut allowed = trusted_authors(repo).await;
     if let Some(owner) = repository.split('/').next() {
         allowed.push(owner.into());
     }
-    let candidates = adoption::authorized(&serde_json::from_str(&raw)?, &repository, &allowed);
+    let inventory = serde_json::from_str(&raw)?;
+    let mut candidates = adoption::authorized(&inventory, &repository, &allowed);
+    manual_routing::filter(repo, &mut candidates, &inventory).await;
     if !dry_run {
         adoption::persist(&workflow::path(), &candidates)?;
     }
-    for candidate in &candidates {
-        if !candidate.ready_for_review() {
-            if let Err(error) = reconcile_parent(repo, candidate, dry_run).await {
-                warn!(
-                    pr = candidate.pr,
-                    "parent reconciliation deferred: {error:#}"
-                );
-            }
-        }
-    }
+    integration::filter(repo, &workflow::path(), &mut candidates, &inventory,
+        chrono::Utc::now().timestamp_millis(), dry_run).await?;
     Ok(candidates)
 }
 
@@ -40,15 +34,7 @@ fn publication_review(
     let Some(snapshot) = store.snapshot(&id)? else {
         return Ok(None);
     };
-    let review = store
-        .events(&id)?
-        .into_iter()
-        .rev()
-        .take_while(|(_, kind, _, _)| kind != "audit_generation_recovered")
-        .filter(|(_, kind, _, _)| kind == "review_recorded")
-        .filter_map(|(_, _, raw, _)| {
-            serde_json::from_str::<crate::autoship_workflow::Review>(&raw).ok()
-        })
+    let review=store.current_review_history(&id)?.into_iter()
         .find(|r| {
             r.binding == snapshot.checkpoint.binding
                 && r.binding.head == candidate.head
@@ -160,6 +146,9 @@ async fn select_from_inventory(repo:&Path,candidates:Vec<adoption::AdoptedPr>,dr
         let id = store.as_ref().map(|store|store.resolve_pr(&candidate.repository,candidate.pr)).transpose()?.flatten()
             .unwrap_or(candidate.workflow_id()?);
         let snapshot=store.as_ref().map(|store|store.snapshot(&id)).transpose()?.flatten();
+        if store.as_ref().map(|store|store.owner_control(&id)).transpose()?.flatten().is_some_and(|control|control.paused) {
+            continue;
+        }
         if !workflow_available(snapshot.as_ref(), now) {
             continue;
         }
@@ -189,11 +178,21 @@ async fn select_from_inventory(repo:&Path,candidates:Vec<adoption::AdoptedPr>,dr
     reserve_source_less(state, fair_path, eligible, dry_run)
 }
 
+pub(super) async fn resume_automatic(
+    repo:&Path,reasoner:&Arc<FallbackReasoner>,pr:adoption::AdoptedPr,dry_run:bool,
+)->Result<RunReport> {
+    if !manual_routing::allowed(repo,&pr.repository,pr.pr,pr.source_issue).await {
+        return Ok(RunReport::held("automatic PR routing held".into()));
+    }
+    resume(repo,reasoner,pr,dry_run,true).await
+}
+
 pub(super) async fn resume(
     repo: &Path,
     reasoner: &Arc<FallbackReasoner>,
     pr: adoption::AdoptedPr,
     dry_run: bool,
+    automatic: bool,
 ) -> Result<RunReport> {
     if dry_run {
         return Ok(RunReport::held(format!(
@@ -205,14 +204,27 @@ pub(super) async fn resume(
         pr.source_issue.is_none() && pr.ready_for_review(),
         "PR-scoped execution requires independent source identity"
     );
-    adoption::preflight(repo, pr.pr, &pr.branch).await?;
+    // #3205: resume on the head the preflight accepted, skip a changed PR.
+    let mut pr = pr;
+    match adoption::preflight(repo, pr.pr, &pr.branch, dry_run).await? {
+        adoption::Preflight::Adopted { head } => pr.head = head,
+        adoption::Preflight::Changed(why) => {
+            info!(pr = pr.pr, "skip: {why}; discovery rebinds it on a later tick");
+            return Ok(RunReport::held(format!("PR #{}: {why}", pr.pr)));
+        }
+        adoption::Preflight::NotAdopted => {}
+    }
     let lock_path = run_lock_path().with_file_name(format!("self-improve-pr-{}.lock", pr.pr));
     let Some(_lock) = RunLock::try_acquire(&lock_path)? else {
         return Ok(RunReport::held("adopted PR worktree busy".into()));
     };
-    let worktree = workflow::prepare_resume_worktree(repo, pr.pr, &pr.branch).await?;
+    let worktree = workflow::prepare_resume_candidate(repo, &pr.repository, pr.pr, &pr.branch, Some(&pr.head)).await?;
     let request = format!("Pull request #{}: {}\n{}", pr.pr, pr.title, pr.body);
-    let environment = recovery::environment_identity(&worktree).await?;
+    let upstream_main = workflow::remote_main_head(&worktree,&pr.repository).await?;
+    let environment = recovery::environment_identity(&worktree,&upstream_main).await?;
+    if automatic && !manual_routing::allowed(repo,&pr.repository,pr.pr,pr.source_issue).await {
+        return Ok(RunReport::held("automatic PR routing held".into()));
+    }
     let Some(mut guard) = workflow::WorkflowGuard::acquire(workflow::Start {
         repo_root: repo,
         worktree: &worktree,
@@ -229,7 +241,7 @@ pub(super) async fn resume(
             "adopted PR workflow busy or deferred".into(),
         ));
     };
-    guard.bind_reasoner(reasoner.as_ref())?;
+    guard.bind_builder(reasoner.as_ref())?;
     reasoner.track_review_history(repo, &pr.branch, true)?;
     let prior_checkpoint = WorkflowStore::open(&workflow::path())?
         .snapshot(guard.id())?
@@ -243,13 +255,21 @@ pub(super) async fn resume(
         &request,
         &environment,
         &mut guard,
+        &capacity_accounting,
+        automatic,
     )
     .await;
+    if let Some(report) = capacity_accounting.settle_family_wait().await? { return Ok(report); }
     if let Some(report) = capacity_accounting.report()? { return Ok(report); }
+    if result.as_ref().is_err_and(|error| error.is::<CiInfrastructureDeferred>()) {
+        let report = capacity_accounting.settle_ci(result)?;
+        guard.finish()?;
+        return Ok(report);
+    }
     match result {
         Ok(report) => {
             guard.finish()?;
-            Ok(report)
+            capacity_accounting.settle_ci(Ok(report))
         }
         Err(error) => {
             let latest = WorkflowStore::open(&workflow::path())?
@@ -261,7 +281,8 @@ pub(super) async fn resume(
                         || checkpoint.next.action.starts_with("retry_")
                         || matches!(
                             checkpoint.next.action.as_str(),
-                            "verify_new_revision"
+                            "await_readiness_input_change"
+                                | "verify_new_revision"
                                 | "rescope_acceptance"
                                 | "repair_verifier_definition"
                                 | "complete_review_or_adjudication"
@@ -283,6 +304,20 @@ pub(super) async fn resume(
     }
 }
 
+pub(super) enum PreparationRequest {Request(String),Deferred(String)}
+
+pub(super) async fn preparation_request(root:&Path,pr:&adoption::AdoptedPr,request:&str,guard:&mut workflow::WorkflowGuard)->Result<PreparationRequest> {
+    anyhow::ensure!(pr.source_issue.is_none() && guard.id()==pr.workflow_id()?,"source-less preparation identity mismatch");
+    if let Some(prepared)=guard.retained_preparation()? {
+        anyhow::ensure!(prepared.proposal.contract.source()?==AcceptanceSource::PullRequest(pr.pr),"retained PR preparation source changed");
+        return Ok(PreparationRequest::Request(request.into()));
+    }
+    match acceptance::readiness::assess_pr(root,pr,guard).await? {
+        acceptance::readiness::Decision::Ready(grounding)=>Ok(PreparationRequest::Request(format!("{request}\nIndependent readiness evidence (grounding, not approval):\n{grounding}"))),
+        acceptance::readiness::Decision::Deferred(reason)=>Ok(PreparationRequest::Deferred(reason)),
+    }
+}
+
 async fn execute(
     repo: &Path,
     reasoner: &FallbackReasoner,
@@ -291,17 +326,18 @@ async fn execute(
     request: &str,
     environment: &str,
     guard: &mut workflow::WorkflowGuard,
+    capacity_accounting:&workflow::CapacityAccounting,
+    automatic:bool,
 ) -> Result<RunReport> {
     let source = AcceptanceSource::PullRequest(pr.pr);
-    let grounding=match acceptance::readiness::assess_pr(worktree,pr,guard).await? {
-        acceptance::readiness::Decision::Ready(evidence)=>evidence,
-        acceptance::readiness::Decision::Dependency(reason)=>return Ok(RunReport::held(format!("PR #{}: grounded external decision; re-evaluate on PR/main change: {}",pr.pr,truncate(&reason,1200)))),
+    let grounded_request=match preparation_request(worktree,pr,request,guard).await? {
+        PreparationRequest::Request(request)=>request,
+        PreparationRequest::Deferred(reason)=>return Ok(RunReport::held(format!("PR #{}: readiness retry scheduled: {}",pr.pr,truncate(&reason,1200)))),
     };
-    let grounded_request=format!("{request}\nIndependent readiness evidence (grounding, not approval):\n{grounding}");
     let control = acceptance::control_directories(&pr.repository, guard.id())?.workflow_acceptance;
     let (ok, base, error) = run("git", &["merge-base", "origin/main", "HEAD"], worktree).await?;
     anyhow::ensure!(ok, "cannot resolve adopted acceptance baseline: {error}");
-    let mut prepared = acceptance::prepare_acceptance_for(
+    let mut prepared = match acceptance::prepare_acceptance_for(
         repo,
         worktree,
         &control,
@@ -313,8 +349,18 @@ async fn execute(
         &[],
         guard,
     )
-    .await?;
-    guard.bind_acceptance(&prepared)?;
+    .await {
+        Ok(prepared)=>prepared,
+        Err(error)=> {
+            if let Some(report)=acceptance::hold_initial_error(guard,&error).await? {return Ok(report);}
+            return Err(error);
+        },
+    };
+    if let Err(error)=acceptance::qualify_or_amend(reasoner,source,&pr.title,worktree,&control,&mut prepared,guard).await {
+        if let Some(report)=acceptance::hold_qualification_error(guard,&prepared,&error,capacity_accounting).await? {return Ok(report);}
+        return Err(error);
+    }
+    guard.bind_acceptance(&prepared,&control)?;
     // Preserve interrupted edits before integrating either upstream. The pinned
     // verifier and full gate judge every recovered or conflict-resolution edit.
     recovery::commit_candidate_named(
@@ -323,12 +369,13 @@ async fn execute(
     )
     .await?;
     for upstream in [format!("origin/{}", pr.branch), "origin/main".into()] {
-        let (ok, _, error) = run("git", &["merge", "--no-edit", &upstream], worktree).await?;
-        if !ok {
-            let (_, diff, _) = run("git", &["diff"], worktree).await?;
-            adoption::revise(reasoner,guard,&fix_opts(worktree.to_path_buf()),&format!("Resolve this merge while preserving the PR contract. Do not weaken any verifier.\n{request}\n{error}\n{diff}")).await?;
-            recovery::commit_candidate_named(worktree, "autoship: reconcile PR upstream").await?;
-        }
+        integration_merge::integrate(worktree,guard,&upstream,|files,diff| {
+            let prompt=format!("Resolve this merge while preserving the PR contract. Do not weaken any verifier.\n{request}\nConflicting files: {}\n{diff}",files.join(", "));
+            let opts=fix_opts(worktree.to_path_buf());
+            let current=&*guard;
+            async move { adoption::revise(reasoner,current,&opts,&prompt).await }
+        }).await?;
+        guard.transition(Stage::Verify,integration::CHECKS_REQUIRED,"verify_integrated_head",0).await?;
     }
     let mut criteria: Vec<String> = prepared
         .proposal
@@ -338,6 +385,7 @@ async fn execute(
         .map(|c| c.requirement.clone())
         .collect();
     let mut previous = None;
+    let mut last_review_unavailable: Option<&'static str>;
     let mut round = 0;
     let mut native_sessions = None;
     loop {
@@ -358,7 +406,7 @@ async fn execute(
             .iter()
             .map(|criterion| criterion.requirement.clone())
             .collect();
-        verification_gate(worktree, &guard.audit_logger()).await?;
+        verification_gate(worktree, &guard.audit_logger()).await.for_workflow(guard).await??;
         guard
             .transition(Stage::Review, "adopted_review", "collect_reviews", 0)
             .await?;
@@ -372,7 +420,7 @@ async fn execute(
             &criteria,
             aligned_review::ReviewContext {
                 qa_ok: true,
-                qa_notes: "Independent executable acceptance and full verification gate passed.",
+                qa_notes: "Independent executable acceptance passed; exact-head GitHub Actions required before merge.",
                 repair_round: round,
                 previous: previous.as_ref(),
                 environment_id: environment,
@@ -382,6 +430,17 @@ async fn execute(
             },
         )
         .await;
+        last_review_unavailable = review.why_unavailable.as_ref().map(ReviewUnavailable::code);
+        if let Some(why @ ReviewUnavailable::MainAdvanced { .. }) = &review.why_unavailable {
+            if !manual_routing::permit_mutation(repo,pr.pr,pr.source_issue,automatic,guard).await? {
+                return Ok(RunReport::held(format!("PR #{}: automatic publication routing held",pr.pr)));
+            }
+            guard.push(&pr.branch).await?;
+            checkpoint_unavailable_review(guard, why, chrono::Utc::now().timestamp_millis()).await?;
+            return Ok(RunReport::built(format!(
+                "PR #{}: preserved work queued for integration with current main and fresh verification", pr.pr
+            )));
+        }
         if let Some(structured) = &review.structured {
             if acceptance::apply_adjudicated_amendment(
                 reasoner,
@@ -433,8 +492,14 @@ async fn execute(
         )
         .await?;
         if review.approved() {
+            if !manual_routing::permit_mutation(repo,pr.pr,pr.source_issue,automatic,guard).await? {
+                return Ok(RunReport::held(format!("PR #{}: automatic publication routing held",pr.pr)));
+            }
             guard.push(&pr.branch).await?;
             acceptance::assert_receipt_current(worktree, &prepared, &receipt).await?;
+            if guard.published_pr_ready(pr.pr,&review).await? {
+                return Ok(RunReport::built(format!("PR #{}: validated revision published; PR milestone complete",pr.pr)));
+            }
             let (_, names, _) = run(
                 "git",
                 &["diff", "--name-only", "origin/main...HEAD"],
@@ -458,12 +523,15 @@ async fn execute(
                 repo_owner: merge_policy_owner(repo).await,
                 automerge_authors: std::env::var("AUGMENTAGENT_AUTOPR_AUTOMERGE_AUTHORS").ok(),
             });
-            if !allowed || checks_green(repo, pr.pr).await != Some(true) {
+            let check_wait = if allowed {
+                integration_checks::wait_reason(repo, pr.pr, &guard.binding().head).await
+            } else { None };
+            if !allowed || check_wait.is_some() {
                 guard
                     .transition(
-                        Stage::Held,
-                        "adopted_approved_pending_policy_or_ci",
-                        "reconcile_approved_pr",
+                        if allowed { Stage::AwaitChecks } else { Stage::Held },
+                        check_wait.unwrap_or("adopted_merge_policy_blocked"),
+                        if allowed { "reconcile_approved_pr" } else { "await_merge_authorization" },
                         chrono::Utc::now().timestamp_millis() + 300_000,
                     )
                     .await?;
@@ -492,9 +560,14 @@ async fn execute(
                 row["headRefOid"].as_str() == Some(binding.head.as_str()),
                 "PR head changed after review"
             );
-            if row["isDraft"].as_bool() == Some(true) {
+            if !manual_routing::permit_mutation(repo,pr.pr,pr.source_issue,automatic,guard).await? {
+                return Ok(RunReport::held(format!("PR #{}: automatic ready routing held",pr.pr)));
+            }
+            let readied=row["isDraft"].as_bool()==Some(true);
+            if readied {
                 let intent = guard.intent(OperationKind::ReadyPr)?;
                 guard.validate_binding(&binding).await?;
+                guard.validate_note_dispatch()?;
                 let (ok, _, error) =
                     run(&gh_bin(), &["pr", "ready", &pr.pr.to_string()], repo).await?;
                 anyhow::ensure!(ok, "cannot ready approved PR: {error}");
@@ -524,9 +597,13 @@ async fn execute(
                 )?;
             }
             guard.validate_binding(&binding).await?;
+            if !manual_routing::permit_mutation(repo,pr.pr,pr.source_issue,automatic,guard).await? {
+                manual_routing::restore_draft(repo,pr.pr,readied,guard).await;
+                return Ok(RunReport::held(format!("PR #{}: automatic merge routing held",pr.pr)));
+            }
             let intent = guard.intent(OperationKind::MergePr)?;
             let mutation =
-                publication::merge_exact(repo, &pr.repository, pr.pr, &binding.head, &intent).await;
+                publication::merge_exact(repo, &pr.repository, pr.pr, &binding.head, &intent, &guard.merge_lease()?,publication::MergeRouting {automatic,source_issue:pr.source_issue}).await;
             if let Ok(Some(receipt)) = &mutation {
                 guard.record_merge_mutation(&intent, &serde_json::to_value(receipt)?)?;
             }
@@ -597,11 +674,14 @@ async fn execute(
         result?;
         round += 1;
     }
+    if !manual_routing::permit_mutation(repo,pr.pr,pr.source_issue,automatic,guard).await? {
+        return Ok(RunReport::held(format!("PR #{}: automatic publication routing held",pr.pr)));
+    }
     guard.push(&pr.branch).await?;
     guard
         .transition(
             Stage::Review,
-            "adopted_review_pending",
+            last_review_unavailable.unwrap_or("adopted_review_pending"),
             "resume_preserved_pr",
             chrono::Utc::now().timestamp_millis() + 300_000,
         )
@@ -615,15 +695,22 @@ async fn execute(
 /// Free reconciliation remains available while a different PR's builder runs.
 pub(super) async fn sweep(repo: &Path, dry_run: bool) -> Result<usize> {
     let candidates = discover(repo, dry_run).await?;
+    sweep_candidates(repo, dry_run, candidates, true).await
+}
+
+pub(super) async fn sweep_candidates(repo: &Path, dry_run: bool, candidates: Vec<adoption::AdoptedPr>, automatic:bool) -> Result<usize> {
     let store = WorkflowStore::open(&workflow::path())?;
     let mut merged = 0;
     for pr in candidates
         .into_iter()
         .filter(|p| p.source_issue.is_none() && p.ready_for_review())
     {
+        // #2444: the recorded approval is local; observe routing only for
+        // PRs that could actually merge.
         let Some(verdict) = approved(&store, &pr)? else {
             continue;
         };
+        if automatic && !manual_routing::allowed(repo,&pr.repository,pr.pr,pr.source_issue).await {continue;}
         let Some(evidence) = verdict.structured.as_ref() else {
             continue;
         };
@@ -681,16 +768,18 @@ pub(super) async fn sweep(repo: &Path, dry_run: bool) -> Result<usize> {
             continue;
         };
         lease.validate_remote(repo, pr.pr, &pr.head).await?;
-        if ready_for_merge(repo, pr.pr, row["isDraft"].as_bool())
-            .await
-            .is_none()
-        {
+        if automatic && !manual_routing::allowed(repo,&pr.repository,pr.pr,pr.source_issue).await {continue;}
+        let Some(readied)=ready_for_merge(repo,pr.pr,row["isDraft"].as_bool(),||lease.validate_note_dispatch()).await else {continue};
+        lease.validate_remote(repo, pr.pr, &pr.head).await?;
+        if automatic && !manual_routing::allowed(repo,&pr.repository,pr.pr,pr.source_issue).await {
+            if readied && lease.validate_remote(repo,pr.pr,&pr.head).await.is_ok() {
+                let _=run(&gh_bin(),&["pr","ready",&pr.pr.to_string(),"--undo"],repo).await;
+            }
             continue;
         }
-        lease.validate_remote(repo, pr.pr, &pr.head).await?;
         let intent = lease.merge_intent()?;
         let mutation =
-            publication::merge_exact(repo, &pr.repository, pr.pr, &pr.head, &intent).await;
+            publication::merge_exact(repo, &pr.repository, pr.pr, &pr.head, &intent, &lease.merge_lease()?,publication::MergeRouting {automatic,source_issue:pr.source_issue}).await;
         if let Ok(Some(receipt)) = &mutation {
             lease.record_merge_mutation(&intent, &serde_json::to_value(receipt)?)?;
         }
@@ -708,10 +797,11 @@ pub(super) async fn sweep(repo: &Path, dry_run: bool) -> Result<usize> {
 /// A merged parent no longer blocks the child. Retarget only after Git proves
 /// that the parent's merge commit is reachable from main, under the child's
 /// own workflow lease. Full child verification runs after rediscovery.
-async fn reconcile_parent(repo: &Path, pr: &adoption::AdoptedPr, dry_run: bool) -> Result<bool> {
+pub(super) async fn reconcile_parent(repo: &Path, pr: &adoption::AdoptedPr, dry_run: bool) -> Result<bool> {
     if pr.ready_for_review() {
         return Ok(false);
     }
+    if !manual_routing::allowed(repo,&pr.repository,pr.pr,pr.source_issue).await {return Ok(false);}
     let (ok, raw, _) = run(
         &gh_bin(),
         &[
@@ -744,7 +834,7 @@ async fn reconcile_parent(repo: &Path, pr: &adoption::AdoptedPr, dry_run: bool) 
     let Some(merge) = parents[0]["mergeCommit"]["oid"].as_str() else {
         return Ok(false);
     };
-    let (ok, _, _) = run("git", &["fetch", "origin", "main"], repo).await?;
+    let (ok, _, _) = workspace::preparation_git(repo, &["fetch", "--no-write-fetch-head", "origin", "main"]).await?;
     if !ok
         || !run(
             "git",
@@ -757,11 +847,17 @@ async fn reconcile_parent(repo: &Path, pr: &adoption::AdoptedPr, dry_run: bool) 
     {
         return Ok(false);
     }
+    let observed_main=run("git", &["rev-parse","origin/main"],repo).await?;
+    anyhow::ensure!(observed_main.0,"parent main identity unavailable");
+    let mut store=WorkflowStore::open(&workflow::path())?;
+    let fingerprint=crate::autoship_review::digest(format!("{}:{}",pr.head,observed_main.1.trim()).as_bytes());
+    let _=store.reconcile_integration(&pr.repository,pr.pr,&pr.branch,&pr.head,observed_main.1.trim(),&fingerprint,
+        crate::autoship_workflow::IntegrationReason::BaseChanged,chrono::Utc::now().timestamp_millis())?;
     let lock_path = run_lock_path().with_file_name(format!("self-improve-pr-{}.lock", pr.pr));
     let Some(_lock) = RunLock::try_acquire(&lock_path)? else {
         return Ok(false);
     };
-    let worktree = workflow::prepare_resume_worktree(repo, pr.pr, &pr.branch).await?;
+    let worktree = workflow::prepare_resume_worktree_at_head(repo, pr.pr, &pr.branch,Some(&pr.head)).await?;
     let contract = format!(
         "Retarget authorized child PR #{} after merged parent {}",
         pr.pr, pr.base
@@ -800,6 +896,8 @@ async fn reconcile_parent(repo: &Path, pr: &adoption::AdoptedPr, dry_run: bool) 
                 && row["isCrossRepository"].as_bool() == Some(false),
             "child changed before retarget"
         );
+        anyhow::ensure!(manual_routing::allowed(repo,&pr.repository,pr.pr,pr.source_issue).await,
+            "automatic parent routing held");
         let intent = guard.intent(OperationKind::RetargetPr)?;
         guard.validate_before_side_effect()?;
         let (ok, _, error) = run(
@@ -925,6 +1023,17 @@ mod tests {
 #[cfg(test)]
 mod fairness_tests {
     use super::*;
+    #[tokio::test]
+    async fn manual_target_reconciliation_pause_excludes_never_started_adoption() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("workflow.db");let fair=dir.path().join("fair.json");
+        let mut store=WorkflowStore::open(&path).unwrap();let paused=candidate(10);let id=paused.workflow_id().unwrap();
+        store.observe_adoption(&paused.repository,paused.pr,&paused.head,&serde_json::to_string(&paused).unwrap(),1).unwrap();
+        store.set_owner_pause(&id,"github:owner",0,true,2).unwrap();drop(store);
+        let chosen=select_from_inventory(dir.path(),vec![paused,candidate(20)],true,&path,&fair).await.unwrap().unwrap();
+        assert_eq!(chosen.pr,20);
+        assert!(WorkflowStore::open_read_only(&path).unwrap().unwrap().snapshot(&id).unwrap().is_none());
+        assert!(!fair.exists());
+    }
     fn candidate(pr: u64) -> adoption::AdoptedPr {
         adoption::AdoptedPr {
             repository: "owner/repo".into(),
@@ -938,6 +1047,18 @@ mod fairness_tests {
             body: "Preserve existing behavior".into(),
             dependency: adoption::Dependency::Main,
         }
+    }
+    #[test]
+    fn owner_input_invalidates_adopted_publication_on_unchanged_head() {
+        use crate::autoship_workflow::{Binding,Review,discord_ingress::DiscordOrigin,submission::{Request,Target,Milestone}};
+        let dir=tempfile::tempdir().unwrap();let mut store=WorkflowStore::open(&dir.path().join("workflow.db")).unwrap();let candidate=candidate(42);
+        let origin=DiscordOrigin {bot:11,owner:22,channel:33,message:44};
+        let id=store.submit_discord_authorized(&origin,&Request {repository:candidate.repository.clone(),target:Target::Pr(42),provider:None,until:Milestone::Merged},&"a".repeat(64),1).unwrap().admission.workflow;
+        let binding=Binding {head:candidate.head.clone(),contract:"contract".into(),evidence_hash:"evidence".into()};
+        store.register(&id,&candidate.branch,binding.clone(),2).unwrap();let lease=store.claim(&id,"worker",3,100).unwrap().unwrap();store.attach_pr_in_repo(&lease,&candidate.repository,42,4).unwrap();
+        store.record_review(&lease,&Review {reviewer:"adopted-publication-old".into(),binding,approved:true,evidence:"old structured receipt".into()},5).unwrap();assert!(publication_review(&store,&candidate).unwrap().is_some());
+        store.enqueue_owner_message(&DiscordOrigin {message:45,..origin},&id,"Change the behavior",None,6).unwrap();
+        assert!(publication_review(&store,&candidate).unwrap().is_none(),"historical review survived owner input despite unchanged head");
     }
     #[test]
     fn recovered_audit_cannot_revive_adopted_publication_approval() {

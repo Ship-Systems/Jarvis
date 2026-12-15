@@ -30,7 +30,9 @@ pub fn declared_policy_for(kind: RunKind) -> Result<Option<serde_json::Value>> {
 /// A run is a builder only when the autoship scope asked for one. Everything
 /// else (triage, ingest, wiki, Discord/Slack/phone turns) is a text run.
 pub fn run_kind_for(opts: &crate::ReasonerOpts) -> RunKind {
-    if opts.env.iter().any(|(key, _)| key == crate::autoship_scope::SCOPE_ENV) {
+    // #3491 — a full-mode turn is an interactive Claude Code session that
+    // may build; it gets the builder tier, not the 1 GiB text tier.
+    if opts.full_mode || opts.env.iter().any(|(key, _)| key == crate::autoship_scope::SCOPE_ENV) {
         RunKind::Builder
     } else {
         RunKind::Text
@@ -199,6 +201,7 @@ pub fn check_requirement(
     provider: &str,
     logger: Option<&Arc<crate::tool_audit::AuditLogger>>,
 ) -> Result<()> {
+    if let Some(logger)=logger {logger.dispatch_allowed()?;}
     let Some(logger) = logger.filter(|logger| logger.run_resources_required()) else {
         return Ok(());
     };
@@ -220,7 +223,15 @@ pub(crate) fn admission_failed(
     logger: Option<&Arc<crate::tool_audit::AuditLogger>>,
     phase: &str,
 ) -> Result<()> {
-    let observation = serde_json::json!({"phase":phase,"exhausted":true});
+    admission_failed_observation(provider,logger,serde_json::json!({"phase":phase,"exhausted":true}))
+}
+
+/// Preserve controller-observed capacity details without exposing policy paths.
+pub(crate) fn admission_failed_observation(
+    provider: &str,
+    logger: Option<&Arc<crate::tool_audit::AuditLogger>>,
+    observation: serde_json::Value,
+) -> Result<()> {
     if let Some(logger) = logger.filter(|logger| logger.is_protected()) {
         logger.resource_capacity_exhausted(&observation)?;
         logger.record_controller(serde_json::json!({"actor":"controller","kind":"run_resource_observation","provider":provider,"observation":observation}))?;
@@ -332,6 +343,12 @@ pub fn record_outcome(
 /// It never charges a model call. The caller owns output/time bounds and must
 /// record outcome before accepting verifier output.
 pub struct CommandGuard(crate::process_tree::ProcessGroup);
+/// Non-deserializable evidence from this command's actual admission callback.
+pub struct CommandAdmission {identity:serde_json::Value}
+impl CommandAdmission {pub fn identity(&self)->&serde_json::Value {&self.identity}}
+/// Kernel-verified evidence correlated with the same immutable admission.
+pub struct CommandQuiescence {evidence:serde_json::Value}
+impl CommandQuiescence {pub fn evidence(&self)->&serde_json::Value {&self.evidence}}
 impl CommandGuard {
     /// Confirm/audit readback and release the waiting command without billing
     /// a model call. Close child.stdin after this when no input is intended.
@@ -341,6 +358,14 @@ impl CommandGuard {
         logger: Option<&Arc<crate::tool_audit::AuditLogger>>,
     ) -> Result<()> {
         self.0.admit_command(label, logger).await
+    }
+    /// Publish durable correlation before the supervisor may release the command.
+    pub async fn admit_with_observer<F>(&self,label:&str,logger:Option<&Arc<crate::tool_audit::AuditLogger>>,
+        mut observer:F)->Result<()> where F:FnMut(&CommandAdmission)->Result<()>+Send {
+        self.0.admit_command_observed(label,logger,&mut |identity|observer(&CommandAdmission {identity:identity.clone()})).await
+    }
+    pub fn verified_quiescence(&self)->Result<CommandQuiescence> {
+        Ok(CommandQuiescence {evidence:self.0.verified_quiescence()?})
     }
     pub fn record_outcome(
         &self,
@@ -364,6 +389,27 @@ pub fn spawn_command(
     )?;
     guard.bind_resource_audit("verification", logger)?;
     Ok((child, CommandGuard(guard)))
+}
+
+/// Launch a raw verifier with receipts owned by a durable cleanup hold. No VM
+/// composition or inherited storage capability is added. Only pre-spawn work
+/// may return an error; admission installs the resource audit before release.
+pub fn spawn_command_at(command:&tokio::process::Command,logger:Option<&Arc<crate::tool_audit::AuditLogger>>,directory:&Path)
+    ->Result<(tokio::process::Child,CommandGuard)> {
+    check_requirement("verification",logger)?;
+    let (child,guard)=crate::process_tree::spawn_admitted_at(command,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),logger.is_some_and(|l|l.run_resources_required()),directory)?;
+    Ok((child,CommandGuard(guard)))
+}
+
+/// Record raw output in a separately retained controller directory before the
+/// supervisor exits. The capability is stripped from the sandboxed child.
+pub fn spawn_recorded_command_at(command:&tokio::process::Command,logger:Option<&Arc<crate::tool_audit::AuditLogger>>,directory:&Path,capture:&Path)
+    ->Result<(tokio::process::Child,CommandGuard)> {
+    check_requirement("verification",logger)?;
+    let (child,guard)=crate::process_tree::spawn_admitted_recorded_at(command,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),logger.is_some_and(|l|l.run_resources_required()),directory,capture)?;
+    Ok((child,CommandGuard(guard)))
 }
 
 fn build_policy_or_defer(policy: Result<serde_json::Value>, logger: Option<&Arc<crate::tool_audit::AuditLogger>>) -> Result<serde_json::Value> {
@@ -390,8 +436,55 @@ pub fn spawn_command_with_storage(command: &tokio::process::Command,
     Ok((child, CommandGuard(guard)))
 }
 
+/// CI owns this private directory across crashes; ProcessGroup never removes it.
+pub fn spawn_command_with_storage_at(command:&tokio::process::Command,
+    logger:Option<&Arc<crate::tool_audit::AuditLogger>>,files:&[std::fs::File],build_memory_mb:u64,
+    directory:&Path)->Result<(tokio::process::Child,CommandGuard)> {
+    check_requirement("verification",logger)?;
+    let policy=build_policy_or_defer(composed_native_policy(build_memory_mb,0),logger)?;
+    let (child,guard)=crate::process_tree::spawn_admitted_storage_at(command,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),logger.is_some_and(|l|l.run_resources_required()),
+        files,&policy,directory)?;
+    guard.bind_resource_audit("verification",logger)?;
+    Ok((child,CommandGuard(guard)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(target_os="linux")]
+    #[ignore = "requires isolated delegated systemd service with daemon subgroup"]
+    fn raw_verifier_cleanup_hold_survives_owner_drop_until_kernel_quiescence() {
+        crate::build_storage_ci_holds::with_test_registry(|root,_| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};
+                let source=root.join("source");let session=root.join("runtime");let target=root.join("target");
+                for path in [&source,&session,&target] {std::fs::create_dir(path).unwrap();}
+                let mut hold=crate::build_storage_ci_holds::Hold::begin(root,&source,&session,&target,&"a".repeat(64)).unwrap();
+                let mut command=tokio::process::Command::new("/usr/bin/python3");
+                command.args(["-I","-c","import os,sys; assert 'JARVIS_STORAGE_LEASE_FDS' not in os.environ; print('ready',flush=True); sys.stdin.readline()"])
+                    .env_clear().env("PATH","/usr/bin:/bin");
+                let (mut child,resources)=super::spawn_command_at(&command,None,hold.supervisor()).unwrap();
+                resources.admit_with_observer("raw_verifier_cleanup_test",None,|admission|hold.bind(admission)).await.unwrap();
+                let mut output=BufReader::new(child.stdout.take().unwrap());let mut ready=String::new();
+                output.read_line(&mut ready).await.unwrap();assert_eq!(ready,"ready\n");
+                assert!(!crate::build_storage_ci_holds::may_cleanup(&source).unwrap());
+                // Lose the controller's hold object while the admitted child
+                // is still live. Actual kernel evidence must retain the fence.
+                drop(hold);
+                assert!(crate::build_storage_ci_holds::reconcile_before_admission().is_err());
+                assert!(!crate::build_storage_ci_holds::may_cleanup(&target).unwrap());
+                child.stdin.take().unwrap().write_all(b"finish\n").await.unwrap();
+                assert!(child.wait().await.unwrap().success());
+                resources.record_outcome("raw_verifier_cleanup_test",None).unwrap();
+                resources.verified_quiescence().unwrap();
+                crate::build_storage_ci_holds::reconcile_before_admission().unwrap();
+                assert!(crate::build_storage_ci_holds::may_cleanup(&source).unwrap());
+                assert!(crate::build_storage_ci_holds::may_cleanup(&target).unwrap());
+            });
+        });
+    }
+
     /// Execute in an isolated delegated transient service, never the daemon unit.
     #[test]
     #[ignore = "requires isolated delegated systemd service with daemon subgroup"]
@@ -442,7 +535,8 @@ s.close();p.wait()
             }))
             .unwrap();
         let mut command = tokio::process::Command::new("/usr/bin/python3");
-        command.args(["-I", "-c", "print('actual observable value')"]);
+        command.args(["-I", "-c", "import os; assert 'JARVIS_RAW_VERIFIER_CAPTURE' not in os.environ; print('actual observable value')"])
+            .env("JARVIS_RAW_VERIFIER_CAPTURE","/nonexistent/untrusted-capture");
         let (mut child, guard) = spawn_command(&command, Some(&logger)).unwrap();
         guard.admit("verification", Some(&logger)).await.unwrap();
         drop(child.stdin.take());
@@ -507,4 +601,82 @@ s.close();p.wait()
         assert_eq!(blocked.load(Ordering::SeqCst), 1);
         assert!(logger.resource_capacity_seen());
     }
+}
+
+/// This is a point-in-time observation, never a reservation or live proof.
+#[derive(Debug, serde::Serialize)]
+pub struct Readiness {
+    pub status: String,
+    pub permits_attempt: bool,
+    pub live_verified: bool,
+    pub policy: Option<serde_json::Value>,
+    pub observation: Option<serde_json::Value>,
+}
+impl Readiness {
+    fn unavailable(status:&str)->Self {
+        Self{status:status.into(),permits_attempt:false,live_verified:false,policy:None,observation:None}
+    }
+    pub fn preflight(&self)->Result<()> {
+        anyhow::ensure!(self.permits_attempt,"workflow-resource:{}",self.status);
+        Ok(())
+    }
+
+    /// Configuration-only preflight for work whose executor obtains its own
+    /// reservation. This does not establish headroom or authorize a launch.
+    /// A larger workflow's physical-capacity refusal may be deferred to that
+    /// executor; invalid declarations, delegation and unknown inspection fail.
+    pub fn declaration_preflight(&self)->Result<()> {
+        if self.permits_attempt {return self.preflight();}
+        let observation=self.observation.as_ref();
+        let capacity=observation.is_some_and(|value|
+            value["status"]=="capacity-exhausted" && value["permits_attempt"]==false
+                && value["live_verified"]==false
+                && value["refusal"]["phase"]=="admission_failed"
+                && value["refusal"]["exhausted"]==true
+                && matches!(value["refusal"]["refusal_code"].as_str(),
+                    Some("host_headroom"|"aggregate_reservations"|"ancestor_headroom")));
+        anyhow::ensure!(self.status=="capacity-exhausted" && !self.live_verified
+            && self.policy.is_some() && capacity,"workflow-resource:{}",self.status);
+        Ok(())
+    }
+}
+
+pub async fn readiness()->Readiness {
+    match declared_policy() {
+        Ok(None)=>return Readiness::unavailable("declaration-missing"),
+        Err(_)=>return Readiness::unavailable("declaration-invalid"),
+        Ok(Some(_))=>(),
+    }
+    let policy=match crate::native_vm::readiness::builder_resource_policy() {
+        Ok(policy)=>policy,
+        Err(_)=>return Readiness::unavailable("native-build-envelope-invalid"),
+    };
+    let mut report=Readiness::unavailable("inspection-unavailable");
+    report.policy=Some(policy.clone());
+    // Execute only packaged controller code, isolated from Python environment
+    // without writing a helper, credentials or workflow directory. Preparation
+    // may reclaim file cache at a limiting ancestor, with a shared rate limit.
+    let mut command=tokio::process::Command::new("/usr/bin/python3");
+    command.args(["-I","-c",include_str!("../../../scripts/run-resource-scope.py"),"--prepare"])
+        .arg(policy.to_string()).env_clear().stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let output=match tokio::time::timeout(std::time::Duration::from_secs(5),command.output()).await {
+        Ok(Ok(output)) if output.status.success() && output.stdout.len()<=65536=>output,
+        Err(_)=>{report.status="inspection-timeout".into();return report;},
+        _=>return report,
+    };
+    let value:serde_json::Value=match serde_json::from_slice(&output.stdout) {Ok(value)=>value,Err(_)=>return report};
+    if let Some(event)=value.get("reclaim") {
+        tracing::info!(ancestor_reclaim=%event,"resource ancestor cache preparation");
+    }
+    let Some(status)=value["status"].as_str() else {return report};
+    let permits=match status {
+        "available"=>true,
+        "capacity-unverified" if value["reason"]=="controller-initialization-required"=>true,
+        "declaration-invalid"|"declaration-exceeds-service"|"delegation-unavailable"|
+        "inspection-busy"|"capacity-exhausted"|"inspection-unavailable"=>false,
+        _=>return report,
+    };
+    if value["live_verified"]!=false || value["permits_attempt"]!=permits {return report;}
+    report.status=status.into();report.permits_attempt=permits;report.observation=Some(value);
+    report
 }

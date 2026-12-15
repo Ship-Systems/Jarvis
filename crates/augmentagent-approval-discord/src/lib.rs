@@ -9,12 +9,20 @@
 //! still `pending`, across daemon restarts, unlimited timeouts.
 
 pub mod attachments;
+pub mod autonomy;
+pub mod imessage_owner;
+pub mod imessage_owner_control;
 pub mod compute_inputs;
 pub mod conversation;
+pub mod conversation_card;
 pub mod interaction;
+pub mod owner_text;
+#[cfg(test)]
+mod yolo_isolation_tests;
 pub mod voice_bridge;
 pub mod voice_tool;
 mod broker;
+mod crm_cmd;
 mod custom_id;
 mod event_handler;
 mod journal_cmd;
@@ -24,12 +32,18 @@ mod nudge;
 pub mod owner_alerts;
 // #1292 — the shared owner-command registry (Discord triggers, Slack mapping).
 pub mod owner_commands;
+// #2914 — archive owner Discord images to S3; delete a turn's image temp files.
+pub mod owner_images;
 pub mod phone;
+pub mod autoship;
+pub mod nonce;
 pub mod phone_delivery;
 mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
 pub mod register;
+pub mod rework;
+pub mod relay;
 mod status_bus;
 mod surface;
 mod presets;
@@ -43,10 +57,12 @@ pub mod sync;
 pub mod timeparse;
 
 pub use broker::{DiscordApprovalBroker, DiscordConfig};
+pub use conversation_card::{dashboard_public_base, ConversationReader, ConversationSnapshot};
 // #501 — `append_envelope_markers` is shared with the CLI's Back-to-queue
 // repost so it renders the same To/cc/bcc decoration as the Revise repost.
 pub use event_handler::{append_envelope_markers, chunk_for_discord, edit_card_for_action, note_compose_card};
 pub use event_handler::{fetch_owner_history, interrupted_turn_target, INTERRUPTED_TURN_NOTICE};
+pub use crm_cmd::{web_crm_reply, CRM_NO_WIKI, CRM_TEXT_USAGE};
 pub use journal_cmd::{parse_journal_command, JournalCmd, JOURNAL_NOT_CONFIGURED, JOURNAL_USAGE};
 // #35 Phase 5: the email channel appends the needs-input marker to the
 // persisted draft via this; the card decodes it on render. `NeedsInput` is
@@ -57,22 +73,35 @@ pub use layout::{
 };
 // #785: the drafter emits the assumed-facts marker; the channel splits it off
 // the Gmail body and the card renders it as the "⚠ Assumes" field.
-pub use layout::{append_assumes_marker, split_assumes, strip_assumes_for_send};
+pub use layout::{append_assumes_marker, split_assumes, strip_assumes_for_send, unwrap_code_fence, unwrap_fenced_draft};
+// #2014: the DM compose paths attach the register warning via
+// `register::attach_dm_register_warning`; the card renders it as "⚠️ Register".
+pub use layout::{append_register_warning, split_register};
 // #501 — scheduled-notice layout, for brokers/tests outside this crate.
 pub use layout::{scheduled_notice_message, schedule_modal, SCHEDULE_CUSTOM_VALUE};
 pub use layout::reminder_buttons;
 pub use layout::auto_rsvp_notice_message;
 pub use loops::{
-    handle_loop_command, match_loop_prefix, max_active_per_user, min_interval_secs,
+    handle_loop_command_with_model, handle_loop_command, match_loop_prefix, max_active_per_user, min_interval_secs,
     next_cron_firing_ms, normalize_and_validate_cron, parse_interval, pause_after_failures,
     validate_tz, LoopCommandParser, LoopPoster, LoopRunner, LoopScheduler, ParsedLoop,
 };
+// #2817 — loops and reminders in Jarvis Dashboard threads.
+pub use loops::{
+    handle_loop_command_on, handle_web_text, is_web_loop_text, parse_one_shot_reminder, parse_web_loop_ref,
+    resolve_web_reminder, web_loop_ref, WebAwareLoopPoster, WebReminderOutcome, WEB_LOOP_CHANNEL,
+};
 // #1292 — Slack's loop command reuses the deterministic grammar and checks.
 pub use loops::{parse_create_args, validate_parsed};
+// #2246 — loop findings emailed to allowlisted owner addresses.
+pub use loops::{
+    own_send_addresses, parse_self_send_allowlist, self_send_allowed, self_send_allowlist, validate_prompt_file,
+    LoopMailer, SELF_SEND_ENV,
+};
 pub use nudge::NudgeScheduler;
 pub use status_bus::{StatusBus, StatusChanged};
 pub use surface::{ApprovalSurface, ComposedSurface};
-pub use presets::{Preset, MAX_REDRAFT_ITERATIONS, PRESETS};
+pub use presets::{redraft, refine as quick_refine, Preset, Refine, MAX_REDRAFT_ITERATIONS, PRESETS};
 // #1289 — what the Slack approval surface reuses unchanged from the Discord
 // card: the needs-input feedback shape and the Revise-result header.
 pub use layout::{fill_feedback, revise_result_prefix};
@@ -80,6 +109,8 @@ pub use sync::{
     deciding, deciding_surface, ApprovalCardSurface, CardSurfaces, MultiSurfaceBroker,
     SyncingActionHandler,
 };
+// Shared owner-attachment policy is also consumed by WhatsApp.
+pub use augmentagent_docs::{extract_text, inbound};
 
 use async_trait::async_trait;
 use augmentagent_store::Email;
@@ -115,6 +146,8 @@ pub enum ApprovalActionOutcome {
         organizer_account: String,
         event_id: String,
         html_link: Option<String>,
+        /// #2514 — the Meet join URL (`--meet true`), for follow-up messages.
+        join_url: Option<String>,
         /// A repeated Approve recovered the saved receipt; no new write/nudge.
         already_existed: bool,
     },
@@ -125,8 +158,22 @@ pub enum ApprovalActionOutcome {
         response: String,
         summary: String,
     },
+    /// #2039 — a `calendar reschedule` card was approved: the event is at
+    /// its new time (`already_there` when it already was; nothing written).
+    CalendarRescheduled {
+        account: String,
+        summary: String,
+        /// Human local time of the new slot, e.g. "Tue Nov 18 15:00–15:30 EST".
+        when: String,
+        notified: bool,
+        already_there: bool,
+    },
     /// A signed PDF was published, or its immutable receipt recovered.
     DocumentSigned { receipt: String, already_existed: bool, output: Option<(std::path::PathBuf, String)> },
+    /// #1765 — approved on a platform with no sender (WhatsApp archive cards):
+    /// nothing was sent. `text` is what the owner pastes; `link` opens the
+    /// chat when one is addressable. The archive later confirms the send.
+    ManualSendReady { text: String, link: Option<String> },
     /// Skip succeeded — draft deleted, action marked Rejected.
     Skipped,
     /// Revise succeeded — a new draft was created and should be re-posted as
@@ -163,12 +210,22 @@ pub enum ApprovalError {
     Serenity(#[from] serenity::Error),
     #[error("not ready")]
     NotReady,
+    /// #1833 — the broker has no surface for this kind of post.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
 }
 
 /// Post a fresh approval card to Discord. Non-blocking: returns once the
 /// Discord API round-trip finishes, not when the user clicks a button.
 #[async_trait]
 pub trait ApprovalBroker: Send + Sync {
+    /// Dynamic surfaces must not count a disabled transport as successful delivery.
+    fn is_available(&self)->bool {true}
+    /// A mirror may use Discord's native output IDs for generic notifications.
+    fn can_post_notices(&self)->bool {true}
+    async fn post_imessage_owner_health(&self,id:i64,status:&str)->Result<(),ApprovalError> {
+        self.post_digest("iMessage delivery needs attention",&imessage_owner::health_description(id,status)).await
+    }
     async fn post_owner_alert(&self, _notice: &augmentagent_store::alert_schedule::AlertNotice)
         -> Result<String,ApprovalError> {
         Err(ApprovalError::Discord("owner alerts are not supported by this broker".into()))
@@ -274,6 +331,50 @@ pub trait ApprovalBroker: Send + Sync {
     ) -> Result<(), ApprovalError> {
         let _ = (channel_id, message_id);
         Ok(())
+    }
+
+    /// #1833 D6 — the card for an active trusted contact whose message the
+    /// autonomy gate held back, with `note` (the reason) shown on it. The
+    /// default ignores the note and posts the plain card; every sender who
+    /// is not an active trusted contact gets plain [`Self::post_approval`]
+    /// from the gate, never this (NG6).
+    async fn post_approval_noted(
+        &self,
+        action_id: &str,
+        email: &Email,
+        draft: &str,
+        note: &str,
+    ) -> Result<(), ApprovalError> {
+        let _ = note;
+        self.post_approval(action_id, email, draft).await
+    }
+
+    /// #1833 D10 — whether [`Self::post_autonomy_notice`] can reach the
+    /// owner. The gate refuses to act while this is false, so a deployment
+    /// without a notice surface never runs autonomously.
+    fn can_post_autonomy_notice(&self) -> bool {
+        false
+    }
+
+    /// #1833 D10 — the notice after a plan ran without a click (Undo /
+    /// Pause this person / Pause all). Returns the posted message id. The
+    /// default cannot deliver it.
+    async fn post_autonomy_notice(
+        &self,
+        notice: &autonomy::AutonomyNotice,
+    ) -> Result<String, ApprovalError> {
+        let _ = notice;
+        Err(ApprovalError::Unsupported("autonomy notices".into()))
+    }
+
+    /// #1833 D3 — "Trusted contacts changed": config alerts plus a Confirm
+    /// per newly pending contact. The default posts the text as a digest
+    /// (no buttons; `augmentagent trust confirm <slug>` still works).
+    async fn post_trust_notice(
+        &self,
+        notice: &autonomy::TrustNotice,
+    ) -> Result<(), ApprovalError> {
+        self.post_digest("Trusted contacts changed", &notice.text()).await
     }
 }
 
@@ -404,6 +505,16 @@ pub trait ApprovalActionHandler: Send + Sync {
 
     /// #1224 — "Decline" on a calendar auto-accept notice: replace the
     /// automatic answer with a decline. Default: unsupported.
+    /// #3491 (spec D6) — replace a pending card's draft with exactly `text`
+    /// and post the card again. Used by `augmentagent approvals set-text`
+    /// from a rework thread; not the Revise button's model redraft.
+    async fn set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        let _ = (action_id, text);
+        ApprovalActionOutcome::Failed {
+            message: "set-text is not supported by this handler".into(),
+        }
+    }
+
     async fn calendar_decline(&self, action_id: &str) -> ApprovalActionOutcome {
         let _ = action_id;
         ApprovalActionOutcome::Failed {
@@ -437,7 +548,37 @@ pub trait ApprovalActionHandler: Send + Sync {
 /// there (#132 / #201).
 #[async_trait]
 pub trait QueryHandler: Send + Sync {
+    fn turn_cancellation(&self,_session_id:&str)->Option<tokio_util::sync::CancellationToken> {None}
+    /// A deterministic command from an already authenticated owner surface.
+    async fn owner_command(&self,ctx:&AuditCtx,text:&str)->Option<String> {
+        if let Some(channel)=ctx.channel_id {self.model_command_in_guild(ctx.guild_id,channel.get(),text).await} else {None}
+    }
+    fn autoship_bound(&self, _context: &autoship::Context) -> anyhow::Result<bool> { Ok(false) }
+    /// Called only after the gateway verifies the configured owner's private DM.
+    /// A durable acknowledgement must be claimed before returning its nonce.
+    async fn autoship_command(&self, _context: &autoship::Context, _text: &str) -> anyhow::Result<Option<autoship::Reply>> {
+        Ok(Some(autoship::Reply { content: "Autoship is unavailable in this connection.".into(), nonce: None }))
+    }
+    fn autoship_acknowledged(&self, _context: &autoship::Context, _message: u64) -> anyhow::Result<()> { Ok(()) }
+    fn autoship_pending(&self, _bot: u64, _owner: u64) -> anyhow::Result<Vec<autoship::Context>> { Ok(Vec::new()) }
+    fn autoship_claim_ack(&self, _context: &autoship::Context) -> anyhow::Result<Option<autoship::Reply>> { Ok(None) }
+    fn autoship_ack_uncertain(&self,_bot:u64,_owner:u64)->anyhow::Result<Vec<autoship::UncertainAcknowledgement>> {Ok(Vec::new())}
+    fn autoship_progress_uncertain(&self,_bot:u64,_owner:u64)->anyhow::Result<Vec<autoship::UncertainProgress>> {Ok(Vec::new())}
+    fn autoship_progress_pending(&self,_bot:u64,_owner:u64)->anyhow::Result<Vec<autoship::ProgressDelivery>> {Ok(Vec::new())}
+    fn autoship_progress_claim(&self,_delivery:&autoship::ProgressDelivery)->anyhow::Result<Option<autoship::Reply>> {Ok(None)}
+    fn autoship_progress_confirm(&self,_delivery:&autoship::ProgressDelivery,_message:u64)->anyhow::Result<()> {Ok(())}
+    /// Park a definitely rejected progress send for a persisted retry.
+    fn autoship_progress_defer(&self,_delivery:&autoship::ProgressDelivery,_retry_after_ms:Option<i64>)->anyhow::Result<()> {Ok(())}
+    /// Status message a claimed progress send must edit, if any.
+    fn autoship_progress_edit_target(&self,_delivery:&autoship::ProgressDelivery)->anyhow::Result<Option<u64>> {Ok(None)}
+    /// The status message no longer exists remotely.
+    fn autoship_progress_status_lost(&self,_delivery:&autoship::ProgressDelivery)->anyhow::Result<()> {Ok(())}
     async fn answer(&self, ctx: &AuditCtx, question: &str) -> anyhow::Result<String>;
+
+    /// #2812 — whether the native provider named `provider` ("claude",
+    /// "codex") can serve an owner turn right now (not on a cooldown).
+    /// A surface falls back down the chain when it cannot.
+    fn native_provider_ready(&self, _provider: &str) -> bool { true }
 
     /// Attach the private voice-tool endpoint after the Discord gateway has
     /// connected. Non-voice query handlers keep the default no-op behavior.
@@ -484,8 +625,45 @@ pub trait QueryHandler: Send + Sync {
         self.model_command(channel_id, text).await
     }
 
+    /// #2208 — owner text commands other than `/model` (`/search`). Called
+    /// after the owner allowlist check and before attachment download or
+    /// history collection. `Some` for every message whose first token is a
+    /// command this handler owns, valid or not; `None` for anything else.
+    async fn owner_text_command(
+        &self,
+        _cx: owner_text::OwnerCommandCtx,
+        _text: &str,
+    ) -> Option<owner_text::OwnerCommandOutcome> {
+        None
+    }
+
+    /// #2874 — whether `text` typed in a Jarvis Dashboard thread is one of
+    /// this handler's owner commands. Must be pure: the runner asks this
+    /// before it claims the turn, and runs the command only once the claim
+    /// proves the turn was not cancelled while queued.
+    fn is_web_owner_command(&self, _text: &str) -> bool {
+        false
+    }
+
+    /// #2874 — run an owner command typed in Jarvis Dashboard thread
+    /// `thread_id` as turn `turn_id`, with no model call. Called only for
+    /// text [`Self::is_web_owner_command`] accepted, and only after the
+    /// turn was claimed, because a command may change state. `Some` is the
+    /// reply, stored as the turn's answer.
+    async fn web_owner_command(&self, _thread_id: &str, _turn_id: &str, _text: &str) -> Option<String> {
+        None
+    }
+
+    /// #2219 — the first line of every message posted for a yolo turn.
+    fn yolo_tag(&self) -> String {
+        "[yolo]".into()
+    }
+
     /// Model selected for a new scheduled loop in this conversation.
     async fn selected_model(&self, _channel_id: u64) -> Result<Option<String>, String> { Ok(None) }
+    /// #3491 — the daemon's state directory, from the shared resolver (this
+    /// crate cannot link it). `None` disables features that store files there.
+    fn state_dir(&self) -> Option<std::path::PathBuf> { None }
 }
 
 /// Per-request audit context handed to [`QueryHandler::answer`].
@@ -497,6 +675,7 @@ pub trait QueryHandler: Send + Sync {
 /// real notifier from these bits, since this crate cannot depend on
 /// `augmentagent-channel-core`'s `AuditNotifier` trait without a
 /// workspace cycle.
+#[derive(Clone)]
 pub struct AuditCtx {
     pub session_id: String,
     pub guild_id: Option<u64>,
@@ -519,3 +698,5 @@ impl AuditCtx {
         }
     }
 }
+
+pub use process_loops::handle as handle_process_command;

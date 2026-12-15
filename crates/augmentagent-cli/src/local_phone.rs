@@ -180,7 +180,7 @@ pub fn spawn(
         io.clone(),
         wiki.clone(),
         Arc::new(|_| Ok(None)),
-    ));
+    ).with_attention_provider(Arc::new(crate::phone_attention::PhoneAttention::new(store.clone()))));
     let registration = endpoint.router.register("cli", bridge)?;
     let handler = Arc::new(LocalHandler {
         endpoint,
@@ -254,7 +254,8 @@ mod tests {
     }
     #[tokio::test]
     async fn private_daemon_commands_and_text_persist_without_number_history_or_redial() {
-        let dir = tempfile::tempdir().unwrap();
+        // Unix socket paths must fit even when managed build TMPDIR is long.
+        let dir = augmentagent_test_support::canonical_tempdir("phone-").unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
         let origin = origin().unwrap();

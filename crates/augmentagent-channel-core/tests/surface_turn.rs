@@ -629,3 +629,216 @@ async fn a_refusal_after_submission_still_latches_the_conversation() {
     assert!(blocked.to_string().contains("uncertain turn"), "{blocked}");
     assert_eq!(provider.calls().len(), 1);
 }
+
+// #1774 — a deploy restart SIGTERMs the provider mid-turn (after submission).
+// That is our host, not the provider and not an uncertain session: the turn
+// closes as interrupted (consumed, never re-run), the conversation is not
+// latched, the error stays typed for the surface's wording, and the next turn
+// resumes the same native session.
+async fn interrupt_after_submission(store: &Store, turn: &SurfaceTurnRef) -> anyhow::Error {
+    use augmentagent_channel_core::native_session::CURRENT;
+    run_surface_turn(
+        store,
+        SurfaceTurnRequest { turn, history: "", current: "text my cousin", cwd: "/w" },
+        || Ok(None),
+        None,
+        |_prompt| async move {
+            let session = CURRENT.with(Arc::clone);
+            let lease = session.begin(ProviderKind::Claude)?;
+            lease.mark_submitting();
+            Err(augmentagent_channel_core::reasoner::interrupted_error("claude", 15))
+        },
+    )
+    .await
+    .unwrap_err()
+}
+
+async fn a_host_signal_interrupts_without_wedging(chat: SurfaceConversationRef) {
+    use augmentagent_channel_core::reasoner::ReasonerError;
+    let (_dir, store) = store();
+    let provider = RecordingNativeProvider::new(ProviderKind::Claude);
+    let first = SurfaceTurnRef::new(chat.clone(), "c:1").unwrap();
+    answered(run(&store, &provider, &first, "", "one", None, None).await.unwrap());
+    let bound = store.surface_conversation(&chat).unwrap().unwrap();
+
+    let stopped = SurfaceTurnRef::new(chat.clone(), "c:2").unwrap();
+    let error = interrupt_after_submission(&store, &stopped).await;
+    assert!(
+        matches!(ReasonerError::find_in(&error), Some(ReasonerError::Interrupted { signal: 15, .. })),
+        "the surface must still see the typed error: {error:#}"
+    );
+    let binding = store.surface_conversation(&chat).unwrap().unwrap();
+    assert!(!binding.uncertain, "a host signal must not latch the conversation");
+    assert_eq!(binding.native_session_id, bound.native_session_id);
+    let state = store.surface_turn_state(&stopped).unwrap().unwrap();
+    assert_eq!(state.status, SurfaceTurnStatus::Uncertain);
+    assert_eq!(state.resolution, Some(SurfaceTurnResolution::Interrupted));
+    if chat.account().platform().as_str() == "discord" {
+        assert!(store.discord_turn_interrupted(chat.conversation_id(), "c:2").unwrap());
+        assert!(!store.discord_turn_interrupted(chat.conversation_id(), "c:1").unwrap());
+        assert!(store.interrupt_pending_discord_turns().unwrap().is_empty());
+    }
+
+    let next = SurfaceTurnRef::new(chat.clone(), "c:3").unwrap();
+    let answer = answered(run(&store, &provider, &next, "", "three", None, None).await.unwrap());
+    assert!(answer.contains("turn=2"), "{answer}");
+    assert!(provider.calls()[1].resumed);
+    let replay = run(&store, &provider, &stopped, "", "again", None, None).await.unwrap_err();
+    assert!(replay.to_string().contains("already submitted"), "{replay}");
+    assert_eq!(provider.calls().len(), 2, "the interrupted turn is never re-run");
+}
+
+#[tokio::test]
+async fn a_host_signal_interrupts_a_discord_turn_without_wedging_the_channel() {
+    a_host_signal_interrupts_without_wedging(discord_channel()).await;
+}
+
+#[tokio::test]
+async fn a_host_signal_interrupts_a_slack_turn_without_wedging_the_thread() {
+    a_host_signal_interrupts_without_wedging(slack("C00000010", Some("1700000000.001000"))).await;
+}
+
+// #3276 — which failures of a ready provider retry on the fallback route.
+async fn fail_ready_provider(
+    store: &Store,
+    turn: &SurfaceTurnRef,
+    selected: Option<ProviderKind>,
+    submitted: bool,
+    error: fn() -> anyhow::Error,
+) -> (anyhow::Result<SurfaceTurnOutcome>, usize) {
+    use augmentagent_channel_core::native_session::CURRENT;
+    use augmentagent_channel_core::surface_turn::run_surface_turn_with_fallback;
+    let calls = AtomicUsize::new(0);
+    let calls = &calls;
+    let outcome = run_surface_turn_with_fallback(
+        store,
+        SurfaceTurnRequest { turn, history: "", current: "hello", cwd: "/w" },
+        || Ok(selected),
+        |_| true,
+        None,
+        |_prompt| async move {
+            if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Ok("fallback answered".to_string());
+            }
+            if submitted {
+                let session = CURRENT.with(Arc::clone);
+                let lease = session.begin(ProviderKind::Claude)?;
+                lease.mark_submitting();
+            }
+            Err(error())
+        },
+        || async { Ok("earlier history".to_string()) },
+    )
+    .await;
+    (outcome, calls.load(Ordering::SeqCst))
+}
+
+fn unavailable() -> anyhow::Error {
+    augmentagent_channel_core::ReasonerError::Unavailable {
+        provider: "claude".into(),
+        message: "OAuth session expired".into(),
+    }
+    .into()
+}
+
+#[tokio::test]
+async fn a_ready_provider_that_fails_provider_side_is_retried_once_on_the_fallback_route() {
+    let (_dir, store) = store();
+    let turn = SurfaceTurnRef::new(slack("C1", None), "u1").unwrap();
+    let (outcome, calls) = fail_ready_provider(&store, &turn, None, false, unavailable).await;
+    assert_eq!(answered(outcome.unwrap()), "fallback answered");
+    assert_eq!(calls, 2);
+    // The turn is consumed and the conversation is free for the next one.
+    let provider = RecordingNativeProvider::new(ProviderKind::Claude);
+    let next = SurfaceTurnRef::new(slack("C1", None), "u2").unwrap();
+    answered(run(&store, &provider, &next, "", "again", None, None).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_failure_that_may_have_done_work_is_not_retried() {
+    let (_dir, store) = store();
+    // A timeout: the call ran for as long as the watchdog allowed.
+    let turn = SurfaceTurnRef::new(slack("C1", None), "u1").unwrap();
+    let (outcome, calls) = fail_ready_provider(&store, &turn, None, false, || {
+        augmentagent_channel_core::ReasonerError::Timeout { provider: "claude".into(), secs: 600 }.into()
+    })
+    .await;
+    assert!(outcome.is_err());
+    assert_eq!(calls, 1);
+    // Not a provider failure at all.
+    let turn = SurfaceTurnRef::new(slack("C2", None), "u1").unwrap();
+    let (outcome, calls) =
+        fail_ready_provider(&store, &turn, None, false, || anyhow::anyhow!("tool crashed")).await;
+    assert!(outcome.is_err());
+    assert_eq!(calls, 1);
+    // Submitted to the native CLI: the session is uncertain.
+    let turn = SurfaceTurnRef::new(slack("C3", None), "u1").unwrap();
+    let (outcome, calls) = fail_ready_provider(&store, &turn, None, true, unavailable).await;
+    assert!(outcome.is_err());
+    assert_eq!(calls, 1);
+    // A conversation set to another provider stays on it.
+    let turn = SurfaceTurnRef::new(slack("C4", None), "u1").unwrap();
+    let (outcome, calls) =
+        fail_ready_provider(&store, &turn, Some(ProviderKind::Codex), false, unavailable).await;
+    assert!(outcome.is_err());
+    assert_eq!(calls, 1);
+}
+
+
+/// #3406 — a claimed turn hands its five surface keys to the running chat
+/// turn before the agent runs; the legacy route, which never claims, leaves
+/// them unset.
+#[tokio::test]
+async fn a_claimed_turn_gives_the_chat_turn_its_surface_keys() {
+    use augmentagent_channel_core::chat_turn::{current, ChatTurn};
+    let (_dir, store) = store();
+    let provider = RecordingNativeProvider::new(ProviderKind::Claude);
+    let turn = SurfaceTurnRef::new(slack("C00000001", Some("1700000000.000100")), "slack:keys").unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let chat = ChatTurn::new("hi", None);
+    let outcome = chat
+        .scope(run_surface_turn(
+            &store,
+            SurfaceTurnRequest { turn: &turn, history: "", current: "hi", cwd: "/wiki" },
+            || Ok(None),
+            None,
+            |prompt| {
+                let seen = Arc::clone(&seen);
+                let provider = &provider;
+                let turn = &turn;
+                async move {
+                    *seen.lock().unwrap() = current().and_then(|t| t.keys());
+                    provider.call(&opts(turn), &prompt).await
+                }
+            },
+        ))
+        .await
+        .unwrap();
+    answered(outcome);
+    let keys = seen.lock().unwrap().clone().expect("claimed turn sets keys");
+    assert_eq!(keys.platform, "slack");
+    assert_eq!(keys.account_id, "team:T00000001");
+    assert_eq!(keys.conversation_id, "C00000001");
+    assert_eq!(keys.thread_id, "1700000000.000100");
+    assert_eq!(keys.turn_id, "slack:keys");
+
+    let legacy = SurfaceTurnRef::new(slack("D00000009", None), "slack:legacy").unwrap();
+    let unclaimed = Arc::new(Mutex::new(Some(Default::default())));
+    let chat = ChatTurn::new("now", None);
+    chat.scope(run_surface_turn(
+        &store,
+        SurfaceTurnRequest { turn: &legacy, history: "", current: "now", cwd: "/wiki" },
+        || Ok(Some(ProviderKind::Qwen)),
+        None,
+        |_prompt| {
+            let unclaimed = Arc::clone(&unclaimed);
+            async move {
+                *unclaimed.lock().unwrap() = current().and_then(|t| t.keys());
+                Ok("legacy".to_string())
+            }
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(*unclaimed.lock().unwrap(), None);
+}
