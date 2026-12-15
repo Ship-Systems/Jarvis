@@ -973,6 +973,19 @@
     "evidence": null
   },
   {
+    "id": "cli:recall",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux exposes augmentagent recall guide; it prints the read-only recall-tool guide.",
+    "macos_target": "Mac exposes augmentagent recall guide with the same output.",
+    "prerequisites": [
+      "Rust CLI"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/3474",
+    "test_plan": "Run augmentagent recall guide on both hosts and compare its output with schema/recall-guide.md.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:model-tool",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent model-tool; record its command-specific effects and authorization.",
@@ -983,6 +996,20 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
     "test_plan": "Run augmentagent model-tool --help on both hosts, then add a synthetic behavior/guard test for this command.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:gateway",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux exposes augmentagent gateway; it prints the OmniRoute environment for the interactive claude/codex wrappers.",
+    "macos_target": "Mac exposes augmentagent gateway with the same environment output for the wrappers.",
+    "prerequisites": [
+      "Rust CLI",
+      "OmniRoute gateway configuration or synthetic fixtures"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1666",
+    "test_plan": "Run augmentagent gateway --help on both hosts and the gateway_cmd unit tests; check env output against a synthetic config.",
     "status": "unverified",
     "evidence": null
   },
@@ -1591,6 +1618,20 @@
     "evidence": null
   },
   {
+    "id": "installer:install-gateway-wrappers.sh",
+    "source": "scripts/install-gateway-wrappers.sh",
+    "linux_baseline": "Linux install-gateway-wrappers.sh writes the claude-omniroute and codex-omniroute wrappers into ~/.local/bin.",
+    "macos_target": "Mac install-gateway-wrappers.sh writes the same wrappers idempotently without changing unrelated files.",
+    "prerequisites": [
+      "Rust CLI",
+      "private test home"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1666",
+    "test_plan": "Run scripts/tests/gateway_wrappers_test.py in a disposable home on Linux and macOS.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "installer:install-autoship-worker-host.sh",
     "source": "scripts/install-autoship-worker-host.sh",
     "linux_baseline": "Linux install-autoship-worker-host.sh installs the worker-only host's managed timers (worker updater, autopr-health, disk prune, stale-PR sweep, Discord relay, provider CLI login refresh) on the pinned build; it refuses unless the host role is worker-only.",
@@ -1703,6 +1744,20 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1245",
     "test_plan": "Run install-git-hooks.sh against stubbed systemd and launchd in a disposable home; check file, state and rollback.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "installer:install-log-rotate.sh",
+    "source": "scripts/install-log-rotate.sh",
+    "linux_baseline": "Linux log rotation is provided by the existing housekeeping timer.",
+    "macos_target": "Mac install-log-rotate.sh installs a daily launchd agent that runs log rotation without changing unrelated services.",
+    "prerequisites": [
+      "release binary",
+      "private test home"
+    ],
+    "owner_issue": "https://example.com/issues/2600",
+    "test_plan": "Run scripts/tests/log_rotate_installer_test.py against stubbed launchd in a disposable home; check file, schedule and rollback.",
     "status": "unverified",
     "evidence": null
   },
@@ -1894,6 +1949,20 @@
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1250",
     "test_plan": "Run scheduled_sync_installers_test for uninstall-finance-sync.sh in a disposable home, then verify two real Mac triggers and sleep/wake behavior.",
     "status": "in_progress",
+    "evidence": null
+  },
+  {
+    "id": "installer:uninstall-log-rotate.sh",
+    "source": "scripts/uninstall-log-rotate.sh",
+    "linux_baseline": "Linux log rotation is provided by the existing housekeeping timer.",
+    "macos_target": "Mac uninstall-log-rotate.sh unloads and removes only the daily log-rotation launchd agent.",
+    "prerequisites": [
+      "private test home",
+      "stubbed launchd"
+    ],
+    "owner_issue": "https://example.com/issues/2600",
+    "test_plan": "Run scripts/tests/log_rotate_installer_test.py against stubbed launchd in a disposable home; check file, schedule and rollback.",
+    "status": "unverified",
     "evidence": null
   },
   {
@@ -4514,6 +4583,34 @@
     "evidence": null
   },
   {
+    "id": "route:web/replay:GET:/web/discord-turns/:msg/replay",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/discord-turns/:msg/replay with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/discord-turns/:msg/replay with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/discord-turns/:msg/replay in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/replay:GET:/web/discord-turns/:msg/replay/:rec/frames/:file",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/discord-turns/:msg/replay/:rec/frames/:file with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/discord-turns/:msg/replay/:rec/frames/:file with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/discord-turns/:msg/replay/:rec/frames/:file in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:web/activity:GET:/web/turns/:id/activity",
     "source": "src/web/activity.ts",
     "linux_baseline": "Linux dashboard serves GET /web/turns/:id/activity with its current auth and response contract.",
@@ -4538,6 +4635,34 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise GET /web/turns/:id/live in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/live:GET:/web/discord-turns/:msg/live",
+    "source": "src/web/live.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/discord-turns/:msg/live with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/discord-turns/:msg/live with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/discord-turns/:msg/live in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/live:GET:/web/discord-turns/:msg",
+    "source": "src/web/live.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/discord-turns/:msg with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/discord-turns/:msg with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/discord-turns/:msg in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },
