@@ -9,19 +9,21 @@
   <section class="bg-gray-900 border border-gray-800 rounded-lg p-6 space-y-4">
     <h2 class="font-semibold">Connected accounts</h2>
     <p class="text-sm text-gray-400">Add another account with the same button. Use a private browser window or switch accounts on the sign-in page. Lower priority numbers run first; OmniRoute tries the next enabled account when one is unavailable.</p>
-    <div class="flex gap-3 flex-wrap">
+    <% if (writable) { %><div class="flex gap-3 flex-wrap">
       <% for (const provider of ['claude','codex']) { %>
       <form action="/model-accounts/connect" method="post"><input type="hidden" name="provider" value="<%= provider %>" /><button class="px-4 py-2 bg-blue-600 hover:bg-blue-500 rounded-md">Connect <%= provider === 'claude' ? 'Claude' : 'Codex' %></button></form>
       <% } %>
-    </div>
+      <form action="/model-accounts/claude/setup-token" method="post" class="flex gap-2"><input name="token" type="password" placeholder="Claude setup token" required class="bg-gray-800 rounded px-2" /><button class="px-3 py-2 bg-gray-800 rounded-md">Import Claude token</button></form>
+    </div><% } else { %><p class="text-sm text-gray-400">Account management is read-only until a write access token is available.</p><% } %>
     <% if (!accounts.length) { %><p class="text-sm text-gray-400">No accounts connected yet.</p><% } %>
     <% for (const account of accounts) { %>
     <form action="/model-accounts/accounts/<%= encodeURIComponent(account.id) %>" method="post" class="border-t border-gray-800 pt-4 flex gap-4 items-center flex-wrap">
-      <div class="flex-1 min-w-0"><p class="font-medium break-all"><%= account.name %></p><p class="text-sm text-gray-400"><%= account.provider %> · <%= account.status %></p></div>
-      <label class="text-sm"><input type="checkbox" name="active" <%= account.active ? 'checked' : '' %> /> Enabled</label>
-      <label class="text-sm">Priority <input type="number" name="priority" min="1" max="999" required value="<%= account.priority %>" class="w-20 bg-gray-800 rounded px-2 py-1" /></label>
-      <button class="px-3 py-2 bg-gray-800 rounded-md">Save account</button>
+      <div class="flex-1 min-w-0"><p class="font-medium break-all"><%= account.name %></p><p class="text-sm text-gray-400"><%= account.provider %> · <%= account.status %><% if (account.lastError) { %> · <%= account.lastError %><% } %><% if (account.expiresAt) { %> · expires <%= account.expiresAt %><% } %><% if (account.lastRefreshAt) { %> · refreshed <%= account.lastRefreshAt %><% } %></p></div>
+      <label class="text-sm"><input type="checkbox" name="active" <%= account.active ? 'checked' : '' %> <%= writable ? '' : 'disabled' %> /> Enabled</label>
+      <span class="text-sm">Priority <%= account.priority === undefined ? 'unavailable' : account.priority %></span>
+      <% if (writable) { %><button class="px-3 py-2 bg-gray-800 rounded-md">Save account</button><% } %>
     </form>
+    <% if (writable) { %><form action="/model-accounts/accounts/<%= encodeURIComponent(account.id) %>/test" method="post" class="mt-2"><button class="px-3 py-2 bg-gray-800 rounded-md">Test</button></form><% } %>
     <% } %>
   </section>
   <section class="bg-gray-900 border border-gray-800 rounded-lg p-6 space-y-4">

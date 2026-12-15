@@ -223,6 +223,8 @@ export function resetAccessJwksCache(): void {
 interface AccessRejection {
   reason: string;
   email?: string;
+  /** The token's signing-key id, logged so a key rotation is visible. */
+  kid?: string;
 }
 
 // One log line per reason per window: a redirect loop or a scanner replaying a
@@ -235,8 +237,9 @@ function logAccessRejection(req: Request, why: AccessRejection): void {
   const last = rejectLoggedAt.get(why.reason) ?? 0;
   if (now - last < REJECT_LOG_WINDOW_MS) return;
   rejectLoggedAt.set(why.reason, now);
+  const kid = why.kid ? ` kid=${why.kid.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64)}` : "";
   const who = why.email ? ` email=${why.email}` : "";
-  console.warn(`[security] Access token rejected: reason=${why.reason}${who} ${req.method} ${req.path}`);
+  console.warn(`[security] Access token rejected: reason=${why.reason}${kid}${who} ${req.method} ${req.path}`);
 }
 
 /** Reset the rejection log throttle (tests). */
@@ -270,9 +273,15 @@ function rejectAccess(req: Request, res: Response, cfg: AccessConfig, why?: Acce
     req.header("sec-fetch-mode") === "navigate" &&
     !req.header("hx-request") &&
     !(req.header("accept") || "").includes("text/event-stream");
-  const renewable = !why || why.reason === "expired" || why.reason === "not_yet_valid";
+  // An unknown signing key is usually a token from before a Cloudflare key
+  // rotation (a laptop back from sleep): the Access login mints a fresh one.
+  // The marker cookie allows that once a minute, so a key Jarvis still
+  // cannot verify ends at the 403 page instead of a redirect loop.
+  const reauthOnce = why?.reason === "unknown_kid" && !/(?:^|;\s*)jarvis_reauth=1(?:;|$)/.test(req.header("cookie") || "");
+  const renewable = !why || why.reason === "expired" || why.reason === "not_yet_valid" || reauthOnce;
   if (navigate && renewable) {
     const host = (req.header("host") || "").toLowerCase();
+    if (reauthOnce) res.setHeader("Set-Cookie", "jarvis_reauth=1; Max-Age=60; Path=/; Secure; HttpOnly; SameSite=Lax");
     res.redirect(302, `https://${cfg.teamDomain}/cdn-cgi/access/login/${host}`);
     return;
   }
@@ -307,8 +316,11 @@ function requireAccessJwt(req: Request, res: Response, next: NextFunction, cfg: 
     .keysFor(kid)
     .then((keys) => {
       const result = verifyAccessJwt(token, { ...cfg, now: Date.now(), keys });
-      if (result.ok) next();
-      else rejectAccess(req, res, cfg, { reason: result.reason, email: result.email });
+      if (result.ok) {
+        markAuth(req, "access");
+        next();
+      }
+      else rejectAccess(req, res, cfg, { reason: result.reason, email: result.email, kid });
     })
     .catch((err) => {
       if (err instanceof JwksUnavailableError) {
@@ -320,12 +332,25 @@ function requireAccessJwt(req: Request, res: Response, next: NextFunction, cfg: 
     });
 }
 
+/** #3491 — how `requireAuth` admitted a request. Only an Access login
+ *  identifies the owner by name; the API key is a shared secret and local
+ *  admission trusts headers any local process can send (spec D3). */
+export type AuthKind = "local" | "api_key" | "access" | "session";
+const admittedBy = new WeakMap<object, AuthKind>();
+export function markAuth(req: object, kind: AuthKind): void {
+  admittedBy.set(req, kind);
+}
+export function authKindOf(req: object): AuthKind | undefined {
+  return admittedBy.get(req);
+}
+
 /** Auth middleware applied to BOTH routers. Accepts a Bearer/x-api-key header
  *  (machine clients) OR a valid signed session cookie (browser), or in Access
  *  mode a valid Access JWT instead of the cookie. Fail-closed: remote and
  *  machine requests always need credentials; local browsers do not. */
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   if (isLocalBrowser(req)) {
+    markAuth(req, "local");
     next();
     return;
   }
@@ -333,6 +358,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
 
   const token = bearerToken(req);
   if (token && constantTimeEqual(token, key)) {
+    markAuth(req, "api_key");
     next();
     return;
   }
@@ -346,6 +372,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   const cookies = parseCookies(req.header("cookie"));
   const session = cookies[SESSION_COOKIE];
   if (session && verifySession(session)) {
+    markAuth(req, "session");
     next();
     return;
   }
