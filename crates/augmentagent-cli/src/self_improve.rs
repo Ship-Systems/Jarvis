@@ -2090,7 +2090,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
             // counts as enqueueable: the merge queue waits for it.
             checks_green: gh_budget::sweep_checks(pr, gh_budget::ci_fingerprint(row),
                 gh_budget::below_floor(gh_budget::remaining(repo_root).await, gh_budget::floor()),
-                || checks_enqueueable(repo_root, pr)).await,
+                || checks_enqueueable(repo_root, pr)).await.verdict,
             review_approved: approval.reviewed,
             review_mode,
             policy: MergePolicy {
@@ -2270,9 +2270,15 @@ fn sweep_ci_enqueueable(state: &str, reason: &str) -> Option<bool> {
     }
 }
 
-async fn checks_enqueueable(repo_root: &Path, pr: u64) -> Option<bool> {
-    let evidence = hosted_ci::observe(repo_root, Some(pr), None).await.ok()?;
-    sweep_ci_enqueueable(&evidence.state, &evidence.reason)
+async fn checks_enqueueable(repo_root: &Path, pr: u64) -> gh_budget::SweepCi {
+    match hosted_ci::observe(repo_root, Some(pr), None).await {
+        Ok(evidence) => sweep_ci_read(&evidence.state, &evidence.reason),
+        Err(_) => gh_budget::SweepCi { verdict: None, stale_policy: false },
+    }
+}
+
+fn sweep_ci_read(state: &str, reason: &str) -> gh_budget::SweepCi {
+    gh_budget::SweepCi { verdict: sweep_ci_enqueueable(state, reason), stale_policy: false }
 }
 
 fn sweep_ci_verdict(state: &str, reason: &str) -> Option<bool> {
@@ -23574,5 +23580,18 @@ mod sweep_ci_verdict_tests {
         assert_eq!(sweep_ci_verdict("passed", ""), Some(true));
         assert_eq!(sweep_ci_verdict("pending", ""), Some(false));
         assert_eq!(sweep_ci_verdict("failed", stale), Some(false));
+    }
+
+    /// PR #3564: the sweep's read keeps the stale-policy reason next to the
+    /// verdict, so the sweep can update the head from main.
+    #[test]
+    fn the_sweep_read_marks_only_a_stale_policy_unknown() {
+        use super::{gh_budget::SweepCi, sweep_ci_read};
+        let stale = "CI policy changed; reviewed controller rollout required";
+        assert_eq!(sweep_ci_read("unknown", stale), SweepCi { verdict: Some(false), stale_policy: true });
+        assert_eq!(sweep_ci_read("unknown", "PR changed paths incomplete"), SweepCi { verdict: None, stale_policy: false });
+        assert_eq!(sweep_ci_read("pending", ""), SweepCi { verdict: Some(true), stale_policy: false });
+        assert_eq!(sweep_ci_read("failed", stale), SweepCi { verdict: Some(false), stale_policy: false });
+        assert_eq!(sweep_ci_read("passed", ""), SweepCi { verdict: Some(true), stale_policy: false });
     }
 }

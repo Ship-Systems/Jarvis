@@ -119,6 +119,10 @@ impl WorkflowStore {
         Ok(())
     }
 
+    pub(crate) fn main_update_requested_at(&self, _workflow: &str, _reviewed_head: &str) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
     /// The pending update for this workflow's bound head, else the update
     /// that produced the bound head.
     pub(crate) fn main_update(&self, workflow: &str) -> Result<Option<MainUpdate>> {
