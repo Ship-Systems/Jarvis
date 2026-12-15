@@ -400,7 +400,7 @@ pub(super) struct SweepCi {
     pub stale_policy: bool,
 }
 
-static SWEEP_VERDICTS: Mutex<Option<HashMap<u64, (String, Instant)>>> = Mutex::new(None);
+static SWEEP_VERDICTS: Mutex<Option<HashMap<u64, (String, Instant, bool)>>> = Mutex::new(None);
 
 /// The CI-relevant state of a PR row from the shared inventory: head, base
 /// and every check's status and conclusion. `None` when any is missing, in
@@ -420,6 +420,8 @@ pub(super) fn ci_fingerprint(row: &serde_json::Value) -> Option<String> {
 /// verdict stands without a read. Only `Some(false)` is ever kept: a green
 /// verdict is always read fresh (and re-read before merge), and an unknown
 /// or deferred read (`None`, e.g. a spent quota) is never recorded as a fact.
+/// A kept verdict keeps its stale-policy reading too (#3564), so the cache
+/// cannot hide the main update that re-runs CI under the current contract.
 pub(super) async fn sweep_checks<F, Fut>(pr: u64, fingerprint: Option<String>, low: bool, read: F) -> SweepCi
 where
     F: FnOnce() -> Fut,
@@ -428,10 +430,10 @@ where
     let ttl = if low { LOW_BUDGET_VERDICT_TTL } else { VERDICT_TTL };
     if let Some(fingerprint) = &fingerprint {
         let verdicts = SWEEP_VERDICTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((seen, at)) = verdicts.as_ref().and_then(|v| v.get(&pr)) {
+        if let Some((seen, at, stale_policy)) = verdicts.as_ref().and_then(|v| v.get(&pr)) {
             if seen == fingerprint && at.elapsed() < ttl {
                 info!(pr, "merge sweep: CI unchanged since a not-green read; skipping hosted CI read");
-                return SweepCi { verdict: Some(false), stale_policy: false };
+                return SweepCi { verdict: Some(false), stale_policy: *stale_policy };
             }
         }
     }
@@ -441,7 +443,7 @@ where
     match (verdict.verdict, fingerprint) {
         (Some(false), Some(fingerprint)) => {
             if verdicts.len() >= 1_024 { verdicts.clear(); }
-            verdicts.insert(pr, (fingerprint, Instant::now()));
+            verdicts.insert(pr, (fingerprint, Instant::now(), verdict.stale_policy));
         }
         _ => { verdicts.remove(&pr); }
     }

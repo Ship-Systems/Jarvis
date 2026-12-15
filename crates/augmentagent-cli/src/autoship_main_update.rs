@@ -119,8 +119,11 @@ impl WorkflowStore {
         Ok(())
     }
 
-    pub(crate) fn main_update_requested_at(&self, _workflow: &str, _reviewed_head: &str) -> Result<Option<i64>> {
-        Ok(None)
+    /// When a still-pending main update was requested at `reviewed_head`.
+    pub(crate) fn main_update_requested_at(&self, workflow: &str, reviewed_head: &str) -> Result<Option<i64>> {
+        if !table_exists(&self.conn)? { return Ok(None); }
+        Ok(self.conn.query_row("SELECT requested_at FROM main_update_carry
+            WHERE workflow=?1 AND reviewed_head=?2 AND updated_head IS NULL", params![workflow, reviewed_head], |r| r.get(0)).optional()?)
     }
 
     /// The pending update for this workflow's bound head, else the update

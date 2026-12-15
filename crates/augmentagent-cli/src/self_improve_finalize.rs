@@ -89,11 +89,24 @@ pub(super) fn heal_by_main_update(nightly: bool, checks_green: Option<bool>, sta
     nightly && checks_green == Some(false) && state == MergeState::Behind
 }
 
-pub(super) const STALE_POLICY_RETRY_MS: i64 = 0;
+/// PR #3564: a head whose CI ran before main's CI contract changed reads
+/// unknown with a stale-policy dependency, and only a main update re-runs CI
+/// under the current contract. Unlike the nightly heal above this holds in
+/// either review mode and any merge state: with strict protection off such a
+/// head reports CLEAN, never BEHIND, and would otherwise wait forever.
+pub(super) fn refresh_stale_policy(ci: gh_budget::SweepCi) -> bool {
+    ci.stale_policy && ci.verdict == Some(false)
+}
 
-pub(super) fn refresh_stale_policy(_ci: gh_budget::SweepCi) -> bool { false }
+/// How long a stale-policy main update requested at one head stands before
+/// the same head is asked again (a refused or racing update).
+pub(super) const STALE_POLICY_RETRY_MS: i64 = 60 * 60 * 1_000;
 
-pub(super) fn stale_policy_update_due(_requested_at: Option<i64>, _now: i64) -> bool { true }
+/// Whether the sweep may request a stale-policy main update at this head,
+/// given when it last did (the durable request, if still pending).
+pub(super) fn stale_policy_update_due(requested_at: Option<i64>, now: i64) -> bool {
+    requested_at.is_none_or(|at| now.saturating_sub(at) >= STALE_POLICY_RETRY_MS)
+}
 
 /// A main update the sweep may finish for this PR: the approval recorded for
 /// `origin_head` reaches the current PR head through it.
