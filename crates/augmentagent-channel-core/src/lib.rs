@@ -7,6 +7,9 @@
 //! additionally implement [`Trigger`] so Phase 2 digests and Phase 3 feed engagement can share
 //! one work-source contract instead of inventing their own per platform.
 
+#[cfg(test)]
+mod test_env;
+
 pub mod archetype;
 pub mod audit_chain;
 pub mod autoship_scope;
