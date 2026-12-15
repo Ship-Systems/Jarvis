@@ -21,12 +21,17 @@ pub mod imessage;
 pub mod imessage_owner;
 pub mod whatsapp_outbox;
 pub mod models;
+pub mod merge_suggestions;
 pub mod linkedin_archive;
+pub mod loop_declared;
 pub mod notes;
 pub mod owner;
 // #2284 — cross-channel "has the owner replied?" signal.
 pub mod owner_reply;
 pub mod phone;
+// #3406 — per-call timing for chat turns.
+pub mod chat_metrics;
+pub use chat_metrics::{ChatTurnKeys, ChatTurnMetric, ChatTurnMetricRow};
 mod local_chat;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
@@ -34,6 +39,7 @@ pub mod owner_alert_digest;
 pub mod recipients;
 pub mod redact;
 pub mod team_coverage;
+pub mod rework_threads;
 pub mod yolo_threads;
 // #1290 — Slack contact send targets and the per-action send ledger.
 pub mod slack_contact;
@@ -48,6 +54,9 @@ pub mod surface_health;
 pub mod surface_reply_modes;
 // Jarvis Dashboard chat threads, turns and messages (web-dashboard-v2 §5.1).
 pub mod web_chat;
+
+pub use loop_declared::{DeclaredLoop, UpsertOutcome};
+pub use merge_suggestions::{MergeSuggestion, ProposeOutcome};
 
 pub use imessage::{
     ImessageOutboxItem, ImessageOutboxStatus, ImessageSendOutcome, ImessageTargetKind,

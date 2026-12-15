@@ -50,3 +50,33 @@ test("a network failure or timeout shows the toast", () => {
     assert.match(page.byId["j-toast"].innerHTML, /didn.t answer/i, type);
   }
 });
+
+// An Access session that expired while the page sat open makes every request
+// a cross-origin redirect the browser blocks: a network error. One probe tells
+// that apart from a real outage; an expired sign-in reloads through the login.
+const flush = () => new Promise((r) => setImmediate(r));
+
+test("a network failure from an expired sign-in reloads through the login", async () => {
+  for (const reply of [{ type: "opaqueredirect", status: 0 }, { type: "basic", status: 401 }]) {
+    let reloads = 0;
+    const probes = [];
+    const page = loadWebJs({ ...withNewThread, location: { reload() { reloads += 1; }, assign() {} },
+      fetch: async (url, init) => { probes.push({ url, init }); return reply; } });
+    page.fire("htmx:sendError", { xhr: fakeXhr(0), elt: page.byId["new-thread"] });
+    await flush();
+    assert.equal(reloads, 1, JSON.stringify(reply));
+    assert.equal(probes[0].init.redirect, "manual");
+    assert.doesNotMatch(page.byId["j-toast"].innerHTML, /didn.t answer/i);
+  }
+});
+
+test("a network failure with a live sign-in, or no network at all, still shows the toast", async () => {
+  for (const fetch of [async () => ({ type: "basic", status: 200 }), async () => { throw new TypeError("offline"); }]) {
+    let reloads = 0;
+    const page = loadWebJs({ ...withNewThread, location: { reload() { reloads += 1; }, assign() {} }, fetch });
+    page.fire("htmx:timeout", { xhr: fakeXhr(0), elt: page.byId["new-thread"] });
+    await flush();
+    assert.equal(reloads, 0);
+    assert.match(page.byId["j-toast"].innerHTML, /didn.t answer/i);
+  }
+});

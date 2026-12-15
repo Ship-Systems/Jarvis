@@ -37,6 +37,7 @@ pub enum Sort {
 pub struct Query {
     pub with: Vec<String>,
     pub from: Vec<String>,
+    pub not_from: Vec<String>,
     pub to: Vec<String>,
     pub platforms: Vec<String>,
     pub not_platforms: Vec<String>,
@@ -171,7 +172,13 @@ pub fn parse_at(input: &str, now_ms: i64) -> Result<Query, ParseError> {
                 }
                 match name.as_str() {
                     "with" => q.with.push(value),
-                    "from" => q.from.push(value),
+                    "from" => {
+                        if negated {
+                            q.not_from.push(value);
+                        } else {
+                            q.from.push(value);
+                        }
+                    }
                     "to" => q.to.push(value),
                     "in" => {
                         let list = value
@@ -361,6 +368,8 @@ enum Slot {
     Conversation,
     /// `from:` — messages this person sent.
     Sender,
+    /// `-from:` — messages this person did not send.
+    NotSender,
 }
 
 /// One person reference with its candidate matches, before narrowing.
@@ -480,17 +489,30 @@ fn person_refs(c: &Connection, q: &Query) -> augmentagent_store::rusqlite::Resul
                 // `from:me` is the owner, not a person page.
                 .filter(|r| !r.eq_ignore_ascii_case("me"))
                 .map(|r| (r, Slot::Sender)),
+        )
+        .chain(
+            q.not_from
+                .iter()
+                // `-from:me` is the owner, not a person page.
+                .filter(|r| !r.eq_ignore_ascii_case("me"))
+                .map(|r| (r, Slot::NotSender)),
         );
     for (reference, slot) in listed {
         let mut matches = resolve_people_and_members(c, reference)?;
         // #3272 — the query names platforms: a person page with no messages
-        // on any of them is not who the reference means there. Only pages
-        // are dropped: a handle no page claims (a LinkedIn archive member,
-        // say) can belong to a conversation without having sent in it.
+        // on any of them is not who the reference means there. A handle no
+        // page claims (a LinkedIn archive member, say) can belong to a
+        // conversation without having sent in it, so it is kept unless it
+        // is a handle on a network the query did not name.
         if !q.platforms.is_empty() {
             let mut on_platform = Vec::new();
             for m in matches {
-                if !m.resolved || messages_on_platforms(c, &m, &q.platforms)? {
+                let keep = if m.resolved {
+                    messages_on_platforms(c, &m, &q.platforms)?
+                } else {
+                    handle_fits_platforms(&m.key, &q.platforms)
+                };
+                if keep {
                     on_platform.push(m);
                 }
             }
@@ -515,6 +537,22 @@ fn person_refs(c: &Connection, q: &Query) -> augmentagent_store::rusqlite::Resul
     }
     narrow_to_households(c, &mut refs)?;
     Ok(refs)
+}
+
+/// Whether an unclaimed handle can be a party on any of `platforms`. A
+/// handle in a network's own namespace (`linkedin:…`, `instagram:…`) only
+/// fits that network, or SocialAPI where SocialAPI fronts it. Any other
+/// handle (an address, a number) is not tied to one platform and fits.
+fn handle_fits_platforms(handle: &str, platforms: &[String]) -> bool {
+    const NETWORKS: [&str; 7] = ["linkedin", "instagram", "x", "twitter", "discord", "slack", "telegram"];
+    let Some(namespace) = handle.split_once(':').map(|(ns, _)| ns).filter(|ns| NETWORKS.contains(ns)) else {
+        return true;
+    };
+    let network = canonical_platform(namespace);
+    let fronted = SOCIALAPI_NETWORKS.iter().any(|(name, _)| *name == network);
+    platforms
+        .iter()
+        .any(|p| canonical_platform(p) == network || (fronted && p == "socialapi"))
 }
 
 /// #1980 — `in:` spellings agents reach for, folded to one name.
@@ -790,7 +828,8 @@ pub fn plan(
                     conversation_clause(&mut sql, &handles);
                 } else {
                     let list = sql.in_list(&handles);
-                    sql.filters.push(format!("mi.sender_handle IN ({list})"));
+                    let op = if r.slot == Slot::Sender { "IN" } else { "NOT IN" };
+                    sql.filters.push(format!("mi.sender_handle {op} ({list})"));
                 }
             }
             Err(candidates) => ambiguous.push(Ambiguity {
@@ -801,6 +840,9 @@ pub fn plan(
     }
     if !q.to.is_empty() || q.from.iter().any(|r| r.eq_ignore_ascii_case("me")) {
         sql.filters.push("mi.from_me = 1".into());
+    }
+    if q.not_from.iter().any(|r| r.eq_ignore_ascii_case("me")) {
+        sql.filters.push("mi.from_me = 0".into());
     }
     if !q.platforms.is_empty() {
         let clause = platform_clause(&mut sql, &q.platforms);
@@ -1278,6 +1320,30 @@ mod tests {
         got.sort();
         assert_eq!(got, ["a1", "d1", "d2", "g1", "t1", "t2"]);
         assert!(!ids(&s, "with:\"alex kim\"").contains(&"s1".to_string()));
+    }
+
+    #[test]
+    fn negated_from_me_excludes_owner_messages_and_is_serialized_distinctly() {
+        let (_d, _w, s) = fixture();
+        let r = resp(&s, "-from:me");
+        let mut got = r
+            .hits
+            .iter()
+            .map(|hit| hit.message_id.as_str())
+            .collect::<Vec<_>>();
+        got.sort();
+        assert_eq!(got, ["a1", "d1", "g1", "s1", "t1"]);
+        assert!(r.hits.iter().all(|hit| !hit.from_me));
+        assert_eq!(
+            serde_json::to_value(&r.interpreted_as).unwrap()["not_from"],
+            serde_json::json!(["me"])
+        );
+        assert_eq!(r.interpreted_as.from, Vec::<String>::new());
+
+        let r = resp(&s, "from:me");
+        assert!(!r.hits.is_empty());
+        assert!(r.hits.iter().all(|hit| hit.from_me));
+        assert_eq!(r.interpreted_as.from, ["me"]);
     }
 
     #[test]
@@ -1815,6 +1881,33 @@ mod tests {
         }
         // A platform nobody named Jane writes on resolves to nobody.
         assert!(resp(&s, "with:jane in:x").hits.is_empty());
+    }
+
+    /// A LinkedIn archive member who shares the first name is a handle on
+    /// another network. Naming Instagram must not leave it as the only
+    /// candidate and hide the Instagram contact.
+    #[test]
+    fn a_handle_on_another_network_does_not_settle_a_platform_query() {
+        let (_d, _w, s) = two_janes_and_social_contacts();
+        s.with_conn(|c| {
+            c.execute(
+                "INSERT INTO linkedin_archive_participants(account,conversation,urn,name,observed_at_ms) \
+                 VALUES('acct','urn:li:conv:1','urn:li:fsd_profile:J1','Jane Archive',1)",
+                [],
+            )
+        })
+        .unwrap();
+        let r = resp(&s, "with:jane");
+        let mut keys: Vec<&str> = r.ambiguous[0].candidates.iter().map(|c| c.key.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["instagram:123", "jane-doe", "jane-roe", "linkedin:urn:li:fsd_profile:J1"]);
+        let r = resp(&s, "with:jane in:instagram");
+        assert!(r.ambiguous.is_empty(), "{:?}", r.ambiguous);
+        assert_eq!(sorted_ids(&r), ["ig1"]);
+        // The archive member is still who the name means on LinkedIn.
+        let r = resp(&s, "with:jane in:linkedin");
+        assert!(r.ambiguous.is_empty(), "{:?}", r.ambiguous);
+        assert!(r.unresolved.is_empty() || r.unresolved == ["jane"], "{:?}", r.unresolved);
     }
 
     #[test]
