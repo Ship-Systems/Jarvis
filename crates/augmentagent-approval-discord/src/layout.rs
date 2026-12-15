@@ -14,6 +14,15 @@ use crate::custom_id::{CustomId, Verb};
 use crate::presets::{MAX_REDRAFT_ITERATIONS, PRESETS};
 
 const MAX_EMBED_DESCRIPTION: usize = 3800;
+
+/// Render an owner-DM link without exposing its target in message content.
+pub fn owner_dm_link_message(url: &str) -> CreateMessage {
+    CreateMessage::new()
+        .content("A private link is ready to open.")
+        .components(vec![CreateActionRow::Buttons(vec![
+            CreateButton::new_link(url).label("Open link"),
+        ])])
+}
 const SEPARATOR: &str = "\n\n— DRAFT —\n\n";
 
 /// Names of the display-only envelope markers the card carries as trailing
@@ -471,6 +480,25 @@ fn label_for(kind: &str) -> &'static str {
         "intro" => "Introduction",
         _ => "Detail",
     }
+}
+
+/// Dedicated heartbeat card. Unlike a flag notice, each item carries controls
+/// targeted at the displayed short ref.
+pub fn heartbeat_notice_message(items: &[crate::HeartbeatNoticeItem]) -> CreateMessage {
+    let mut content = String::from("💓 **Heartbeat: slipped through the cracks**");
+    let mut rows = Vec::new();
+    for item in items.iter().take(5) {
+        content.push_str(&format!("\n• {} ({})", truncate(&item.note, 300), item.item_ref));
+        rows.push(CreateActionRow::Buttons(vec![
+            CreateButton::new(CustomId::new(&item.item_ref, Verb::HeartbeatDone).to_string())
+                .label("Done").style(ButtonStyle::Success),
+            CreateButton::new(CustomId::new(&item.item_ref, Verb::HeartbeatSnooze3d).to_string())
+                .label("Snooze 3d").style(ButtonStyle::Secondary),
+            CreateButton::new(CustomId::new(&item.item_ref, Verb::HeartbeatSnooze1w).to_string())
+                .label("Snooze 1w").style(ButtonStyle::Secondary),
+        ]));
+    }
+    CreateMessage::new().content(content).components(rows)
 }
 
 /// Plain-text "heads up" card for triage-flagged emails. No buttons, no draft.
@@ -1722,6 +1750,16 @@ pub fn extract_feedback(rows: &[serenity::all::ActionRow]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_dm_link_layout_serializes_url_only_in_button() {
+        let url = "https://portal.example/open?token=unusual%26value";
+        let message = owner_dm_link_message(url);
+        let value = serde_json::to_value(message).expect("owner DM serializes");
+        let content = value["content"].as_str().expect("owner DM has content");
+        assert!(!content.contains(url), "URL leaked into content: {content}");
+        assert_eq!(value["components"][0]["components"][0]["url"], url);
+    }
 
     #[test]
     fn reminder_action_id_packs_and_unpacks_the_cycle_marker() {

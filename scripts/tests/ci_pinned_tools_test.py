@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise download failover and fail-closed installation with deterministic transport fixtures."""
-import hashlib, importlib.util, io, json, os, tempfile, unittest, urllib.error, zipfile
+import hashlib, importlib.util, io, json, os, tarfile, tempfile, unittest, urllib.error, zipfile
 from pathlib import Path
 from unittest.mock import patch
 SPEC=importlib.util.spec_from_file_location('pinned_tools',Path(__file__).resolve().parents[1]/'ci-pinned-tools.py')
@@ -122,4 +122,37 @@ class WorkflowTests(unittest.TestCase):
    with patch.dict(os.environ,{'GITHUB_ACTIONS':'true','RUNNER_TEMP':d,'RUNNER_TOOL_CACHE':d}),patch.object(tools.platform,'system',return_value='Linux'),patch.object(tools.platform,'machine',return_value='x86_64'):
     with self.assertRaisesRegex(RuntimeError,'Incomplete'):tools.provision('deno')
    self.assertEqual((cache/'owned').read_text(),'keep')
+class NextestTests(unittest.TestCase):
+ def env(self,d):
+  return {'GITHUB_ACTIONS':'true','RUNNER_TEMP':d,'CARGO_HOME':d+'/cargo'}
+ def archive(self,members):
+  buffer=io.BytesIO()
+  with tarfile.open(fileobj=buffer,mode='w:gz') as tar:
+   for name,data in members:
+    info=tarfile.TarInfo(name);info.size=len(data);info.mode=0o755;tar.addfile(info,io.BytesIO(data))
+  return buffer.getvalue()
+ def provision(self,d,payload):
+  digest=hashlib.sha256(payload).hexdigest()
+  with patch.dict(os.environ,self.env(d)),patch.object(tools.platform,'system',return_value='Linux'),patch.object(tools.platform,'machine',return_value='x86_64'),\
+       patch.dict(tools.PINS,{'nextest':('0.9.133',digest,['https://one'])}),\
+       patch.object(tools.urllib.request,'urlopen',side_effect=lambda *a,**k:io.BytesIO(payload)),patch.object(tools.subprocess,'run') as execute:
+   tools.provision('nextest')
+  return execute
+ def test_pinned_release_is_verified_and_lands_on_the_cargo_path(self):
+  self.assertEqual(tools.PINS['nextest'][1],'a9f992321e8759818400d93abb9477b4b11422d18d216e8d208505bd73454103')
+  with tempfile.TemporaryDirectory() as d:
+   execute=self.provision(d,self.archive([('cargo-nextest',b'#!/bin/sh\n')]))
+   binary=Path(d)/'cargo/bin/cargo-nextest'
+   self.assertEqual(binary.read_bytes(),b'#!/bin/sh\n');self.assertTrue(os.access(binary,os.X_OK))
+   self.assertEqual(execute.call_args.args[0],[str(binary),'nextest','--version'])
+ def test_archive_with_anything_but_the_one_binary_is_refused(self):
+  with tempfile.TemporaryDirectory() as d:
+   with self.assertRaises(ValueError):self.provision(d,self.archive([('cargo-nextest',b'x'),('../escaped',b'bad')]))
+   self.assertFalse((Path(d)/'cargo/bin/cargo-nextest').exists());self.assertFalse((Path(d)/'escaped').exists())
+ def test_corrupt_bytes_are_never_installed_or_run(self):
+  with tempfile.TemporaryDirectory() as d:
+   with patch.dict(os.environ,self.env(d)),patch.object(tools.platform,'system',return_value='Linux'),patch.object(tools.platform,'machine',return_value='x86_64'),\
+        patch.object(tools.urllib.request,'urlopen',side_effect=lambda *a,**k:io.BytesIO(b'corrupt')),patch.object(tools.subprocess,'run') as execute:
+    with self.assertRaisesRegex(RuntimeError,'checksum'):tools.provision('nextest')
+   execute.assert_not_called();self.assertFalse((Path(d)/'cargo/bin/cargo-nextest').exists())
 if __name__=='__main__':unittest.main()

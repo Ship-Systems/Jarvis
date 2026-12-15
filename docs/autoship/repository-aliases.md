@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Repository renames and controller ownership
 
 Autoship uses one offline repository-identity policy for protected repository

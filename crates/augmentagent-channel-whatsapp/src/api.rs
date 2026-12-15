@@ -1,7 +1,7 @@
 //! JSON-RPC client over a Unix domain socket talking to the whatsmeow Go
 //! sidecar (`augmentagent-wa-sidecar`).
 //!
-//! ## Wire protocol (mirrors `sidecars/browser/sidecar.py` §6 NDJSON/UDS)
+//! ## Wire protocol (the NDJSON/UDS protocol of the retired browser sidecar, #75 §6)
 //!
 //! The sidecar listens on `${XDG_RUNTIME_DIR}/augmentagent/wa.sock`. Two
 //! frame families share the single connection, one JSON object per line
@@ -53,7 +53,7 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::types::{WaContact, WaEvent, WaMessage};
+use crate::types::{WaContact, WaDownloadedMedia, WaEvent, WaMessage};
 
 /// A file to send through the sidecar's `send_file` op.
 #[derive(Debug, Clone)]
@@ -78,12 +78,6 @@ pub struct WaHistoryPage {
     pub known_since: i64,
     #[serde(default)]
     pub complete: bool,
-}
-
-/// A media file materialized by the local WhatsApp sidecar.
-#[derive(Debug, Clone)]
-pub struct WaDownloadedMedia {
-    pub path: PathBuf,
 }
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -409,17 +403,6 @@ impl WaClient {
         Ok(self.fetch_history_page(chat_jid, limit, None).await?.messages)
     }
 
-    /// Materialize cached media for a message. The sidecar enforces the cap
-    /// while fetching, before it writes the private local file.
-    pub async fn download_media(&self, key: &str, max_bytes: u64) -> Result<WaDownloadedMedia, WaError> {
-        let v = self.call("download_media", serde_json::json!({
-            "key": key, "max_bytes": max_bytes,
-        })).await?;
-        let path = v.get("path").and_then(Value::as_str).filter(|path| !path.is_empty())
-            .ok_or_else(|| WaError::Protocol("download_media response had no path".into()))?;
-        Ok(WaDownloadedMedia { path: PathBuf::from(path) })
-    }
-
     /// `send_text` — outbound text to a chat. Returns the server message id.
     pub async fn send_text(&self, chat_jid: &str, text: &str) -> Result<String, WaError> {
         let v = self
@@ -479,6 +462,25 @@ impl WaClient {
     pub async fn lookup_delivery(&self, account: &str, chat: &str, key: &str) -> Result<Option<String>, WaError> {
         let result = self.call("lookup_delivery", serde_json::json!({"account":account,"chat_jid":chat,"delivery_key":key})).await?;
         Ok((result.get("sent").and_then(Value::as_bool) == Some(true)).then(|| result.get("message_id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned)).flatten())
+    }
+
+    /// `download_media` — materialize retained media for `(chat, message)`.
+    /// The sidecar enforces `max_bytes` before it fetches and again on the
+    /// bytes, then writes a private, content-hashed local file.
+    pub async fn download_media(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        max_bytes: u64,
+    ) -> Result<WaDownloadedMedia, WaError> {
+        let result = self
+            .call("download_media", serde_json::json!({
+                "chat_jid": chat_jid,
+                "message_id": message_id,
+                "max_bytes": max_bytes,
+            }))
+            .await?;
+        Ok(serde_json::from_value(result)?)
     }
 
     /// `status` — sidecar self-report (paired? connected? which device JID?).
@@ -845,6 +847,53 @@ mod tests {
         assert_eq!(page.next_before.as_deref(), Some("50:new"));
         assert_eq!(page.known_since, 10);
         assert!(!page.complete);
+    }
+
+    #[tokio::test]
+    async fn download_media_returns_path_and_maps_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sock(&dir, "wa.sock");
+        mock_sidecar(path.clone(), |req| {
+            assert_eq!(req["op"], "download_media");
+            assert_eq!(req["params"]["chat_jid"], "chat@example.invalid");
+            assert_eq!(req["params"]["message_id"], "media-1");
+            assert_eq!(req["params"]["max_bytes"], 1024);
+            vec![serde_json::json!({
+                "version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": true,
+                "result": {"path": "/tmp/media/hash.bin", "size": 3, "sha256": "hash",
+                    "mime_type": "application/octet-stream", "file_name": "display.bin"}
+            }).to_string()]
+        }).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let client = WaClient::connect(&path, tx).await.unwrap();
+        let media = client.download_media("chat@example.invalid", "media-1", 1024).await.unwrap();
+        assert_eq!(media.path, std::path::Path::new("/tmp/media/hash.bin"));
+        assert_eq!(media.size, 3);
+        assert_eq!(media.file_name, "display.bin");
+
+        let unavailable_path = sock(&dir, "unavailable.sock");
+        mock_sidecar(unavailable_path.clone(), |req| vec![serde_json::json!({
+            "version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": false,
+            "error": {"kind": "Unavailable", "message": "media is no longer available; ask the sender to resend"}
+        }).to_string()]).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let client = WaClient::connect(&unavailable_path, tx).await.unwrap();
+        assert!(matches!(
+            client.download_media("chat@example.invalid", "media-1", 1024).await,
+            Err(WaError::Sidecar { kind, .. }) if kind == "Unavailable"
+        ));
+
+        let too_large_path = sock(&dir, "too-large.sock");
+        mock_sidecar(too_large_path.clone(), |req| vec![serde_json::json!({
+            "version": PROTOCOL_VERSION, "request_id": req["request_id"], "ok": false,
+            "error": {"kind": "TooLarge", "message": "media exceeds size limit"}
+        }).to_string()]).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let client = WaClient::connect(&too_large_path, tx).await.unwrap();
+        assert!(matches!(
+            client.download_media("chat@example.invalid", "media-1", 1024).await,
+            Err(WaError::Sidecar { kind, .. }) if kind == "TooLarge"
+        ));
     }
 
     #[test]

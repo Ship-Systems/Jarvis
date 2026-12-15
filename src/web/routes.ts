@@ -13,6 +13,7 @@ import { DaemonError } from "./errors";
 import { isRefinePreset } from "./refinePresets";
 import { BrainGraphCache, webBrainGraph } from "./brainGraph";
 import { ChangeWatcher, type WatchEvent } from "./changeWatcher";
+import { createInboxRoutes } from "./inbox";
 import { fillApproval } from "./fillAsk";
 import { MAX_MESSAGE_LIMIT, ReadDb, type ThreadLog } from "./readDb";
 import { createUploadRoutes, parseAttachments } from "./uploads";
@@ -308,6 +309,7 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
   router.post("/api/web/approvals/:id/fill", json(200, (req) => fillApproval(id(req), req.body)));
   router.get("/api/web/approvals", json(200, () => listApprovals()));
   router.post("/api/web/approvals/:id", json(200, (req) => resolveApproval(id(req), req.body)));
+  router.use(createInboxRoutes(db));
   router.get("/api/web/brain/graph", json(200, () => brain().get()));
   router.get("/api/web/events", (req, res) => {
     try {

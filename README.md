@@ -138,12 +138,13 @@ Dual implementation with shared behavior:
   `Trigger`/`ChannelRunner` contract, reasoner, prompts, RateGovernor),
   `augmentagent-store` (SQLite), `augmentagent-wiki`, `augmentagent-proactive`,
   `augmentagent-approval-discord`, `augmentagent-auth` (OS keyring),
-  `augmentagent-browser-client`, and the content/render helpers.
+  and the content/render helpers.
 - **Node/TypeScript (`src/`)** — the Express dashboard (port 3000), a versioned
   JSON API (`src/apiV1.ts`) for split deployment, and the original polling
   agent.
-- **Sidecars (`sidecars/`)** — a Playwright/Xvfb browser sidecar and a
-  whatsmeow-based WhatsApp sidecar, spoken to over local Unix sockets.
+- **Sidecars (`sidecars/`)** — fetch, renderer and a whatsmeow-based WhatsApp
+  sidecar, spoken to over local Unix sockets. Browser work goes through
+  TabAgent in the owner's Chrome (`docs/TABAGENT.md`).
 
 Other top-level dirs: `schema/` (prompt + wiki schemas), `skills/`
 (hot-reloadable triage/draft fragments), `wiki/` (the person wiki),

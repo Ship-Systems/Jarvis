@@ -1255,6 +1255,20 @@ impl EventHandler for Handler {
                     return;
                 }
                 match cid.verb {
+                    Verb::HeartbeatDone | Verb::HeartbeatSnooze3d | Verb::HeartbeatSnooze1w => {
+                        let action = match cid.verb {
+                            Verb::HeartbeatDone => crate::HeartbeatAction::Done,
+                            Verb::HeartbeatSnooze3d => crate::HeartbeatAction::SnoozeDays(3),
+                            Verb::HeartbeatSnooze1w => crate::HeartbeatAction::SnoozeDays(7),
+                            _ => unreachable!(),
+                        };
+                        let confirmed = match &self.state.heartbeat_action_handler {
+                            Some(handler) => handler.act(&cid.action_id, action).await,
+                            None => false,
+                        };
+                        let text = if confirmed { "Heartbeat item updated." } else { "Heartbeat item was not updated; you can retry." };
+                        ack_ephemeral(&ctx, &comp, text).await;
+                    }
                     Verb::Approve => {
                         // Discord gives us 3 seconds to acknowledge an
                         // interaction. Defer immediately so the user doesn't
@@ -2839,7 +2853,11 @@ fn classify_custom_id(raw: &str) -> Option<(String, SweptKind)> {
         // already classifies it.
         | Verb::ShowConversation
         // #3491 — opens a thread; the card's Approve button classifies it.
-        | Verb::Rework => return None,
+        | Verb::Rework
+        // #2295 — heartbeat controls target heartbeat items, not actions.
+        | Verb::HeartbeatDone
+        | Verb::HeartbeatSnooze3d
+        | Verb::HeartbeatSnooze1w => return None,
     };
     Some((parsed.action_id, kind))
 }
@@ -3875,16 +3893,20 @@ fn hard_split(s: &str, max: usize) -> Vec<String> {
         }
 
         let prefix = &remaining[..prefix_end];
-        let newline = prefix.rfind('\n').filter(|&index| index > 0);
+        let newline = prefix
+            .rfind('\n')
+            .filter(|&index| index > 0)
+            .map(|index| index + 1);
         let whitespace = prefix
             .char_indices()
             .rev()
             .find_map(|(index, character)| {
-                (index > 0 && character != '\n' && character.is_whitespace()).then_some(index)
+                (index > 0 && character != '\n' && character.is_whitespace())
+                    .then_some(index + character.len_utf8())
             });
         if let Some(boundary) = newline.or(whitespace) {
             out.push(remaining[..boundary].to_string());
-            remaining = remaining[boundary..].trim_start_matches(char::is_whitespace);
+            remaining = &remaining[boundary..];
         } else {
             out.push(prefix.to_string());
             remaining = &remaining[prefix_end..];
@@ -4734,6 +4756,7 @@ mod tests {
 
         let chunks = chunk_for_discord(&full);
 
+        assert_eq!(chunks.concat(), full);
         for chunk in &chunks {
             assert!(chunk.len() <= DISCORD_MSG_LIMIT);
             assert!(chunk.lines().all(|line| evidence.iter().any(|item| item == line)));

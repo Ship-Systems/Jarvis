@@ -140,9 +140,9 @@ def test_commands(affected):
     if crates:
         commands.append(['cargo', 'test', '--locked', '--no-fail-fast'] + [a for c in crates for a in ('-p', c)])
     if 'augmentagent-cli' in affected:
-        # The suites run the CLI binary's tests single-threaded and its
-        # integration tests normally.
-        commands.append(['cargo', 'test', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bins', '--', '--test-threads=1'])
+        # The suites run the CLI binary's tests in parallel under nextest
+        # (one process per test) and its integration tests normally.
+        commands.append(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bins'])
         commands.append(['cargo', 'test', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--test', '*'])
     return commands
 
@@ -174,9 +174,17 @@ def expected_jobs(contract, changed, ci):
     return result
 
 
-def required_jobs(contracts, plan, ci):
+def deleted_workflows(changed, root):
+    """Workflow files the diff removes: changed, and absent from the head."""
+    return {path for path in changed
+            if path.startswith('.github/workflows/') and not (root / path).exists()}
+
+
+def required_jobs(contracts, plan, ci, deleted=()):
     """Union over the base and head contracts, so a PR cannot drop a check by
-    editing the inventory it is judged by."""
+    editing the inventory it is judged by. The one exception is a workflow the
+    PR deletes: it can never run, so waiting on it would block every PR that
+    retires a workflow. The deletion is in the diff for review to see."""
     expected = {}
     for contract in contracts:
         for path, names in expected_jobs(contract, plan['changed'], ci).items():
@@ -188,6 +196,8 @@ def required_jobs(contracts, plan, ci):
             for path in FULL_SUITE_WORKFLOWS:
                 if path in every:
                     expected.setdefault(path, set()).update(every[path])
+    for path in deleted:
+        expected.pop(path, None)
     return expected
 
 
@@ -262,7 +272,7 @@ def wait(args, plan):
         contracts.append(json.loads(subprocess.check_output(['git', 'show', args.base + ':scripts/ci-contract.json'], cwd=ROOT, text=True)))
     except (subprocess.CalledProcessError, ValueError):
         pass
-    expected = required_jobs(contracts, plan, ci)
+    expected = required_jobs(contracts, plan, ci, deleted_workflows(plan['changed'], ROOT))
     print('requiring: ' + json.dumps({k: sorted(v) for k, v in sorted(expected.items())}, indent=1), flush=True)
     event = trigger_event(os.environ)
     pr_number = int(os.environ['PR_NUMBER']) if event == 'pull_request' and os.environ.get('PR_NUMBER') else None

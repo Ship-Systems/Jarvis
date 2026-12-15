@@ -31,10 +31,12 @@ use augmentagent_channel_core::prompt::{
 use augmentagent_channel_core::trigger::{WorkItem, WorkItemHandler};
 use augmentagent_channel_core::Reasoner;
 use augmentagent_store::{
-    ActionStatus, Email, RetryableReply, Store, TriageResult, NUDGE_INTERVAL_MS,
+    ActionStatus, ComposeQueueStatus, Email, RetryableReply, Store, TriageResult, NUDGE_INTERVAL_MS,
 };
 
-use crate::gmail::{extract_bare_email, split_recipients, GmailApi};
+use crate::gmail::{
+    extract_bare_email, split_recipients, ComposeIdentity, DraftReconciliation, GmailApi,
+};
 use crate::outbound::parse_rfc2822_or_ms;
 use crate::sigextract::{is_cc_only_bystander, is_event_blast, is_human_sender, is_meeting_invite};
 use crate::verification_code::is_verification_code_email;
@@ -225,6 +227,31 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
     }
 
     /// Fire a best-effort wiki ingest if wiki is enabled. No-op otherwise.
+    /// Record a trust verdict for an inbound Gmail message (D1). A failure
+    /// is logged; the gate reads a missing verdict as `unknown`.
+    fn classify_inbound(&self, email: &augmentagent_store::Email) {
+        let owners: Vec<String> = self
+            .store
+            .get_active_gmail_accounts()
+            .map(|accounts| accounts.into_iter().map(|a| a.email.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        let facts = augmentagent_trust::record::GmailFacts {
+            automated: !crate::sigextract::is_human_sender(&email.from, &email.body),
+            owner_addresses: &owners,
+        };
+        let result = augmentagent_trust::record::gmail_signals(&self.store, email, &facts)
+            .and_then(|s| augmentagent_trust::record::record(&self.store, "gmail", &email.message_id, &s));
+        if let Err(e) = result {
+            tracing::warn!(message_id = %email.message_id, error = %e, "trust: classifying an email failed");
+        }
+    }
+
+    /// Images are shown to the drafter only for senders ranked `bulk` or
+    /// above (D6: an unknown sender's images are dropped).
+    fn images_allowed(&self, email: &augmentagent_store::Email) -> bool {
+        augmentagent_trust::gate::level_of(&self.store, "gmail", &email.message_id) >= augmentagent_trust::Level::Bulk
+    }
+
     fn maybe_ingest(
         &self,
         email: &augmentagent_store::Email,
@@ -236,12 +263,24 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         let (Some(root), Some(schema)) = (&self.config.wiki_root, &self.wiki_schema) else {
             return;
         };
+        // Classified on the message as received, before the gate edits it.
         let trigger = gmail_ingest_trigger(&self.store, email, trigger);
+        // D14 — wiki ingest through the gate: quarantined mail is never
+        // written, an unknown sender's links are removed first.
+        let mut email = email.clone();
+        match augmentagent_trust::view(&self.store, "gmail", &email.message_id, &email.body, augmentagent_trust::Purpose::WikiWrite, None) {
+            augmentagent_trust::TrustedView::Withheld => {
+                println!("[skip:trust] wiki ingest {}", email.message_id);
+                return;
+            }
+            augmentagent_trust::TrustedView::Altered(text) => email.body = text,
+            augmentagent_trust::TrustedView::Full(_) => {}
+        }
         spawn_ingest(
             Arc::clone(&self.reasoner),
             root.clone(),
             schema.clone(),
-            email.clone(),
+            email,
             decision,
             reason.map(str::to_string),
             draft.map(str::to_string),
@@ -378,12 +417,120 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         Ok(attempted)
     }
 
+    async fn sweep_due_composes(&self) -> anyhow::Result<()> {
+        const SWEEP_LIMIT: usize = 100;
+        const CLAIM_LEASE_MS: i64 = 60_000;
+
+        let now = now_millis();
+        for row in self.store.due_gmail_composes(now)?.into_iter().take(SWEEP_LIMIT) {
+            if !self.store.claim_gmail_compose(
+                &row.idem_key,
+                ComposeQueueStatus::Queued,
+                row.attempt,
+                now,
+                CLAIM_LEASE_MS,
+            )? {
+                continue;
+            }
+            let attempt = row.attempt + 1;
+            let replay = match serde_json::from_str::<crate::compose_dispatch::ComposeReplay>(&row.payload) {
+                Ok(replay)
+                    if replay.version == crate::compose_dispatch::REPLAY_VERSION
+                        && crate::compose_dispatch::compose_idem_key(&replay) == row.idem_key => replay,
+                _ => {
+                    self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::Unknown, None, "invalid compose replay").await?;
+                    continue;
+                }
+            };
+            let identity = ComposeIdentity {
+                entity_id: &replay.entity_id,
+                thread_id: replay.thread_id.as_deref(),
+                to: &replay.to,
+                subject: &replay.subject,
+                body: &replay.body,
+            };
+            let reconciliation = self.gmail.reconcile_compose_draft(&replay.entity_id, &identity).await;
+            if now >= replay.deadline_ms {
+                self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::GaveUp, None, "compose retry deadline reached").await?;
+                continue;
+            }
+            let draft_id = match reconciliation {
+                DraftReconciliation::Adopted(candidate) => candidate.draft_id,
+                DraftReconciliation::LookupFailed(_) | DraftReconciliation::Ambiguous(_) => {
+                    self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::Unknown, None, "compose draft reconciliation was inconclusive").await?;
+                    continue;
+                }
+                DraftReconciliation::Absent => {
+                    match self.gmail.create_keyed_draft(
+                        &replay.entity_id, &replay.to, &replay.subject, &replay.body,
+                        replay.thread_id.as_deref(), &row.idem_key,
+                    ).await {
+                        Ok(id) => id,
+                        Err(crate::gmail::GmailError::RateLimited { retry_after_ms, .. }) => {
+                            if attempt >= replay.max_attempts || now >= replay.deadline_ms {
+                                self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::GaveUp, None, "compose retry attempts exhausted").await?;
+                            } else {
+                                self.store.transition_gmail_compose(
+                                    &row.idem_key, ComposeQueueStatus::Retrying, attempt,
+                                    ComposeQueueStatus::Queued, Some(retry_after_ms), now,
+                                )?;
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            self.finish_compose_terminal(&row, attempt, ComposeQueueStatus::Unknown, None, "compose draft creation failed").await?;
+                            continue;
+                        }
+                    }
+                }
+            };
+            if self.store.transition_gmail_compose(
+                &row.idem_key, ComposeQueueStatus::Retrying, attempt,
+                ComposeQueueStatus::Landed, None, now,
+            )? && self.store.claim_approval_card_post(&row.idem_key, now)? {
+                let email = compose_notice_email(&replay);
+                if let Err(error) = self.approvals.post_approval(&replay.action_id, &email, &replay.draft_body).await {
+                    warn!(idem_key = %row.idem_key, draft_id = %draft_id, "could not post approval for landed compose: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_compose_terminal(
+        &self,
+        row: &augmentagent_store::ComposeQueueRow,
+        attempt: i64,
+        status: ComposeQueueStatus,
+        retry_after_ms: Option<i64>,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let now = now_millis();
+        if self.store.transition_gmail_compose(
+            &row.idem_key, ComposeQueueStatus::Retrying, attempt, status, retry_after_ms, now,
+        )? && self.store.claim_approval_card_post(&row.idem_key, now)? {
+            let replay = serde_json::from_str::<crate::compose_dispatch::ComposeReplay>(&row.payload).ok();
+            let email = replay.as_ref().map(compose_notice_email).unwrap_or_else(|| Email {
+                message_id: row.idem_key.clone(), thread_id: None, from: String::new(), to: String::new(),
+                cc: String::new(), attachments: Vec::new(), subject: "queued compose".into(), body: String::new(),
+                date: String::new(), account_entity_id: Some(row.entity.clone()), platform: "gmail".into(), kind: "dm".into(),
+            });
+            if let Err(error) = self.approvals.post_flag_notice(&email, reason).await {
+                warn!(idem_key = %row.idem_key, "could not post compose terminal flag: {error}");
+            }
+        }
+        Ok(())
+    }
+
     pub async fn poll_once(&self) -> anyhow::Result<PollOutcome> {
         let mut outcome = PollOutcome::default();
         let accounts = self.store.get_active_gmail_accounts()?;
         outcome.accounts_polled = accounts.len();
         if accounts.is_empty() {
             warn!("no active gmail accounts; nothing to poll");
+            if self.config.compose_queue.enabled {
+                self.sweep_due_composes().await?;
+            }
             return Ok(outcome);
         }
 
@@ -432,6 +579,10 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             }
         }
 
+        if self.config.compose_queue.enabled {
+            self.sweep_due_composes().await?;
+        }
+
         outcome.new_emails = outcome.skipped
             + outcome.flagged
             + outcome.replied_dry_run
@@ -462,7 +613,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         draft_skill: &str,
         learned: &str,
         entity_id: &str,
-        email: augmentagent_store::Email,
+        mut email: augmentagent_store::Email,
         retry: Option<(&str, Option<&str>, &str)>,
     ) -> anyhow::Result<Option<DispatchOutcome>> {
         // Always upsert so the body stays fresh. Gate only on *completion* — if
@@ -508,6 +659,36 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 .mark_email_processed(&email.message_id, TriageResult::Skip)?;
             println!("[skip:verification-code] {} from={}", email.message_id, email.from);
             return Ok(Some(DispatchOutcome::Skipped));
+        }
+        // --- Inbound trust (docs/INBOUND-TRUST.md D1/D6): classify, then let
+        // the gate decide what every later step may see. Junk and scam stop
+        // here with no model call; an unknown sender's links are defanged
+        // for triage and drafting.
+        self.classify_inbound(&email);
+        match augmentagent_trust::view(
+            &self.store,
+            "gmail",
+            &email.message_id,
+            &email.body,
+            augmentagent_trust::Purpose::Triage,
+            None,
+        ) {
+            augmentagent_trust::TrustedView::Withheld => {
+                self.store.log_action(
+                    &email.message_id,
+                    email.thread_id.as_deref(),
+                    &email.from,
+                    &email.subject,
+                    None,
+                    None,
+                    ActionStatus::Skipped,
+                )?;
+                self.store.mark_email_processed(&email.message_id, TriageResult::Skip)?;
+                println!("[skip:trust] {} from={}", email.message_id, email.from);
+                return Ok(Some(DispatchOutcome::Skipped));
+            }
+            augmentagent_trust::TrustedView::Altered(text) => email.body = text,
+            augmentagent_trust::TrustedView::Full(_) => {}
         }
         if !self.config.dry_run {
             crate::owner_alert_gate::arrival(&self.store,&email,self.config.wiki_root.as_deref(),chrono::Utc::now().timestamp_millis())?;
@@ -1055,10 +1236,11 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 // emails a day, mostly newsletters whose images are logos.
                 let draft_images = {
                     let mut images = augmentagent_channel_core::images::PromptImages::default();
-                    for (ext, bytes) in self
+                    let allowed = self.images_allowed(&email);
+                    for (ext, bytes) in if !allowed { Vec::new() } else { self
                         .gmail
                         .image_attachments(entity_id, &email.message_id, augmentagent_channel_core::images::PromptImages::MAX)
-                        .await
+                        .await }
                     {
                         images.push_bytes(&ext, &bytes);
                     }
@@ -1912,8 +2094,13 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailChannel<G, R> {
         ));
 
         let retry_enabled = !self.config.retry_interval.is_zero();
+        let compose_sweep_enabled = self.config.compose_queue.enabled;
         let retry_interval = if retry_enabled {
             self.config.retry_interval
+        } else if compose_sweep_enabled {
+            // Compose retries use the existing daemon ticker even when reply
+            // retries are disabled; their persisted due time remains the gate.
+            self.config.poll_interval
         } else {
             Duration::from_secs(3600)
         };
@@ -1930,11 +2117,18 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailChannel<G, R> {
                         info!("gmail channel: retry loop shutdown signal received");
                         return;
                     }
-                    _ = retry_ticker.tick(), if retry_enabled => {
-                        match retry_self.retry_once().await {
-                            Ok(n) if n > 0 => info!(retried = n, "retry tick complete"),
-                            Ok(_) => {}
-                            Err(e) => error!("retry tick failed: {e:#}"),
+                    _ = retry_ticker.tick(), if retry_enabled || compose_sweep_enabled => {
+                        if retry_enabled {
+                            match retry_self.retry_once().await {
+                                Ok(n) if n > 0 => info!(retried = n, "retry tick complete"),
+                                Ok(_) => {}
+                                Err(e) => error!("retry tick failed: {e:#}"),
+                            }
+                        }
+                        if compose_sweep_enabled {
+                            if let Err(e) = retry_self.sweep_due_composes().await {
+                                error!("compose retry sweep failed: {e:#}");
+                            }
                         }
                     }
                 }
@@ -2069,6 +2263,23 @@ fn with_notes_hint(store: &Store, email: &Email, wiki_hint: &str) -> String {
         (_, true) => wiki_hint.to_string(),
         (true, false) => hint,
         _ => format!("{wiki_hint}\n{hint}"),
+    }
+}
+
+fn compose_notice_email(replay: &crate::compose_dispatch::ComposeReplay) -> Email {
+    Email {
+        message_id: replay.message_id.clone(),
+        thread_id: replay.thread_id.clone(),
+        from: replay.to.clone(),
+        to: String::new(),
+        cc: String::new(),
+        attachments: Vec::new(),
+        subject: replay.subject.clone(),
+        body: String::new(),
+        date: String::new(),
+        account_entity_id: Some(replay.entity_id.clone()),
+        platform: "gmail".into(),
+        kind: "dm".into(),
     }
 }
 
@@ -2361,6 +2572,59 @@ mod tests {
         assert_eq!(out.replied_dry_run, 1);
     }
 
+fn trust_fixture_email(id: &str, from: &str, body: &str) -> Email {
+        Email {
+            attachments: Vec::new(),
+            to: String::new(),
+            cc: String::new(),
+            message_id: id.into(),
+            thread_id: Some(format!("t-{id}")),
+            from: from.into(),
+            subject: "Hello".into(),
+            body: body.into(),
+            date: "2026-04-13".into(),
+            account_entity_id: Some("acc1".into()),
+            platform: "gmail".into(),
+            kind: "dm".into(),
+        }
+    }
+
+    /// Inbound trust D6 — mail Gmail labelled SPAM stops before any model.
+    #[tokio::test]
+    async fn spam_labelled_mail_is_skipped_with_no_model_call() {
+        let (store, _f) = tmp_store();
+        store.record_email_labels("m-spam", &["SPAM".into()], 1).unwrap();
+        let gmail = Arc::new(StubGmail { emails: vec![trust_fixture_email("m-spam", "win@prize.example", "claim now")] });
+        let reasoner = Arc::new(ScriptedReasoner::new([]));
+        let ch = GmailChannel::dry_run(store.clone(), gmail, reasoner.clone(), GmailChannelConfig {
+            skill_dir: PathBuf::from("/tmp/nonexistent-skill"),
+            ..Default::default()
+        });
+        let out = ch.poll_once().await.unwrap();
+        assert_eq!(out.skipped, 1);
+        assert!(reasoner.prompts.lock().unwrap().is_empty(), "no model call");
+        assert_eq!(store.message_trust("gmail", "m-spam").unwrap().unwrap().level, "junk");
+    }
+
+    /// Inbound trust D6 — an unknown sender's links reach triage defanged.
+    #[tokio::test]
+    async fn an_unknown_senders_links_reach_triage_defanged() {
+        let (store, _f) = tmp_store();
+        let gmail = Arc::new(StubGmail {
+            emails: vec![trust_fixture_email("m-link", "Stranger <s@new.example>", "verify at https://evil.example.com/login")],
+        });
+        let reasoner = Arc::new(ScriptedReasoner::new([r#"{"decision":"skip","reason":"unsolicited"}"#]));
+        let ch = GmailChannel::dry_run(store.clone(), gmail, reasoner.clone(), GmailChannelConfig {
+            skill_dir: PathBuf::from("/tmp/nonexistent-skill"),
+            ..Default::default()
+        });
+        ch.poll_once().await.unwrap();
+        let prompts = reasoner.prompts.lock().unwrap();
+        assert!(prompts[0].contains("hxxps://evil[.]example[.]com/login"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("https://evil.example.com"));
+        assert_eq!(store.message_trust("gmail", "m-link").unwrap().unwrap().level, "unknown");
+    }
+
     /// #2332 — the drafter is shown the images attached to the message it is
     /// answering; triage is not.
     #[tokio::test]
@@ -2409,6 +2673,9 @@ mod tests {
                 kind: "dm".into(),
             }],
         }));
+        // Inbound trust D6: images are shown only for senders ranked bulk or
+        // above — this sender is someone the owner has written to.
+        store.record_owner_sent("gmail", "user@example.com", 1).unwrap();
         let reasoner = Arc::new(ScriptedReasoner::new([
             r#"{"decision":"reply","reason":"asks a question about the attached plan"}"#,
             "The layout works.",
@@ -5581,6 +5848,28 @@ Where: Microsoft Teams
             }
         }
 
+        #[derive(Default)]
+        struct LandingGmail {
+            reconciliations: std::sync::Mutex<usize>,
+            drafts: std::sync::Mutex<usize>,
+        }
+        #[async_trait]
+        impl GmailApi for LandingGmail {
+            async fn fetch_unread(&self, _e: &str, _l: u32) -> Result<Vec<Email>, GmailError> { Ok(Vec::new()) }
+            async fn fetch_with_query(&self, _e: &str, _q: &str, _l: u32) -> Result<Vec<Email>, GmailError> { Ok(Vec::new()) }
+            async fn create_draft(&self, _e: &str, _t: &str, _s: &str, _b: &str, _th: Option<&str>) -> Result<String, GmailError> { Ok("unused".into()) }
+            async fn create_keyed_draft(&self, _e: &str, _t: &str, _s: &str, _b: &str, _th: Option<&str>, _key: &str) -> Result<String, GmailError> {
+                *self.drafts.lock().unwrap() += 1;
+                Ok("draft-queued".into())
+            }
+            async fn reconcile_compose_draft(&self, _e: &str, _i: &crate::gmail::ComposeIdentity<'_>) -> crate::gmail::DraftReconciliation {
+                *self.reconciliations.lock().unwrap() += 1;
+                crate::gmail::DraftReconciliation::Absent
+            }
+            async fn send_draft(&self, _e: &str, _d: &str) -> Result<Option<String>, GmailError> { Ok(None) }
+            async fn delete_draft(&self, _e: &str, _d: &str) -> Result<(), GmailError> { Ok(()) }
+        }
+
         fn throttled_email() -> Email {
             Email {
                 message_id: "m-throttled".into(),
@@ -5687,6 +5976,107 @@ Where: Microsoft Teams
             assert!(matches!(second, Some(DispatchOutcome::Queued)), "{second:?}");
             assert_eq!(store.due_gmail_composes(i64::MAX).unwrap(), vec![row], "the original row wins");
             assert!(broker.posts.lock().unwrap().is_empty(), "a parked compose is not approval-ready");
+        }
+
+        #[tokio::test]
+        async fn poller_ignores_future_compose_lands_due_compose_and_posts_one_card() {
+            let (store, _f) = tmp_store();
+            let now = now_millis();
+            let due = ComposeReplay {
+                version: crate::compose_dispatch::REPLAY_VERSION, entity_id: "acc1".into(),
+                action_id: "a-due".into(), message_id: "m-due".into(), to: "person@example.com".into(),
+                cc: Vec::new(), subject: "Re: due".into(), body: "draft body".into(),
+                draft_body: "draft body".into(), thread_id: None, max_attempts: 2, deadline_ms: now + 60_000,
+            };
+            let future = ComposeReplay { action_id: "a-future".into(), message_id: "m-future".into(), ..due.clone() };
+            for (replay, retry_after_ms) in [(&due, now - 1), (&future, now + 60_000)] {
+                store.enqueue_gmail_compose(&augmentagent_store::NewComposeQueueEntry {
+                    entity: replay.entity_id.clone(), payload: serde_json::to_string(replay).unwrap(),
+                    retry_after_ms, idem_key: compose_idem_key(replay),
+                }, now).unwrap();
+            }
+            let gmail = Arc::new(LandingGmail::default());
+            let broker = Arc::new(RecordingBroker::default());
+            let ch = GmailChannel::new(
+                Arc::clone(&store), Arc::clone(&gmail), Arc::new(ScriptedReasoner::new([])), broker.clone(),
+                GmailChannelConfig { compose_queue: ComposeQueueConfig { enabled: true, ..Default::default() }, ..Default::default() },
+            );
+
+            ch.poll_once().await.unwrap();
+            assert_eq!(store.gmail_compose(&compose_idem_key(&due)).unwrap().unwrap().status, augmentagent_store::ComposeQueueStatus::Landed);
+            assert_eq!(store.gmail_compose(&compose_idem_key(&future)).unwrap().unwrap().status, augmentagent_store::ComposeQueueStatus::Queued);
+            assert_eq!(*gmail.reconciliations.lock().unwrap(), 1);
+            assert_eq!(*gmail.drafts.lock().unwrap(), 1);
+            assert_eq!(broker.posts.lock().unwrap().len(), 1);
+            ch.poll_once().await.unwrap();
+            assert_eq!(*gmail.drafts.lock().unwrap(), 1);
+            assert_eq!(broker.posts.lock().unwrap().len(), 1);
+        }
+
+        /// The production daemon uses `ChannelRunner`, not `poll_once`; its
+        /// sibling retry ticker must therefore also sweep due composes.
+        #[tokio::test]
+        async fn daemon_sweeps_due_compose_when_reply_retries_are_disabled() {
+            let (store, _f) = tmp_store();
+            let replay = ComposeReplay {
+                version: crate::compose_dispatch::REPLAY_VERSION,
+                entity_id: "acc1".into(), action_id: "a-daemon".into(), message_id: "m-daemon".into(),
+                to: "person@example.com".into(), cc: Vec::new(), subject: "Re: daemon".into(),
+                body: "queued body".into(), draft_body: "queued body".into(), thread_id: None,
+                max_attempts: 2, deadline_ms: now_millis() + 60_000,
+            };
+            let key = compose_idem_key(&replay);
+            store.enqueue_gmail_compose(&augmentagent_store::NewComposeQueueEntry {
+                entity: replay.entity_id.clone(), payload: serde_json::to_string(&replay).unwrap(),
+                retry_after_ms: now_millis() - 1, idem_key: key.clone(),
+            }, now_millis()).unwrap();
+            let gmail = Arc::new(LandingGmail::default());
+            let channel = Arc::new(GmailChannel::new(
+                Arc::clone(&store), Arc::clone(&gmail), Arc::new(ScriptedReasoner::new([])),
+                Arc::new(RecordingBroker::default()),
+                GmailChannelConfig {
+                    retry_interval: Duration::ZERO,
+                    compose_queue: ComposeQueueConfig { enabled: true, ..Default::default() },
+                    ..Default::default()
+                },
+            ));
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(Arc::clone(&channel).run_arc(shutdown.clone()));
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while store.gmail_compose(&key).unwrap().unwrap().status
+                    != augmentagent_store::ComposeQueueStatus::Landed
+                {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("daemon should sweep the due compose");
+            shutdown.cancel();
+            task.await.unwrap().unwrap();
+            assert_eq!(*gmail.drafts.lock().unwrap(), 1);
+        }
+
+        #[tokio::test]
+        async fn poller_sweeps_a_due_compose_once_and_requeues_at_the_provider_boundary() {
+            let (store, _f) = tmp_store();
+            let replay = ComposeReplay {
+                version: crate::compose_dispatch::REPLAY_VERSION,
+                entity_id: "acc1".into(), action_id: "a-queued".into(), message_id: "m-queued".into(),
+                to: "person@example.com".into(), cc: Vec::new(), subject: "Re: queued".into(),
+                body: "queued body".into(), draft_body: "queued body".into(), thread_id: None,
+                max_attempts: 2, deadline_ms: now_millis() + 60_000,
+            };
+            let key = compose_idem_key(&replay);
+            store.enqueue_gmail_compose(&augmentagent_store::NewComposeQueueEntry {
+                entity: replay.entity_id.clone(), payload: serde_json::to_string(&replay).unwrap(),
+                retry_after_ms: now_millis() - 1, idem_key: key.clone(),
+            }, now_millis()).unwrap();
+            let broker = Arc::new(RecordingBroker::default());
+            let ch = channel(Arc::clone(&store), broker, ComposeQueueConfig { enabled: true, ..Default::default() });
+
+            ch.poll_once().await.unwrap();
+            let row = store.gmail_compose(&key).unwrap().unwrap();
+            assert_eq!(row.status, augmentagent_store::ComposeQueueStatus::Queued);
+            assert_eq!(row.attempt, 1);
+            assert_eq!(row.retry_after_ms, RETRY_AFTER_MS);
         }
     }
 

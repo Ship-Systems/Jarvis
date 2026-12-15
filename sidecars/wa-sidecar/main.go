@@ -3,7 +3,7 @@
 // Owns the whatsmeow linked-device session: QR pairing, persisted Noise
 // store, and the long-lived WhatsApp websocket. Fronts it to the Rust daemon
 // via NDJSON over a Unix-domain socket — same wire shape as
-// sidecars/browser/sidecar.py (#75 §6), adapted for WhatsApp.
+// the retired browser sidecar (#75 §6), adapted for WhatsApp.
 //
 // Wire protocol — see crates/augmentagent-channel-whatsapp/src/api.rs:
 //
@@ -153,7 +153,7 @@ type sidecar struct {
 	outbound      *outboundLedger
 	history       *historyLedger
 	media         *mediaCache
-	downloadMedia func(context.Context, *waE2E.ImageMessage) ([]byte, error)
+	downloadMedia func(context.Context, whatsmeow.DownloadableMessage) ([]byte, error)
 	fileTransport fileSendTransport
 	// writeMu protects clients/lastQR and serializes writes to each socket.
 	writeMu sync.Mutex
@@ -278,8 +278,8 @@ func (s *sidecar) handleWAEvent(rawEvt interface{}) {
 			agentOutbound = s.agentOutbound(s.client.Store.ID.ToNonAD().String(), evt.Info.Chat.ToNonAD().String(), string(evt.Info.ID))
 		}
 		chat := evt.Info.Chat.ToNonAD()
-		if image := evt.Message.GetImageMessage(); s.media != nil && image != nil && chat.Server == "s.whatsapp.net" {
-			s.media.insert(mediaKey(chat.String(), string(evt.Info.ID)), image, time.Now())
+		if entry, ok := retainedMedia(evt.Message); s.media != nil && chat.Server == "s.whatsapp.net" && ok {
+			s.media.insert(mediaKey(chat.String(), string(evt.Info.ID)), entry, time.Now())
 		}
 		historyID := string(evt.Info.ID)
 		if (evt.IsEdit || isRevoke) && quotedID != "" {

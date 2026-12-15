@@ -8,7 +8,7 @@
 //! channels.
 //!
 //! The wire envelope is identical to the browser sidecar
-//! (`crates/augmentagent-browser-client`) — same `request_id` / `op` /
+//! (the retired browser client, #75 §6) — same `request_id` / `op` /
 //! `params` / `timeout_ms` request frame and `ok` / `result` / `error` /
 //! `elapsed_ms` response frame. See `sidecars/renderer/server.mjs` and
 //! `docs/REMOTION.md` for the protocol.

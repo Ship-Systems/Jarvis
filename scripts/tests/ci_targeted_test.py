@@ -121,16 +121,35 @@ class Wait(unittest.TestCase):
         self.assertNotIn('.github/workflows/privacy.yml', targeted.required_jobs([head], plan, ci))
         self.assertIn('.github/workflows/privacy.yml', targeted.required_jobs([head, CONTRACT], plan, ci))
 
+    def test_a_workflow_the_pr_deletes_is_not_awaited(self):
+        # A workflow file the PR deletes can never run, so waiting on it
+        # would fail every PR that retires a workflow. Only that workflow is
+        # dropped: the base contract still binds every other one.
+        head = json.loads(json.dumps(CONTRACT))
+        del head['workflows']['.github/workflows/privacy.yml']
+        plan = {'mode': 'targeted', 'changed': ['.github/workflows/privacy.yml']}
+        gone = {'.github/workflows/privacy.yml'}
+        required = targeted.required_jobs([head, CONTRACT], plan, ci, deleted=gone)
+        self.assertNotIn('.github/workflows/privacy.yml', required)
+        self.assertIn('.github/workflows/privacy.yml', targeted.required_jobs([head, CONTRACT], plan, ci))
+
+    def test_deleted_workflows_are_only_workflow_files_missing_from_the_head(self):
+        changed = ['.github/workflows/retired.yml', '.github/workflows/privacy.yml', 'scripts/retired.py']
+        self.assertEqual(targeted.deleted_workflows(changed, ROOT), {'.github/workflows/retired.yml'})
+
     def test_empty_diff_requires_only_unfiltered_workflows(self):
         required = targeted.required_jobs([CONTRACT], {'mode': 'none', 'changed': []}, ci)
         self.assertIn('.github/workflows/privacy.yml', required)
         self.assertNotIn('.github/workflows/rust.yml', required)
         self.assertNotIn('.github/workflows/apple-notes.yml', required)
 
-    def test_cli_runs_binary_tests_single_threaded_like_the_suites(self):
+    def test_cli_binary_tests_run_in_parallel_under_nextest_like_the_suites(self):
+        # Each nextest test is its own process, so tests that touch process
+        # state (env, cwd) no longer need --test-threads=1.
         commands = targeted.test_commands(['augmentagent-cli', 'augmentagent-store'])
         self.assertEqual(commands[0][-2:], ['-p', 'augmentagent-store'])
-        self.assertIn(['--bins', '--', '--test-threads=1'], [c[-3:] for c in commands])
+        self.assertIn(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bins'], commands)
+        self.assertFalse(any('--test-threads=1' in c for c in commands))
         self.assertIn(['--test', '*'], [c[-2:] for c in commands])
         self.assertEqual(targeted.test_commands([]), [])
 
