@@ -40,8 +40,21 @@
       noAnswer();
     }
   });
-  body.addEventListener("htmx:sendError", noAnswer);
-  body.addEventListener("htmx:timeout", noAnswer);
+  // An Access sign-in that expired while the page sat open turns every
+  // request into a cross-origin redirect the browser blocks: a network error,
+  // not an outage. One probe tells them apart; an expired sign-in reloads
+  // through the login instead of a toast that cannot help.
+  function networkFailure() {
+    if (typeof fetch !== "function") { noAnswer(); return; }
+    fetch("/web/alerts", { redirect: "manual", credentials: "same-origin", headers: { "HX-Request": "true" } })
+      .then(function (r) {
+        if (r.type === "opaqueredirect" || r.status === 401) location.reload();
+        else noAnswer();
+      })
+      .catch(noAnswer);
+  }
+  body.addEventListener("htmx:sendError", networkFailure);
+  body.addEventListener("htmx:timeout", networkFailure);
 
   // UUIDv7 (D12): 48-bit ms timestamp, version 7, RFC 4122 variant, random rest.
   function uuidv7() {
@@ -348,7 +361,7 @@
     var data = null;
     try { data = JSON.parse(d.dataset.replay || "null"); } catch (err) {}
     if (!el || !data || !window.TabAgentReplay) {
-      if (el) el.textContent = "The replay player is not available.";
+      if (el) { el.textContent = "The replay player is not available."; el.dataset.mounted = "1"; }
       return (d.replayPlayer = Promise.resolve(null));
     }
     var base = d.dataset.replayBase;
@@ -356,13 +369,92 @@
       manifest: data.manifest,
       steps: data.steps,
       frameUrl: function (name) { return base + name.slice("frames/".length); },
-    }).catch(function () { return null; });
+    }).then(function (player) { el.dataset.mounted = "1"; return player; }, function () { el.dataset.mounted = "1"; return null; });
     return d.replayPlayer;
   }
   document.addEventListener("toggle", function (e) {
     var d = e.target;
     if (d.classList && d.classList.contains("j-replay") && d.open) mountReplay(d);
   }, true);
+  // #3491 — the live browser and replays open full screen; again leaves it.
+  function toggleFullscreen(el) {
+    if (document.fullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      return;
+    }
+    var target = el.closest(".j-live-frame, .j-replay-stage");
+    if (!target) return;
+    var enter = target.requestFullscreen || target.webkitRequestFullscreen;
+    if (enter) {
+      var p = enter.call(target);
+      if (p && p.catch) p.catch(function () {});
+    }
+  }
+  // #3491 — the newest browser replay in a thread opens by itself, once, so a
+  // finished task's browser is one glance away. One the owner closed stays closed.
+  function openNewestReplay() {
+    var all = document.querySelectorAll("#log details.j-replay");
+    var newest = all[all.length - 1];
+    if (!newest || newest.dataset.autoOpened) return;
+    newest.dataset.autoOpened = "1";
+    newest.open = true;
+    mountReplay(newest);
+  }
+  body.addEventListener("htmx:afterSettle", openNewestReplay);
+
+  // #3491 — the model chip in the thread header: the thread's model from the
+  // server, refined with the exact model each turn reports.
+  // The header is re-sent out of band by other swaps (the SSE sidebar
+  // refresh), each time as an empty, hidden chip: refill it from the answer
+  // already in hand, and fetch only for a thread not yet asked about.
+  var modelInfo = null;
+  var modelUrl = "";
+  var modelActual = "";
+  function modelChip() { return document.getElementById("thread-model"); }
+  function paintModel(chip) {
+    if (!modelInfo) return;
+    chip.textContent = modelActual ? actualText(modelActual) : modelInfo.text;
+    chip.setAttribute("title", modelActual ? "Last turn ran on " + modelActual : (modelInfo.title || ""));
+    chip.hidden = false;
+  }
+  function loadModel() {
+    var chip = modelChip();
+    if (!chip || !chip.dataset.model || typeof fetch !== "function") return;
+    var url = chip.dataset.model;
+    if (url === modelUrl) { if (!chip.textContent) paintModel(chip); return; }
+    modelUrl = url;
+    modelInfo = null;
+    modelActual = "";
+    fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (info) {
+        if (!info || url !== modelUrl) return;
+        modelInfo = info;
+        var now = modelChip();
+        if (now && now.dataset.model === url) paintModel(now);
+      })
+      .catch(function () { if (url === modelUrl) modelUrl = ""; });
+  }
+  function prettyModel(id) {
+    var name = String(id || "").trim().replace(/^claude-/, "").replace(/-\d{8}$/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-/g, " ");
+    return name ? name.charAt(0).toUpperCase() + name.slice(1) : "";
+  }
+  function actualText(id) {
+    var claude = /^claude-|^(opus|sonnet|haiku)/.test(id);
+    return (claude ? "Claude " : "") + prettyModel(id) + (modelInfo && modelInfo.fullMode && claude ? " · full mode" : "");
+  }
+  function noteActual(id) {
+    var chip = modelChip();
+    if (!chip || !id) return;
+    modelActual = id;
+    chip.textContent = actualText(id);
+    chip.setAttribute("title", "Last turn ran on " + id);
+    chip.hidden = false;
+  }
+  window.jarvisModel = { load: loadModel, noteActual: noteActual };
+  loadModel();
+  body.addEventListener("htmx:afterSettle", loadModel);
+
   function seekReplay(el) {
     var d = el.closest("details.j-replay");
     var index = Number(el.dataset.index);
@@ -449,6 +541,7 @@
     var stats = panel.querySelector(".j-live-stats");
     stats.textContent = "";
     if (a.model) stats.appendChild(chip(a.model.replace(/^claude-/, ""), "Model"));
+    if (a.model && window.jarvisModel) window.jarvisModel.noteActual(a.model);
     if (tools.length) stats.appendChild(chip(tools.length + " tool call" + (tools.length === 1 ? "" : "s")));
     var failed = tools.filter(function (s) { return s.status === "error"; }).length;
     if (failed) stats.appendChild(chip(failed + " failed")).classList.add("is-error");
@@ -811,6 +904,7 @@
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
       case "replay-seek": return seekReplay(el);
+      case "fullscreen": return toggleFullscreen(el);
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
         el.closest("form").querySelector(".j-schedule").hidden = true;

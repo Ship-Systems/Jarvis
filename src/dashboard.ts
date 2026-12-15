@@ -77,10 +77,12 @@ import { createReplayRoutes } from "./web/replay";
 import { createAttachmentRoutes } from "./web/attachments";
 import { webReadDb } from "./web/routes";
 import { createActivityRoutes } from "./web/activity";
+import { createDraftingFetchRoutes } from "./web/draftingFetches";
 import { createLiveRoutes } from "./web/live";
 import { createPeopleRoutes, defaultWikiDir, palettePeople } from "./web/people";
 import { createBrainRoutes } from "./web/brainPage";
 import { createSessionManager } from "./sessionProcesses";
+import { readBoxHealth } from "./boxHealth";
 // Auto-update signature gate (security #298). Shared with the 5-min poller in
 // index.ts so both auto-update paths enforce the same owner-signature
 // requirement before any pull/build/restart. See src/updateGuard.ts.
@@ -170,6 +172,8 @@ router.use(createReplayRoutes());
 router.use(createAttachmentRoutes({ answer: (turnId) => webReadDb().answerText(turnId), wikiDir: defaultWikiDir }));
 // A turn's live activity (tool calls, thinking, browser frame) for the loader.
 router.use(createActivityRoutes());
+// #3491 (spec R2) — web calls made while drafting replies.
+router.use(createDraftingFetchRoutes());
 // A running turn's TabAgent browser, live (#3090): an SSE proxy to the bridge.
 router.use(createLiveRoutes());
 // People / CRM view and relationship stats (#2797).
@@ -2221,6 +2225,15 @@ router.get("/api/sessions", (_req, res) => {
   } catch (e) {
     res.status(500).json({ error: (e as Error).message });
   }
+});
+
+// #3493 — Box health: what `augmentagent resource watch` last measured.
+router.get("/health/box", (_req, res) => {
+  res.render("box-health", { page: "box-health", health: readBoxHealth() });
+});
+
+router.get("/api/box-health", (_req, res) => {
+  res.json(readBoxHealth());
 });
 
 router.post("/api/sessions/:pid/stop", (req, res) => {
