@@ -23,8 +23,8 @@ pub mod client;
 pub mod conversation;
 pub mod history;
 pub mod inbound;
-mod media;
 pub mod own_posts;
+mod media;
 pub mod types;
 pub mod window;
 

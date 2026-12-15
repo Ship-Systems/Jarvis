@@ -601,29 +601,16 @@ async fn execute(
                 manual_routing::restore_draft(repo,pr.pr,readied,guard).await;
                 return Ok(RunReport::held(format!("PR #{}: automatic merge routing held",pr.pr)));
             }
-            let intent = guard.intent(OperationKind::MergePr)?;
-            let mutation =
-                publication::merge_exact(repo, &pr.repository, pr.pr, &binding.head, &intent, &guard.merge_lease()?,publication::MergeRouting {automatic,source_issue:pr.source_issue}).await;
-            if let Ok(Some(receipt)) = &mutation {
-                guard.record_merge_mutation(&intent, &serde_json::to_value(receipt)?)?;
-            }
-            let ok = mutation.is_ok();
-            let error = mutation.err().map(|e| format!("{e:#}")).unwrap_or_default();
-            anyhow::ensure!(
-                sweep_merged_exact(repo, pr.pr, &binding.head).await,
-                "merge not observed (command={ok}): {error}"
-            );
-            guard.observe_remote(
-                &intent,
-                &format!("github:pr:{}:merged:{}", pr.pr, binding.head),
-                Some(pr.pr),
-            )?;
+            // The merge queue merges it once the required checks pass; the
+            // terminal-target reconciliation observes the merge.
+            let outcome = enqueue_approved(&gh_bin(), repo, &pr.repository, pr.pr, &binding.head).await;
             guard
-                .transition(Stage::Merged, "adopted_merge_observed", "complete", 0)
+                .transition(Stage::AwaitChecks, outcome.wait_reason(), "reconcile_approved_pr",
+                    chrono::Utc::now().timestamp_millis() + 300_000)
                 .await?;
             return Ok(RunReport::built(format!(
-                "PR #{}: verified, LGTM and merged",
-                pr.pr
+                "PR #{}: verified, LGTM; {}",
+                pr.pr, outcome.summary()
             )));
         }
         let strategy = match &evaluated.decision {
@@ -692,6 +679,19 @@ async fn execute(
     )))
 }
 
+/// Main has a merge queue that refuses direct merges. An approved adopted PR
+/// is enqueued with `--auto --match-head-commit` under the enqueue rules: a
+/// draft is readied, a red head stays with CI repair, a queued PR is left
+/// alone, and a refused enqueue is retried by the next sweep.
+pub(super) async fn enqueue_approved(gh: &str, repo: &Path, repository: &str, pr: u64, head: &str) -> enqueue::Outcome {
+    let outcome = enqueue::enqueue_with(gh, repo, repository, pr, head).await;
+    match &outcome {
+        enqueue::Outcome::Failed(_) => warn!(pr, "adopted PR: {}", outcome.summary()),
+        _ => info!(pr, "adopted PR: {}", outcome.summary()),
+    }
+    outcome
+}
+
 /// Free reconciliation remains available while a different PR's builder runs.
 pub(super) async fn sweep(repo: &Path, dry_run: bool) -> Result<usize> {
     let candidates = discover(repo, dry_run).await?;
@@ -700,7 +700,7 @@ pub(super) async fn sweep(repo: &Path, dry_run: bool) -> Result<usize> {
 
 pub(super) async fn sweep_candidates(repo: &Path, dry_run: bool, candidates: Vec<adoption::AdoptedPr>, automatic:bool) -> Result<usize> {
     let store = WorkflowStore::open(&workflow::path())?;
-    let mut merged = 0;
+    // Approved PRs are enqueued, not merged here; nothing merges in this pass.
     for pr in candidates
         .into_iter()
         .filter(|p| p.source_issue.is_none() && p.ready_for_review())
@@ -777,21 +777,11 @@ pub(super) async fn sweep_candidates(repo: &Path, dry_run: bool, candidates: Vec
             }
             continue;
         }
-        let intent = lease.merge_intent()?;
-        let mutation =
-            publication::merge_exact(repo, &pr.repository, pr.pr, &pr.head, &intent, &lease.merge_lease()?,publication::MergeRouting {automatic,source_issue:pr.source_issue}).await;
-        if let Ok(Some(receipt)) = &mutation {
-            lease.record_merge_mutation(&intent, &serde_json::to_value(receipt)?)?;
-        }
-        if let Err(error) = &mutation {
-            warn!(pr = pr.pr, "adopted merge awaits reconciliation: {error:#}");
-        }
-        if sweep_merged_exact(repo, pr.pr, &pr.head).await {
-            lease.merged(&intent, pr.pr)?;
-            merged += 1;
-        }
+        // Enqueued, not merged: the queue merges it and the terminal-target
+        // reconciliation observes that.
+        enqueue_approved(&gh_bin(), repo, &pr.repository, pr.pr, &pr.head).await;
     }
-    Ok(merged)
+    Ok(0)
 }
 
 /// A merged parent no longer blocks the child. Retarget only after Git proves
@@ -958,6 +948,63 @@ pub(super) async fn reconcile_parent(repo: &Path, pr: &adoption::AdoptedPr, dry_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Main has a merge queue: an approved adopted PR is enqueued, never
+    /// merged directly, on both the in-run path and the sweep.
+    #[test]
+    fn adopted_approved_paths_enqueue_instead_of_merging_directly() {
+        let src = include_str!("self_improve_adopted.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        for name in ["async fn execute(", "pub(super) async fn sweep_candidates("] {
+            let i = src.find(name).expect(name);
+            let f = &src[i..i + src[i..].find("\n}\n").expect("end")];
+            assert!(f.contains("enqueue_approved("), "{name} must enqueue approved PRs");
+            assert!(!f.contains("merge_exact("), "{name} must not merge directly past the queue");
+        }
+    }
+
+    /// Scripted `gh` answering the PR read with `view`; logs every call.
+    fn queue_gh(dir: &Path, view: serde_json::Value) -> String {
+        std::fs::write(dir.join("view.json"), serde_json::json!({"data":{"repository":{"pullRequest":view}}}).to_string()).unwrap();
+        let gh = dir.join("gh");
+        augmentagent_test_support::write_executable(&gh, &format!("#!/bin/sh\nD='{}'\necho \"$*\" >> \"$D/calls\"\n\
+            case \"$1 $2\" in\n'api graphql') cat \"$D/view.json\";;\n'pr ready'|'pr merge') ;;\n*) exit 2;;\nesac\n", dir.display())).unwrap();
+        gh.to_string_lossy().into_owned()
+    }
+
+    fn queue_view(queued: bool, conclusion: Option<&str>) -> serde_json::Value {
+        let check = match conclusion {
+            Some(c) => serde_json::json!({"__typename":"CheckRun","name":"targeted","status":"COMPLETED","conclusion":c}),
+            None => serde_json::json!({"__typename":"CheckRun","name":"targeted","status":"IN_PROGRESS","conclusion":null}),
+        };
+        serde_json::json!({"state":"OPEN","isDraft":true,"headRefOid":"a".repeat(40),"isInMergeQueue":queued,
+            "autoMergeRequest":null,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[check]}}}}]}})
+    }
+
+    #[tokio::test]
+    async fn approved_adopted_pr_is_enqueued_with_auto_pinned_to_its_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = queue_gh(dir.path(), queue_view(false, None));
+        let head = "a".repeat(40);
+        let outcome = enqueue_approved(&gh, dir.path(), "owner/repo", 41, &head).await;
+        assert_eq!(outcome, enqueue::Outcome::Queued);
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+        assert!(calls.contains(&format!("pr merge 41 --auto --match-head-commit {head}")), "{calls}");
+        assert!(calls.lines().filter(|c| c.starts_with("pr merge")).all(|c| c.contains("--auto")), "{calls}");
+        assert!(!calls.contains("mergePullRequest"), "no direct merge mutation: {calls}");
+    }
+
+    #[tokio::test]
+    async fn adopted_pr_with_a_red_head_or_already_queued_is_not_enqueued() {
+        for (view, expected) in [(queue_view(false, Some("FAILURE")), enqueue::Outcome::Red),
+                                 (queue_view(true, None), enqueue::Outcome::AlreadyQueued)] {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = queue_gh(dir.path(), view);
+            assert_eq!(enqueue_approved(&gh, dir.path(), "owner/repo", 41, &"a".repeat(40)).await, expected);
+            let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+            assert!(!calls.contains("pr merge") && !calls.contains("pr ready"), "{calls}");
+        }
+    }
     #[test]
     fn source_less_ownership_and_lgtm_text_do_not_authorize_merge() {
         let dir = tempfile::tempdir().unwrap();
