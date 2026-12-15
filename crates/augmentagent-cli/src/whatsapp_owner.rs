@@ -1,20 +1,8 @@
+use augmentagent_channel_whatsapp::{whatsapp_loop_ref, WHATSAPP_LOOP_OWNER_PREFIX};
 use augmentagent_store::SurfaceConversationRef;
 
 const JOURNAL_DONE_REFUSAL: &str =
     "Composing a journal entry from WhatsApp needs stored WhatsApp history, which this connection does not keep yet. Use !journal <text>.";
-
-pub(crate) fn whatsapp_loop_ref(conversation: &SurfaceConversationRef) -> String {
-    format!(
-        "whatsapp:{}",
-        serde_json::to_string(conversation).expect("a conversation ref serializes")
-    )
-}
-
-pub(crate) fn parse_whatsapp_loop_ref(channel_ref: &str) -> Option<SurfaceConversationRef> {
-    let conversation: SurfaceConversationRef =
-        serde_json::from_str(channel_ref.strip_prefix("whatsapp:")?).ok()?;
-    (conversation.account().platform().as_str() == "whatsapp").then_some(conversation)
-}
 
 fn journal_done_reply() -> String {
     JOURNAL_DONE_REFUSAL.into()
@@ -49,7 +37,7 @@ async fn loop_command(
     text: &str,
     model: Option<&str>,
 ) -> String {
-    let owner = format!("whatsapp|{sender}");
+    let owner = format!("{WHATSAPP_LOOP_OWNER_PREFIX}{sender}");
     let rest = text.trim().strip_prefix("loop").unwrap_or(text).trim();
     let (sub, id) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     let sub = sub.to_ascii_lowercase();
@@ -100,7 +88,7 @@ pub(crate) async fn owner_command(
     ctx: &augmentagent_approval_discord::AuditCtx,
     text: &str,
 ) -> Option<String> {
-    use augmentagent_approval_discord::{JournalCmd, QueryHandler};
+    use augmentagent_approval_discord::JournalCmd;
 
     let (conversation, sender) = whatsapp_context()?;
     if !ctx.owner_authorized {
@@ -136,7 +124,7 @@ pub(crate) async fn owner_command(
         let loops = query
             .conversation_store
             .as_deref()
-            .map(|store| store.list_user_loops(&format!("whatsapp|{sender}")))
+            .map(|store| store.list_user_loops(&format!("{WHATSAPP_LOOP_OWNER_PREFIX}{sender}")))
             .transpose()
             .map(|rows| rows.map_or(0, |rows| rows.len()))
             .unwrap_or(0);
@@ -202,12 +190,13 @@ pub(crate) async fn owner_command(
 mod tests {
     use super::*;
     use augmentagent_channel_core::model_selection::{run_command, SelectionStore};
+    use augmentagent_channel_whatsapp::parse_whatsapp_loop_ref;
     use augmentagent_store::{Store, SurfaceAccountRef, SurfacePlatform};
 
     fn conversation() -> SurfaceConversationRef {
         SurfaceConversationRef::new(
-            SurfaceAccountRef::new(SurfacePlatform::new("whatsapp").unwrap(), "device:123").unwrap(),
-            "owner:456",
+            SurfaceAccountRef::new(SurfacePlatform::new("whatsapp").unwrap(), "device:12025550111").unwrap(),
+            "12025550111@s.whatsapp.net",
             None,
         )
         .unwrap()
@@ -255,13 +244,13 @@ mod tests {
             Some(&store),
             Some(&FixedParser),
             &conversation,
-            "owner:456",
+            "12025550111@s.whatsapp.net",
             "loop every 1h check inbox",
             None,
         )
         .await;
         assert!(reply.contains("created"), "{reply}");
-        let rows = store.list_user_loops("whatsapp|owner:456").unwrap();
+        let rows = store.list_user_loops("whatsapp|12025550111@s.whatsapp.net").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].channel, "whatsapp");
         assert_eq!(parse_whatsapp_loop_ref(&rows[0].channel_ref), Some(conversation));
@@ -272,7 +261,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().join("data.db")).unwrap();
         let conversation = conversation();
-        let owner = "whatsapp|owner:456";
+        let owner = "whatsapp|12025550111@s.whatsapp.net";
         let id = store
             .create_user_loop_with_model(
                 owner,
@@ -290,7 +279,7 @@ mod tests {
         let run = |text: String| {
             let store = &store;
             let conversation = &conversation;
-            async move { loop_command(Some(store), None, conversation, "owner:456", &text, None).await }
+            async move { loop_command(Some(store), None, conversation, "12025550111@s.whatsapp.net", &text, None).await }
         };
         assert!(run(format!("loop ack {id}")).await.contains("no open reminder"));
         assert!(store.open_nag_cycle(&id, 1_000).unwrap());
