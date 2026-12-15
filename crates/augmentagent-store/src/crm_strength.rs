@@ -118,9 +118,8 @@ impl Store {
              days_since_their_last, responsiveness, unanswered_days, channels, computed_ms \
              FROM crm_strength ORDER BY score DESC, person_key",
         )?;
-        Ok(stmt
-            .query_map([], row_from)?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = stmt.query_map([], row_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 }
 

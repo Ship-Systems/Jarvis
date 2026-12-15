@@ -179,8 +179,8 @@ pub fn tallies(
              FROM message_index mi {PERSON_JOIN} \
              WHERE mi.conv_kind IN ('dm', 'email') GROUP BY mp.person_key"
         ))?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect()
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
+        rows
     })?;
     let last: BTreeMap<String, (Option<i64>, Option<i64>)> = last
         .into_iter()
