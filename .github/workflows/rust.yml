@@ -14,6 +14,9 @@ name: Rust suites
 # step the prerequisites of every step before it in the job.
 
 on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
   # Crate-only PRs are covered by targeted.yml (owning crates + dependents);
   # every other change runs these full suites. Must equal FULL_SUITE_PATHS in
   # scripts/ci-targeted.py (ci_targeted_test.py checks it).
@@ -467,6 +470,8 @@ jobs:
     # before merge. The dependency cache already holds check metadata: the
     # rust-cache.yml warm job runs the same check.
     name: check (macos-latest)
+    # Not in merge-queue groups: main's push run covers macOS after the merge.
+    if: github.event_name != 'merge_group'
     runs-on: macos-latest
     # macOS batching (docs/ci/macos-batching.md): on main one run of this job
     # is in progress and at most one waits; a newer push replaces the waiting

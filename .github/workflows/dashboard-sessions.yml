@@ -1,6 +1,9 @@
 name: Dashboard sessions (Linux + macOS)
 
 on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
   # Pull requests run only when the Node app or what its tests read changes:
   # the macOS leg uses the account's few hosted macOS runners
   # (docs/ci/macos-batching.md). privacy.yml's node-release still builds and
@@ -80,6 +83,8 @@ jobs:
     # drift. Starts only after the Linux leg passes for the same commit.
     name: sessions (macos-latest)
     needs: [sessions]
+    # Not in merge-queue groups: main's push run covers macOS after the merge.
+    if: github.event_name != 'merge_group'
     runs-on: macos-latest
     # macOS batching (docs/ci/macos-batching.md): on main one run of this job
     # is in progress and at most one waits; a newer push replaces the waiting

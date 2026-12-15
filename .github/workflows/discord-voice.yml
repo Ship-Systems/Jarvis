@@ -1,6 +1,9 @@
 name: Discord voice
 
 on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
   pull_request:
     paths:
       - 'sidecars/discord-voice/**'
