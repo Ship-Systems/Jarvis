@@ -5874,7 +5874,7 @@ Where: Microsoft Teams
             let gmail = Arc::new(LandingGmail::default());
             let broker = Arc::new(RecordingBroker::default());
             let ch = GmailChannel::new(
-                Arc::clone(&store), Arc::clone(&gmail), Arc::new(ScriptedReasoner::new([])), Arc::clone(&broker),
+                Arc::clone(&store), Arc::clone(&gmail), Arc::new(ScriptedReasoner::new([])), broker.clone(),
                 GmailChannelConfig { compose_queue: ComposeQueueConfig { enabled: true, ..Default::default() }, ..Default::default() },
             );
 
