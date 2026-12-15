@@ -947,7 +947,7 @@ fn classify_capture(capture: &Value) -> CaptureClass {
 
 fn dedupe_captures(captures: &[Value]) -> Vec<Value> {
     let mut deduplicated = Vec::new();
-    let mut positions = BTreeMap::new();
+    let mut positions: BTreeMap<_, usize> = BTreeMap::new();
 
     for capture in captures {
         let source_url = capture.get("sourceUrl").and_then(Value::as_str).filter(|url| !url.is_empty());
@@ -975,7 +975,7 @@ fn dedupe_captures(captures: &[Value]) -> Vec<Value> {
         }
 
         let mut capture = capture.clone();
-        if let Some(task_id) = capture.get("taskId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+        if let Some(task_id) = capture.get("taskId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned) {
             if let Some(object) = capture.as_object_mut() {
                 object.insert("taskIds".to_owned(), json!([task_id]));
             }
