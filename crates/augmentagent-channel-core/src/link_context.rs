@@ -27,6 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::known_contact::KnownContact;
+
 pub const ENABLE_ENV: &str = "AUGMENTAGENT_DRAFT_LINKS";
 pub const MAX_LINKS: usize = 3;
 pub const EXCERPT_CHARS: usize = 1500;
@@ -120,9 +122,6 @@ pub fn page_text(html: &str) -> (String, String) {
     }
     (title, collapse(&decode(&out)))
 }
-fn decode(text: &str) -> String { text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'") }
-fn collapse(text: &str) -> String { text.split_whitespace().collect::<Vec<_>>().join(" ") }
-fn excerpt(text: &str) -> String { text.char_indices().nth(EXCERPT_CHARS).map(|(cut, _)| format!("{}…", &text[..cut])).unwrap_or_else(|| text.to_string()) }
 
 #[derive(Default)]
 struct OpenGraph {
@@ -190,7 +189,7 @@ fn excerpt(text: &str) -> String {
 }
 
 /// Fetch one page. `None` on any refusal or failure.
-pub async fn fetch(url: &reqwest::Url) -> Option<Page> {
+async fn fetch(url: &reqwest::Url) -> Option<Page> {
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
         if !openable(&current) { return None; }
@@ -281,8 +280,10 @@ impl LinkReading {
 static READ_CACHE: OnceLock<Mutex<HashMap<String, (Instant, LinkReading)>>> = OnceLock::new();
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
-/// Read and render links once per message for the cache lifetime.
-pub async fn read(msg_id: &str, message_text: &str) -> LinkReading {
+/// Read and render links shared by a known contact, once per message for the
+/// cache lifetime. The contact capability prevents callers from opening links
+/// from unverified senders.
+pub async fn read(_contact: &KnownContact, message_text: &str, msg_id: &str) -> LinkReading {
     if !enabled() {
         return LinkReading { pages: Vec::new(), rendered: String::new(), link_images: Vec::new() };
     }
@@ -322,12 +323,7 @@ where
     result
 }
 
-/// The prompt section for callers without a stable message id.
-pub async fn prompt_block(message_text: &str) -> String {
-    if !enabled() { return String::new(); }
-    read(message_text, message_text).await.rendered
-}
-
+#[cfg(test)]
 async fn block_for(message_text: &str) -> String {
     let mut pages = Vec::new();
     for url in candidate_urls(message_text) {
@@ -530,11 +526,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_is_fetched_unless_the_owner_turned_it_on() {
+    async fn read_returns_empty_when_flag_off() {
         // The process environment of a test run does not set the flag.
         if std::env::var(ENABLE_ENV).is_err() {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let store = augmentagent_store::Store::open(file.path()).unwrap();
+            store.replace_address_book("carddav", &["+15551234567".into()]).unwrap();
+            let crate::known_contact::ContactStatus::Known(contact) =
+                crate::known_contact::known_contact("imessage", "+15551234567", &store)
+            else {
+                panic!("test contact must be known");
+            };
             let (base, seen) = serve(vec![("/post", ok("text/html", "<p>hello</p>"))]).await;
-            assert_eq!(prompt_block(&format!("{base}/post")).await, "");
+            let reading = read(&contact, &format!("{base}/post"), "message").await;
+            assert!(reading.pages.is_empty());
+            assert!(reading.rendered.is_empty());
+            assert!(reading.link_images.is_empty());
             assert!(seen.lock().unwrap().is_empty());
         }
     }

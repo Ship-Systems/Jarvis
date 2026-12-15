@@ -293,9 +293,15 @@ async fn prepare_at(
     .await?;
     // Every messaging drafter passes through here, so this is the one place
     // that reads links for all channels.
-    let links = crate::link_context::read(&email.message_id, &email.body).await;
-    context.linked_pages = links.rendered;
-    context.link_images = links.link_images;
+    if let Some((channel, sender)) = email.channel_sender() {
+        if let crate::known_contact::ContactStatus::Known(contact) =
+            crate::known_contact::known_contact(channel, &sender, store)
+        {
+            let links = crate::link_context::read(&contact, &email.body, &email.message_id).await;
+            context.linked_pages = links.rendered;
+            context.link_images = links.link_images;
+        }
+    }
     if context.enabled {
         context.receipt_id = store.save_draft_context_receipt(
             &email.message_id,
