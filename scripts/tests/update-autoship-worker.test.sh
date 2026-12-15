@@ -110,6 +110,63 @@ if [ "$status" -ne 0 ]; then ok "failed ensure: non-zero exit"; else bad "failed
 check "failed ensure: trim still runs" "$(grep -c '^trim' "$CALLS")" 1
 printf '#!/bin/sh\necho ensure >> "%s"\n' "$CALLS" > "$FIX/scripts/ensure-autopr-worker.sh"
 
+# #3207 — a pin move with the real pin and build libraries. The pinned binary
+# drives the build through `disk build --update` and applies the real
+# admission check: canonical <cwd>/target must be the --target-dir.
+echo "pin move builds through the pinned binary's disk build --update (#3207):"
+PIN_SHA=$(printf 'a%.0s' {1..40}); OLD_SHA=$(printf 'b%.0s' {1..40})
+PIN_ROOT="$TMP/pinned"; mkdir -p "$PIN_ROOT/bin" "$TMP/pinsrc"
+echo 'fn main() {}' > "$TMP/pinsrc/main.rs"
+cp "$REPO_ROOT/scripts/lib/autoship-pin.sh" "$REPO_ROOT/scripts/lib/update-build.sh" "$FIX/scripts/lib/"
+printf 'import sys\n' > "$FIX/scripts/secure-release-executables.py"
+printf '%s\n' "$PIN_SHA" > "$TMP/config/augmentagent/autoship-pin"
+printf '%s\n' "$OLD_SHA" > "$TMP/state/augmentagent/autoship-pinned-built"
+cat > "$BIN/git" <<EOF
+#!/bin/sh
+echo "git \$*" >> "$CALLS"
+case "\$*" in
+  *status*) exit 0 ;;
+  *rev-parse*) echo "$HEAD_SHA"; exit 0 ;;
+  *archive*) tar -cf - -C "$TMP/pinsrc" . ; exit 0 ;;
+esac
+exit 0
+EOF
+cat > "$BIN/cargo" <<EOF
+#!/bin/sh
+echo "cargo \$*" >> "$CALLS"
+mkdir -p "\$CARGO_TARGET_DIR/release"
+printf '#!/bin/sh\necho built\n' > "\$CARGO_TARGET_DIR/release/augmentagent"
+chmod +x "\$CARGO_TARGET_DIR/release/augmentagent"
+EOF
+cat > "$PIN_ROOT/bin/augmentagent" <<'EOF'
+#!/usr/bin/env bash
+[ "$1 $2" = "disk build" ] || exit 2
+shift 2
+[ "${1:-}" = --help ] && { echo "  --update  --target-dir <DIR>"; exit 0; }
+[ "$1" = --update ] && [ "$2" = --target-dir ] || exit 2
+target="$3"; shift 3; [ "$1" = -- ] && shift
+mkdir -p "$target"
+want=$(cd "$target" && pwd -P)
+if ! have=$(cd "$PWD/target" 2>/dev/null && pwd -P); then
+  echo "Error: build admission deferred: No such file or directory (os error 2)"; exit 76
+fi
+[ "$have" = "$want" ] || { echo "Error: deployment builds must use the checkout target directory"; exit 76; }
+exec "$@"
+EOF
+chmod +x "$BIN"/* "$PIN_ROOT/bin/augmentagent"
+cat > "$FIX/scripts/lib/service-restart.sh" <<EOF
+trim_gate_cache_if_idle() { return 1; }
+EOF
+AUTOSHIP_PIN_AUTO=off AUGMENTAGENT_AUTOSHIP_PIN=on AUGMENTAGENT_AUTOSHIP_PIN_ROOT="$PIN_ROOT" run
+check "pin move: exit 0" "$?" 0
+WLOG="$TMP/state/augmentagent/autoship-worker-update.log"
+grep -q "AUTOSHIP PIN INSTALLED" "$WLOG" &&
+  ok "pin move: AUTOSHIP PIN INSTALLED" ||
+  bad "pin move: AUTOSHIP PIN INSTALLED" "$(grep -E 'PIN|admission|deferred' "$WLOG" | tail -3)"
+check "pin move: stamp records the pin" "$(tr -d '[:space:]' < "$TMP/state/augmentagent/autoship-pinned-built")" "$PIN_SHA"
+check "pin move: cargo ran under disk build" "$(grep -c '^cargo build --release' "$CALLS")" 1
+check "pin move: installed the built binary" "$("$PIN_ROOT/bin/augmentagent")" built
+
 echo
 echo "update-autoship-worker: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

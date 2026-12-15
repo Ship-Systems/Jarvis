@@ -1136,3 +1136,12 @@ build and all 26 Node tests passed inside the VM. Tracked-file privacy, release-
 secret and branch-history secret scans passed. Doctor reports Codex as available
 for every declared capability class; concrete guard/MCP readiness still runs per
 invocation.
+
+## Bridged Claude outside autoship (#3491)
+
+Reply drafting also runs Claude with every file and command tool served by
+this bridge (`ClaudeBridgeLaunch`, selected by the `JARVIS_CLAUDE_BRIDGE`
+marker, which never reaches a command). A drafting launch also keeps native
+`WebSearch` and `WebFetch` and the daemon's read-only memory server; an
+autoship launch admits exactly the bridge, as before. See
+[DRAFT-RESEARCH.md](DRAFT-RESEARCH.md).
