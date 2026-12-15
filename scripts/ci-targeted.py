@@ -6,7 +6,10 @@ every other applicable Linux CI job for the same head.
   test  `cargo test` for the affected crates; no-op unless mode is `targeted`
   wait  poll GitHub for every applicable Linux validation job on this PR head
         (scripts/ci-contract.json + workflow path filters, base and head
-        contracts) and fail if any fails, is cancelled/skipped, or never runs
+        contracts) and fail if any fails, is cancelled/skipped, or never runs.
+        In the merge queue (merge_group) the same jobs are required from the
+        group's own runs: every validation workflow with a Linux job also
+        triggers on merge_group, where GitHub applies no path filters.
 
 Modes:
   targeted  every changed path is a crate source/data file: inside a
@@ -188,11 +191,24 @@ def required_jobs(contracts, plan, ci):
     return expected
 
 
-def latest_runs(expected, runs, pr_number):
+def trigger_event(environ):
+    """The event this check runs for: a pull request, or a merge-queue group
+    (whose runs carry no pull request and whose head is the group commit)."""
+    event = environ.get('GITHUB_EVENT_NAME') or 'pull_request'
+    if event not in ('pull_request', 'merge_group'):
+        raise ValueError('targeted checks run only for pull_request or merge_group, not ' + event)
+    return event
+
+
+def runs_url(api, event, head):
+    return api + '/actions/runs?event=' + event + '&per_page=100&head_sha=' + head
+
+
+def latest_runs(expected, runs, pr_number, event='pull_request'):
     latest = {}
     for run in runs:
         path = run.get('path', '').split('@')[0]
-        if run.get('event') != 'pull_request' or path not in expected:
+        if run.get('event') != event or path not in expected:
             continue
         numbers = [pr['number'] for pr in run.get('pull_requests') or []]
         if pr_number and numbers and pr_number not in numbers:
@@ -248,13 +264,14 @@ def wait(args, plan):
         pass
     expected = required_jobs(contracts, plan, ci)
     print('requiring: ' + json.dumps({k: sorted(v) for k, v in sorted(expected.items())}, indent=1), flush=True)
-    pr_number = int(os.environ['PR_NUMBER']) if os.environ.get('PR_NUMBER') else None
+    event = trigger_event(os.environ)
+    pr_number = int(os.environ['PR_NUMBER']) if event == 'pull_request' and os.environ.get('PR_NUMBER') else None
     api = 'https://api.github.com/repos/' + repo
     started, deadline, finished = time.time(), time.time() + args.timeout_minutes * 60, {}
     while True:
         try:
-            runs = github(api + '/actions/runs?event=pull_request&per_page=100&head_sha=' + args.head, token)['workflow_runs']
-            latest = latest_runs(expected, runs, pr_number)
+            runs = github(runs_url(api, event, args.head), token)['workflow_runs']
+            latest = latest_runs(expected, runs, pr_number, event)
             for path, run in latest.items():
                 # Read jobs while the run is still going too: a workflow's
                 # Linux jobs often finish long before its macOS jobs (which
