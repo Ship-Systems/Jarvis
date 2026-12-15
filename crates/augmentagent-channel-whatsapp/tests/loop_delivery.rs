@@ -16,7 +16,7 @@ use augmentagent_channel_whatsapp::{
     },
     WaClient,
 };
-use augmentagent_store::{Store, SurfaceAccountRef, SurfaceConversationRef};
+use augmentagent_store::{Store, SurfaceAccountRef, SurfaceConversationRef, SurfacePlatform};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 struct RecordingPoster(AtomicUsize);
@@ -84,7 +84,7 @@ impl Drop for Env {
 }
 
 fn conversation() -> SurfaceConversationRef {
-    let account = SurfaceAccountRef::new("whatsapp", "device:12025550123").unwrap();
+    let account = SurfaceAccountRef::new(SurfacePlatform::new("whatsapp").unwrap(), "device:12025550123").unwrap();
     SurfaceConversationRef::new(account, "12025550123@s.whatsapp.net", None).unwrap()
 }
 
@@ -159,7 +159,7 @@ async fn whatsapp_poster_rejects_disabled_or_unallowlisted_destinations() {
 
     std::env::set_var("AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED", "1");
     let unallowed = SurfaceConversationRef::new(
-        SurfaceAccountRef::new("whatsapp", "device:12025550123").unwrap(),
+        SurfaceAccountRef::new(SurfacePlatform::new("whatsapp").unwrap(), "device:12025550123").unwrap(),
         "12025550124@s.whatsapp.net",
         None,
     )
