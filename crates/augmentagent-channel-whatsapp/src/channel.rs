@@ -1445,7 +1445,10 @@ mod tests {
         ch.inbox.lock().await.push(message);
 
         ch.poll_once().await.unwrap();
-        assert!(store.is_message_processed(&id).unwrap());
+        // Processed means the email row is complete (agentProcessedAt set),
+        // the same marker the re-poll guard checks. No action row is logged:
+        // nothing was triaged, so there is no decision to record.
+        assert!(store.is_email_complete(&id).unwrap());
         let triage: Option<String> = store
             .with_conn(|c| c.query_row(
                 "SELECT triageResult FROM emails WHERE messageId = ?1",
@@ -1459,6 +1462,8 @@ mod tests {
 
     #[tokio::test]
     async fn subscribed_group_matching_the_control_chat_is_triaged_not_run_as_control() {
+        // The owner's own messages are never triaged (is_outbound), so the
+        // exposure is another member's text being run as a control command.
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let (store, _f) = tmp_store();
         let group = "120363001234567893@g.us";
@@ -1501,9 +1506,10 @@ mod tests {
             Arc::new(CountingBroker::default()),
         )
         .with_control(Arc::new(control));
-        let mut message = msg("group-owner-command", "approve");
+        // A group member's text that happens to be a control verb.
+        let mut message = msg("group-member-command", "approve");
         message.chat = Jid::new(group);
-        message.from_me = true;
+        message.sender = Jid::new("15557654321@s.whatsapp.net");
         ch.inbox.lock().await.push(message);
 
         let out = ch.poll_once().await.unwrap();
