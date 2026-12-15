@@ -64,6 +64,16 @@ log() { printf '%s [update] %s\n' "$(stamp)" "$*" >> "$LOG"; }
 # Worker execution is isolated elsewhere. Deployment still requires the real
 # checkout to be clean, before sourcing or invoking any repository helper.
 # Avoid optional index refresh writes while observing owner changes.
+# Tell the owner on Discord. Best effort and never fatal: a webhook that is
+# unset or down must not stop a deploy. Anything this function reports is a
+# state a human has to know about, not routine progress.
+notify_owner() {
+  [ -n "${DISCORD_WEBHOOK_URL:-}" ] || return 0
+  curl -fsS -m 10 -X POST -H 'Content-Type: application/json' \
+    --data "$(printf '{"content": %s}' "$(printf '%s' "⚙️ $*" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')")" \
+    "$DISCORD_WEBHOOK_URL" >/dev/null 2>&1 || true
+}
+
 update_source_clean() {
   local source_status=""
   if ! source_status=$(git --no-optional-locks -c core.fsmonitor=false status --porcelain=v1 --untracked-files=all); then
@@ -72,8 +82,15 @@ update_source_clean() {
   fi
   if [ -n "$source_status" ]; then
     log "DEPLOY CHECKOUT DIRTY — preserving owner work; no helpers, builds or restarts"
+    # #3491 — a dirty checkout freezes every deploy. Tell the owner once per
+    # episode; the marker clears on the next clean tick.
+    if [ ! -e "$LOG_DIR/deploy-dirty-notified" ]; then
+      notify_owner "DEPLOY CHECKOUT DIRTY: $REPO_ROOT has uncommitted changes, so deploys are paused until it is clean."
+      : > "$LOG_DIR/deploy-dirty-notified"
+    fi
     return 1
   fi
+  rm -f "$LOG_DIR/deploy-dirty-notified"
 }
 update_source_clean || exit 0
 
@@ -86,15 +103,6 @@ reconcile_native_runtime() {
   fi
 }
 
-# Tell the owner on Discord. Best effort and never fatal: a webhook that is
-# unset or down must not stop a deploy. Anything this function reports is a
-# state a human has to know about, not routine progress.
-notify_owner() {
-  [ -n "${DISCORD_WEBHOOK_URL:-}" ] || return 0
-  curl -fsS -m 10 -X POST -H 'Content-Type: application/json' \
-    --data "$(printf '{"content": %s}' "$(printf '%s' "⚙️ $*" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')")" \
-    "$DISCORD_WEBHOOK_URL" >/dev/null 2>&1 || true
-}
 
 # #826 — restart_unit / should_write_stamp. Sourced after log() so the
 # library's diagnostics land in update.log like everything else.
@@ -655,7 +663,7 @@ fi
 # Missing one means the PR merges but the daemon keeps the stale embedded copy.
 # scripts/tests/updater-rebuild-trigger.test.sh fails when a new include target
 # outside crates/ is added without being classified here.
-RUST_REBUILD_PATHS='^(crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|schema/|\.env\.example$|docs/slack-app-manifest\.json$|scripts/(autoship-hosted-ci|ci-apt-install|ci-pinned-tools|ci-build-vm|native-provider-(vm(-guest)?|mcp-relay|gateway)|run-resource-scope|autoship-deployment-readiness|autoship-verifier-checkout|autoship-registry-integrity|autoship-scope-guard|codex-tool-bridge|codex-command-sandbox|codex-build-vm|build-dependency-proxy|provider-supervisor|pdf-runtime|code-mode-compute(-guest|-prepare)?)\.py$|scripts/ci-contract\.(py|json)$|scripts/run-rs\.sh$|sidecars/code-mode-runner/runner\.ts$)'
+RUST_REBUILD_PATHS='^(crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|schema/|\.env\.example$|docs/slack-app-manifest\.json$|scripts/(autoship-hosted-ci|ci-apt-install|ci-pinned-tools|ci-build-vm|native-provider-(vm(-guest)?|mcp-relay|gateway)|run-resource-scope|autoship-deployment-readiness|autoship-verifier-checkout|autoship-registry-integrity|autoship-scope-guard|codex-tool-bridge|codex-command-sandbox|codex-build-vm|sandbox_backend|gvisor-wrapper|build-dependency-proxy|provider-supervisor|pdf-runtime|code-mode-compute(-guest|-prepare)?)\.py$|scripts/ci-contract\.(py|json)$|scripts/run-rs\.sh$|sidecars/code-mode-runner/runner\.ts$)'
 if printf '%s\n' "$CHANGED_FILES" | grep -qE "$RUST_REBUILD_PATHS"; then
   NEEDS_REBUILD=1
 fi
@@ -716,6 +724,10 @@ auto_register() {
       fi
       ;;
     Linux)
+      # Mirror of the Darwin guard: a launchd label is never a systemd unit,
+      # so without this its installer re-ran after every deploy (and
+      # install-dashboard.sh restarted the dashboard each time).
+      case "$unit_id" in com.*) return 0 ;; esac
       if ! systemctl --user list-unit-files "$unit_id" 2>/dev/null | grep -q "$unit_id"; then
         log "auto-registering $unit_id via $script_name"
         "$script_path" >> "$LOG" 2>&1 || log "auto-register $unit_id failed (continuing)"
