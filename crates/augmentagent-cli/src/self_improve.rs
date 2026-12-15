@@ -1996,6 +1996,8 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
     let mut merged = adopted.unwrap_or_else(|error| { warn!("adopted merge reconciliation failed: {error:#}"); 0 });
 
     let mut examined = 0usize;
+    // Read once, and only if a PR gets as far as its hosted CI read.
+    let mut merge_queue = gh_budget::SweepQueue::new(&gh, &gh_budget::api_repository(&repository));
     // Start where the last tick left off, so a wall of ineligible drafts at
     // the front cannot hide an eligible one behind it forever.
     let mut ordered: Vec<&serde_json::Value> = rows.iter().collect();
@@ -2086,6 +2088,12 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
         };
         if let Some(why) = sweep_local_skip(pr, ours, loop_authored, mergeable, approval.reviewed, review_mode) {
             info!("merge sweep skipped {why}");
+            continue;
+        }
+        // Ratebudget: a PR queued at this head needs no CI read; the queue
+        // runs CI itself, and the enqueue below would find it queued.
+        if merge_queue.holds(repo_root, pr, head_sha.as_deref()).await {
+            info!(pr, "merge sweep skipped: already in the merge queue at this head; no hosted CI read");
             continue;
         }
         // The two gates the fresh path computes from real state.
