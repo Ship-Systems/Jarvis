@@ -55,6 +55,7 @@ pub mod surface_health;
 pub mod surface_reply_modes;
 // Jarvis Dashboard chat threads, turns and messages (web-dashboard-v2 §5.1).
 pub mod web_chat;
+pub mod web_notifications;
 
 pub use loop_declared::{DeclaredLoop, UpsertOutcome};
 pub use merge_suggestions::{MergeSuggestion, ProposeOutcome};
