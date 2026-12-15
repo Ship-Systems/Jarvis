@@ -234,6 +234,18 @@ pub(super) fn consume_dispatch_resume(tx:&Transaction<'_>,workflow:&str,generati
     Ok(())
 }
 
+/// A live workflow the owner paused, for the weekly reminder.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct OwnerPaused {pub workflow:String,pub pr:Option<u64>,pub paused_at_ms:i64}
+
+impl WorkflowStore {
+    /// Non-terminal workflows whose owner pause is on, oldest pause first.
+    pub(crate) fn owner_paused(&self)->Result<Vec<OwnerPaused>> {Ok(Vec::new())}
+    /// When the last owner-pause reminder went out, if ever.
+    pub(crate) fn owner_pause_reminder_sent_at(&self)->Result<Option<i64>> {Ok(None)}
+    pub(crate) fn record_owner_pause_reminder(&mut self,_now:i64)->Result<()> {Ok(())}
+}
+
 pub(super) fn read(conn:&Connection,workflow:&str)->Result<Option<OwnerControl>> {
     let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_owner_control')",[],|r|r.get(0))?;
     if !exists {return Ok(None);}

@@ -134,6 +134,8 @@ mod superseded_prs;
 mod superseded_prs_tests;
 #[path = "self_improve_attempt_cap.rs"]
 mod attempt_cap;
+#[path = "self_improve_pause_reminder.rs"]
+mod pause_reminder;
 #[path="self_improve_scope_policy.rs"]
 mod scope_policy;
 #[path = "self_improve_owner_requalification.rs"]

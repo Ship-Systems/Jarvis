@@ -1086,6 +1086,9 @@ mod tests {
         augmentagent_test_support::write_executable(&gh, &format!(
             "#!/bin/sh\nD='{d}'\necho \"$*\" >> \"$D/gh.log\"\ncase \"$1 $2\" in\n\
              'pr list') cat \"$D/open.json\";;\n\
+             'api graphql') n=; for a in \"$@\"; do case \"$a\" in number=*) n=${{a#number=}};; esac; done\n\
+               h=$(cat \"$D/head-$n\" 2>/dev/null || echo \"head$n\")\n\
+               echo '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"state\":\"OPEN\",\"isDraft\":false,\"headRefOid\":\"'\"$h\"'\",\"isInMergeQueue\":false,\"autoMergeRequest\":null,\"commits\":{{\"nodes\":[]}}}}}}}}}}';;\n\
              'api repos/o/r/compare/main...landed') echo '0 0';;\n\
              api\\ *) echo '4 0';;\n\
              'pr checks') echo '[{{\"bucket\":\"pass\"}}]';;\n\
@@ -1117,7 +1120,7 @@ mod tests {
         let calls = log(dir.path());
         assert!(calls.contains("pr edit 1 --add-label autoship-manual"), "{calls}");
         assert!(calls.contains("pr ready 1 --undo"), "held as a draft while it is worked: {calls}");
-        assert!(calls.contains("pr merge 1 --merge --match-head-commit head1"), "{calls}");
+        assert!(calls.contains("pr merge 1 --auto --match-head-commit head1"), "{calls}");
         assert!(calls.contains("pr close 2 --comment"), "{calls}");
         for untouched in ["pr edit 3", "pr merge 3", "pr edit 4", "pr merge 4"] {
             assert!(!calls.contains(untouched), "fresh and stacked PRs are untouched: {calls}");
@@ -1181,10 +1184,11 @@ mod tests {
         // Checks pass on a new head: main was merged in, the change is the same.
         std::fs::write(dir.path().join("open.json"),
             serde_json::json!([with(row(1, OLD), "headRefOid", "head1b".into())]).to_string()).unwrap();
+        std::fs::write(dir.path().join("head-1"), "head1b").unwrap();
         let second = pass(dir.path(), &gh, &agent).await;
         assert_eq!(second.merged, vec![1]);
         assert_eq!(agent.calls.lock().unwrap().len(), 1, "the approval follows the change, not the head");
-        assert!(log(dir.path()).contains("pr merge 1 --merge --match-head-commit head1b"));
+        assert!(log(dir.path()).contains("pr merge 1 --auto --match-head-commit head1b"));
     }
 
     #[test]
@@ -1235,7 +1239,7 @@ mod tests {
         // The draft's required checks are green and it is current, so it is
         // reviewed as a draft and only then marked ready and merged.
         let ready = calls.find("pr ready 2").expect("the approved draft is marked ready");
-        let merge = calls.find("pr merge 2 --merge --match-head-commit head2").expect("and merged");
+        let merge = calls.find("pr merge 2 --auto --match-head-commit head2").expect("and merged");
         assert!(calls.find("pr diff 2").is_some_and(|review| review < ready) && ready < merge, "{calls}");
         assert!(!calls.contains("pr ready 2 --undo"), "{calls}");
         assert_eq!(agent.calls.lock().unwrap().as_slice(), ["review:Pull request #2: t"]);

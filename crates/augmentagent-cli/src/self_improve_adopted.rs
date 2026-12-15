@@ -692,6 +692,10 @@ async fn execute(
     )))
 }
 
+pub(super) async fn enqueue_approved(_gh: &str, _repo: &Path, _repository: &str, _pr: u64, _head: &str) -> enqueue::Outcome {
+    enqueue::Outcome::Skipped("stub".into())
+}
+
 /// Free reconciliation remains available while a different PR's builder runs.
 pub(super) async fn sweep(repo: &Path, dry_run: bool) -> Result<usize> {
     let candidates = discover(repo, dry_run).await?;
@@ -958,6 +962,63 @@ pub(super) async fn reconcile_parent(repo: &Path, pr: &adoption::AdoptedPr, dry_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Main has a merge queue: an approved adopted PR is enqueued, never
+    /// merged directly, on both the in-run path and the sweep.
+    #[test]
+    fn adopted_approved_paths_enqueue_instead_of_merging_directly() {
+        let src = include_str!("self_improve_adopted.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        for name in ["async fn execute(", "pub(super) async fn sweep_candidates("] {
+            let i = src.find(name).expect(name);
+            let f = &src[i..i + src[i..].find("\n}\n").expect("end")];
+            assert!(f.contains("enqueue_approved("), "{name} must enqueue approved PRs");
+            assert!(!f.contains("merge_exact("), "{name} must not merge directly past the queue");
+        }
+    }
+
+    /// Scripted `gh` answering the PR read with `view`; logs every call.
+    fn queue_gh(dir: &Path, view: serde_json::Value) -> String {
+        std::fs::write(dir.join("view.json"), serde_json::json!({"data":{"repository":{"pullRequest":view}}}).to_string()).unwrap();
+        let gh = dir.join("gh");
+        augmentagent_test_support::write_executable(&gh, &format!("#!/bin/sh\nD='{}'\necho \"$*\" >> \"$D/calls\"\n\
+            case \"$1 $2\" in\n'api graphql') cat \"$D/view.json\";;\n'pr ready'|'pr merge') ;;\n*) exit 2;;\nesac\n", dir.display())).unwrap();
+        gh.to_string_lossy().into_owned()
+    }
+
+    fn queue_view(queued: bool, conclusion: Option<&str>) -> serde_json::Value {
+        let check = match conclusion {
+            Some(c) => serde_json::json!({"__typename":"CheckRun","name":"targeted","status":"COMPLETED","conclusion":c}),
+            None => serde_json::json!({"__typename":"CheckRun","name":"targeted","status":"IN_PROGRESS","conclusion":null}),
+        };
+        serde_json::json!({"state":"OPEN","isDraft":true,"headRefOid":"a".repeat(40),"isInMergeQueue":queued,
+            "autoMergeRequest":null,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[check]}}}}]}})
+    }
+
+    #[tokio::test]
+    async fn approved_adopted_pr_is_enqueued_with_auto_pinned_to_its_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = queue_gh(dir.path(), queue_view(false, None));
+        let head = "a".repeat(40);
+        let outcome = enqueue_approved(&gh, dir.path(), "owner/repo", 41, &head).await;
+        assert_eq!(outcome, enqueue::Outcome::Queued);
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+        assert!(calls.contains(&format!("pr merge 41 --auto --match-head-commit {head}")), "{calls}");
+        assert!(calls.lines().filter(|c| c.starts_with("pr merge")).all(|c| c.contains("--auto")), "{calls}");
+        assert!(!calls.contains("mergePullRequest"), "no direct merge mutation: {calls}");
+    }
+
+    #[tokio::test]
+    async fn adopted_pr_with_a_red_head_or_already_queued_is_not_enqueued() {
+        for (view, expected) in [(queue_view(false, Some("FAILURE")), enqueue::Outcome::Red),
+                                 (queue_view(true, None), enqueue::Outcome::AlreadyQueued)] {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = queue_gh(dir.path(), view);
+            assert_eq!(enqueue_approved(&gh, dir.path(), "owner/repo", 41, &"a".repeat(40)).await, expected);
+            let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+            assert!(!calls.contains("pr merge") && !calls.contains("pr ready"), "{calls}");
+        }
+    }
     #[test]
     fn source_less_ownership_and_lgtm_text_do_not_authorize_merge() {
         let dir = tempfile::tempdir().unwrap();
