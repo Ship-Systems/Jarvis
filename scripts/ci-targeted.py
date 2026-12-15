@@ -141,8 +141,11 @@ def test_commands(affected):
         commands.append(['cargo', 'test', '--locked', '--no-fail-fast'] + [a for c in crates for a in ('-p', c)])
     if 'augmentagent-cli' in affected:
         # The suites run the CLI binary's tests in parallel under nextest
-        # (one process per test) and its integration tests normally.
-        commands.append(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bins'])
+        # (one process per test) and its integration tests normally. Only the
+        # `augmentagent` binary: nextest lists tests by running each binary
+        # with `--list`, and the `harness = false` observation binaries
+        # (autoship_case, ...) print their observation instead.
+        commands.append(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bin', 'augmentagent'])
         commands.append(['cargo', 'test', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--test', '*'])
     return commands
 
