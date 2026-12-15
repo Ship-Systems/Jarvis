@@ -14,7 +14,7 @@
        to load behind some networks/ad-blockers, leaving the dashboard
        unstyled). Built from tailwind.input.css + tailwind.config.js via
        `npm run tailwind:build`; served by express.static from /public. -->
-  <link rel="stylesheet" href="/tailwind.css" />
+  <link rel="stylesheet" href="<%= (locals.asset || String)('/tailwind.css') %>" />
   <!-- htmx and its SSE extension are vendored; versions and hashes are in
        public/vendor/VERSIONS.md. -->
   <script src="/vendor/htmx.min.js" integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"></script>
