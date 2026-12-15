@@ -1158,7 +1158,11 @@ for line in sys.stdin:
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let bin = temp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        symlink(host_timeout(), bin.join("gtimeout")).unwrap();
+        // A shim, not a symlink: a multicall coreutils (uutils, Ubuntu 26.04)
+        // picks the utility from argv[0] and has no "gtimeout".
+        let shim = bin.join("gtimeout");
+        std::fs::write(&shim, format!("#!/bin/sh\nexec {} \"$@\"\n", shell_quoted(&host_timeout()))).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         for program in ["head", "python3"] {
             let path = std::env::split_paths(&std::env::var_os("PATH").unwrap())
                 .map(|directory| directory.join(program)).find(|path| path.is_file()).unwrap();
