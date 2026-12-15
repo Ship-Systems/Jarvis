@@ -6,11 +6,29 @@ use wiremock::{matchers::method, Mock, MockServer};
 #[path = "../../augmentagent-channel-linkedin/tests/support/mod.rs"]
 mod support;
 
+/// Parse on a thread with the binary's own stack size, as
+/// imessage_fetch_attachment_tests does: clap builds the whole command tree,
+/// which no longer fits beside these async tests on a 2 MiB test thread.
+/// Every parse in this file goes through here.
+fn parse_cli<I, T>(args: I) -> Cli
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || Cli::try_parse_from(args).unwrap())
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
 async fn run(
     reader: &augmentagent_channel_linkedin::archive::ArchiveReader,
     args: Vec<String>,
 ) -> Value {
-    let cli = Cli::try_parse_from(args).unwrap();
+    let cli = parse_cli(args);
     let Cmd::Linkedin { op } = cli.cmd else {
         panic!("wrong CLI route");
     };
@@ -190,8 +208,7 @@ async fn linkedin_thread_cross_page_copies_are_consistent_and_chronological() {
             server.uri(),
         )
         .unwrap();
-        let cli = Cli::try_parse_from(["augmentagent", "linkedin", "thread", "thread:2", "--json"])
-            .unwrap();
+        let cli = parse_cli(["augmentagent", "linkedin", "thread", "thread:2", "--json"]);
         let Cmd::Linkedin { op } = cli.cmd else {
             panic!("wrong route")
         };
