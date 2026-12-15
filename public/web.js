@@ -376,6 +376,72 @@
     var d = e.target;
     if (d.classList && d.classList.contains("j-replay") && d.open) mountReplay(d);
   }, true);
+  // #3491 — the live browser and replays open full screen; again leaves it.
+  function toggleFullscreen(el) {
+    if (document.fullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      return;
+    }
+    var target = el.closest(".j-live-frame, .j-replay-stage");
+    if (!target) return;
+    var enter = target.requestFullscreen || target.webkitRequestFullscreen;
+    if (enter) {
+      var p = enter.call(target);
+      if (p && p.catch) p.catch(function () {});
+    }
+  }
+  // #3491 — the newest browser replay in a thread opens by itself, once, so a
+  // finished task's browser is one glance away. One the owner closed stays closed.
+  function openNewestReplay() {
+    var all = document.querySelectorAll("#log details.j-replay");
+    var newest = all[all.length - 1];
+    if (!newest || newest.dataset.autoOpened) return;
+    newest.dataset.autoOpened = "1";
+    newest.open = true;
+    mountReplay(newest);
+  }
+  body.addEventListener("htmx:afterSettle", openNewestReplay);
+
+  // #3491 — the model chip in the thread header: the thread's model from the
+  // server, refined with the exact model each turn reports.
+  var modelInfo = null;
+  function modelChip() { return document.getElementById("thread-model"); }
+  function loadModel() {
+    var chip = modelChip();
+    if (!chip || !chip.dataset.model || !window.fetch && typeof fetch !== "function") return;
+    var url = chip.dataset.model;
+    fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (info) {
+        var now = modelChip();
+        if (!info || !now || now.dataset.model !== url) return;
+        modelInfo = info;
+        now.textContent = info.text;
+        if (info.title) now.setAttribute("title", info.title);
+        now.hidden = false;
+      })
+      .catch(function () {});
+  }
+  function prettyModel(id) {
+    var name = String(id || "").trim().replace(/^claude-/, "").replace(/-\d{8}$/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-/g, " ");
+    return name ? name.charAt(0).toUpperCase() + name.slice(1) : "";
+  }
+  function noteActual(id) {
+    var chip = modelChip();
+    if (!chip || !id) return;
+    var claude = /^claude-|^(opus|sonnet|haiku)/.test(id);
+    var name = (claude ? "Claude " : "") + prettyModel(id);
+    chip.textContent = name + (modelInfo && modelInfo.fullMode && claude ? " · full mode" : "");
+    chip.setAttribute("title", "Last turn ran on " + id);
+    chip.hidden = false;
+  }
+  window.jarvisModel = { load: loadModel, noteActual: noteActual };
+  loadModel();
+  body.addEventListener("htmx:afterSettle", function (e) {
+    var target = e && e.detail && e.detail.target;
+    if (!target || target.id === "thread-header" || target.id === "main" || target.id === "log") loadModel();
+  });
+
   function seekReplay(el) {
     var d = el.closest("details.j-replay");
     var index = Number(el.dataset.index);
@@ -462,6 +528,7 @@
     var stats = panel.querySelector(".j-live-stats");
     stats.textContent = "";
     if (a.model) stats.appendChild(chip(a.model.replace(/^claude-/, ""), "Model"));
+    if (a.model && window.jarvisModel) window.jarvisModel.noteActual(a.model);
     if (tools.length) stats.appendChild(chip(tools.length + " tool call" + (tools.length === 1 ? "" : "s")));
     var failed = tools.filter(function (s) { return s.status === "error"; }).length;
     if (failed) stats.appendChild(chip(failed + " failed")).classList.add("is-error");
@@ -824,6 +891,7 @@
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
       case "replay-seek": return seekReplay(el);
+      case "fullscreen": return toggleFullscreen(el);
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
         el.closest("form").querySelector(".j-schedule").hidden = true;
