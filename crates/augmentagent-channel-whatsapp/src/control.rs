@@ -1135,6 +1135,7 @@ fn render_card(email: &Email, draft: &str, action_id: &str) -> String {
          *Their message:*\n{}\n\n\
          *Proposed reply:*\n{draft}\n\n\
          Ref: *#{}*\nReply *approve #ref* to send, *revise #ref <what to change>*, *refine <preset>*, *decline #ref*, or *schedule <ref> <when>*. Send *presets* to list refinements, *pending* to show queued drafts, or *recompose <ref>* to restore a superseded draft.",
+        email.body,
         action_id.chars().take(6).collect::<String>()
     )
 }
