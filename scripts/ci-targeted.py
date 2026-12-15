@@ -140,9 +140,9 @@ def test_commands(affected):
     if crates:
         commands.append(['cargo', 'test', '--locked', '--no-fail-fast'] + [a for c in crates for a in ('-p', c)])
     if 'augmentagent-cli' in affected:
-        # The suites run the CLI binary's tests single-threaded and its
-        # integration tests normally.
-        commands.append(['cargo', 'test', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bins', '--', '--test-threads=1'])
+        # The suites run the CLI binary's tests in parallel under nextest
+        # (one process per test) and its integration tests normally.
+        commands.append(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bins'])
         commands.append(['cargo', 'test', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--test', '*'])
     return commands
 
