@@ -1162,6 +1162,109 @@ def literal_command_argv(command):
     return argv
 
 
+# Autoship test recipes: the repository's own non-cargo test entry points.
+# Each grant admits one recipe shape, checked token by token (never as a
+# string prefix), and the command runs only in the build VM, the same
+# isolation as cargo: no host fallback, even under the host build opt-out.
+TEST_RECIPE_GRANTS = {
+    'Bash(python3 scripts/tests/*)': 'python-tests',
+    'Bash(python3 scripts/test-*)': 'python-test-script',
+    'Bash(python3 -m unittest *)': 'unittest',
+    'Bash(python3 -m pytest *)': 'pytest',
+    'Bash(bash scripts/tests/*)': 'bash-tests',
+}
+_RECIPE_FILE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*\Z')
+_RECIPE_IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
+_RECIPE_PATTERN = re.compile(r'[A-Za-z0-9_*?.\[\]-]+\Z')
+_RECIPE_FLAGS = {'unittest': {'-v', '-q', '-f', '-b', '--verbose', '--quiet', '--failfast', '--buffer', '--locals'},
+                 'pytest': {'-v', '-vv', '-q', '-x', '-s', '--verbose', '--quiet', '--exitfirst'}}
+
+
+def recipe_path(value, cwd):
+    """A literal workspace path as its parts, or None. No `.`/`..` or empty parts."""
+    root = str(cwd) + '/'
+    value = value[len(root):] if value.startswith(root) else value.removeprefix('./')
+    parts = value.split('/')
+    if all(part not in ('', '.', '..') and _RECIPE_FILE.match(part) for part in parts):
+        return parts
+    return None
+
+
+def recipe_script(value, cwd):
+    """Which python recipe a script path is: a direct child of scripts/tests, or scripts/test-*.py."""
+    parts = recipe_path(value, cwd)
+    if not parts or not parts[-1].endswith('.py'):
+        return None
+    if len(parts) == 3 and parts[:2] == ['scripts', 'tests']:
+        return 'python-tests'
+    if len(parts) == 2 and parts[0] == 'scripts' and parts[1].startswith('test-'):
+        return 'python-test-script'
+    return None
+
+
+def recipe_runner_args(module, args, cwd):
+    """`-m unittest` / `-m pytest` arguments that select only scripts/tests suites."""
+    flags = _RECIPE_FLAGS[module]
+    if module == 'unittest' and args[:1] == ['discover']:
+        start = False
+        index = 1
+        while index < len(args):
+            arg = args[index]
+            value = args[index + 1] if index + 1 < len(args) else None
+            if arg in flags:
+                index += 1
+            elif arg in ('-s', '--start-directory') and value is not None \
+                    and recipe_path(value, cwd) == ['scripts', 'tests']:
+                start = True
+                index += 2
+            elif arg in ('-p', '--pattern', '-k') and value is not None and (
+                    arg == '-k' or _RECIPE_PATTERN.match(value)):
+                index += 2
+            else:
+                return False
+        return start
+    selected = 0
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in flags:
+            index += 1
+            continue
+        if arg == '-k' and index + 1 < len(args):
+            index += 2
+            continue
+        names = arg.split('.')
+        if module == 'unittest' and len(names) >= 3 and names[:2] == ['scripts', 'tests'] \
+                and all(_RECIPE_IDENTIFIER.match(name) for name in names):
+            selected += 1
+        elif recipe_script(arg.split('::', 1)[0] if module == 'pytest' else arg, cwd) == 'python-tests':
+            selected += 1
+        else:
+            return False
+        index += 1
+    return selected > 0
+
+
+def test_recipe(argv, grants, cwd):
+    """Whether argv is a granted repository test recipe (see TEST_RECIPE_GRANTS)."""
+    if not grants or len(argv) < 2:
+        return False
+    if argv[0] == 'bash':
+        parts = recipe_path(argv[1], cwd)
+        return ('bash-tests' in grants and parts is not None and len(parts) == 3
+                and parts[:2] == ['scripts', 'tests'] and parts[2].endswith('.test.sh'))
+    if argv[0] != 'python3':
+        return False
+    rest = argv[2:] if argv[1] == '-B' else argv[1:]
+    if not rest:
+        return False
+    if rest[0] != '-m':
+        return recipe_script(rest[0], cwd) in grants
+    if len(rest) < 2 or rest[1] not in ('unittest', 'pytest') or rest[1] not in grants:
+        return False
+    return recipe_runner_args(rest[1], rest[2:], cwd)
+
+
 TABAGENT_READS = frozenset('mcp__tabagent__' + leaf for leaf in (
     'page_snapshot', 'page_markdown', 'page_text', 'page_find', 'extract_table', 'extract_links'))
 TABAGENT_REPEATABLE = frozenset('mcp__tabagent__' + leaf for leaf in (
@@ -1751,7 +1854,12 @@ class Policy:
             self.handoff = HandoffJournal(path)
         self.tools = frozenset(config.get('allowed_tools', []))
         self.command_patterns = []
+        self.test_recipes = set()
         for tool in self.tools:
+            if tool in TEST_RECIPE_GRANTS:
+                # Not a prefix pattern: test_recipe() checks every token.
+                self.test_recipes.add(TEST_RECIPE_GRANTS[tool])
+                continue
             if tool in KNOWN_TOOLS:
                 # Web tools are native Codex capabilities. Every other local
                 # contract must have an executable bridge schema, not merely
@@ -1874,7 +1982,7 @@ class Policy:
                 raise Denied('enforcement hook failed closed') from exc
 
     def require(self, tool):
-        if tool in self.tools or (tool == 'Bash' and self.command_patterns):
+        if tool in self.tools or (tool == 'Bash' and (self.command_patterns or self.test_recipes)):
             return
         if tool.startswith('mcp__'):
             server, separator, name = tool[5:].partition('__')
@@ -2362,7 +2470,7 @@ class Policy:
     def preflight_builds(self):
         builds = any(tokens and (Path(tokens[0]).name in ('cargo', 'npm', 'npx')
                      or tokens[0] in ('scripts/cargo-managed.sh', './scripts/cargo-managed.sh'))
-                     for tokens, _ in self.command_patterns)
+                     for tokens, _ in self.command_patterns) or bool(self.test_recipes)
         if not builds:
             return {'ready': True, 'builds_required': False}
         if self.build_runner is None:
@@ -2390,12 +2498,15 @@ class Policy:
         # failure mid-build). Refusals before that carry no runner.
         self._command_started = False
         argv = self.command_argv(command)
+        recipe = test_recipe(argv, self.test_recipes, self.cwd)
         build = Path(argv[0]).name in ('cargo', 'npm', 'npx')
-        if build and self.build_runner is None:
+        if (build or recipe) and self.build_runner is None:
             raise Readiness('build_vm_unavailable')
-        runner = self.build_runner if build else 'host'
+        if recipe and self.build_runner != 'vm':
+            raise Denied('repository test recipes run only in the build VM')
+        runner = 'vm' if recipe else self.build_runner if build else 'host'
         if timeout is None:
-            timeout = self.build_timeout if build else COMMAND_TIMEOUT_DEFAULT
+            timeout = self.build_timeout if build or recipe else COMMAND_TIMEOUT_DEFAULT
         try:
             if runner == 'vm':self._scratch.check_cleanup()
             if runner == 'vm' and self.command_storage is not None:
@@ -2891,6 +3002,8 @@ class Policy:
                 if argv[0] in ('scripts/cargo-managed.sh', './scripts/cargo-managed.sh'):
                     return ['cargo', *argv[1:]]
                 return argv
+        if test_recipe(argv, self.test_recipes, self.cwd):
+            return argv
         raise Denied('command is not permitted by this profile')
 
 

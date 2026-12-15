@@ -203,7 +203,7 @@ else
   bad "deploys dependencies and restarts browser worker on sidecar changes" "sidecar would keep stale code/dependencies"
 fi
 rm -rf "$TMP"
-for sidecar in browser renderer fetch wa-sidecar; do
+for sidecar in renderer fetch wa-sidecar; do
   make_case "sidecars/$sidecar/source.fixture"
   printf '#!/usr/bin/env bash\necho Darwin\n' > "$TMP/bin/uname"
   chmod +x "$TMP/bin/uname"
@@ -215,7 +215,6 @@ STUB
   chmod +x "$TMP/work/sidecars/$sidecar/setup.sh"
   mkdir -p "$TMP/Library/LaunchAgents"
   label="$sidecar"
-  [ "$sidecar" = browser ] && label=browser-sidecar
   touch "$TMP/Library/LaunchAgents/com.nolanmak.augmentagent.$label.plist"
   cat > "$TMP/bin/launchctl" <<'STUB'
 #!/usr/bin/env bash
@@ -298,10 +297,12 @@ chmod +x "$TMP/work/sidecars/browser/setup.sh" "$TMP/work/target/release/augment
 cp "$TMP/work/target/release/augmentagent" "$TMP/work/target/release/augmentagent-mcp-memory"
 publish_fixture_setup
 updater_rebuilt || true
-if grep -q '^install browser-sidecar$' "$TMP/browser-install-calls" 2>/dev/null; then
-  ok "refreshes installed macOS browser plists when the installer changes"
+# The Playwright browser sidecar is retired (TabAgent drives the owner's
+# Chrome): a leftover plist must not make the updater rebuild or reinstall it.
+if ! grep -q browser-sidecar "$TMP/browser-install-calls" 2>/dev/null; then
+  ok "leaves a leftover macOS browser-sidecar plist alone when the installer changes"
 else
-  bad "refreshes installed macOS browser plists when the installer changes" "old socket path would remain loaded"
+  bad "leaves a leftover macOS browser-sidecar plist alone when the installer changes" "install calls: $(cat "$TMP/browser-install-calls" 2>/dev/null)"
 fi
 rm -rf "$TMP"
 make_case sidecars/fetch/src/index.ts

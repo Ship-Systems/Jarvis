@@ -74,7 +74,10 @@ pub use layout::{
 };
 // #785: the drafter emits the assumed-facts marker; the channel splits it off
 // the Gmail body and the card renders it as the "⚠ Assumes" field.
-pub use layout::{append_assumes_marker, split_assumes, strip_assumes_for_send, unwrap_code_fence, unwrap_fenced_draft};
+pub use layout::{
+    append_assumes_marker, append_sources_marker, split_assumes, split_sources, strip_assumes_for_send,
+    unwrap_code_fence, unwrap_fenced_draft,
+};
 // #2014: the DM compose paths attach the register warning via
 // `register::attach_dm_register_warning`; the card renders it as "⚠️ Register".
 pub use layout::{append_register_warning, split_register, append_time_warning, split_time_warning};
@@ -218,6 +221,27 @@ pub enum ApprovalError {
     Unsupported(String),
 }
 
+/// An item rendered on a heartbeat notice. `item_ref` is deliberately the
+/// short operator-facing reference, resolved only when clicked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartbeatNoticeItem {
+    pub item_ref: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatAction {
+    Done,
+    SnoozeDays(u8),
+}
+
+/// CLI-provided bridge to heartbeat storage. Keeping this seam here avoids a
+/// dependency from the Discord crate back to heartbeat.
+#[async_trait]
+pub trait HeartbeatActionHandler: Send + Sync {
+    async fn act(&self, item_ref: &str, action: HeartbeatAction) -> bool;
+}
+
 /// A private message delivered to the configured owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerDm {
@@ -272,6 +296,17 @@ pub trait ApprovalBroker: Send + Sync {
         email: &Email,
         reason: &str,
     ) -> Result<(), ApprovalError>;
+
+    /// Post a heartbeat card with owner controls. Brokers that do not expose
+    /// Discord controls retain the plain notice fallback.
+    async fn post_heartbeat_notice(
+        &self,
+        items: &[HeartbeatNoticeItem],
+    ) -> Result<(), ApprovalError> {
+        let body = items.iter().map(|item| format!("• {} ({})", item.note, item.item_ref)).collect::<Vec<_>>().join("\n");
+        let email = Email { attachments: Vec::new(), to: String::new(), cc: String::new(), message_id: "heartbeat".into(), thread_id: None, from: "heartbeat".into(), subject: "Heartbeat: slipped through the cracks".into(), body: body.clone(), date: String::new(), account_entity_id: None, platform: "heartbeat".into(), kind: "heartbeat_notice".into() };
+        self.post_flag_notice(&email, &body).await
+    }
 
     /// Post a daily digest summary to the approvals channel. `title` describes
     /// the source (e.g. "#general in Code & Coffee"), `body` is the

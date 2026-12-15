@@ -114,6 +114,21 @@
   phone.addEventListener("change", function () { showPane(body.dataset.pane); });
   showPane(body.dataset.pane);
 
+  // Open one approval in the rail from a chat link: show the rail (or the
+  // approvals pane on a phone), scroll to the card, highlight it and open
+  // its conversation. A card resolved meanwhile refreshes the rail instead.
+  function openApproval(id) {
+    if (phone.matches) showPane("approvals");
+    else if (!railVisible()) setRail("open");
+    var card = document.querySelector('.j-card[data-action-id="' + CSS.escape(id) + '"]');
+    if (!card) { refresh("#approvals"); return; }
+    document.querySelectorAll(".j-card.is-focus").forEach(function (c) { c.classList.remove("is-focus"); });
+    card.classList.add("is-focus");
+    card.scrollIntoView({ block: "start", behavior: "smooth" });
+    var convo = card.querySelector("details.j-conv");
+    if (convo && !convo.open) convo.open = true;
+  }
+
   // Approvals rail. From 1200 px it sits inline and its open/closed state is
   // saved. Between 768 and 1199 px it is an overlay drawer that starts closed
   // (a rail left open on a wide screen must not cover the chat), and Esc or
@@ -954,6 +969,7 @@
       case "dismiss-toast": document.getElementById("j-toast").innerHTML = ""; return;
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
+      case "open-approval": return openApproval(el.dataset.id);
       case "replay-seek": return seekReplay(el);
       case "fullscreen": return toggleFullscreen(el);
       case "revise": {

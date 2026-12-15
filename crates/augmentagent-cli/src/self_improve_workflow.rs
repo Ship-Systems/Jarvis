@@ -1006,6 +1006,13 @@ impl SweepGuard {
         Ok(())
     }
 
+    /// When a still-pending main update was requested at the bound head.
+    pub(super) fn main_update_requested_at(&self) -> Result<Option<i64>> {
+        let inner = self.inner.as_ref().context("released sweep lease")?;
+        inner.store.lock().map_err(|_| anyhow::anyhow!("workflow lock poisoned"))?
+            .main_update_requested_at(inner.id(), &inner.binding.head)
+    }
+
     /// #2458: durably record the main GitHub is about to merge into the
     /// approved head, before asking it to.
     pub(super) fn request_main_update(&self, main: &str) -> Result<()> {
@@ -1055,10 +1062,12 @@ impl SweepGuard {
         self.inner.as_ref().context("released sweep lease")?.validate_note_dispatch()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn merge_lease(&self) -> Result<Lease> {
         self.inner.as_ref().context("released sweep lease")?.merge_lease()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn record_merge_mutation(
         &self,
         operation: &Operation,
@@ -1070,6 +1079,7 @@ impl SweepGuard {
             .record_merge_mutation(operation, receipt)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn merge_intent(&self) -> Result<Operation> {
         self.inner
             .as_ref()
@@ -1077,6 +1087,7 @@ impl SweepGuard {
             .intent(OperationKind::MergePr)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn merged(&self, operation: &Operation, pr: u64) -> Result<()> {
         let inner = self.inner.as_ref().context("released sweep lease")?;
         inner.observe_remote(

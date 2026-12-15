@@ -352,27 +352,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "augmentagent-browser-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "augmentagent-auth",
- "augmentagent-store",
- "base64 0.22.1",
- "dashmap 6.1.0",
- "libc",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "augmentagent-ccat"
 version = "0.1.0"
 dependencies = [
@@ -674,7 +653,6 @@ dependencies = [
  "async-trait",
  "augmentagent-approval-discord",
  "augmentagent-auth",
- "augmentagent-browser-client",
  "augmentagent-channel-core",
  "augmentagent-store",
  "augmentagent-wiki",
@@ -774,19 +752,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "augmentagent-channel-luma"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "augmentagent-channel-core",
- "chrono",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tracing",
-]
-
-[[package]]
 name = "augmentagent-channel-meetup"
 version = "0.1.0"
 dependencies = [
@@ -819,19 +784,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "augmentagent-channel-partiful"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "augmentagent-channel-core",
- "chrono",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
  "tracing",
 ]
 
@@ -1044,7 +996,6 @@ dependencies = [
  "augmentagent-approval-discord",
  "augmentagent-auth",
  "augmentagent-autonomy",
- "augmentagent-browser-client",
  "augmentagent-ccat",
  "augmentagent-channel-apple-notes",
  "augmentagent-channel-calendar",

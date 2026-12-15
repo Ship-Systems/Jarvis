@@ -60,7 +60,6 @@ per commit, because Linux runners are not the bottleneck.
 | `rust.yml` | `macos-check` (`check (macos-latest)`) | 45 min | PR (full-suite paths), main, dispatch | job | nothing |
 | `dashboard-sessions.yml` | `sessions-macos` (`sessions (macos-latest)`) | 20 min | PR (paths), main, nightly 09:13 UTC | job | `sessions` |
 | `model-router.yml` | `installer-macos` (`installer (macos-latest)`) | 5 min | PR (installer paths, see `mac-paths`) and main (paths), nightly 09:23 UTC | job | `installer`, `mac-paths` |
-| `browser-sidecar.yml` | `synthetic-page-macos` (`synthetic-page (macos-latest)`) | 30 min | PR and main (paths), nightly 09:33 UTC | job | `synthetic-page` |
 | `computer-use.yml` | `browser-macos` (`browser (macos-latest)`) | 15 min | PR (paths) only | job | `browser` |
 | `rust-cache.yml` | `warm (macos-latest)` | 90 min | main, nightly 07:23 UTC, dispatch | workflow (already batched) | nothing |
 
@@ -143,7 +142,7 @@ cancelled the macOS job is skipped and no macOS runner is requested.
 ### Path filters
 
 `macos.yml` runs on pull requests only when macOS-sensitive paths change.
-`model-router.yml`, `browser-sidecar.yml` and `computer-use.yml` have path
+`model-router.yml` and `computer-use.yml` have path
 filters. `rust.yml` skips crate-only changes.
 
 `model-router.yml`'s workflow filter covers all of `README.md`, `docs/`,
@@ -175,8 +174,8 @@ file outside these paths, add the path to the filter.
 
 ### Scheduled runs
 
-`macos.yml` keeps its nightly run. `dashboard-sessions.yml`,
-`model-router.yml` and `browser-sidecar.yml` gain one. See "Where the goals
+`macos.yml` keeps its nightly run. `dashboard-sessions.yml` and
+`model-router.yml` gain one. See "Where the goals
 are not met" for why they need it.
 
 ## Which run covered a commit
@@ -257,6 +256,19 @@ To merge a PR, enqueue it: `gh pr merge <n> --auto` (no method flag; the
 queue merges with a merge commit). With checks still running this enables
 auto-merge and the PR joins the queue once they pass. Nobody updates the
 branch by hand.
+
+Autoship enqueues its own approved PRs the same way (`gh pr merge <n> --auto
+--match-head-commit <head>`, readying a draft first) from the fresh path, the
+resume path and the merge sweep. It never enqueues a head with a red required
+check (CI repair owns that), skips a PR that is already queued, and retries a
+refused enqueue on the next sweep. Complexity, research-filed issues, the
+issue author and receipt-gated files no longer hold an approved PR for a
+human. The remaining holds are explicit config: `AUGMENTAGENT_AUTOPR_AUTOMERGE`
+(the master switch) and `AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD=1`, which keeps
+PRs touching prompts (`schema/*.md`, `skills/`) or `reasoner.rs` (owner ruling
+#404) for a human. That flag is off by default, so those PRs are enqueued too.
+PRs labelled `autoship-manual` are routed away from autoship entirely and are
+never enqueued by it.
 
 ## Where the goals are not met
 

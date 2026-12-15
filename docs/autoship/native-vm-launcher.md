@@ -241,6 +241,36 @@ controller inputs. This document describes the reviewed rollout artifact, not
 an assertion that production has been configured or authenticated acceptance
 has passed.
 
+## Keeping host provider logins fresh on a worker-only host
+
+With `refresh_auth: false` the VMs never refresh the host's
+`~/.claude/.credentials.json` or `~/.codex/auth.json`, and a worker-only host
+never runs the CLIs itself. Without help those access tokens lapse (Claude's
+last about 8 h, Codex's about 10 days), readiness reports
+`native-provider:*:credential-expired`, and Autoship stops.
+`install-autoship-worker-host.sh` therefore installs
+`augmentagent-provider-auth-refresh.timer` (every 2 h, `Nice=19`), which runs
+`scripts/refresh-provider-auth.sh` with the worker's environment. For each
+provider whose `CLAUDE_CLI` / `CODEX_CLI` is set it reads the expiry the way
+readiness does. If the token expires within 3 h, it runs the CLI's minimal
+prompt once, from an empty temporary directory under a timeout, which
+refreshes the file in place while the refresh token is valid. If the token is
+still expired or expires within 30 min afterwards, or the CLI fails or times
+out, the owner gets one Discord alert (`DISCORD_WEBHOOK_URL`, as the other host
+scripts use). A marker in `~/.local/state/augmentagent` dedupes it until the
+login is healthy again. The fix the alert names is an interactive re-login
+as that user. The log (`provider-auth-refresh.log`) carries expiry times
+only, never tokens. Window, floor and timeout:
+`AUGMENTAGENT_PROVIDER_REFRESH_{WINDOW,MIN,TIMEOUT}_SECS`.
+
+Limits: the CLI decides when to refresh. A token near expiry that the CLI
+does not yet renew is retried on the next tick, so a session can still be
+seeded with a token that lapses mid-run. This is the host-side stopgap until
+the `--allow-auth-refresh` grant above is rollout-proven. The worker updater
+does not rerun the installer, so after this lands the owner reruns
+`scripts/install-autoship-worker-host.sh` once on the host, adding
+`--enable-discord-relay` if the relay is enabled there.
+
 ## Runtime retention and serialized credential use
 
 The declared aggregate byte/session budget is checked under a private cross-

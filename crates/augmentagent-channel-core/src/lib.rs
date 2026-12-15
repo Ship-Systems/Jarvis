@@ -7,6 +7,9 @@
 //! additionally implement [`Trigger`] so Phase 2 digests and Phase 3 feed engagement can share
 //! one work-source contract instead of inventing their own per platform.
 
+#[cfg(test)]
+mod test_env;
+
 pub mod archetype;
 pub mod audit_chain;
 pub mod autoship_scope;
@@ -23,6 +26,7 @@ pub mod cooldown;
 pub mod conversation_view;
 pub mod crm_review;
 pub mod crm_ship_leads;
+pub mod crm_strength;
 pub mod crm_tags;
 pub mod decision;
 // #2422 — default-off, per-platform "a new DM arrived" owner-alert policy.
@@ -48,6 +52,7 @@ pub mod memory_nudge;
 pub mod outbound_scrub;
 pub mod prompt;
 pub mod public_net;
+pub mod safe_fetch;
 pub mod providers;
 pub mod public_report;
 pub mod reasoner;
@@ -107,6 +112,7 @@ pub use fallback::{build_workflow_builder, build_workflow_pinned, build_workflow
 pub use handoff_outcome::CompletedWithoutSummary;
 pub use turn_failure::{FailureClass, TurnFailure};
 pub use images::{extract_image_markers, image_marker_line, IMAGE_MARKER_PREFIX};
+pub use safe_fetch::{safe_image_fetch, FetchMiss, SafeFetch, TempImage};
 pub use providers::{CapabilityClass, ModelTier, ProviderKind};
 pub use skills::{SkillEntry, SkillRegistry};
 // #501 — deterministic send-time parsing for scheduled sends (shared with
