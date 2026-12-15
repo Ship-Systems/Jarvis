@@ -1006,6 +1006,13 @@ impl SweepGuard {
         Ok(())
     }
 
+    /// When a still-pending main update was requested at the bound head.
+    pub(super) fn main_update_requested_at(&self) -> Result<Option<i64>> {
+        let inner = self.inner.as_ref().context("released sweep lease")?;
+        inner.store.lock().map_err(|_| anyhow::anyhow!("workflow lock poisoned"))?
+            .main_update_requested_at(inner.id(), &inner.binding.head)
+    }
+
     /// #2458: durably record the main GitHub is about to merge into the
     /// approved head, before asking it to.
     pub(super) fn request_main_update(&self, main: &str) -> Result<()> {

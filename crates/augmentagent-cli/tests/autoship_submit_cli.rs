@@ -252,6 +252,35 @@ fn enqueue_replay_survives_closed_target_and_rejects_actor_or_payload_changes() 
 }
 
 #[test]
+fn github_app_actor_submits_replays_and_controls_with_a_stable_principal() {
+    // A worker-only host authenticates gh as the GitHub App installation.
+    let root = fixture();
+    std::fs::write(root.path().join("scenario.json"), r#"{"actor":"Ship-Systems-Autoship[bot]"}"#).unwrap();
+    let args = ["--request-id", "app-request", "--provider", "codex", "--until", "pr"];
+    let first = body(run(root.path(), &args), 0);
+    assert_eq!(first["accepted"], true, "{first}");
+    assert_eq!(first["reason"], "queued");
+    assert_eq!(first, body(run(root.path(), &args), 0));
+    let conn = rusqlite::Connection::open(root.path().join("state/workflow.db")).unwrap();
+    let principal: String = conn
+        .query_row("SELECT principal FROM command_request WHERE request_id='app-request'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(principal, "github:ship-systems-autoship[bot]");
+    let id = first["workflow"].as_str().unwrap();
+    let paused = body(control(root.path(), "pause", id), 0);
+    assert_eq!(paused["owner_control"]["paused"], true);
+    // A human login cannot replay the App's request id.
+    std::fs::write(root.path().join("scenario.json"), r#"{"actor":"ship-systems-autoship"}"#).unwrap();
+    body(run(root.path(), &args), 2);
+    for actor in ["a[bot]x", "[bot]", "a[b]"] {
+        std::fs::write(root.path().join("scenario.json"), format!(r#"{{"actor":"{actor}"}}"#)).unwrap();
+        let refused = body(run(root.path(), &["--request-id", "malformed", "--until", "pr"]), 2);
+        assert_eq!(refused["accepted"], false, "{actor}");
+    }
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM command_request", [], |r| r.get::<_, u32>(0)).unwrap(), 1);
+}
+
+#[test]
 fn generated_request_id_is_recoverable_and_policy_joins_do_not_upgrade() {
     let root = fixture();
     let first = body(run(root.path(), &["--until", "pr"]), 0);

@@ -9,6 +9,10 @@ import { DaemonError } from "./errors";
 export const CONNECT_TIMEOUT_MS = 2_000;
 export const RESPONSE_TIMEOUT_MS = 10_000;
 export const ACTION_RESOLVE_TIMEOUT_MS = 60_000;
+/** How long a request waits out an unreachable daemon: a deploy restarts it,
+ *  and for ~20 s its socket is missing or refuses connections. */
+export const OFFLINE_WAIT_MS = 30_000;
+const RETRY_DELAY_MS = 500;
 export const MAX_RESPONSE_BYTES = 256 * 1024;
 const PROTOCOL_VERSION = 1;
 
@@ -65,6 +69,9 @@ export interface RequestOptions {
   /** Expected owner of the socket file; defaults to this process's UID. */
   uid?: number;
   connect?: (socketPath: string) => net.Socket;
+  /** Wait this long for an unreachable daemon (default OFFLINE_WAIT_MS; 0 = fail at once). */
+  offlineWaitMs?: number;
+  retryDelayMs?: number;
 }
 
 function socketPathFromEnv(): string {
@@ -106,7 +113,29 @@ function parseResponse(raw: string): Record<string, unknown> {
   throw new DaemonError("internal", "Jarvis sent a malformed response");
 }
 
-function request(
+/** One attempt, retried while the daemon is unreachable. `jarvis_offline`
+ *  is only raised before the request is written (no socket, refused, not
+ *  accepted in time), so a retry can never deliver a request twice. Every
+ *  other error is the daemon's answer and is returned as is. */
+async function request(
+  op: string,
+  args: object,
+  defaultResponseTimeoutMs: number,
+  opts: RequestOptions = {},
+): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + (opts.offlineWaitMs ?? OFFLINE_WAIT_MS);
+  for (;;) {
+    try {
+      return await requestOnce(op, args, defaultResponseTimeoutMs, opts);
+    } catch (err) {
+      const left = deadline - Date.now();
+      if (!(err instanceof DaemonError) || err.code !== "jarvis_offline" || left <= 0) throw err;
+      await new Promise((r) => setTimeout(r, Math.min(opts.retryDelayMs ?? RETRY_DELAY_MS, left)));
+    }
+  }
+}
+
+function requestOnce(
   op: string,
   args: object,
   defaultResponseTimeoutMs: number,
@@ -205,7 +234,7 @@ export async function threadResetSession(args: { thread_id: string }, opts?: Req
 }
 
 export async function turnSubmit(
-  args: { thread_id: string; turn_id: string; text: string; attachments?: string[] },
+  args: { thread_id: string; turn_id: string; text: string; attachments?: string[]; full_mode?: boolean },
   opts?: RequestOptions,
 ): Promise<TurnResult> {
   const res = await request("turn.submit", args, RESPONSE_TIMEOUT_MS, opts);
@@ -223,6 +252,31 @@ export async function actionResolve(
 ): Promise<ActionResult> {
   const res = await request("action.resolve", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
   return { outcome: res.outcome as ApprovalOutcome };
+}
+
+export interface MarkReadResult { marked: number; unread: number }
+export interface NotificationActResult { summary: string; notification: Record<string, unknown>; unread: number }
+
+/** `notifications.mark_read` (#2873): the given ids, or every unread row. */
+export async function notificationsMarkRead(
+  args: { ids: number[] } | { all: true },
+  opts?: RequestOptions,
+): Promise<MarkReadResult> {
+  const res = await request("notifications.mark_read", args, RESPONSE_TIMEOUT_MS, opts);
+  return { marked: res.marked as number, unread: res.unread as number };
+}
+
+/** `notifications.act` (#2873): runs the row's control through the daemon's handler. */
+export async function notificationsAct(
+  args: { id: number; verb: string },
+  opts?: RequestOptions,
+): Promise<NotificationActResult> {
+  const res = await request("notifications.act", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
+  return {
+    summary: res.summary as string,
+    notification: res.notification as Record<string, unknown>,
+    unread: res.unread as number,
+  };
 }
 
 /** #2817 — Acknowledge or Dismiss a loop reminder posted in a thread. */

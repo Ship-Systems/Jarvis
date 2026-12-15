@@ -603,6 +603,30 @@ class ToolPolicyTests(unittest.TestCase):
             with self.subTest(argv=argv),self.assertRaises(bridge.Denied):
                 policy.check_service_argv(argv)
 
+    def test_wiki_attach_is_admitted_only_for_a_wiki_writing_profile(self):
+        image=self.root/'owner-image.png'
+        image.write_bytes(b'synthetic')
+        command=f'augmentagent wiki attach {image} drivers-license'
+        wiki=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
+            'write_roots':[str(self.root)],
+            'allowed_tools':['Read','Write','Edit','Bash(augmentagent wiki attach *)']})
+        argv=wiki.command_argv(command)
+        self.assertEqual(argv,['augmentagent','wiki','attach',str(image),'drivers-license'])
+        wiki.check_service_argv(argv)
+        for refused in [
+            ['augmentagent','wiki','attach',str(self.outside),'drivers-license'],
+            ['augmentagent','wiki','attach','.env','drivers-license'],
+            ['augmentagent','wiki','attach'],
+            ['augmentagent','wiki','migrate','--to','v2'],
+            ['augmentagent','wiki','attach',str(image),'drivers-license','--wiki-dir',str(self.outside.parent)],
+        ]:
+            with self.subTest(argv=refused),self.assertRaises(bridge.Denied):
+                wiki.check_service_argv(refused)
+        reader=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
+            'write_roots':[],'allowed_tools':['Read','Bash(augmentagent gmail *)']})
+        with self.assertRaisesRegex(bridge.Denied,'not permitted by this profile'):
+            reader.command_argv(command)
+
     @requires_sandbox
     def test_build_command_uses_disposable_workspace_and_syncs_safe_source_changes(self):
         fakebin=Path(self.temp.name)/'bin';fakebin.mkdir()
@@ -1446,6 +1470,161 @@ class HandoffTests(unittest.TestCase):
             self.primary_call(journal, 'mcp__tabagent__act_click', {'ref': 'e45'}, 'click-2')
             self.primary_call(journal, 'Bash', {'command': 'synthetic-cli other'}, 'other')
             self.assertFalse(any(row['status'] == 'started' for row in journal.load()['operations']))
+
+    # A wedged Chrome tab makes every TabAgent call run to its own deadline
+    # (140-180 s each). Two in a row in one turn stop TabAgent for that turn,
+    # so the model tells the owner instead of retrying for many minutes.
+    OWNER_STUCK = ('The browser tab stopped responding (two calls timed out). It may be waiting on '
+                   "a popup or an approval in TabAgent's side panel on Legion.")
+
+    @staticmethod
+    def browser_call(journal, leaf, identifier, error=None, arguments=None):
+        """One TabAgent call through the primary hooks; `error` is the MCP error text."""
+        event = {'tool_name': 'mcp__tabagent__' + leaf, 'tool_input': arguments or {'ref': 'e1'},
+                 'tool_use_id': identifier}
+        journal.observe_hook({**event, 'hook_event_name': 'PreToolUse'})
+        if error is None:
+            journal.observe_hook({**event, 'hook_event_name': 'PostToolUse', 'tool_response': 'ok'})
+        else:
+            # Claude Code 2.1.337 reports an MCP isError result this way.
+            journal.observe_hook({**event, 'hook_event_name': 'PostToolUseFailure',
+                                  'error': error, 'is_interrupt': False})
+
+    def assert_browser_stopped(self, journal, leaf='page_screenshot', identifier='after'):
+        event = {'tool_name': 'mcp__tabagent__' + leaf, 'tool_input': {}, 'tool_use_id': identifier,
+                 'hook_event_name': 'PreToolUse'}
+        with self.assertRaises(bridge.BrowserStuck) as raised:
+            journal.observe_hook(event)
+        self.assertIn(self.OWNER_STUCK, str(raised.exception))
+        self.assertIn(self.OWNER_STUCK, bridge.BROWSER_STUCK_MESSAGE)
+
+    def test_two_consecutive_tabagent_timeouts_stop_the_browser_for_the_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            self.browser_call(journal, 'act_type', 't1', 'TIMEOUT: act.type did not finish in 140s',
+                              {'ref': 'e1674', 'text': 'synthetic', 'submit': True})
+            # One timeout is not enough: the next call still runs.
+            self.browser_call(journal, 'page_markdown', 't2', 'TIMEOUT: page.markdown did not finish in 140s',
+                              {'maxChars': 20000})
+            for leaf in ('page_screenshot', 'page_snapshot', 'nav_goto', 'tabs', 'act_click'):
+                with self.subTest(tool=leaf):
+                    self.assert_browser_stopped(journal, leaf, 'blocked-' + leaf)
+            # A refused call never ran, so it leaves no uncertain receipt and
+            # the turn's other tools keep working.
+            self.assertFalse(any(row['status'] == 'started' for row in journal.load()['operations']))
+            self.primary_call(journal, 'mcp__memory__memory_search', {'query': 'synthetic'}, 'memory-1')
+            self.primary_call(journal, 'mcp__other__send', {'text': 'synthetic'}, 'other-1')
+            self.assertEqual(journal.load()['operations'][-1]['status'], 'completed')
+            # The count belongs to this turn's journal; the next turn starts clean.
+            fresh = bridge.HandoffJournal(Path(tmp) / 'next-turn' / 'operations.json')
+            (Path(tmp) / 'next-turn').mkdir(mode=0o700)
+            self.browser_call(fresh, 'page_snapshot', 'n1', arguments={'mode': 'interactive'})
+
+    def test_a_successful_tabagent_call_resets_the_timeout_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            self.browser_call(journal, 'page_snapshot', 't1', 'TIMEOUT: page.snapshot did not finish in 140s')
+            self.browser_call(journal, 'tabs', 'ok1', arguments={'action': 'list'})
+            self.browser_call(journal, 'nav_goto', 't2', 'TIMEOUT: nav.goto did not finish in 180s',
+                              {'url': 'https://example.test/'})
+            # timeout, success, timeout: not two in a row.
+            self.browser_call(journal, 'page_snapshot', 'still-live', arguments={'mode': 'interactive'})
+            self.browser_call(journal, 'page_snapshot', 't3', 'TIMEOUT: page.snapshot did not finish in 140s')
+            self.browser_call(journal, 'page_markdown', 't4', 'TIMEOUT: page.markdown did not finish in 140s',
+                              {'maxChars': 100})
+            self.assert_browser_stopped(journal)
+
+    def test_only_a_stuck_browser_counts_as_a_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            # A wait whose condition never appeared answered on time: the tab
+            # is alive. Declined prompts and other errors are not timeouts.
+            for index, (leaf, error) in enumerate((
+                    ('nav_wait', 'TIMEOUT: Timed out after 15000ms waiting for text "Your Price"\n'
+                                 'Hint: Take a page.snapshot to see the current state.'),
+                    ('nav_wait', 'TIMEOUT: Timed out after 20000ms waiting for text "each"'),
+                    ('act_click', 'PROMPT_TIMEOUT: approval not answered\nThe owner declined or did not answer.'),
+                    ('act_click', 'PROMPT_TIMEOUT: approval not answered'),
+                    ('act_click', 'REF_STALE: ref e9 is stale'),
+                    ('auth_handoff', 'The owner did not finish the handoff within 33 min.'))):
+                self.browser_call(journal, leaf, 'e%d' % index, error,
+                                  {'for': 'text', 'value': 'x'} if leaf == 'nav_wait' else None)
+            # Another server's timeouts are not TabAgent's.
+            for identifier in ('o1', 'o2'):
+                event = {'tool_name': 'mcp__other__page_snapshot', 'tool_input': {'call': identifier},
+                         'tool_use_id': identifier}
+                journal.observe_hook({**event, 'hook_event_name': 'PreToolUse'})
+                journal.observe_hook({**event, 'hook_event_name': 'PostToolUseFailure',
+                                      'error': 'TIMEOUT: page.snapshot did not finish in 140s'})
+            self.browser_call(journal, 'page_snapshot', 'live', arguments={'mode': 'interactive'})
+            # An interrupted call says nothing about the tab either.
+            for identifier in ('i1', 'i2'):
+                event = {'tool_name': 'mcp__tabagent__page_text', 'tool_input': {}, 'tool_use_id': identifier}
+                journal.observe_hook({**event, 'hook_event_name': 'PreToolUse'})
+                journal.observe_hook({**event, 'hook_event_name': 'PostToolUseFailure',
+                                      'error': 'TIMEOUT: page.text did not finish in 140s', 'is_interrupt': True})
+            self.browser_call(journal, 'page_text', 'live-2', arguments={})
+
+    def test_jarvis_proxy_deadline_and_error_results_count_as_timeouts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            # The jarvis-tabagent proxy's own deadline message.
+            self.browser_call(journal, 'act_type', 'p1',
+                              'TabAgent did not answer within 90 s. If Chrome on the Legion shows an approval '
+                              'prompt (TabAgent side panel), the owner must answer it. Do not retry this call.',
+                              {'ref': 'e2', 'text': 'synthetic'})
+            # An MCP error result delivered as a PostToolUse response.
+            event = {'tool_name': 'mcp__tabagent__page_markdown', 'tool_input': {'maxChars': 10},
+                     'tool_use_id': 'p2'}
+            journal.observe_hook({**event, 'hook_event_name': 'PreToolUse'})
+            journal.observe_hook({**event, 'hook_event_name': 'PostToolUse', 'tool_response': {
+                'isError': True, 'content': [{'type': 'text', 'text': 'Error: TIMEOUT: page.markdown did not finish in 140s'}]}})
+            self.assert_browser_stopped(journal)
+
+    def test_timeout_count_is_best_effort_when_the_journal_is_busy(self):
+        # Documented limit: the count never blocks a tool or a receipt. If the
+        # journal lock stays busy, an update is dropped and the call goes on.
+        import fcntl
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'operations.json'
+            journal = bridge.HandoffJournal(path)
+            self.browser_call(journal, 'page_snapshot', 't1', 'TIMEOUT: page.snapshot did not finish in 140s')
+            holder = os.open(str(path) + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                with patch.object(bridge, 'BROWSER_COUNT_WAIT', 0.05):
+                    event = {'tool_name': 'mcp__tabagent__page_text', 'tool_input': {}, 'tool_use_id': 't2'}
+                    journal.observe_hook({**event, 'hook_event_name': 'PreToolUse'})
+                    journal.observe_hook({**event, 'hook_event_name': 'PostToolUseFailure',
+                                          'error': 'TIMEOUT: page.text did not finish in 140s'})
+            finally:
+                os.close(holder)
+            # The dropped update did not count, so the turn needs one more.
+            self.browser_call(journal, 'page_text', 't3', 'TIMEOUT: page.text did not finish in 140s', {})
+            self.assert_browser_stopped(journal)
+
+    def test_stuck_browser_hook_cli_denies_with_the_owner_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'operations.json'
+            def hook(event):
+                return subprocess.run([sys.executable, '-I', str(SPEC.origin), '--handoff-hook', str(path)],
+                                      input=json.dumps(event), capture_output=True, text=True)
+            for identifier, leaf in (('c1', 'act_type'), ('c2', 'page_markdown')):
+                event = {'tool_name': 'mcp__tabagent__' + leaf, 'tool_input': {'ref': 'e1'},
+                         'tool_use_id': identifier}
+                self.assertEqual(hook({**event, 'hook_event_name': 'PreToolUse'}).returncode, 0)
+                self.assertEqual(hook({**event, 'hook_event_name': 'PostToolUseFailure',
+                                       'error': 'TIMEOUT: %s did not finish in 140s' % leaf}).returncode, 0)
+            denied = hook({'tool_name': 'mcp__tabagent__page_snapshot', 'tool_input': {},
+                           'tool_use_id': 'c3', 'hook_event_name': 'PreToolUse'})
+            self.assertEqual(denied.returncode, 2)
+            self.assertIn(self.OWNER_STUCK, denied.stderr)
+            self.assertNotIn('reconciliation', denied.stderr)
+            other = {'tool_name': 'mcp__memory__memory_search', 'tool_input': {'query': 'x'},
+                     'tool_use_id': 'm1', 'hook_event_name': 'PreToolUse'}
+            self.assertEqual(hook(other).returncode, 0)
 
     def test_denied_hook_cli_call_leaves_journal_usable(self):
         # The same contract through the installed --handoff-hook entry point:
@@ -3641,6 +3820,9 @@ class BuildScratchTests(unittest.TestCase):
             class CleanupUnverified(Unavailable):
                 pass
 
+            class FdLimitTooLow(Unavailable):
+                limit = minimum = None
+
             class Runtime:
                 @staticmethod
                 def load(path):
@@ -4120,6 +4302,28 @@ class BuildScratchTests(unittest.TestCase):
         self.assertEqual(evidence, self.scratch / 'supervisor-failures')
         self.assertFalse(self.under(evidence, policy._scratch.session), 'evidence would be deleted with the session')
         self.assertNotIn('supervisor-failures', text, 'the public diagnostic does not name private evidence')
+
+    @requires_build_cache
+    def test_low_open_file_limit_is_a_fixed_readiness_category_not_a_supervisor_failure(self):
+        """A starved gVisor sandbox died as supervisor_failure; the controller now refuses first."""
+        policy = self.policy()
+        def starved(*args, **kwargs):
+            error = self.fake_vm.FdLimitTooLow('SYNTHETIC_PRIVATE open-file limit 4096 is below 16384')
+            error.limit, error.minimum = 4096, 16384
+            raise error
+        self.fake_vm.run = staticmethod(starved)
+        with self.assertRaises(bridge.Readiness) as raised:
+            policy.run_command('cargo build')
+        self.assertEqual(raised.exception.category, 'build_fd_limit')
+        response = bridge.Server(policy).dispatch({'method': 'tools/call', 'params': {
+            'name': 'Bash', 'arguments': {'command': 'cargo test'}}})
+        text = response['content'][0]['text']
+        self.assertTrue(response['isError'])
+        self.assertTrue(text.startswith('[runner=vm] JARVIS_READINESS:build_fd_limit '), text)
+        for hint in ('AUGMENTAGENT_UNIT_NOFILE', 'LimitNOFILE', '4096', '16384'):
+            self.assertIn(hint, text)
+        self.assertNotIn('SYNTHETIC_PRIVATE', text)
+        self.assertNotIn('supervisor_failure', text)
 
     @requires_build_cache
     def test_guest_error_text_cannot_impersonate_a_controller_supervisor_failure(self):

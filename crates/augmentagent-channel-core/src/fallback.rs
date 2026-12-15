@@ -602,6 +602,11 @@ impl FallbackReasoner {
             .any(|(provider, until)| *provider == kind && until.is_none())
     }
 
+    /// #3491 — when one provider's latch lifts, if it is latched.
+    pub fn provider_latched_until(&self, kind: ProviderKind) -> Option<chrono::DateTime<Utc>> {
+        self.latch.latched_until(kind.name())
+    }
+
     pub fn provider_names(&self) -> Vec<&'static str> {
         self.entries.iter().map(|e| e.kind.name()).collect()
     }
@@ -929,11 +934,15 @@ impl FallbackReasoner {
                 if let Some(logger) = &opts.audit_logger { logger.model_call_admitted(name)?; }
             }
             self.note_call(name);
-            let res = if transcript {
-                entry.reasoner.call_transcript(opts, &resumed_message).await
-            } else {
-                entry.reasoner.call(opts, &resumed_message).await
-            };
+            // #3406 — inside a chat turn, each attempt is one timing row.
+            let effort = crate::reasoner::current_effort();
+            let res = crate::chat_turn::call_scope(name, opts.model.as_deref(), effort.as_deref(), async {
+                if transcript {
+                    entry.reasoner.call_transcript(opts, &resumed_message).await
+                } else {
+                    entry.reasoner.call(opts, &resumed_message).await
+                }
+            }).await;
             // Only a call that went through the gateway says anything about
             // it; the breaker logs the open and close transitions itself.
             if routed {
@@ -1135,6 +1144,7 @@ impl Reasoner for FallbackReasoner {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1809,7 +1819,7 @@ mod tests {
         // not the author. If codex cannot be built, the caller must be able
         // to SEE that — a silent fall back to claude would mean Claude
         // reviewing Claude while the PR claims an independent approval.
-        let _g = env_guard();
+        let _env = test_env_lock();
         let prev = std::env::var("CODEX_CLI").ok();
         std::env::set_var("CODEX_CLI", "/nonexistent/codex-binary-for-test");
         let got = build_pinned(ProviderKind::Codex);
@@ -1821,12 +1831,6 @@ mod tests {
             got.is_none(),
             "an uninstalled provider must yield None, never a substitute"
         );
-    }
-
-    /// Serialises the env-mutating tests in this module (#709).
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Scripted provider double: returns a canned result and counts calls.
@@ -1888,6 +1892,7 @@ mod tests {
             audit_notifier: None,
             session_id: None,
             handoff_path: None,
+            full_mode: false,
         }
     }
 
@@ -1899,8 +1904,61 @@ mod tests {
         })
     }
 
+    /// #3406 — inside a chat turn each provider attempt is one timing row,
+    /// numbered in order, with its provider and outcome.
+    #[tokio::test]
+    async fn each_attempt_in_a_chat_turn_records_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(dir.path().join("data.db")).unwrap());
+        let claude = Scripted::err(rate_limited);
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch_in(&dir));
+        let turn = crate::chat_turn::ChatTurn::new("question", Some(Arc::clone(&store)));
+        let answer = turn.scope(crate::model_router::without_router(
+            chain.call(&text_only_opts(), "question"))).await.unwrap();
+        assert_eq!(answer, "codex answer");
+        let rows = store.chat_turn_metrics(0, None).unwrap();
+        let seen: Vec<_> = rows.iter()
+            .map(|r| (r.metric.call_seq, r.metric.provider.clone(), r.metric.outcome.clone()))
+            .collect();
+        assert_eq!(seen, vec![(0, "claude".to_string(), "error".to_string()),
+            (1, "codex".to_string(), "ok".to_string())]);
+    }
+
+    /// #3408 — the effort an attempt ran at is on its timing row.
+    #[tokio::test]
+    async fn a_chat_turn_row_records_the_effort_in_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(dir.path().join("data.db")).unwrap());
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, Scripted::ok("answer")),
+        ], latch_in(&dir));
+        let turn = crate::chat_turn::ChatTurn::new("question", Some(Arc::clone(&store)));
+        turn.scope(crate::reasoner::effort_scope(Some("low".into()),
+            crate::model_router::without_router(chain.call(&text_only_opts(), "question")))).await.unwrap();
+        let rows = store.chat_turn_metrics(0, None).unwrap();
+        assert_eq!(rows[0].metric.effort.as_deref(), Some("low"));
+    }
+
     fn latch_in(dir: &tempfile::TempDir) -> CooldownLatch {
         CooldownLatch::at(dir.path().join("cooldowns.json"))
+    }
+
+    #[test]
+    fn provider_latched_until_reports_one_providers_latch() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        let reset = Utc::now() + chrono::Duration::hours(2);
+        latch.latch("claude", reset, "synthetic quota");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, Scripted::ok("claude")),
+            (ProviderKind::Codex, Scripted::ok("codex")),
+        ], latch.clone());
+        let until = chain.provider_latched_until(ProviderKind::Claude).expect("claude is latched");
+        assert!((until - reset).num_seconds().abs() <= 1);
+        assert_eq!(chain.provider_latched_until(ProviderKind::Codex), None);
     }
 
     #[test]

@@ -64,6 +64,16 @@ log() { printf '%s [update] %s\n' "$(stamp)" "$*" >> "$LOG"; }
 # Worker execution is isolated elsewhere. Deployment still requires the real
 # checkout to be clean, before sourcing or invoking any repository helper.
 # Avoid optional index refresh writes while observing owner changes.
+# Tell the owner on Discord. Best effort and never fatal: a webhook that is
+# unset or down must not stop a deploy. Anything this function reports is a
+# state a human has to know about, not routine progress.
+notify_owner() {
+  [ -n "${DISCORD_WEBHOOK_URL:-}" ] || return 0
+  curl -fsS -m 10 -X POST -H 'Content-Type: application/json' \
+    --data "$(printf '{"content": %s}' "$(printf '%s' "⚙️ $*" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')")" \
+    "$DISCORD_WEBHOOK_URL" >/dev/null 2>&1 || true
+}
+
 update_source_clean() {
   local source_status=""
   if ! source_status=$(git --no-optional-locks -c core.fsmonitor=false status --porcelain=v1 --untracked-files=all); then
@@ -72,8 +82,15 @@ update_source_clean() {
   fi
   if [ -n "$source_status" ]; then
     log "DEPLOY CHECKOUT DIRTY — preserving owner work; no helpers, builds or restarts"
+    # #3491 — a dirty checkout freezes every deploy. Tell the owner once per
+    # episode; the marker clears on the next clean tick.
+    if [ ! -e "$LOG_DIR/deploy-dirty-notified" ]; then
+      notify_owner "DEPLOY CHECKOUT DIRTY: $REPO_ROOT has uncommitted changes, so deploys are paused until it is clean."
+      : > "$LOG_DIR/deploy-dirty-notified"
+    fi
     return 1
   fi
+  rm -f "$LOG_DIR/deploy-dirty-notified"
 }
 update_source_clean || exit 0
 
@@ -86,15 +103,6 @@ reconcile_native_runtime() {
   fi
 }
 
-# Tell the owner on Discord. Best effort and never fatal: a webhook that is
-# unset or down must not stop a deploy. Anything this function reports is a
-# state a human has to know about, not routine progress.
-notify_owner() {
-  [ -n "${DISCORD_WEBHOOK_URL:-}" ] || return 0
-  curl -fsS -m 10 -X POST -H 'Content-Type: application/json' \
-    --data "$(printf '{"content": %s}' "$(printf '%s' "⚙️ $*" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')")" \
-    "$DISCORD_WEBHOOK_URL" >/dev/null 2>&1 || true
-}
 
 # #826 — restart_unit / should_write_stamp. Sourced after log() so the
 # library's diagnostics land in update.log like everything else.
@@ -290,7 +298,7 @@ apply_update() {
   reconcile_native_runtime || true
 
   if [ "$NEEDS_DASHBOARD_REBUILD" -eq 1 ]; then
-    log "rebuilding dashboard (changed files touched src/, views/, or package.json)"
+    log "rebuilding dashboard (changed files touched src/, views/, package.json or the Tailwind sources)"
     if ! command -v npm >/dev/null 2>&1; then
       log "npm not found on PATH; skipping dashboard rebuild — UI will be stale until manual rebuild"
     elif ! (npm install --production=false >> "$LOG" 2>&1 && npm run build >> "$LOG" 2>&1); then
@@ -326,21 +334,15 @@ apply_update() {
   # registered job. The setup scripts use pinned dependency locks. A failed
   # build or restart withholds the stamp so the next updater tick can retry.
   local sidecar need label unit installed
-  for sidecar in browser renderer fetch wa-sidecar; do
+  for sidecar in renderer fetch wa-sidecar; do
     case "$sidecar" in
-      browser) need="${NEEDS_BROWSER_REBUILD:-0}" ;;
       renderer) need="${NEEDS_RENDERER_REBUILD:-0}" ;;
       fetch) need="${NEEDS_FETCH_REBUILD:-0}" ;;
       wa-sidecar) need="${NEEDS_WA_SIDECAR_REBUILD:-0}" ;;
     esac
     [ "$need" -eq 1 ] || continue
-    if [ "$sidecar" = browser ]; then
-      label="com.nolanmak.augmentagent.browser-sidecar"
-      unit="augmentagent-browser-sidecar.service"
-    else
-      label="com.nolanmak.augmentagent.$sidecar"
-      unit="augmentagent-$sidecar.service"
-    fi
+    label="com.nolanmak.augmentagent.$sidecar"
+    unit="augmentagent-$sidecar.service"
     installed=false
     if [ "$(uname -s)" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/$label.plist" ]; then
       installed=true
@@ -354,12 +356,6 @@ apply_update() {
       return 1
     fi
     if [ "$(uname -s)" = Darwin ]; then
-      if [ "$sidecar" = browser ] && [ "${NEEDS_BROWSER_REINSTALL:-0}" -eq 1 ]; then
-        if ! "$REPO_ROOT/target/release/augmentagent" install browser-sidecar >> "$LOG" 2>&1; then
-          log "browser LaunchAgent refresh failed; withholding build stamp"
-          return 1
-        fi
-      fi
       if ! restart_agent "$label"; then RESTART_FAILURES=$((RESTART_FAILURES + 1)); fi
     elif ! restart_unit "$unit"; then
       RESTART_FAILURES=$((RESTART_FAILURES + 1))
@@ -543,8 +539,6 @@ if [ "$LOCAL" = "$REMOTE" ]; then
   NEEDS_RENDERER_REBUILD=1
   NEEDS_FETCH_REBUILD=1
   NEEDS_WA_SIDECAR_REBUILD=1
-  NEEDS_BROWSER_REBUILD=1
-  NEEDS_BROWSER_REINSTALL=1
   apply_update "$LOCAL"
   exit 0
 fi
@@ -600,8 +594,6 @@ if ! git merge-base --is-ancestor "$LOCAL" "$REMOTE"; then
     NEEDS_RENDERER_REBUILD=1
     NEEDS_FETCH_REBUILD=1
     NEEDS_WA_SIDECAR_REBUILD=1
-    NEEDS_BROWSER_REBUILD=1
-    NEEDS_BROWSER_REINSTALL=1
     apply_update "$LOCAL"
     exit 0
   fi
@@ -627,14 +619,6 @@ NEEDS_COMPUTER_REBUILD=0
 NEEDS_RENDERER_REBUILD=0
 NEEDS_FETCH_REBUILD=0
 NEEDS_WA_SIDECAR_REBUILD=0
-NEEDS_BROWSER_REBUILD=0
-NEEDS_BROWSER_REINSTALL=0
-if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(sidecars/browser/|scripts/start-sidecar\.py$|crates/augmentagent-browser-client/src/lib\.rs$|crates/augmentagent-cli/src/installers\.rs$)'; then
-  NEEDS_BROWSER_REBUILD=1
-fi
-if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(scripts/start-sidecar\.py$|crates/augmentagent-browser-client/src/lib\.rs$|crates/augmentagent-cli/src/installers\.rs$)'; then
-  NEEDS_BROWSER_REINSTALL=1
-fi
 if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(sidecars/renderer/|scripts/start-sidecar\.py$)'; then
   NEEDS_RENDERER_REBUILD=1
 fi
@@ -660,8 +644,12 @@ if printf '%s\n' "$CHANGED_FILES" | grep -qE "$RUST_REBUILD_PATHS"; then
   NEEDS_REBUILD=1
 fi
 # Dashboard rebuild needed when TS sources, EJS views, or package.json change.
-# tsconfig.json and tailwind.config.js also gate compiled output.
-if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(src/|views/|package(-lock)?\.json|tsconfig\.json|tailwind\.config\.js)'; then
+# tsconfig.json and tailwind.config.js also gate compiled output, and
+# tailwind.input.css compiles into the untracked public/tailwind.css: a
+# CSS-only change that skipped the rebuild shipped stale styles (#3534).
+# scripts/tests/updater-dashboard-trigger.test.sh pins the list.
+DASHBOARD_REBUILD_PATHS='^(src/|views/|package(-lock)?\.json$|tsconfig\.json$|tailwind\.(config\.js|input\.css)$)'
+if printf '%s\n' "$CHANGED_FILES" | grep -qE "$DASHBOARD_REBUILD_PATHS"; then
   NEEDS_DASHBOARD_REBUILD=1
 fi
 # The data-sync cron jobs execute their Python straight out of this checkout, so

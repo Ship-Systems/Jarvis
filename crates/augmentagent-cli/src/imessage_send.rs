@@ -408,9 +408,27 @@ pub(crate) fn run_outbox(store: &Store, op: &OutboxOp) -> anyhow::Result<()> {
             Ok(())
         }
         OutboxOp::Health => {
-            let health = store.owner_text_health(chrono::Utc::now().timestamp_millis(),120_000)?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let health = store.owner_text_health(now, 120_000)?;
+            let threshold = std::env::var("AUGMENTAGENT_ALERT_STARVED_MIN_TRIAGED")
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|value| *value >= 0)
+                .unwrap_or(50);
+            let starved = store.owner_alert_starved(now, threshold)?;
+            let alert_starved = if starved.starved {
+                serde_json::json!({"starved":starved.starved,"triaged":starved.triaged,
+                    "assessed":starved.assessed,"threshold":starved.threshold,
+                    "window_start_ms":starved.window_start_ms,"window_end_ms":starved.window_end_ms,
+                    "recovery_hint":"Check owner-alert assessment processing."})
+            } else {
+                serde_json::json!({"starved":starved.starved,"triaged":starved.triaged,
+                    "assessed":starved.assessed,"threshold":starved.threshold,
+                    "window_start_ms":starved.window_start_ms,"window_end_ms":starved.window_end_ms})
+            };
             println!("{}",serde_json::json!({"enabled":health.enabled,"healthy":health.healthy,
-                "detail":health.detail,"heartbeat_at_ms":health.heartbeat_at_ms,"last_success_at_ms":health.last_success_at_ms}));
+                "detail":health.detail,"heartbeat_at_ms":health.heartbeat_at_ms,
+                "last_success_at_ms":health.last_success_at_ms,"alert_starved":alert_starved}));
             Ok(())
         }
         OutboxOp::Claim { .. } => {

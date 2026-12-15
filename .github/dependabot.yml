@@ -22,7 +22,6 @@ updates:
   - package-ecosystem: pip
     directories:
       - "/crates/augmentagent-docs/python"
-      - "/sidecars/browser"
     schedule:
       interval: monthly
     cooldown:
