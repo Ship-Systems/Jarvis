@@ -1,5 +1,19 @@
 //! SocialAPI coverage for the shared safe image fetcher.
 
+use augmentagent_channel_core::{SafeFetch, TempImage};
+
+/// Fetch a shared image through the channel-core SSRF fence; `None` on any
+/// miss. Handler tests run the "CDN" as a wiremock on plain-http loopback; a
+/// release build never relaxes the fence.
+pub(crate) async fn fetch_image(url: &str) -> Option<TempImage> {
+    let fetch = if cfg!(test) {
+        SafeFetch::for_tests()
+    } else {
+        SafeFetch::default()
+    };
+    fetch.image(url).await.ok()
+}
+
 #[cfg(test)]
 mod tests {
     use augmentagent_channel_core::{FetchMiss, SafeFetch};
