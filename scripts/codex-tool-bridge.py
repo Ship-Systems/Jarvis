@@ -3558,16 +3558,23 @@ def observe_composed_pre_hook(journal_path, guards_path, event):
                         if outcome.stderr:
                             print(outcome.stderr, end='', file=sys.stderr)
                         raise Denied('enforcement hook denied the operation')
+    except Denied:
+        # A retained guard refused (its own stderr was relayed) or was malformed.
+        return 2
+    except Exception:
+        # Malformed retained hooks may not leave a call running unrecorded.
+        print('Handoff checkpoint unavailable or uncertain; reconciliation required.', file=sys.stderr)
+        return 2
+    try:
         HandoffJournal(journal_path).observe_hook(event)
     except CompletedOperation:
         print('External operation already completed for this request; use its prior result instead of repeating it.',
               file=sys.stderr)
         return 2
     except Exception:
-        # As with the standalone checkpoint, neither malformed retained hooks
-        # nor an unavailable journal may leave a call running unrecorded.
-        if not isinstance(sys.exc_info()[1], Denied):
-            print('Handoff checkpoint unavailable or uncertain; reconciliation required.', file=sys.stderr)
+        # Same as the standalone checkpoint: an unavailable or uncertain
+        # journal denies the call and says reconciliation is required.
+        print('Handoff checkpoint unavailable or uncertain; reconciliation required.', file=sys.stderr)
         return 2
     return 0
 
