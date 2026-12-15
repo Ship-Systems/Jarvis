@@ -14,6 +14,7 @@ use augmentagent_store::{
 };
 use tracing::warn;
 
+use crate::owner::Admission;
 use crate::types::WaMessage;
 
 pub const INTERRUPTED_REPLY: &str = "Jarvis restarted while working on this, so it stopped part-way and was not run again. Reply here to carry on in the same conversation.";
@@ -23,12 +24,6 @@ pub const SESSION_UNCERTAIN_REPLY: &str = "An earlier request here stopped part-
 pub type TurnReply = anyhow::Result<String>;
 
 #[derive(Debug, Clone)]
-pub enum Admission {
-    Owner { account: SurfaceAccountRef },
-    Rejected,
-}
-
-#[derive(Debug, Clone)]
 pub struct WhatsappTurn {
     pub conversation: SurfaceConversationRef,
     pub turn: SurfaceTurnRef,
@@ -36,23 +31,23 @@ pub struct WhatsappTurn {
 }
 
 impl WhatsappTurn {
-    pub fn from_admission(
-        admission: Admission,
+    /// A turn for an already-admitted conversation, keyed by the inbound
+    /// message's stable id so a redelivered message replays instead of rerunning.
+    pub fn new(
+        conversation: SurfaceConversationRef,
         message: &WaMessage,
-        thread: Option<String>,
-    ) -> anyhow::Result<Option<Self>> {
-        let Admission::Owner { account } = admission else {
+        prompt: String,
+    ) -> anyhow::Result<Self> {
+        let turn = SurfaceTurnRef::new(conversation.clone(), message.stable_id())?;
+        Ok(Self { conversation, turn, prompt })
+    }
+
+    /// Only an admitted owner gets a turn; echoes and rejected senders do not.
+    pub fn from_admission(admission: &Admission, message: &WaMessage) -> anyhow::Result<Option<Self>> {
+        let Admission::Owner { conversation, .. } = admission else {
             return Ok(None);
         };
-        let conversation = SurfaceConversationRef::new(account, message.chat.bare(), thread)?;
-        let turn = SurfaceTurnRef::new(conversation.clone(), message.stable_id())?;
-        let quoted = message.metadata.quoted_message_id.trim();
-        let prompt = if quoted.is_empty() {
-            message.body_with_media()
-        } else {
-            format!("[replying to message {quoted}]\n{}", message.body_with_media())
-        };
-        Ok(Some(Self { conversation, turn, prompt }))
+        Self::new(conversation.clone(), message, Self::prompt(message)).map(Some)
     }
 
     pub fn owner(
@@ -62,8 +57,17 @@ impl WhatsappTurn {
     ) -> anyhow::Result<Self> {
         let platform = SurfacePlatform::new("whatsapp")?;
         let account = SurfaceAccountRef::new(platform, account_id)?;
-        Self::from_admission(Admission::Owner { account }, message, thread)?
-            .ok_or_else(|| anyhow::anyhow!("owner admission unexpectedly declined"))
+        let conversation = SurfaceConversationRef::new(account, message.chat.bare(), thread)?;
+        Self::new(conversation, message, Self::prompt(message))
+    }
+
+    fn prompt(message: &WaMessage) -> String {
+        let quoted = message.metadata.quoted_message_id.trim();
+        if quoted.is_empty() {
+            message.body_with_media()
+        } else {
+            format!("[replying to message {quoted}]\n{}", message.body_with_media())
+        }
     }
 }
 
@@ -83,6 +87,7 @@ pub struct WhatsappConversationHarness {
     store: Arc<Store>,
     query: Arc<dyn QueryHandler>,
     selection: ProviderSelection,
+    owner_authorized: bool,
 }
 
 impl WhatsappConversationHarness {
@@ -91,7 +96,15 @@ impl WhatsappConversationHarness {
             store,
             query,
             selection: default_selection(),
+            owner_authorized: true,
         }
+    }
+
+    /// The caller's admission decides whether the turn carries owner
+    /// authority (`AuditCtx::owner_authorized`); the harness does not widen it.
+    pub fn with_owner_authorized(mut self, owner_authorized: bool) -> Self {
+        self.owner_authorized = owner_authorized;
+        self
     }
 
     pub fn with_selection(mut self, selection: ProviderSelection) -> Self {
@@ -123,7 +136,7 @@ impl WhatsappConversationHarness {
             guild_id: None,
             http: None,
             channel_id: None,
-            owner_authorized: true,
+            owner_authorized: self.owner_authorized,
         };
         let bound = self.store.surface_conversation(&turn.conversation)?;
         let selected = match bound {
