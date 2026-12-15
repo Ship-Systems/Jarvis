@@ -1062,10 +1062,12 @@ impl SweepGuard {
         self.inner.as_ref().context("released sweep lease")?.validate_note_dispatch()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn merge_lease(&self) -> Result<Lease> {
         self.inner.as_ref().context("released sweep lease")?.merge_lease()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn record_merge_mutation(
         &self,
         operation: &Operation,
@@ -1077,6 +1079,7 @@ impl SweepGuard {
             .record_merge_mutation(operation, receipt)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn merge_intent(&self) -> Result<Operation> {
         self.inner
             .as_ref()
@@ -1084,6 +1087,7 @@ impl SweepGuard {
             .intent(OperationKind::MergePr)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn merged(&self, operation: &Operation, pr: u64) -> Result<()> {
         let inner = self.inner.as_ref().context("released sweep lease")?;
         inner.observe_remote(

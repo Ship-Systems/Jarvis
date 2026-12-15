@@ -134,6 +134,8 @@ mod superseded_prs;
 mod superseded_prs_tests;
 #[path = "self_improve_attempt_cap.rs"]
 mod attempt_cap;
+#[path = "self_improve_pause_reminder.rs"]
+mod pause_reminder;
 #[path="self_improve_scope_policy.rs"]
 mod scope_policy;
 #[path = "self_improve_owner_requalification.rs"]
@@ -2232,15 +2234,6 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
         }
     }
     merged
-}
-
-async fn sweep_merged_exact(repo_root: &Path, pr: u64, expected: &str) -> bool {
-    match run(&gh_bin(), &["pr", "view", &pr.to_string(), "--json", "state,headRefOid"], repo_root).await {
-        Ok((true, out, _)) => serde_json::from_str::<serde_json::Value>(&out).ok().is_some_and(|v|
-            v.get("state").and_then(|s| s.as_str()) == Some("MERGED") &&
-            v.get("headRefOid").and_then(|s| s.as_str()) == Some(expected)),
-        _ => false,
-    }
 }
 
 /// Return whether this attempt changed a draft to ready. Unknown state or a
@@ -13466,6 +13459,8 @@ impl AutoPrLoop {
                     // #2467: issues over their attempt or spend cap get one
                     // comment, the label and retirement. Model-free.
                     if let Err(error)=attempt_cap::sweep(root,&workflow::path()).await {warn!("give-up sweep deferred: {error:#}");}
+                    // Owner-paused workflows: one reminder a week, never an unpause.
+                    if let Err(error)=pause_reminder::sweep(&workflow::path()).await {warn!("owner-pause reminder deferred: {error:#}");}
                     // `autoship-working` follows the store, so a crash or an
                     // ending outside the builder cannot leave it on an issue.
                     if let Err(error)=agent_claims::sweep(root,&workflow::path()).await {warn!("autoship-working sweep deferred: {error:#}");}
