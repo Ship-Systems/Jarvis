@@ -12,8 +12,11 @@
 #   augmentagent-disk-prune      daily        <pinned> disk prune, log-rotate
 #   augmentagent-stale-prs       every 2 min  scripts/stale-pr-sweep.sh
 #   augmentagent-discord-relay   every 30 s   <pinned> autopr discord-relay --once
+#   augmentagent-provider-auth-refresh  every 2 h  scripts/refresh-provider-auth.sh
 # These jobs share the workflow DB and lane locks with the worker, so they
 # run where it runs, on the pinned build (the host has no target/release).
+# The provider auth refresh keeps the host's claude/codex logins, which seed
+# every native VM, from expiring unnoticed (it runs the CLIs, not the pin).
 # The relay timer is enabled only with --enable-discord-relay, so a dry-run
 # host never answers the owner's DMs. Rerunning is idempotent; --uninstall
 # disables and removes only managed units. Exit 2: not a worker-only host.
@@ -59,7 +62,7 @@ fi
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/augmentagent"
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/augmentagent"
-JOBS=(worker-update autopr-health disk-prune stale-prs discord-relay)
+JOBS=(worker-update autopr-health disk-prune stale-prs discord-relay provider-auth-refresh)
 units() { local job; for job in "${JOBS[@]}"; do echo "augmentagent-$job.service"; echo "augmentagent-$job.timer"; done; }
 managed() { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(head -n 1 "$1")" = "$MARKER" ]; }
 
@@ -126,6 +129,11 @@ render() { # UNIT
       "ExecStart=\"$PINNED\" autopr discord-relay --once" 'TimeoutStartSec=5min' ;;
     augmentagent-discord-relay.timer) timer 'Relay auto-ship Discord commands every 30 seconds' \
       'OnBootSec=30s' 'OnUnitActiveSec=30s' 'AccuracySec=1s' ;;
+    augmentagent-provider-auth-refresh.service) service provider-auth-refresh 'Refresh the worker host provider CLI logins' \
+      "ExecStart=\"$REPO_ROOT/scripts/refresh-provider-auth.sh\"" '# A finding exits 1; the owner alert is the report, not a unit failure.' \
+      'SuccessExitStatus=0 1' 'TimeoutStartSec=15min' 'Nice=19' 'IOSchedulingClass=idle' ;;
+    augmentagent-provider-auth-refresh.timer) timer 'Refresh provider CLI logins every 2 hours' \
+      'OnCalendar=*-*-* 00/2:37:00' 'Persistent=true' 'OnBootSec=5min' 'AccuracySec=1min' ;;
   esac
 }
 
@@ -140,7 +148,7 @@ while read -r unit; do
 done < <(units)
 
 systemctl --user daemon-reload
-for job in worker-update autopr-health disk-prune stale-prs; do
+for job in worker-update autopr-health disk-prune stale-prs provider-auth-refresh; do
   systemctl --user enable --now "augmentagent-$job.timer" >/dev/null
 done
 if [ "$relay" = 1 ]; then
