@@ -881,10 +881,11 @@
       ]
     },
     "rust/cli/7": {
-      "body": "bash scripts/ci-hosted-space.sh\ncargo test -p augmentagent-cli --bin augmentagent --locked -- --test-threads=1\ncargo test -p augmentagent-cli --test autoship_commands_cli --test autoship_resolution_cli --test autoship_submit_cli --test env_key_snapshot_cli --locked\n",
+      "body": "bash scripts/ci-hosted-space.sh\n[ \"${GITHUB_ACTIONS:-}\" != true ] || python3 scripts/ci-pinned-tools.py nextest\necho \"runner cores: $(nproc)\"\ncargo nextest run -p augmentagent-cli --bin augmentagent --locked --no-fail-fast\ncargo test -p augmentagent-cli --test autoship_commands_cli --test autoship_resolution_cli --test autoship_submit_cli --test env_key_snapshot_cli --locked\n",
       "shell": "bash",
       "vm_provisioning": [
-        "pdf-python-runtime"
+        "pdf-python-runtime",
+        "pinned-tool-release"
       ]
     },
     "rust/cli/8": {
@@ -1066,8 +1067,11 @@
       "shell": "bash"
     },
     "targeted/targeted/10": {
-      "body": "bash scripts/ci-hosted-space.sh\npython3 scripts/ci-targeted.py test --plan \"$RUNNER_TEMP/targeted-plan.json\"\n",
-      "shell": "bash"
+      "body": "bash scripts/ci-hosted-space.sh\n[ \"${GITHUB_ACTIONS:-}\" != true ] || python3 scripts/ci-pinned-tools.py nextest\npython3 scripts/ci-targeted.py test --plan \"$RUNNER_TEMP/targeted-plan.json\"\n",
+      "shell": "bash",
+      "vm_provisioning": [
+        "pinned-tool-release"
+      ]
     },
     "targeted/targeted/11": {
       "body": "python3 scripts/ci-targeted.py wait --plan \"$RUNNER_TEMP/targeted-plan.json\" --base \"${CI_CONTRACT_BASE}\" --head \"${CI_CONTRACT_HEAD}\"\n",
