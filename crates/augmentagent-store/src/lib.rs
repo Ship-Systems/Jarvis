@@ -43,6 +43,7 @@ pub mod rework_threads;
 pub mod yolo_threads;
 // #1290 — Slack contact send targets and the per-action send ledger.
 pub mod slack_contact;
+pub mod address_book;
 // #1296 — live/poll reconciliation ledger for subscribed Slack messages.
 pub mod slack_ingest;
 mod store;
