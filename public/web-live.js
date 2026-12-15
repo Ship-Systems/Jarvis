@@ -30,6 +30,16 @@
 
   var active = [];
 
+  // #3491 — TabAgent sends a frame only when the page changes, so say how
+  // fresh the frame is instead of a fixed frame rate.
+  function badgeText(lastFrameAt, now) {
+    if (!lastFrameAt) return "Live · waiting for the browser";
+    var s = Math.floor((now - lastFrameAt) / 1000);
+    if (s < 3) return "Live";
+    if (s < 60) return "Live · no change for " + s + "s";
+    return "Live · no change for " + Math.floor(s / 60) + "m";
+  }
+
   function attach(panel) {
     if (panel.dataset.liveStarted || !panel.dataset.liveReady) return;
     panel.dataset.liveStarted = "1";
@@ -38,8 +48,10 @@
     var cap = fig && fig.querySelector(".j-live-caption");
     var badge = fig && fig.querySelector(".j-live-badge");
     var noteEl = panel.querySelector(".j-stream-note");
-    var state = { url: null, where: "", step: "", status: "", es: null, done: false, retry: null, frames: 0 };
-    if (badge) badge.textContent = "Live · " + (panel.dataset.fps || "2") + " fps";
+    var state = { url: null, where: "", step: "", status: "", es: null, done: false, retry: null, frames: 0, lastFrameAt: 0, tick: null };
+    function freshness() { if (badge) badge.textContent = badgeText(state.lastFrameAt, Date.now()); }
+    freshness();
+    state.tick = setInterval(function () { if (!gone()) freshness(); }, 1000);
     // A frame that fails to draw hides the panel instead of a broken image.
     if (img) img.onerror = function () { fig.hidden = true; };
 
@@ -61,6 +73,7 @@
       if (state.es) state.es.close();
       state.es = null;
       clearTimeout(state.retry);
+      if (state.tick) clearInterval(state.tick);
       revoke();
     }
     // The rest of the page drew the panel away (the turn ended, a thread switch).
@@ -88,6 +101,8 @@
       img.src = state.url;
       if (old) URL.revokeObjectURL(old);
       state.frames++;
+      state.lastFrameAt = Date.now();
+      freshness();
       state.where = (f.origin || "") + (f.path || "");
       if (state.status === STATUS.waiting || state.status === STATUS.offline) state.status = "";
       caption();
@@ -170,5 +185,5 @@
   setInterval(function () {
     active = active.filter(function (p) { return !p.gone(); });
   }, 3000);
-  window.jarvisLive = { attach: attach, scan: scan };
+  window.jarvisLive = { attach: attach, scan: scan, badgeText: badgeText };
 })();
