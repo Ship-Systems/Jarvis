@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Native family-budget admission fence
 
 Part of #1703 / #1706; a prerequisite for T's #1799 delegated command admission. This slice persists family membership, explicit policies and generation-bound funding intent, and fences the real native model-charge boundary. It does not activate delegated jobs or complete either issue.

@@ -3,8 +3,7 @@
 Reference for every user-mode systemd unit the AugmentAgent stack ships.
 The skill consults this file when a triage branch needs to install,
 check, or restart a unit. Every install/uninstall verb wraps the
-matching `scripts/install-<name>.sh` (or unit-template copy for the
-browser sidecar) via the `augmentagent install <component>` shim from
+matching `scripts/install-<name>.sh` via the `augmentagent install <component>` shim from
 issue #6.
 
 ## Units at a glance
@@ -17,9 +16,6 @@ issue #6.
 | `augmentagent-update.service`           | (paired with timer)  | The one-shot unit the `autoupdate` timer triggers.                   |
 | `augmentagent-digest.timer`             | `digest`             | Daily digest at `AUGMENTAGENT_DIGEST_HOUR:_MINUTE`.                  |
 | `augmentagent-digest.service`           | (paired with timer)  | The one-shot unit the `digest` timer triggers.                       |
-| `augmentagent-xvfb.service`             | `browser-sidecar`    | Headless X server for the headed Chromium profile.                   |
-| `augmentagent-chromium.service`         | `browser-sidecar`    | Headed Chromium pointed at the Xvfb display.                         |
-| `augmentagent-browser-sidecar.service`  | `browser-sidecar`    | Python sidecar that drives the Chromium instance.                    |
 | `augmentagent-<tenant>.service`         | `tenant --name <n>`  | Multi-tenant per-Discord-server isolated daemon.                     |
 
 ## Install
@@ -33,7 +29,6 @@ augmentagent install autostart
 augmentagent install dashboard
 augmentagent install autoupdate
 augmentagent install digest
-augmentagent install browser-sidecar
 augmentagent install tenant --name <slug>
 ```
 
@@ -43,10 +38,7 @@ emit a single summary `{component, action, succeeded, stdout_tail,
 stderr_tail}`. Always confirm via AskUserQuestion before installing;
 these touch systemd unit files.
 
-The browser sidecar variant is unique: it copies three `.service` files
-from `systemd/` to `~/.config/systemd/user/`, runs `daemon-reload`, then
-`enable --now` on all three. The dashboard install variant has no
-upstream uninstall script.
+The dashboard install variant has no upstream uninstall script.
 
 ## Check
 
@@ -90,7 +82,6 @@ the unit came back `active`.
 augmentagent uninstall autostart
 augmentagent uninstall autoupdate
 augmentagent uninstall digest
-augmentagent uninstall browser-sidecar
 augmentagent uninstall tenant --name <slug>
 ```
 
@@ -112,7 +103,7 @@ the exact command back.
   every `systemctl` invocation; without it you address PID 1 and the
   units do not exist there.
 - Unit dependencies are not declared between daemon and sidecars; a
-  failing browser-sidecar does not bring the daemon down. Each unit is
+  failing sidecar does not bring the daemon down. Each unit is
   inspected independently.
 - The auto-update timer triggers `check-for-updates.sh`, which can pull
   new commits and rebuild. Never run a destructive `--purge` flag while
