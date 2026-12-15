@@ -13436,6 +13436,8 @@ impl AutoPrLoop {
                     // #2467: issues over their attempt or spend cap get one
                     // comment, the label and retirement. Model-free.
                     if let Err(error)=attempt_cap::sweep(root,&workflow::path()).await {warn!("give-up sweep deferred: {error:#}");}
+                    // Owner-paused workflows: one reminder a week, never an unpause.
+                    if let Err(error)=pause_reminder::sweep(&workflow::path()).await {warn!("owner-pause reminder deferred: {error:#}");}
                     // `autoship-working` follows the store, so a crash or an
                     // ending outside the builder cannot leave it on an issue.
                     if let Err(error)=agent_claims::sweep(root,&workflow::path()).await {warn!("autoship-working sweep deferred: {error:#}");}

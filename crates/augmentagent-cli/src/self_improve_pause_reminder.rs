@@ -19,17 +19,45 @@ const INTERVAL_MS: i64 = 3_600_000;
 static LAST_CHECK: std::sync::Mutex<i64> = std::sync::Mutex::new(i64::MIN);
 
 /// The reminder text when one is due at `now`, else `None`.
-pub(super) fn due(_path: &Path, _now: i64) -> Result<Option<String>> {
-    Ok(None)
+pub(super) fn due(path: &Path, now: i64) -> Result<Option<String>> {
+    let Some(store) = WorkflowStore::open_read_only(path)? else { return Ok(None) };
+    if store.owner_pause_reminder_sent_at()?.is_some_and(|at| now.saturating_sub(at) < WEEK_MS) {
+        return Ok(None);
+    }
+    let paused = store.owner_paused()?;
+    Ok((!paused.is_empty()).then(|| message(&paused, now)))
 }
 
 /// Record that the reminder went out at `now`.
-pub(super) fn sent(_path: &Path, _now: i64) -> Result<()> {
-    Ok(())
+pub(super) fn sent(path: &Path, now: i64) -> Result<()> {
+    WorkflowStore::open(path)?.record_owner_pause_reminder(now)
 }
 
-fn message(_paused: &[OwnerPaused], _now: i64) -> String {
-    String::new()
+fn age(ms: i64) -> String {
+    let hours = ms.max(0) / 3_600_000;
+    match hours / 24 {
+        0 => format!("{hours} hour{}", if hours == 1 { "" } else { "s" }),
+        days => format!("{days} day{}", if days == 1 { "" } else { "s" }),
+    }
+}
+
+fn message(paused: &[OwnerPaused], now: i64) -> String {
+    let count = paused.len();
+    let mut text = format!(
+        "⏸️ Weekly reminder: {count} autoship workflow{} still paused by you. Nothing resumes {} automatically.\n",
+        if count == 1 { " is" } else { "s are" }, if count == 1 { "it" } else { "them" });
+    for item in paused.iter().take(MAX_LISTED) {
+        let pr = match item.pr {
+            Some(pr) => format!(" (PR #{pr})"),
+            None => String::new(),
+        };
+        text.push_str(&format!("• {}{pr} — paused {} — `augmentagent autopr resume --workflow {}`\n",
+            item.workflow, age(now - item.paused_at_ms), item.workflow));
+    }
+    if count > MAX_LISTED {
+        text.push_str(&format!("…and {} more.\n", count - MAX_LISTED));
+    }
+    text
 }
 
 /// Run from the worker's sweep tick; reads the store at most hourly.

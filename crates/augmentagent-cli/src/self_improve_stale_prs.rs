@@ -750,15 +750,21 @@ impl Sweep<'_> {
                         if held {
                             self.gh(&["pr", "ready", &number]).await?;
                         }
-                        if let Err(error) = self.gh(&["pr", "merge", &number, "--merge", "--match-head-commit", &pr.head]).await {
-                            // GitHub may need a moment after the PR turns ready.
-                            // It is approved, so the next run merges it.
-                            info!(pr = pr.number, "stale PR sweep: approved; merge not accepted yet: {error:#}");
-                            report.advanced.push(pr.number);
-                            return Ok(());
+                        // Main's merge queue refuses direct merges: enqueue,
+                        // pinned to the approved head.
+                        let outcome = enqueue::enqueue_with(&self.gh, self.root, &self.repository, pr.number, &pr.head).await;
+                        match outcome {
+                            enqueue::Outcome::Queued => self.comment(pr, &format!("enqueued in the merge queue after sitting \
+                                {} days. Required checks were green and the reviewer approved: {reason}", pr.idle_days)).await,
+                            enqueue::Outcome::AlreadyQueued => {}
+                            _ => {
+                                // GitHub may need a moment after the PR turns ready.
+                                // It is approved, so the next run enqueues it.
+                                info!(pr = pr.number, "stale PR sweep: approved; {}", outcome.summary());
+                                report.advanced.push(pr.number);
+                                return Ok(());
+                            }
                         }
-                        self.comment(pr, &format!("merged after sitting {} days. Required checks were green and the \
-                            reviewer approved: {reason}", pr.idle_days)).await;
                         state.prs.remove(&pr.number);
                         // A merged parent unblocks its children: look again next run.
                         state.last_scan_ms = None;

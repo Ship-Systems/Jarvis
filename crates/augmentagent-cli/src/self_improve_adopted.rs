@@ -601,29 +601,16 @@ async fn execute(
                 manual_routing::restore_draft(repo,pr.pr,readied,guard).await;
                 return Ok(RunReport::held(format!("PR #{}: automatic merge routing held",pr.pr)));
             }
-            let intent = guard.intent(OperationKind::MergePr)?;
-            let mutation =
-                publication::merge_exact(repo, &pr.repository, pr.pr, &binding.head, &intent, &guard.merge_lease()?,publication::MergeRouting {automatic,source_issue:pr.source_issue}).await;
-            if let Ok(Some(receipt)) = &mutation {
-                guard.record_merge_mutation(&intent, &serde_json::to_value(receipt)?)?;
-            }
-            let ok = mutation.is_ok();
-            let error = mutation.err().map(|e| format!("{e:#}")).unwrap_or_default();
-            anyhow::ensure!(
-                sweep_merged_exact(repo, pr.pr, &binding.head).await,
-                "merge not observed (command={ok}): {error}"
-            );
-            guard.observe_remote(
-                &intent,
-                &format!("github:pr:{}:merged:{}", pr.pr, binding.head),
-                Some(pr.pr),
-            )?;
+            // The merge queue merges it once the required checks pass; the
+            // terminal-target reconciliation observes the merge.
+            let outcome = enqueue_approved(&gh_bin(), repo, &pr.repository, pr.pr, &binding.head).await;
             guard
-                .transition(Stage::Merged, "adopted_merge_observed", "complete", 0)
+                .transition(Stage::AwaitChecks, outcome.wait_reason(), "reconcile_approved_pr",
+                    chrono::Utc::now().timestamp_millis() + 300_000)
                 .await?;
             return Ok(RunReport::built(format!(
-                "PR #{}: verified, LGTM and merged",
-                pr.pr
+                "PR #{}: verified, LGTM; {}",
+                pr.pr, outcome.summary()
             )));
         }
         let strategy = match &evaluated.decision {
@@ -692,8 +679,17 @@ async fn execute(
     )))
 }
 
-pub(super) async fn enqueue_approved(_gh: &str, _repo: &Path, _repository: &str, _pr: u64, _head: &str) -> enqueue::Outcome {
-    enqueue::Outcome::Skipped("stub".into())
+/// Main has a merge queue that refuses direct merges. An approved adopted PR
+/// is enqueued with `--auto --match-head-commit` under the enqueue rules: a
+/// draft is readied, a red head stays with CI repair, a queued PR is left
+/// alone, and a refused enqueue is retried by the next sweep.
+pub(super) async fn enqueue_approved(gh: &str, repo: &Path, repository: &str, pr: u64, head: &str) -> enqueue::Outcome {
+    let outcome = enqueue::enqueue_with(gh, repo, repository, pr, head).await;
+    match &outcome {
+        enqueue::Outcome::Failed(_) => warn!(pr, "adopted PR: {}", outcome.summary()),
+        _ => info!(pr, "adopted PR: {}", outcome.summary()),
+    }
+    outcome
 }
 
 /// Free reconciliation remains available while a different PR's builder runs.
@@ -704,7 +700,7 @@ pub(super) async fn sweep(repo: &Path, dry_run: bool) -> Result<usize> {
 
 pub(super) async fn sweep_candidates(repo: &Path, dry_run: bool, candidates: Vec<adoption::AdoptedPr>, automatic:bool) -> Result<usize> {
     let store = WorkflowStore::open(&workflow::path())?;
-    let mut merged = 0;
+    // Approved PRs are enqueued, not merged here; nothing merges in this pass.
     for pr in candidates
         .into_iter()
         .filter(|p| p.source_issue.is_none() && p.ready_for_review())
@@ -781,21 +777,11 @@ pub(super) async fn sweep_candidates(repo: &Path, dry_run: bool, candidates: Vec
             }
             continue;
         }
-        let intent = lease.merge_intent()?;
-        let mutation =
-            publication::merge_exact(repo, &pr.repository, pr.pr, &pr.head, &intent, &lease.merge_lease()?,publication::MergeRouting {automatic,source_issue:pr.source_issue}).await;
-        if let Ok(Some(receipt)) = &mutation {
-            lease.record_merge_mutation(&intent, &serde_json::to_value(receipt)?)?;
-        }
-        if let Err(error) = &mutation {
-            warn!(pr = pr.pr, "adopted merge awaits reconciliation: {error:#}");
-        }
-        if sweep_merged_exact(repo, pr.pr, &pr.head).await {
-            lease.merged(&intent, pr.pr)?;
-            merged += 1;
-        }
+        // Enqueued, not merged: the queue merges it and the terminal-target
+        // reconciliation observes that.
+        enqueue_approved(&gh_bin(), repo, &pr.repository, pr.pr, &pr.head).await;
     }
-    Ok(merged)
+    Ok(0)
 }
 
 /// A merged parent no longer blocks the child. Retarget only after Git proves

@@ -240,10 +240,36 @@ pub struct OwnerPaused {pub workflow:String,pub pr:Option<u64>,pub paused_at_ms:
 
 impl WorkflowStore {
     /// Non-terminal workflows whose owner pause is on, oldest pause first.
-    pub(crate) fn owner_paused(&self)->Result<Vec<OwnerPaused>> {Ok(Vec::new())}
+    pub(crate) fn owner_paused(&self)->Result<Vec<OwnerPaused>> {
+        let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_owner_control')",[],|r|r.get(0))?;
+        if !exists {return Ok(Vec::new());}
+        let mut statement=self.conn.prepare("SELECT c.workflow,w.pr,w.checkpoint,c.updated_at FROM workflow_owner_control c
+            LEFT JOIN workflow w ON w.id=c.workflow WHERE c.paused=1 ORDER BY c.updated_at,c.workflow")?;
+        let rows=statement.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut paused=Vec::new();
+        for (workflow,pr,checkpoint,paused_at_ms) in rows {
+            if let Some(checkpoint)=checkpoint {
+                if matches!(serde_json::from_str::<Checkpoint>(&checkpoint)?.stage,Stage::Merged|Stage::Retired) {continue;}
+            }
+            let pr=pr.and_then(|n|u64::try_from(n).ok())
+                .or_else(||workflow.rsplit_once("/pr/").and_then(|(_,n)|n.parse().ok()));
+            paused.push(OwnerPaused {workflow,pr,paused_at_ms});
+        }
+        Ok(paused)
+    }
     /// When the last owner-pause reminder went out, if ever.
-    pub(crate) fn owner_pause_reminder_sent_at(&self)->Result<Option<i64>> {Ok(None)}
-    pub(crate) fn record_owner_pause_reminder(&mut self,_now:i64)->Result<()> {Ok(())}
+    pub(crate) fn owner_pause_reminder_sent_at(&self)->Result<Option<i64>> {
+        let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_pause_reminder')",[],|r|r.get(0))?;
+        if !exists {return Ok(None);}
+        Ok(self.conn.query_row("SELECT sent_at FROM owner_pause_reminder WHERE id=1",[],|r|r.get(0)).optional()?)
+    }
+    pub(crate) fn record_owner_pause_reminder(&mut self,now:i64)->Result<()> {
+        // Derived notice bookkeeping only: never touches owner control.
+        self.conn.execute_batch("CREATE TABLE IF NOT EXISTS owner_pause_reminder(id INTEGER PRIMARY KEY CHECK(id=1),sent_at INTEGER NOT NULL);")?;
+        self.conn.execute("INSERT INTO owner_pause_reminder VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET sent_at=excluded.sent_at",[now])?;
+        Ok(())
+    }
 }
 
 pub(super) fn read(conn:&Connection,workflow:&str)->Result<Option<OwnerControl>> {
