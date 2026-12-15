@@ -3705,11 +3705,22 @@ class TestRecipeTests(unittest.TestCase):
         self.assertEqual(self.host_calls, [['python3', '-c', 'pass']])
         self.assertEqual(self.vm_calls, [])
 
+    def test_builder_profile_grants_exactly_the_recipe_grants_the_bridge_checks(self):
+        # A builder grant the bridge did not recognise would fall back to a
+        # plain prefix pattern; pin the Rust profile to this table.
+        import re
+        source = (Path(__file__).resolve().parents[2] / 'crates/augmentagent-cli/src/self_improve.rs').read_text()
+        body = source[source.index('fn fix_opts('):]
+        body = body[:body.index('add_dirs:')]
+        granted = set(re.findall(r'"(Bash\((?:python3?|bash|sh) [^"]*\))"', body))
+        self.assertEqual(granted, set(bridge.TEST_RECIPE_GRANTS))
+
     def test_recipe_grants_require_the_build_vm_at_preflight(self):
         for grant in self.RECIPES:
             with self.subTest(grant=grant), self.assertRaises(bridge.Readiness):
                 self.policy(tools=[grant]).preflight_builds()
-        self.assertEqual(self.policy(tools=[]).preflight_builds(), {'ready': True, 'builds_required': False})
+        self.assertEqual(self.policy(allowed_tools=['Read']).preflight_builds(),
+                         {'ready': True, 'builds_required': False})
 
 
 class AbandonedCleanupHoldTests(unittest.TestCase):
