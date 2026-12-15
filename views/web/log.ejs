@@ -56,14 +56,15 @@
         <div class="j-live-head"><span class="j-live-phase j-shimmer"><%= r.turn.status === 'queued' ? 'Your message will run when Jarvis is ready' : 'Starting' %></span></div>
         <div class="j-live-stats"></div>
         <figure class="j-live-screen" hidden>
-          <div class="j-live-frame"><img alt="Jarvis's browser right now" decoding="async" referrerpolicy="no-referrer"><span class="j-live-badge">Live</span></div>
+          <div class="j-live-frame"><img alt="Jarvis's browser, latest step" decoding="async" referrerpolicy="no-referrer"><span class="j-live-badge">Latest step</span><button type="button" class="j-frame-full" data-action="fullscreen" aria-label="Full screen" title="Full screen">⤢</button></div>
           <figcaption class="j-live-caption"></figcaption>
         </figure>
         <%# The browser live (#3090), streamed by web-live.js from the SSE proxy;
-            on end it swaps to the turn's replay. Hidden until something arrives. %>
-        <div class="j-stream" data-live-stream="/web/turns/<%= encodeURIComponent(r.turnId) %>/live" data-replay="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay" data-fps="2">
+            on end it swaps to the turn's replay. Hidden, with no stream open,
+            until web.js sees the turn use the browser (#3210). %>
+        <div class="j-stream" data-live-stream="/web/turns/<%= encodeURIComponent(r.turnId) %>/live" data-replay="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay" data-fps="2" hidden>
           <figure class="j-live-screen is-live" hidden>
-            <div class="j-live-frame"><img alt="Jarvis's browser, live" decoding="async"><span class="j-live-badge">Live · 2 fps</span></div>
+            <div class="j-live-frame"><img alt="Jarvis's browser, live" decoding="async"><span class="j-live-badge">Live</span><button type="button" class="j-frame-full" data-action="fullscreen" aria-label="Full screen" title="Full screen">⤢</button></div>
             <figcaption class="j-live-caption"></figcaption>
           </figure>
           <p class="j-replay-note j-stream-note" hidden></p>

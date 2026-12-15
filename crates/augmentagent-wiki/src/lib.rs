@@ -5,11 +5,13 @@
 //! `augmentagent-channel-email` drive the Claude spawns; this crate only
 //! knows *where* files go and how to name them.
 
+pub mod ask_context;
 pub mod crm;
 pub mod crm_contacts;
 pub mod crm_mcp;
 pub mod duplicates;
 pub mod freshness;
+pub mod gaps;
 pub mod graph;
 #[cfg(test)]
 mod graph_tests;
@@ -19,6 +21,7 @@ pub mod layout;
 pub mod locks;
 pub mod migrate;
 pub mod normalize;
+pub mod person_consolidate;
 pub mod reader;
 #[cfg(test)]
 mod reader_tests;

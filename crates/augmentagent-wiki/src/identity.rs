@@ -27,13 +27,13 @@ use crate::normalize::{normalize_identity, IdentityKey};
 pub struct Identities {
     #[serde(default, deserialize_with = "one_or_many")]
     pub email: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_handle")]
     pub linkedin: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_handle")]
     pub discord: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_handle")]
     pub twitter: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_handle")]
     pub slack: Option<String>,
     /// Telegram user ids (#1643). Numeric and multi-valued — the same person
     /// can message the bot from a second account.
@@ -52,7 +52,7 @@ pub struct Identities {
     pub phone: Vec<String>,
     /// Free-form mailing address (#62). Single-valued in practice; CRM
     /// ingestion only fills it when blank.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_handle")]
     pub address: Option<String>,
     /// iMessage handles (#883): E.164 phone numbers or Apple-ID email
     /// addresses. Multi-valued — a person can text from both. Lookup also
@@ -83,6 +83,41 @@ fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error>
             .map(|s| vec![s])
             .ok_or_else(|| D::Error::custom("expected a string or a list of strings")),
     }
+}
+
+/// Single-valued identity fields (#1725). Pages on disk also carry them as
+/// a list (`linkedin: ["jane-doe"]`) and as an unquoted number
+/// (`discord: 12345`), and a strict string made each such page fail to parse
+/// and vanish from the index. A list gives its first non-blank entry; any
+/// further entries are dropped with a warning, because the field holds one
+/// handle. A shape that names no handle (a mapping) costs the field, with a
+/// warning, and never the page.
+fn one_handle<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    fn scalar(v: &Value) -> Option<String> {
+        match v {
+            Value::String(s) => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+        .filter(|s| !s.is_empty())
+    }
+    Ok(match Value::deserialize(d)? {
+        Value::Null => None,
+        Value::Sequence(items) => {
+            let mut handles = items.iter().filter_map(scalar);
+            let first = handles.next();
+            let dropped = handles.count();
+            if dropped > 0 {
+                warn!(dropped, "single-handle identity field lists several handles; keeping the first");
+            }
+            first
+        }
+        Value::Mapping(_) | Value::Tagged(_) => {
+            warn!("single-handle identity field is not a string or a list; ignoring the field");
+            None
+        }
+        other => scalar(&other),
+    })
 }
 
 impl Identities {
@@ -176,6 +211,9 @@ struct FrontMatter {
     /// ingest never writes this.
     #[serde(default)]
     close: bool,
+    /// Owner-set contact prohibition. USER-SET ONLY — ingest never writes this.
+    #[serde(default)]
+    do_not_contact: bool,
     /// Extra names this person answers to (#1539) — a nickname, a mononym,
     /// a maiden name. Fed to the message-search person resolver as exact
     /// names, so a name claimed by two pages still stays ambiguous.
@@ -197,6 +235,9 @@ pub struct PersonPage {
     /// `close: true` front-matter marker (#13). Drives LinkedIn feed-
     /// engagement opt-in.
     pub close: bool,
+    /// `do_not_contact: true` front-matter marker. USER-SET ONLY — ingest
+    /// never writes this.
+    pub do_not_contact: bool,
     /// `aliases:` front-matter (#1539), verbatim.
     pub aliases: Vec<String>,
     /// `household:` front-matter (#1539), as bare slugs: `[[sam-doe]]` and
@@ -251,7 +292,7 @@ impl IdentityIndex {
                     let keys = fm.identities.keys();
                     people.push(PersonPage {
                         slug, path, identities: fm.identities, close: fm.close,
-                        aliases: fm.aliases, household, name, keys,
+                        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, keys,
                     })
                 }
                 Ok(_) => {}
@@ -273,6 +314,17 @@ impl IdentityIndex {
         })
     }
 
+    /// A matching page whose owner has prohibited contact. Scans all matching
+    /// pages because another page may own the same identity without the flag.
+    pub fn do_not_contact(&self, platform: &str, id: &str) -> Option<&PersonPage> {
+        let key = normalize_identity(platform, id);
+        self.people.iter().find(|p| {
+            p.do_not_contact
+                && (key.as_ref().is_some_and(|k| p.keys.contains(k))
+                    || p.identities.matches(platform, id))
+        })
+    }
+
     /// Record that `slug` (at `path`) holds `identities`, so later lookups in
     /// the same run find it before the page is written or re-read. Used by
     /// [`crate::resolve::get_or_create_person`].
@@ -291,6 +343,7 @@ impl IdentityIndex {
                     path: path.to_path_buf(),
                     identities: Identities::default(),
                     close: false,
+                    do_not_contact: false,
                     aliases: Vec::new(),
                     household: Vec::new(),
                     name: name.map(str::to_string),
@@ -552,6 +605,34 @@ mod tests {
     }
 
     #[test]
+    fn do_not_contact_front_matter_is_parsed_and_matched() {
+        let (_d, layout) = layout_with_pages(&[
+            (
+                "jane",
+                "kind: person\ndo_not_contact: true\nidentities:\n  email: [jane@corp.example]",
+            ),
+            (
+                "sam",
+                "kind: person\nidentities:\n  email: [sam@corp.example]",
+            ),
+            (
+                "alex",
+                "kind: person\ndo_not_contact: false\nidentities:\n  email: [alex@corp.example]",
+            ),
+        ]);
+        let index = IdentityIndex::build(&layout).unwrap();
+
+        assert!(index.pages().iter().find(|p| p.slug == "jane").unwrap().do_not_contact);
+        assert!(!index.pages().iter().find(|p| p.slug == "sam").unwrap().do_not_contact);
+        assert!(!index.pages().iter().find(|p| p.slug == "alex").unwrap().do_not_contact);
+        assert_eq!(
+            index.do_not_contact("email", "JANE@corp.example").map(|p| p.slug.as_str()),
+            Some("jane")
+        );
+        assert!(index.do_not_contact("email", "sam@corp.example").is_none());
+    }
+
+    #[test]
     fn close_defaults_false_when_absent() {
         let (_d, layout) = layout_with_pages(&[(
             "jane",
@@ -582,6 +663,50 @@ mod tests {
         let index = IdentityIndex::build(&layout).unwrap();
         assert!(index.lookup("email", "jane@corp.example.com").is_some());
         assert!(index.lookup("email", "JANE@CORP.EXAMPLE.COM").is_some());
+    }
+
+    /// #1725 — a single-handle field written as a list must not drop the
+    /// whole page from the index. One entry is that handle; several keep
+    /// the first usable one; an empty list is no handle.
+    #[test]
+    fn a_single_handle_field_written_as_a_list_still_loads_the_page() {
+        let (_d, layout) = layout_with_pages(&[
+            (
+                "jane",
+                "kind: person\nkey: jane\nidentities:\n  email: [jane@example.com]\n  linkedin: [\"jane-doe\"]\n  twitter: [janedoe]\n  discord: [\"999\"]\n  slack: [U123]\n  address: [1 Main St]",
+            ),
+            (
+                "bob",
+                "kind: person\nkey: bob\nidentities:\n  linkedin: [\"\", bob-one, bob-two]\n  twitter: []\n  discord: 12345\n  slack:",
+            ),
+        ]);
+        let index = IdentityIndex::build(&layout).unwrap();
+        assert_eq!(index.len(), 2, "no page is skipped");
+        let jane = index.lookup("linkedin", "jane-doe").expect("jane by linkedin");
+        assert_eq!(jane.slug, "jane");
+        assert_eq!(jane.identities.twitter.as_deref(), Some("janedoe"));
+        assert_eq!(jane.identities.slack.as_deref(), Some("U123"));
+        assert_eq!(jane.identities.address.as_deref(), Some("1 Main St"));
+        assert!(index.lookup("discord", "999").is_some());
+        assert!(index.lookup("email", "jane@example.com").is_some());
+        let bob = index.lookup("linkedin", "bob-one").expect("bob by his first usable handle");
+        assert_eq!(bob.identities.twitter, None);
+        assert_eq!(bob.identities.discord.as_deref(), Some("12345"), "an unquoted number is a handle");
+        assert_eq!(bob.identities.slack, None);
+    }
+
+    /// #1725 — a field of a shape nobody can read costs that field, not the page.
+    #[test]
+    fn an_unreadable_single_handle_field_costs_the_field_not_the_page() {
+        let (_d, layout) = layout_with_pages(&[(
+            "jane",
+            "kind: person\nkey: jane\nidentities:\n  email: [jane@example.com]\n  linkedin:\n    url: jane-doe\n  twitter: janedoe",
+        )]);
+        let index = IdentityIndex::build(&layout).unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.pages()[0].identities.linkedin, None);
+        assert!(index.lookup("email", "jane@example.com").is_some());
+        assert_eq!(index.pages()[0].identities.twitter.as_deref(), Some("janedoe"));
     }
 
     #[test]

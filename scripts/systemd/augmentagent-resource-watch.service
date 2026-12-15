@@ -1,0 +1,18 @@
+# User unit (%h = your home). Install with its .timer into ~/.config/systemd/user/.
+[Unit]
+Description=AugmentAgent resource watch: free space per volume, owner alerts (one check)
+Documentation=https://github.com/Ship-Systems/Jarvis/issues/3493
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/AugmentAgent
+EnvironmentFile=-%h/AugmentAgent/.env
+# Deliberately normal priority and its own timer, apart from the Nice=19 /
+# idle-IO prune pass: a busy or dead prune unit must not silence this.
+# No RequiresMountsFor: an unmounted volume is exactly what it reports.
+ExecStart=%h/AugmentAgent/target/release/augmentagent resource watch --notify
+TimeoutStartSec=2min
+StateDirectory=augmentagent
+StandardOutput=append:%h/.local/state/augmentagent/resource-watch.log
+StandardError=append:%h/.local/state/augmentagent/resource-watch.log
