@@ -2982,7 +2982,7 @@ mod tests {
                 "--encoded\r\nContent-Type: text/plain\r\n",
                 "Content-Transfer-Encoding: {encoding}\r\n\r\n",
                 "{payload}\r\n--encoded--\r\n",
-            ));
+            ), encoding = encoding, payload = payload);
             assert_eq!(discord_body(&body), payload, "{encoding}");
         }
         let body = concat!(
