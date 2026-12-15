@@ -17,8 +17,9 @@ fn seed_message(store: &Store, slug: &str, handle: &str, at_ms: i64) {
             [handle, slug],
         )?;
         c.execute(
-            "INSERT INTO message_index              (message_id, platform, conv_kind, conversation_id, sender_handle, from_me, ts_ms, has_attachment, extractor_version)              VALUES ('m1', 'imessage', 'dm', 'c1', ?1, 0, ?2, 0, 1)",
-            rusqlite::params![handle, at_ms],
+            "INSERT INTO message_index              (message_id, platform, conv_kind, conversation_id, sender_handle, from_me, ts_ms, has_attachment, extractor_version)              VALUES (?3, 'imessage', 'dm', 'c1', ?1, 0, ?2, 0, 1)",
+            // One message per seeded handle: message_id is unique.
+            rusqlite::params![handle, at_ms, format!("m-{handle}")],
         )?;
         Ok(())
     }).unwrap();
