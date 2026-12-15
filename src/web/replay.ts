@@ -12,6 +12,7 @@
 // `aws`), TABAGENT_HOME (default ~/.tabagent). The bucket and prefix come
 // from the s3Uri TabAgent reports for each upload.
 
+import { turnDomId } from "./domId";
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -384,7 +385,7 @@ export function createReplayRoutes(): Router {
 
   router.get("/web/turns/:id/replay", async (req: Request, res: Response) => {
     const turnId = String(req.params.id);
-    const slot = `replay-${turnId}`;
+    const slot = turnDomId("replay", turnId);
     res.set("Cache-Control", "no-store");
     if (!TURN_ID_RE.test(turnId)) {
       res.status(200).render("web/replay", { slot: null, views: [], error: null, final: true, duration, timeOfDay });

@@ -52,7 +52,7 @@
       <% if (r.cancellable) { %>
       <%# Live activity (filled by web.js from /activity). hx-preserve keeps it, and
           its open results and loaded frame, across log refreshes while the turn runs. %>
-      <section id="live-<%= r.turnId %>" class="j-live" hx-preserve data-activity="/web/turns/<%= encodeURIComponent(r.turnId) %>/activity" data-live aria-live="polite" aria-label="What Jarvis is doing">
+      <section id="live-<%= String(r.turnId).replace(/[^A-Za-z0-9_-]/g, "_") %>" class="j-live" hx-preserve data-activity="/web/turns/<%= encodeURIComponent(r.turnId) %>/activity" data-live aria-live="polite" aria-label="What Jarvis is doing">
         <div class="j-live-head"><span class="j-live-phase j-shimmer"><%= r.turn.status === 'queued' ? 'Your message will run when Jarvis is ready' : 'Starting' %></span></div>
         <div class="j-live-stats"></div>
         <figure class="j-live-screen" hidden>
@@ -80,7 +80,7 @@
   <% if (!r.cancellable) {
        const endedAt = r.answerAt ?? (r.turn && r.turn.finished_at);
        const settled = endedAt && Date.now() - endedAt > 120000 ? '?settled=1' : ''; %>
-  <div id="replay-<%= r.turnId %>" class="j-replay-slot" hx-preserve hx-get="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay<%= settled %>" hx-trigger="intersect once" hx-swap="outerHTML"></div>
+  <div id="replay-<%= String(r.turnId).replace(/[^A-Za-z0-9_-]/g, "_") %>" class="j-replay-slot" hx-preserve hx-get="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay<%= settled %>" hx-trigger="intersect once" hx-swap="outerHTML"></div>
   <% } %>
 <% }) %>
 </div>
