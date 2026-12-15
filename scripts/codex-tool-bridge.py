@@ -70,6 +70,10 @@ class Readiness(Denied):
                                'free space on that volume or wait for other build sessions to finish.',
         'build_cache_full': 'VM build cache ran out of space at {path} ({detail}); the build did not complete. '
                             'Free space on that volume, or narrow the build, before retrying.',
+        'build_fd_limit': 'The build sandbox open-file limit is too low ({detail}); a gVisor build shares the daemon '
+                          'or worker process limit and fails with EMFILE below it. Set AUGMENTAGENT_UNIT_NOFILE=65536 '
+                          '(LimitNOFILE in the systemd unit), re-run scripts/ensure-autopr-worker.sh or '
+                          'scripts/install-autostart.sh, and restart the service (see docs/BUILD-VM.md).',
         'build_scratch_limits': 'VM build scratch admission limits are out of range or malformed ({detail}); set '
                                 'AUGMENTAGENT_BUILD_SCRATCH_HEADROOM_GIB, AUGMENTAGENT_BUILD_SCRATCH_IMAGE_CAP_GIB and '
                                 'AUGMENTAGENT_BUILD_SCRATCH_BUDGET_GIB in the daemon environment within the documented '
@@ -2733,6 +2737,10 @@ class Policy:
             # Guest error prose and arbitrary runtime failures stay sanitized.
             raise CommandTimeout() from exc
         except vm.Unavailable as exc:
+            # A controller type, raised before the sandbox starts; guest text cannot forge it.
+            if isinstance(exc, getattr(vm, 'FdLimitTooLow', ())):
+                raise Readiness('build_fd_limit', detail=f'limit {int(exc.limit)}, '
+                                f'need at least {int(exc.minimum)}') from exc
             if str(exc) == 'VM build cache is full':
                 raise Readiness('build_cache_full', scratch.cache, 'the session build cache image is full') from exc
             if scratch.volume_full():
