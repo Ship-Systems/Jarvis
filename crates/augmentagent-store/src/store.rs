@@ -1167,6 +1167,8 @@ impl Store {
         // #2284 — owner messages for channels that never index them.
         crate::owner_reply::migrate(conn)?;
         crate::phone::migrate(conn)?;
+        // #3406 — per-call timing for chat turns.
+        crate::chat_metrics::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
         crate::web_chat::migrate(conn)?;
         // #1287 — live listener health reported by interactive surfaces.
@@ -2046,6 +2048,21 @@ impl Store {
         )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_heartbeat_items_ref ON heartbeat_items(ref)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS heartbeat_promises (\
+                 message_id     TEXT PRIMARY KEY,\
+                 message_at_ms  INTEGER NOT NULL,\
+                 promise_text   TEXT NOT NULL,\
+                 due_at_ms      INTEGER NOT NULL,\
+                 resolved_at_ms INTEGER\
+             )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_heartbeat_promises_due \
+                ON heartbeat_promises(due_at_ms) WHERE resolved_at_ms IS NULL",
             [],
         )?;
 
@@ -2978,6 +2995,8 @@ impl Store {
                  posted_at INTEGER NOT NULL\
              );",
         )?;
+
+        crate::merge_suggestions::migrate(conn)?;
 
         Ok(())
     }
