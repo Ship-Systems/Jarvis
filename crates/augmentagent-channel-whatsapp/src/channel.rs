@@ -1458,6 +1458,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subscribed_group_matching_the_control_chat_is_triaged_not_run_as_control() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (store, _f) = tmp_store();
+        let group = "120363001234567893@g.us";
+        store
+            .upsert_subscription(PLATFORM, group, "synthetic control-named group", SubscriptionMode::Priority, None)
+            .unwrap();
+        // A live control surface whose configured chat is this group. Any
+        // reply it sent would arrive on this socket.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("wa.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (events, _rx) = tokio::sync::mpsc::channel(8);
+        let client = WaClient::connect(&socket, events).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let control_sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&control_sends);
+        tokio::spawn(async move {
+            let (read, mut write) = peer.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = serde_json::json!({"version":1,"request_id":request["request_id"],"ok":true,"result":{"message_id":"x"}});
+                let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        let control = crate::control::WhatsappControlSurface::new(
+            client,
+            Arc::clone(&store),
+            crate::control::WhatsappControlConfig { control_chat_jid: group.into() },
+            None,
+            None,
+        );
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"stub"}"#,
+        ]));
+        let ch = channel(
+            Arc::clone(&store),
+            Arc::clone(&reasoner),
+            Arc::new(CountingBroker::default()),
+        )
+        .with_control(Arc::new(control));
+        let mut message = msg("group-owner-command", "approve");
+        message.chat = Jid::new(group);
+        message.from_me = true;
+        ch.inbox.lock().await.push(message);
+
+        let out = ch.poll_once().await.unwrap();
+        assert_eq!(out.groups_dropped, 0);
+        assert_eq!(out.skipped, 1, "the group message went through triage");
+        assert_eq!(reasoner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(control_sends.load(std::sync::atomic::Ordering::SeqCst), 0, "control surface replied");
+    }
+
+    #[tokio::test]
     async fn unsubscribed_group_is_still_dropped_and_group_owner_text_is_not_a_command() {
         let (store, _f) = tmp_store();
         let reasoner = Arc::new(ScriptedReasoner::new([]));
