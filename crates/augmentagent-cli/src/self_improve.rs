@@ -7844,22 +7844,35 @@ async fn resume_draft_pr(
     ci_findings = ci_repair::current_input(&worktree, &workflow, ci_findings).await?;
     // #3280: a required check red on the bound head is repaired, never
     // re-reviewed; without a diagnosis it parks once, with one comment.
-    if ci_findings.is_none() {
-        let head = workflow.binding().head.clone();
-        match resume_gate::red_repair(&worktree, pr, &head, gate_row.as_ref()).await {
-            resume_gate::Red::Green => {}
-            resume_gate::Red::Repair(input) => ci_findings = Some(input),
-            resume_gate::Red::Park => {
-                workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
-                if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
-                        &format!("Auto-resume: a required check failed on head `{}` and no CI diagnosis is available to repair it. \
-                                  Parked: no further review until the head changes or the check passes.", short_sha(&head))).await? {
-                    return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
-                }
-                resume_gate::record_parked(pr, &head);
-                return Ok(RunReport::held(format!("PR #{pr}: required check red on {}; parked for repair", short_sha(&head))));
+    // #3383: read the PR's checks now, after integration. A `main` merge on a
+    // red head is not a repair, so the red carries to it (see `route_red`).
+    let parked: Option<String> = 'red: {
+        if ci_findings.is_none() {
+            let head = workflow.binding().head.clone();
+            match resume_gate::red_repair(&worktree, pr, &head, resume_gate::pr_row(repo_root, pr).await.as_ref()).await {
+                resume_gate::Red::Green => {}
+                resume_gate::Red::Repair(input) => ci_findings = Some(input),
+                resume_gate::Red::Park { head: published } => break 'red Some(published),
             }
         }
+        // With revise rounds off, a repair input is never consumed and the
+        // review below would approve over the red check. Park instead.
+        if ci_findings.is_some() && revise_rounds() == 0 {
+            break 'red Some(resume_gate::pr_row(repo_root, pr).await
+                .and_then(|row| row.get("headRefOid").and_then(|v| v.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| workflow.binding().head.clone()));
+        }
+        None
+    };
+    if let Some(parked) = parked {
+        workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
+        if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
+                &format!("Auto-resume: a required check failed on head `{}` and no CI repair is available for it. \
+                          Parked: no further review until the head changes or the check passes.", short_sha(&parked))).await? {
+            return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
+        }
+        resume_gate::record_parked(pr, &parked);
+        return Ok(RunReport::held(format!("PR #{pr}: required check red on {}; parked for repair", short_sha(&parked))));
     }
     let mut notes_log: Vec<String> = Vec::new();
     // #889 — the reviewer's previous round's findings, fed back so it judges
@@ -8374,7 +8387,10 @@ async fn resume_draft_pr(
                 workflow.finish()?;
                 return Ok(RunReport::built(format!("PR #{pr}: validated revision published; PR milestone complete")));
             }
-            if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
+            // #3383: one LGTM note per head; a head already approved gets no
+            // second identical comment.
+            if !resume_gate::lgtm_posted(resume_gate::get(pr).as_ref(), reviewed_head)
+                && !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
                     &format!("Auto-resume: LGTM from internal reviewers (QA approve; independent: {}) \
                             after {rounds_done} revision round(s) against current \
                             `main`.\n\n{}",
