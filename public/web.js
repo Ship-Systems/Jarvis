@@ -37,22 +37,27 @@
     var xhr = e.detail.xhr;
     if (xhr.status >= 400 && xhr.status !== 401 && !xhr.getResponseHeader("X-Jarvis-Error")) {
       e.detail.shouldSwap = false;
-      noAnswer();
+      // A send that got no answer retries itself (see the composer below).
+      if (!isComposer(e.detail.elt)) noAnswer();
     }
   });
   // An Access sign-in that expired while the page sat open turns every
   // request into a cross-origin redirect the browser blocks: a network error,
   // not an outage. One probe tells them apart; an expired sign-in reloads
   // through the login instead of a toast that cannot help.
-  function networkFailure() {
-    if (typeof fetch !== "function") { noAnswer(); return; }
+  function networkFailure(e) {
+    // A send that got no answer retries itself; only the sign-in probe runs.
+    var quiet = isComposer(e && e.detail && e.detail.elt);
+    var fail = function () { if (!quiet) noAnswer(); };
+    if (typeof fetch !== "function") { fail(); return; }
     fetch("/web/alerts", { redirect: "manual", credentials: "same-origin", headers: { "HX-Request": "true" } })
       .then(function (r) {
         if (r.type === "opaqueredirect" || r.status === 401) location.reload();
-        else noAnswer();
+        else fail();
       })
-      .catch(noAnswer);
+      .catch(fail);
   }
+  function isComposer(elt) { return !!elt && elt.id === "composer"; }
   body.addEventListener("htmx:sendError", networkFailure);
   body.addEventListener("htmx:timeout", networkFailure);
 
@@ -165,8 +170,32 @@
   var turnId = composer && composer.querySelector("[name=turn_id]");
   var chat = document.querySelector(".j-chat-body");
   function grow() { input.style.height = "auto"; input.style.height = input.scrollHeight + "px"; }
+  // A send is kept as a draft until it succeeds, so a sign-in reload (Access
+  // expired or rotated its key) cannot lose it: the next page restores it and
+  // resends it once with the same turn_id, which the daemon de-duplicates.
+  // Attached files are not kept.
+  var DRAFT_TTL_MS = 15 * 60 * 1000;
+  var draftKey = composer ? "jarvis:draft:" + (composer.getAttribute("hx-post") || "") : "";
+  function readDraft() { try { return JSON.parse(localStorage.getItem(draftKey) || "null"); } catch (err) { return null; } }
+  function writeDraft(d) { try { localStorage.setItem(draftKey, JSON.stringify(d)); } catch (err) {} }
+  function clearDraft() { try { localStorage.removeItem(draftKey); } catch (err) {} }
+  // A send that gets no answer (a dropped connection, a gateway 5xx, a
+  // timeout) retries with the same turn_id; Jarvis's own errors do not.
+  var RETRY_MS = [1500, 4000, 9000];
+  var sendRetries = 0;
   if (composer) {
     turnId.value = uuidv7();
+    var draft = readDraft();
+    if (draft && Date.now() - (draft.at || 0) > DRAFT_TTL_MS) { clearDraft(); draft = null; }
+    if (draft && draft.text && !input.value) {
+      input.value = draft.text;
+      turnId.value = draft.turnId;
+      if (!draft.resent) {
+        draft.resent = true;
+        writeDraft(draft);
+        setTimeout(function () { composer.requestSubmit(); }, 300);
+      }
+    }
     input.addEventListener("input", function () { turnId.value = uuidv7(); grow(); });
     input.addEventListener("keydown", function (e) {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); composer.requestSubmit(); }
@@ -688,11 +717,30 @@
   setInterval(tickClocks, 1000);
   body.addEventListener("htmx:afterSettle", function (e) { if (e.detail.target.id === "log") tickClocks(); });
 
+  body.addEventListener("htmx:beforeRequest", function (e) {
+    if (!composer || e.detail.elt !== composer) return;
+    var prev = readDraft();
+    writeDraft({ text: input.value, turnId: turnId.value, at: Date.now(), resent: !!(prev && prev.turnId === turnId.value && prev.resent) });
+  });
   body.addEventListener("htmx:afterRequest", function (e) {
     var xhr = e.detail.xhr;
     if (composer && e.detail.elt === composer) {
       var code = xhr.getResponseHeader("X-Jarvis-Error");
       input.readOnly = false;
+      if (e.detail.successful) {
+        sendRetries = 0;
+        clearDraft();
+      } else if (!code && (xhr.status === 0 || xhr.status >= 500)) {
+        if (sendRetries < RETRY_MS.length) {
+          composerError("Couldn\u2019t reach Jarvis. Retrying\u2026");
+          setTimeout(function () { composer.requestSubmit(); }, RETRY_MS[sendRetries++]);
+        } else {
+          sendRetries = 0;
+          composerError("Jarvis didn\u2019t answer, so your message wasn\u2019t sent. It\u2019s still here: press Send to try again.");
+        }
+      } else {
+        sendRetries = 0;
+      }
       if (e.detail.successful) {
         input.value = "";
         if (attachList) clearAttachments();
