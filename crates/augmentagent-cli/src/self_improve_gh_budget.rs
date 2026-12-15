@@ -391,7 +391,16 @@ where
 const VERDICT_TTL: Duration = Duration::from_secs(15 * 60);
 const LOW_BUDGET_VERDICT_TTL: Duration = Duration::from_secs(60 * 60);
 
-static SWEEP_VERDICTS: Mutex<Option<HashMap<u64, (String, Instant)>>> = Mutex::new(None);
+/// The merge sweep's hosted CI reading of one PR head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SweepCi {
+    /// May the merge queue take this head? `None` is unknown.
+    pub verdict: Option<bool>,
+    /// Not green only because CI ran under an older CI contract (#2305).
+    pub stale_policy: bool,
+}
+
+static SWEEP_VERDICTS: Mutex<Option<HashMap<u64, (String, Instant, bool)>>> = Mutex::new(None);
 
 /// The CI-relevant state of a PR row from the shared inventory: head, base
 /// and every check's status and conclusion. `None` when any is missing, in
@@ -411,28 +420,30 @@ pub(super) fn ci_fingerprint(row: &serde_json::Value) -> Option<String> {
 /// verdict stands without a read. Only `Some(false)` is ever kept: a green
 /// verdict is always read fresh (and re-read before merge), and an unknown
 /// or deferred read (`None`, e.g. a spent quota) is never recorded as a fact.
-pub(super) async fn sweep_checks<F, Fut>(pr: u64, fingerprint: Option<String>, low: bool, read: F) -> Option<bool>
+/// A kept verdict keeps its stale-policy reading too (#3564), so the cache
+/// cannot hide the main update that re-runs CI under the current contract.
+pub(super) async fn sweep_checks<F, Fut>(pr: u64, fingerprint: Option<String>, low: bool, read: F) -> SweepCi
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Option<bool>>,
+    Fut: std::future::Future<Output = SweepCi>,
 {
     let ttl = if low { LOW_BUDGET_VERDICT_TTL } else { VERDICT_TTL };
     if let Some(fingerprint) = &fingerprint {
         let verdicts = SWEEP_VERDICTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((seen, at)) = verdicts.as_ref().and_then(|v| v.get(&pr)) {
+        if let Some((seen, at, stale_policy)) = verdicts.as_ref().and_then(|v| v.get(&pr)) {
             if seen == fingerprint && at.elapsed() < ttl {
                 info!(pr, "merge sweep: CI unchanged since a not-green read; skipping hosted CI read");
-                return Some(false);
+                return SweepCi { verdict: Some(false), stale_policy: *stale_policy };
             }
         }
     }
     let verdict = read().await;
     let mut verdicts = SWEEP_VERDICTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let verdicts = verdicts.get_or_insert_with(HashMap::new);
-    match (verdict, fingerprint) {
+    match (verdict.verdict, fingerprint) {
         (Some(false), Some(fingerprint)) => {
             if verdicts.len() >= 1_024 { verdicts.clear(); }
-            verdicts.insert(pr, (fingerprint, Instant::now()));
+            verdicts.insert(pr, (fingerprint, Instant::now(), verdict.stale_policy));
         }
         _ => { verdicts.remove(&pr); }
     }
@@ -546,28 +557,49 @@ mod tests {
     async fn unchanged_not_green_pr_skips_the_hosted_read() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let reads = AtomicUsize::new(0);
-        let read = |verdict: Option<bool>| { let reads = &reads; move || async move { reads.fetch_add(1, Ordering::SeqCst); verdict } };
+        let read = |verdict: Option<bool>| { let reads = &reads; move || async move { reads.fetch_add(1, Ordering::SeqCst); SweepCi { verdict, stale_policy: false } } };
         let pending = ci_fingerprint(&row(&"a".repeat(40), "IN_PROGRESS"));
-        assert_eq!(sweep_checks(990_001, pending.clone(), false, read(Some(false))).await, Some(false));
-        assert_eq!(sweep_checks(990_001, pending.clone(), false, read(Some(true))).await, Some(false), "cache hit");
+        assert_eq!(sweep_checks(990_001, pending.clone(), false, read(Some(false))).await.verdict, Some(false));
+        assert_eq!(sweep_checks(990_001, pending.clone(), false, read(Some(true))).await.verdict, Some(false), "cache hit");
         assert_eq!(reads.load(Ordering::SeqCst), 1, "an unchanged pending PR costs no hosted read");
         // Any change in checks or head forces a fresh read.
         let done = ci_fingerprint(&row(&"a".repeat(40), "COMPLETED"));
-        assert_eq!(sweep_checks(990_001, done.clone(), false, read(Some(true))).await, Some(true));
+        assert_eq!(sweep_checks(990_001, done.clone(), false, read(Some(true))).await.verdict, Some(true));
         assert_eq!(reads.load(Ordering::SeqCst), 2);
         // Green is never reused.
-        assert_eq!(sweep_checks(990_001, done.clone(), false, read(Some(true))).await, Some(true));
+        assert_eq!(sweep_checks(990_001, done.clone(), false, read(Some(true))).await.verdict, Some(true));
         assert_eq!(reads.load(Ordering::SeqCst), 3, "a green verdict is always read fresh");
         // A deferred (rate-limited) read is never recorded as a fact.
         let other = ci_fingerprint(&row(&"c".repeat(40), "IN_PROGRESS"));
-        assert_eq!(sweep_checks(990_002, other.clone(), false, read(None)).await, None);
-        assert_eq!(sweep_checks(990_002, other.clone(), false, read(None)).await, None);
+        assert_eq!(sweep_checks(990_002, other.clone(), false, read(None)).await.verdict, None);
+        assert_eq!(sweep_checks(990_002, other.clone(), false, read(None)).await.verdict, None);
         assert_eq!(reads.load(Ordering::SeqCst), 5, "unknown is re-read, not cached as red");
         // Without a fingerprint nothing is reused.
         sweep_checks(990_003, None, false, read(Some(false))).await;
         sweep_checks(990_003, None, false, read(Some(false))).await;
         assert_eq!(reads.load(Ordering::SeqCst), 7);
         assert_eq!(ci_fingerprint(&serde_json::json!({"headRefOid": "a"})), None);
+    }
+
+    /// PR #3564 (2026-12-15): a head whose CI ran under an older CI contract
+    /// reads stale-policy. A cached not-green verdict must keep saying so, or
+    /// the sweep's main update for stale policy is hidden for as long as the
+    /// cache stands (and re-cached on every read after it).
+    #[tokio::test]
+    async fn a_cached_stale_policy_verdict_still_reads_as_stale_policy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = AtomicUsize::new(0);
+        let read = |ci: SweepCi| { let reads = &reads; move || async move { reads.fetch_add(1, Ordering::SeqCst); ci } };
+        let stale = SweepCi { verdict: Some(false), stale_policy: true };
+        let red = SweepCi { verdict: Some(false), stale_policy: false };
+        let print = ci_fingerprint(&row(&"d".repeat(40), "COMPLETED"));
+        assert_eq!(sweep_checks(990_004, print.clone(), false, read(stale)).await, stale);
+        assert_eq!(sweep_checks(990_004, print.clone(), false, read(red)).await, stale, "cache hit keeps the stale policy");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        // A plain red read is cached as plain red.
+        let other = ci_fingerprint(&row(&"e".repeat(40), "COMPLETED"));
+        assert_eq!(sweep_checks(990_005, other.clone(), false, read(red)).await, red);
+        assert_eq!(sweep_checks(990_005, other.clone(), false, read(stale)).await, red);
     }
 
     #[tokio::test]
