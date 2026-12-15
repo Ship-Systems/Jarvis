@@ -640,6 +640,13 @@ impl ApprovalBroker for AutonomyBroker {
     ) -> Result<String, ApprovalError> {
         self.inner.post_owner_alert(notice).await
     }
+    async fn refresh_owner_alert(
+        &self,
+        message_url: &str,
+        alert: &augmentagent_store::owner_alerts::OwnerAlert,
+    ) -> Result<(), ApprovalError> {
+        self.inner.refresh_owner_alert(message_url, alert).await
+    }
     async fn post_approval(
         &self,
         action_id: &str,

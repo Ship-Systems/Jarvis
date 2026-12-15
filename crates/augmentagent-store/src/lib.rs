@@ -18,6 +18,7 @@ pub mod alert_schedule;
 pub mod daemon_report;
 pub mod delivery;
 pub mod imessage;
+pub mod inbound_trust;
 pub mod imessage_owner;
 pub mod whatsapp_outbox;
 pub mod models;
@@ -54,6 +55,7 @@ pub mod surface_health;
 pub mod surface_reply_modes;
 // Jarvis Dashboard chat threads, turns and messages (web-dashboard-v2 §5.1).
 pub mod web_chat;
+pub mod web_notifications;
 
 pub use loop_declared::{DeclaredLoop, UpsertOutcome};
 pub use merge_suggestions::{MergeSuggestion, ProposeOutcome};

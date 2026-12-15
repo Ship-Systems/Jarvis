@@ -43,7 +43,7 @@ class AgreesWithWorkflows(unittest.TestCase):
         for name in ['rust.yml', 'platform.yml']:
             paths = CONTRACT['workflows']['.github/workflows/' + name]['events']['pull_request']['paths']
             self.assertEqual([p for p in paths if p not in CONTRACT_INPUTS], targeted.FULL_SUITE_PATHS, name)
-        self.assertEqual(CONTRACT['workflows'][targeted.SELF_WORKFLOW]['events'], {'pull_request': None})
+        self.assertEqual(CONTRACT['workflows'][targeted.SELF_WORKFLOW]['events'], {'pull_request': None, 'merge_group': MERGE_GROUP})
 
     def test_every_tracked_file_is_full_exactly_when_the_full_suites_run(self):
         crates = targeted.workspace(ROOT)
@@ -152,6 +152,83 @@ class Wait(unittest.TestCase):
         runs = [run(1, 1, 1), run(1, 1, 2), {**run(3, 9, 1), 'event': 'push'}, run(4, 10, 1, pull_requests=[{'number': 8}])]
         self.assertEqual(check(runs, {1: [job('a'), job('b')], 3: [job('a', conclusion='failure')], 4: [job('a', conclusion='failure')]}), ('pass', []))
         self.assertEqual(check([run(1, 1, 1, path='w.yml@refs/pull/7/merge')], {1: [job('a'), job('b')]}), ('pass', []))
+
+MERGE_GROUP = {'types': ['checks_requested']}
+PR_OR_GROUP_INPUTS = ('--input-base "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}" '
+                      '--input-head "${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}"')
+
+class MergeQueue(unittest.TestCase):
+    """The merge queue runs the required checks on a `merge_group` event: the
+    group commit is main plus the queued PR(s), and there is no pull request."""
+
+    def test_every_workflow_with_a_linux_job_runs_for_merge_groups(self):
+        # GitHub ignores path filters for merge_group, so each of these runs
+        # for every group; `wait` then requires the ones the diff applies to.
+        # A workflow targeted can require that never ran would wedge the queue.
+        with_linux, mac_only = [], []
+        for path, workflow in CONTRACT['workflows'].items():
+            if workflow['role'] != 'validation':
+                continue
+            linux = any(ci.resolve(job['runs-on'], {'matrix.' + k: v for k, v in row.items()}).startswith('ubuntu-')
+                        for job in workflow['jobs'].values() for row in ci.matrices(job))
+            (with_linux if linux else mac_only).append(path)
+            if linux:
+                self.assertEqual(workflow['events'].get('merge_group'), MERGE_GROUP, path)
+            else:
+                self.assertNotIn('merge_group', workflow['events'], path)
+        for required in ['privacy.yml', 'security.yml', 'targeted.yml', 'rust.yml', 'platform.yml']:
+            self.assertIn('.github/workflows/' + required, with_linux)
+        self.assertEqual(mac_only, ['.github/workflows/macos.yml'])
+
+    def test_sha_inputs_fall_back_to_the_merge_group(self):
+        seen = 0
+        for path, workflow in CONTRACT['workflows'].items():
+            if workflow['role'] != 'validation':
+                continue
+            for line in (ROOT / path).read_text().splitlines():
+                if '--input-base' in line:
+                    seen += 1
+                    self.assertIn(PR_OR_GROUP_INPUTS, line.replace('\\"', '"'), path)
+        self.assertGreaterEqual(seen, 3)  # targeted plan + wait, no-gmail-authors
+
+    def test_trigger_event_is_the_pull_request_or_the_merge_group(self):
+        self.assertEqual(targeted.trigger_event({'GITHUB_EVENT_NAME': 'merge_group'}), 'merge_group')
+        self.assertEqual(targeted.trigger_event({'GITHUB_EVENT_NAME': 'pull_request'}), 'pull_request')
+        self.assertEqual(targeted.trigger_event({}), 'pull_request')
+        for other in ['push', 'pull_request_target', 'workflow_dispatch']:
+            with self.assertRaises(ValueError, msg=other):
+                targeted.trigger_event({'GITHUB_EVENT_NAME': other})
+        self.assertEqual(targeted.runs_url('https://api.github.com/repos/o/r', 'merge_group', 'abc'),
+                         'https://api.github.com/repos/o/r/actions/runs?event=merge_group&per_page=100&head_sha=abc')
+
+    def test_merge_group_waits_on_merge_group_runs_only(self):
+        expected = {'w.yml': {'a'}}
+        run = lambda i, event, prs: {'id': i, 'path': 'w.yml', 'event': event, 'run_number': i, 'run_attempt': 1,
+                                     'status': 'completed', 'pull_requests': prs}
+        runs = [run(1, 'merge_group', []), run(2, 'pull_request', [{'number': 7}]), run(3, 'push', [])]
+        self.assertEqual(targeted.latest_runs(expected, runs, None, 'merge_group')['w.yml']['id'], 1)
+        self.assertEqual(targeted.latest_runs(expected, runs, 7, 'pull_request')['w.yml']['id'], 2)
+        self.assertEqual(targeted.latest_runs(expected, runs, 7)['w.yml']['id'], 2)  # default stays the PR
+        self.assertEqual(targeted.latest_runs(expected, [run(2, 'pull_request', [])], None, 'merge_group'), {})
+
+    def test_plan_diffs_a_merge_group_against_its_base(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            git = lambda *a: subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', *a],
+                                            cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            def commit(path):
+                (repo / path).parent.mkdir(parents=True, exist_ok=True); (repo / path).write_text(path + '\n')
+                git('add', '.'); git('commit', '-qm', path); return git('rev-parse', 'HEAD')
+            git('init', '-q', '-b', 'main'); base = commit('README.md')
+            git('checkout', '-qb', 'pr1'); commit('crates/core/src/lib.rs')
+            git('checkout', '-qb', 'pr2', 'main'); commit('docs/x.md')
+            # gh-readonly-queue: main + pr1, then that group + pr2.
+            git('checkout', '-q', '--detach', base); git('merge', '-q', '--no-ff', '-m', 'g1', 'pr1'); group1 = git('rev-parse', 'HEAD')
+            git('merge', '-q', '--no-ff', '-m', 'g2', 'pr2'); group2 = git('rev-parse', 'HEAD')
+            self.assertEqual(targeted.changed_files(repo, base, group1), ['crates/core/src/lib.rs'])
+            self.assertEqual(sorted(targeted.changed_files(repo, base, group2)), ['crates/core/src/lib.rs', 'docs/x.md'])
+            self.assertEqual(targeted.changed_files(repo, group1, group2), ['docs/x.md'])
 
 if __name__ == '__main__':
     unittest.main()

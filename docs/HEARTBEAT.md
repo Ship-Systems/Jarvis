@@ -76,11 +76,25 @@ otherwise.
 | `AUGMENTAGENT_HEARTBEAT_TZ` | host local | IANA zone for the sweep time, the window and the time shown to the model |
 | `AUGMENTAGENT_HEARTBEAT_DAILY_CAP` | `6` | Maximum notices delivered per rolling 24h (a backstop for forced runs) |
 | `AUGMENTAGENT_HEARTBEAT_TIMEOUT_SECS` | `300` | Wall-clock budget for one model call |
+| `AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAPS` | off | Opt in to locally verified overdue relationship gaps |
+| `AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS` | `30` | Cadence for eligible pages without one |
+| `AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_MAX_ITEMS` | `5` | Relationship gaps read per sweep at most |
 | `AUGMENTAGENT_HEARTBEAT_INTERVAL` | — | **Removed.** Ignored with a warning. |
 
 A value that doesn't parse falls back to its default and produces a warning.
 The warning is logged at startup and shown by `heartbeat status`. An invalid
 window means "all day", not "never".
+
+## Relationship gaps
+
+This optional collector reads only people pages with frontmatter `close: true`
+and indexed message handles. It never sends a message or adds an outreach
+path. Page cadence accepts `daily`, `weekly`, `bi-weekly`, `monthly`,
+and `quarterly`; a missing cadence uses the configured default. Invalid
+cadence, excluded or redirected pages, contacts without indexed interactions,
+and active snoozes are skipped. Use the dry-run command above after enabling
+the collector to inspect its normal checklist and cap gates without recording
+items or delivering a notice.
 
 ## Cadence
 

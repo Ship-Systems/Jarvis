@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Native declaration readiness (#1704)
 
 This change closes two admission discrepancies in the existing P readiness API.
