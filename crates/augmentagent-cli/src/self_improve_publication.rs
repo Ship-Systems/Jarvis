@@ -994,6 +994,9 @@ pub(super) struct MergeRouting {
     pub source_issue:Option<u64>,
 }
 
+// Production enqueues in the merge queue instead (#3566); the direct merge
+// stays for receipt reconciliation and its tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn merge_exact(
     root: &Path,
     repository: &str,

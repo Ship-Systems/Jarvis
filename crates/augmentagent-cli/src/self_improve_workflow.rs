@@ -597,6 +597,17 @@ fn structured_review_base(raw: &str, expected_head: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Why the merge sweep's reconciliation claim was refused, for its log line.
+/// A refusal with no live lease is the claim gate (an `--until pr`
+/// milestone, owner pause, pending merge or retry not due), not a holder.
+pub(super) fn sweep_decline_reason(existing: Option<&durable::Snapshot>, now: i64) -> &'static str {
+    if existing.is_some_and(|snapshot| snapshot.lease_until_ms > now) {
+        "workflow busy (another holder owns the lease)"
+    } else {
+        "workflow not claimable for merge reconciliation (until=pr milestone, owner pause, pending merge, or retry not due)"
+    }
+}
+
 /// Free reconciliation shares the builder lease but never hashes the deploy
 /// checkout as if it were the reviewed PR. Completed sweep scopes release;
 /// a cancelled remote operation retains its durable intent for reconciliation.
@@ -723,7 +734,7 @@ impl SweepGuard {
             LEASE_MS,
         )?
         else {
-            info!(pr, workflow = %id, "merge sweep lease declined: workflow busy (another holder owns the lease)");
+            info!(pr, workflow = %id, "merge sweep lease declined: {}", sweep_decline_reason(existing.as_ref(), now));
             return Ok(None);
         };
         // #2592: everything between the claim and the guard that owns it must
@@ -1062,10 +1073,12 @@ impl SweepGuard {
         self.inner.as_ref().context("released sweep lease")?.validate_note_dispatch()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn merge_lease(&self) -> Result<Lease> {
         self.inner.as_ref().context("released sweep lease")?.merge_lease()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn record_merge_mutation(
         &self,
         operation: &Operation,
@@ -1077,6 +1090,7 @@ impl SweepGuard {
             .record_merge_mutation(operation, receipt)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn merge_intent(&self) -> Result<Operation> {
         self.inner
             .as_ref()
@@ -1084,6 +1098,7 @@ impl SweepGuard {
             .intent(OperationKind::MergePr)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // adopted PRs are enqueued, not merged
     pub(super) fn merged(&self, operation: &Operation, pr: u64) -> Result<()> {
         let inner = self.inner.as_ref().context("released sweep lease")?;
         inner.observe_remote(
@@ -4499,6 +4514,38 @@ mod tests {
         assert_eq!(snapshot.checkpoint.next.reason,"pr_milestone_reached");
         assert!(store.pr_ready(&id).unwrap().is_some());
         assert_eq!(store.merge_allowance(millis(),5).unwrap().confirmed,0);
+    }
+
+    /// `autopr run --until merged` on PR-only work parked at its milestone
+    /// hands it to the ordinary merge sweep: the approved, bound head becomes
+    /// enqueueable, and a different head is still declined for re-verification.
+    #[tokio::test]
+    async fn upgraded_pr_milestone_becomes_sweepable_only_for_the_approved_head() {
+        let dir=repo();let remote=tempfile::tempdir().unwrap();
+        assert!(run("git",&["init","--bare","-q"],remote.path()).await.unwrap().0);
+        assert!(run("git",&["remote","add","origin",remote.path().to_str().unwrap()],dir.path()).await.unwrap().0);
+        let state=control_dir();let path=state.path().join("workflow.db");
+        let request=|until|durable::submission::Request {repository:"owner/repo".into(),target:durable::submission::Target::Pr(42),provider:None,until};
+        WorkflowStore::open(&path).unwrap().submit_authorized("pr-only","github:owner",&request(durable::submission::Milestone::Pr),millis()).unwrap();
+        let mut guard=WorkflowGuard::acquire_at(&path,Start {repo_root:dir.path(),worktree:dir.path(),repository:"owner/repo",
+            source_issue:None,pr:Some(42),branch:"fix/pr",contract:"contract",environment:"rust"},millis()).await.unwrap().unwrap();
+        let mut review=super::super::progress_tests::synthetic_aligned_review(&guard.binding.head,true);
+        let evidence=review.structured.as_mut().unwrap();evidence.binding.contract_hash=guard.binding.contract.clone();
+        for pass in &mut evidence.passes {pass.binding=evidence.binding.clone();pass.coverage.binding=evidence.binding.clone();}
+        evidence.adjudication.as_mut().unwrap().binding=evidence.binding.clone();
+        guard.push("fix/pr").await.unwrap();
+        assert!(guard.published_pr_ready(42,&review).await.unwrap());
+        let head=guard.binding.head.clone();
+        guard.finish().unwrap();
+        let sweep=|head:&str|SweepGuard::acquire_source_at(&path,"owner/repo",None,42,"fix/pr",head,"record",millis());
+        assert!(sweep(&head).unwrap().is_none(),"PR-only work is never enqueued");
+        let upgrade=WorkflowStore::open(&path).unwrap().submit_authorized("upgrade","github:ship-systems-autoship[bot]",
+            &request(durable::submission::Milestone::Merged),millis()).unwrap();
+        assert_eq!(upgrade.reason,"merge-authorization-upgraded");
+        // A head pushed after approval is declined, not merged blind.
+        assert!(sweep(&"f".repeat(40)).unwrap().is_none(),"a moved head needs re-verification");
+        let lease=sweep(&head).unwrap().expect("the approved head is sweepable after the upgrade");
+        assert!(lease.merge_intent().is_ok(),"merge authority now admits the merge intent");
     }
 
     #[tokio::test]
