@@ -4,14 +4,12 @@ use async_trait::async_trait;
 use augmentagent_approval_discord::{ApprovalActionHandler, ApprovalActionOutcome, ApprovalBroker};
 use augmentagent_channel_whatsapp::{WaClient, WaMessage, WhatsappControlConfig, WhatsappControlSurface};
 use augmentagent_store::approval_cards::ApprovalCardState;
-use augmentagent_store::{Email, Store, SurfacePlatform};
+use augmentagent_store::{ActionStatus, Email, Store, SurfacePlatform};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const CHAT: &str = "12025550111@s.whatsapp.net";
-const FIRST: &str = "aaaaaa11-0000-0000-0000-000000000001";
-const SECOND: &str = "bbbbbb22-0000-0000-0000-000000000002";
 
 #[derive(Default)]
 struct Actions {
@@ -63,7 +61,26 @@ fn owner_says(id: &str, text: &str, quoted: &str) -> WaMessage {
     .unwrap()
 }
 
-async fn surface() -> (tempfile::TempDir, Arc<Store>, Arc<Actions>, Arc<Mutex<Vec<String>>>, WhatsappControlSurface) {
+struct Fixture {
+    _dir: tempfile::TempDir,
+    store: Arc<Store>,
+    actions: Arc<Actions>,
+    sent: Arc<Mutex<Vec<String>>>,
+    control: WhatsappControlSurface,
+    first: String,
+    second: String,
+}
+
+/// A pending draft that exists in the store, as the approval flow requires.
+fn pending_draft(store: &Store, id: &str, draft: &str) -> String {
+    let email = email(id);
+    store.upsert_email(&email).unwrap();
+    store
+        .log_action(&email.message_id, None, &email.from, "", Some(&email.body), Some(draft), ActionStatus::Pending)
+        .unwrap()
+}
+
+async fn surface() -> Fixture {
     std::env::set_var("AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED", "1");
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::UnixListener::bind(dir.path().join("wa.sock")).unwrap();
@@ -95,31 +112,33 @@ async fn surface() -> (tempfile::TempDir, Arc<Store>, Arc<Actions>, Arc<Mutex<Ve
         Some(actions.clone()),
         None,
     );
-    control.post_approval(FIRST, &email("m1"), "Thursday works.").await.unwrap();
-    control.post_approval(SECOND, &email("m2"), "Friday works.").await.unwrap();
-    (dir, store, actions, sent, control)
+    let first = pending_draft(&store, "m1", "Thursday works.");
+    let second = pending_draft(&store, "m2", "Friday works.");
+    control.post_approval(&first, &email("m1"), "Thursday works.").await.unwrap();
+    control.post_approval(&second, &email("m2"), "Friday works.").await.unwrap();
+    Fixture { _dir: dir, store, actions, sent, control, first, second }
 }
 
 #[tokio::test]
 async fn bare_approve_with_two_pending_drafts_acts_on_neither() {
-    let (_dir, _store, actions, sent, control) = surface().await;
-    assert!(control.handle_control_message(&owner_says("a", "approve", "")).await.unwrap());
-    assert!(actions.approved.lock().unwrap().is_empty());
-    assert!(sent.lock().unwrap().last().unwrap().contains("More than one draft is pending"));
+    let f = surface().await;
+    assert!(f.control.handle_control_message(&owner_says("a", "approve", "")).await.unwrap());
+    assert!(f.actions.approved.lock().unwrap().is_empty());
+    assert!(f.sent.lock().unwrap().last().unwrap().contains("More than one draft is pending"));
 
     // Replying to the second card targets exactly that draft.
-    assert!(control.handle_control_message(&owner_says("b", "approve", "card-2")).await.unwrap());
-    assert_eq!(*actions.approved.lock().unwrap(), vec![SECOND.to_string()]);
+    assert!(f.control.handle_control_message(&owner_says("b", "approve", "card-2")).await.unwrap());
+    assert_eq!(*f.actions.approved.lock().unwrap(), vec![f.second.clone()]);
 }
 
 #[tokio::test]
 async fn a_scheduled_draft_keeps_its_card_live_for_reschedule() {
-    let (_dir, store, actions, _sent, control) = surface().await;
-    let later = "schedule aaaaaa11 tomorrow at 9am";
-    assert!(control.handle_control_message(&owner_says("c", later, "")).await.unwrap());
-    assert_eq!(*actions.scheduled.lock().unwrap(), vec![FIRST.to_string()]);
-    let cards = store
-        .approval_cards_for_action(&SurfacePlatform::new("whatsapp").unwrap(), FIRST)
+    let f = surface().await;
+    let later = format!("schedule {} tomorrow at 9am", &f.first[..8]);
+    assert!(f.control.handle_control_message(&owner_says("c", &later, "")).await.unwrap());
+    assert_eq!(*f.actions.scheduled.lock().unwrap(), vec![f.first.clone()], "{:?}", f.sent.lock().unwrap());
+    let cards = f.store
+        .approval_cards_for_action(&SurfacePlatform::new("whatsapp").unwrap(), &f.first)
         .unwrap();
     assert!(cards.iter().any(|card| card.state == ApprovalCardState::Live), "{cards:?}");
 }
