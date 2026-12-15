@@ -37,6 +37,7 @@ impl Refusal {
             "build_vm_unavailable" => "build_vm_unavailable",
             "build_scratch_unavailable" => "build_scratch_unavailable",
             "build_scratch_limits" => "build_scratch_limits",
+            "build_fd_limit" => "build_fd_limit",
             "mcp_start" => "mcp_start",
             "mcp_timeout" => "mcp_timeout",
             "mcp_tools" => "mcp_tools",
@@ -174,6 +175,15 @@ mod tests {
         }
         let refusal = Refusal::tool("mcp__jarvis__Bash", true, text).unwrap();
         assert!(!format!("{refusal:?}").contains("PRIVATE"));
+    }
+    #[test]
+    fn build_fd_limit_is_a_controller_refusal_not_a_model_tool_error() {
+        let text = "[runner=vm] JARVIS_READINESS:build_fd_limit The build sandbox open-file limit is too low";
+        let refusal =
+            Refusal::tool("mcp__jarvis__Bash", true, text).expect("build_fd_limit is recognised");
+        assert!(refusal.started);
+        let message = refusal.fail("codex", None).unwrap_err().to_string();
+        assert!(message.contains("(build_fd_limit)"), "{message}");
     }
     #[test]
     fn evidence_is_bounded_typed_and_cannot_replace_the_refusal_category() {
