@@ -132,3 +132,19 @@ test("a sidebar refresh that re-sends the header keeps the model chip filled, wi
   assert.equal(calls, 2);
   assert.equal(other.hidden, false);
 });
+
+test("the replay player shows once mounted: its shadow root never counts as content for :empty", async () => {
+  const css = fs.readFileSync(path.join(root, "tailwind.input.css"), "utf8");
+  assert.ok(!/\.j-replay-player:empty\s*\{\s*display:\s*none/.test(css),
+    "the player renders in a shadow root, so :empty would hide it forever");
+  assert.match(css, /\.j-replay-player:not\(\[data-mounted\]\)\s*\{\s*display:\s*none/);
+  const player = makeElement("");
+  const details = makeElement("", { open: true });
+  details.dataset.replay = JSON.stringify({ manifest: { recordingId: "r" }, steps: "" });
+  details.dataset.replayBase = "/web/turns/t/replay/";
+  details.query = { "[data-replay-player]": player };
+  const w = loadWebJs({ queryAll: { "#log details.j-replay": [details] }, window: { TabAgentReplay: { mount: async () => ({}) } } });
+  w.fire("htmx:afterSettle", { target: makeElement("log") });
+  await details.replayPlayer;
+  assert.equal(player.dataset.mounted, "1");
+});
