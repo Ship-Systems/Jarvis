@@ -219,7 +219,7 @@ class ContractTests(unittest.TestCase):
     seen.add(Path(path).name+':'+name);gate=MACOS_GATES.get((path,name))
     self.assertEqual(w['jobs'][name].get('if'),gate[1] if gate else ci.MERGE_QUEUE_SKIP,path+':'+name)
   self.assertEqual(seen,{'rust.yml:macos-check','dashboard-sessions.yml:sessions-macos','model-router.yml:installer-macos',
-   'browser-sidecar.yml:synthetic-page-macos','computer-use.yml:browser-macos'})
+   'computer-use.yml:browser-macos'})
  def test_macos_jobs_mirror_their_linux_jobs(self):
   c=json.loads((ROOT/'scripts/ci-contract.json').read_text())
   self.assertEqual(mirror_drift(c),[])
