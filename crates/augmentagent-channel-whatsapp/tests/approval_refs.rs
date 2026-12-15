@@ -134,7 +134,7 @@ async fn bare_approve_with_two_pending_drafts_acts_on_neither() {
 #[tokio::test]
 async fn a_scheduled_draft_keeps_its_card_live_for_reschedule() {
     let f = surface().await;
-    let later = format!("schedule {} tomorrow at 9am", &f.first[..8]);
+    let later = format!("schedule {} tomorrow 9am", &f.first[..8]);
     assert!(f.control.handle_control_message(&owner_says("c", &later, "")).await.unwrap());
     assert_eq!(*f.actions.scheduled.lock().unwrap(), vec![f.first.clone()], "{:?}", f.sent.lock().unwrap());
     let cards = f.store
