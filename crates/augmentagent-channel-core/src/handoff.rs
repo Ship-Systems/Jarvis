@@ -1099,6 +1099,35 @@ for line in sys.stdin:
         }
     }
 
+    /// A wedged browser tab: after two TabAgent timeouts in a row, the installed
+    /// PreToolUse hook refuses further TabAgent calls this turn and the owner
+    /// message reaches the model through the fail-closed wrapper.
+    #[test]
+    fn installed_hooks_stop_tabagent_after_two_timeouts_in_a_row() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut opts = crate::reasoner::loop_parse_opts();
+        opts.handoff_path = Some(temp.path().join("operations.json"));
+        let launch = ClaudeHooks::prepare(&opts).unwrap().unwrap();
+        let settings: Value = serde_json::from_str(&launch.settings_json).unwrap();
+        let command = |event: &str| settings["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap().to_owned();
+        let browser = |phase: &str, id: &str, leaf: &str| json!({"hook_event_name": phase, "tool_use_id": id,
+            "tool_name": format!("mcp__tabagent__{leaf}"), "tool_input": {"ref": "e1"}});
+        for (id, leaf) in [("t1", "act_type"), ("t2", "page_markdown")] {
+            assert_eq!(run_hook(&command("PreToolUse"), &browser("PreToolUse", id, leaf), None).0, Some(0));
+            let mut failed = browser("PostToolUseFailure", id, leaf);
+            failed["error"] = json!(format!("TIMEOUT: {leaf} did not finish in 140s"));
+            assert_eq!(run_hook(&command("PostToolUseFailure"), &failed, None).0, Some(0));
+        }
+        let (code, _, stderr) = run_hook(&command("PreToolUse"), &browser("PreToolUse", "t3", "page_snapshot"), None);
+        assert_eq!(code, Some(2));
+        assert!(stderr.contains("The browser tab stopped responding (two calls timed out). It may be waiting on \
+            a popup or an approval in TabAgent's side panel on Legion."), "{stderr}");
+        // Only TabAgent stops; the turn's other tools still run.
+        assert_eq!(run_hook(&command("PreToolUse"), &primary_event("PreToolUse", "other"), None).0, Some(0));
+    }
+
     /// C1 without a model: the hook answers "block" within its bound however the
     /// checkpoint stalls, and whenever the checkpoint cannot run at all.
     #[test]
