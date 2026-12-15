@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use augmentagent_channel_whatsapp::answer_outbox::{self, AnswerPart, Payload, SendError, Transport};
 use augmentagent_store::{Store, SurfaceAccountRef, SurfaceConversationRef, SurfacePlatform};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 struct Setup {
     dir: tempfile::TempDir,

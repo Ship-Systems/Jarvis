@@ -950,7 +950,7 @@ impl WhatsappControlSurface {
         let number = msg.chat.user();
         anyhow::ensure!(!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()), "invalid WhatsApp control chat");
         let account = SurfaceAccountRef::new(SurfacePlatform::new("whatsapp")?, format!("device:{number}"))?;
-        SurfaceConversationRef::new(account, msg.chat.bare(), None)
+        Ok(SurfaceConversationRef::new(account, msg.chat.bare(), None)?)
     }
 
     fn enqueue_answer(

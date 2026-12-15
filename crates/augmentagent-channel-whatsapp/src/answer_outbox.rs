@@ -181,12 +181,16 @@ pub async fn deliver_next(
             store.mark_outbound_sent(send.id, &id, now_ms)?;
             discard_staged(&payload);
         }
-        Err(SendError::Retryable) => store.mark_outbound_failed(send.id, "WhatsApp answer temporarily rejected", true, &policy(), now_ms)?,
+        Err(SendError::Retryable) => {
+            store.mark_outbound_failed(send.id, "WhatsApp answer temporarily rejected", true, &policy(), now_ms)?;
+        }
         Err(SendError::Rejected) => {
             store.mark_outbound_failed(send.id, "WhatsApp answer rejected", false, &policy(), now_ms)?;
             discard_staged(&payload);
         }
-        _ => store.mark_outbound_uncertain(send.id, "WhatsApp answer outcome unknown", now_ms)?,
+        _ => {
+            store.mark_outbound_uncertain(send.id, "WhatsApp answer outcome unknown", now_ms)?;
+        }
     }
     Ok(true)
 }
@@ -214,7 +218,9 @@ pub async fn reconcile_next(
             store.resolve_outbound_reconcile(send.id, &ReconcileOutcome::Delivered { provider_message_id: id }, now_ms)?;
             discard_staged(&payload);
         }
-        _ => store.defer_outbound_reconcile(send.id, "WhatsApp answer outcome remains unknown", now_ms.saturating_add(30_000), false, 1, now_ms)?,
+        _ => {
+            store.defer_outbound_reconcile(send.id, "WhatsApp answer outcome remains unknown", now_ms.saturating_add(30_000), false, 1, now_ms)?;
+        }
     }
     Ok(true)
 }
