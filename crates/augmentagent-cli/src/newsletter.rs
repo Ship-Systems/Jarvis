@@ -319,7 +319,7 @@ enum ResearchReadiness {
     Partial { failed: Vec<String>, cancelled: Vec<String> },
 }
 
-fn research_readiness(response: &Value) -> Result<ResearchReadiness> {
+fn worker_task_readiness(response: &Value) -> Result<ResearchReadiness> {
     if let Some(status) = response.get("status").and_then(Value::as_str) {
         match status {
             "ready" => return Ok(ResearchReadiness::Ready),
@@ -398,7 +398,7 @@ async fn draft_research_readiness(api: &Api, newsletter_id: &str, run_id: &str) 
         None,
         None,
     ).await?;
-    research_readiness(&response)
+    worker_task_readiness(&response)
 }
 
 fn event_request_key(operation: &str) -> Result<String> {
@@ -2145,7 +2145,7 @@ mod tests {
     #[test]
     fn generate_refuses_while_research_pending() {
         let run_id = "123e4567-e89b-12d3-a456-426614174001";
-        let readiness = research_readiness(&json!({
+        let readiness = worker_task_readiness(&json!({
             "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174002", "status": "running"}]
         })).unwrap();
 
@@ -2159,7 +2159,7 @@ mod tests {
 
     #[test]
     fn generate_partial_requires_flag_and_discloses_failures() {
-        let readiness = research_readiness(&json!({
+        let readiness = worker_task_readiness(&json!({
             "tasks": [
                 {"id": "123e4567-e89b-12d3-a456-426614174002", "status": "failed"},
                 {"id": "123e4567-e89b-12d3-a456-426614174003", "status": "cancelled"}
@@ -2180,13 +2180,13 @@ mod tests {
     #[test]
     fn draft_submit_refuses_pending_and_discloses_allowed_partial_research() {
         let run_id = "123e4567-e89b-12d3-a456-426614174001";
-        let pending = research_readiness(&json!({
+        let pending = worker_task_readiness(&json!({
             "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174002", "status": "queued"}]
         })).unwrap();
         assert!(draft_body(2, Some(json!({"subject": "Synthetic"})), run_id, false, &pending)
             .unwrap_err().to_string().contains("1 browser task(s) still pending"));
 
-        let partial = research_readiness(&json!({
+        let partial = worker_task_readiness(&json!({
             "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174003", "status": "cancelled"}]
         })).unwrap();
         let body = draft_body(2, Some(json!({"subject": "Synthetic"})), run_id, true, &partial)
