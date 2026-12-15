@@ -3524,6 +3524,194 @@ class BuildRunnerReadinessTests(unittest.TestCase):
         self.assertTrue(response['content'][0]['text'].startswith('[runner=host] '), response)
 
 
+class TestRecipeTests(unittest.TestCase):
+    """The repository's own non-cargo test recipes run only in the build VM.
+
+    Autoship builders could run `cargo test` but every `python3` or `bash`
+    test command was refused, so TEST-PROOF lines read "sandbox denied Python
+    execution". Recipe grants admit exactly the repository's test entry points,
+    always through the VM runner, never on the host.
+    """
+
+    RECIPES = ['Bash(python3 scripts/tests/*)', 'Bash(python3 scripts/test-*)',
+               'Bash(python3 -m unittest *)', 'Bash(python3 -m pytest *)',
+               'Bash(bash scripts/tests/*)']
+
+    ALLOWED = [
+        'python3 scripts/tests/gateway_wrappers_test.py',
+        'python3 scripts/tests/gateway_wrappers_test.py GatewayWrappersTest.test_native_failure_is_returned -v',
+        'python3 ./scripts/tests/aa-gh-privacy.test.py',
+        'python3 scripts/test-native-provider-vm.py',
+        'python3 -B scripts/tests/log_rotate_installer_test.py',
+        'python3 -m unittest scripts.tests.codex_tool_bridge_test.PortableGrepTests -v',
+        'python3 -m unittest scripts/tests/log_rotate_installer_test.py',
+        "python3 -B -m unittest discover -s scripts/tests -p 'gateway_*_test.py' -v",
+        'python3 -m unittest discover -s scripts/tests -p log_rotate_installer_test.py',
+        'python3 -m pytest scripts/tests/gateway_wrappers_test.py::GatewayWrappersTest -q',
+        'python3 -m pytest -k native scripts/tests/gateway_wrappers_test.py',
+        'bash scripts/tests/aa-journal-guard.test.sh',
+        'bash ./scripts/tests/agent-pr-verify-gate.test.sh',
+    ]
+
+    REFUSED = [
+        "python3 -c 'print(1)'",
+        'python3 -c print scripts/tests/x_test.py',
+        'python3 /tmp/x.py',
+        'python3 scripts/other.py',
+        'python3 scripts/tests/../../x.py',
+        'python3 scripts/tests/../other.py',
+        'python3 scripts//tests/x_test.py',
+        'python3 scripts/tests/./x_test.py',
+        'python3 scripts/tests/fixtures/grep_timeout_observer.py',
+        'python3 scripts/tests/x_test.sh',
+        'python3 scripts/test-x.sh',
+        'python3 scripts/test-../x.py',
+        'python3 -I scripts/tests/x_test.py',
+        'python3 -',
+        'python3',
+        'python3 -m http.server',
+        'python3 -m unittest',
+        'python3 -m unittest -c scripts.tests.x_test',
+        'python3 -m unittest os',
+        'python3 -m unittest scripts.other',
+        'python3 -m unittest scripts.tests.x_test.Case.__init__..x',
+        'python3 -m unittest discover -s /tmp',
+        'python3 -m unittest discover -s scripts',
+        'python3 -m unittest discover -s scripts/tests -t /',
+        'python3 -m unittest discover -s scripts/tests -p ../x.py',
+        'python3 -m unittest discover scripts/tests',
+        'python3 -m pytest -p evil scripts/tests/x_test.py',
+        'python3 -m pytest --rootdir=/ scripts/tests/x_test.py',
+        'python3 -m pytest -c setup.cfg scripts/tests/x_test.py',
+        'python3 -m pytest /tmp/x_test.py',
+        'python3 -m pytest scripts/tests/../../x.py',
+        'python /tmp/x.py',
+        'python scripts/tests/x_test.py',
+        '/usr/bin/python3 scripts/tests/x_test.py',
+        'python3.12 scripts/tests/x_test.py',
+        "bash -c 'echo hi'",
+        'bash -c scripts/tests/a.test.sh',
+        'bash scripts/evil.sh',
+        'bash scripts/tests/evil.sh',
+        'bash scripts/tests/../evil.test.sh',
+        'bash scripts/tests/../../evil.test.sh',
+        'bash -x scripts/tests/a.test.sh',
+        'bash --rcfile x scripts/tests/a.test.sh',
+        'bash -s',
+        'bash',
+        '/bin/bash scripts/tests/a.test.sh',
+        'sh scripts/tests/a.test.sh',
+        'sh -c true',
+        'zsh scripts/tests/a.test.sh',
+        'env python3 scripts/tests/x_test.py',
+    ]
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / 'workspace'
+        self.root.mkdir()
+        self.root = self.root.resolve()
+        self.scratch = Path(self.temp.name) / 'scratch'; self.scratch.mkdir(mode=0o700)
+
+    def policy(self, tools=None, **extra):
+        config = {'cwd': str(self.root), 'read_roots': [str(self.root)], 'write_roots': [str(self.root)],
+                  'allowed_tools': ['Read', 'Write', 'Bash(cargo *)', *(self.RECIPES if tools is None else tools)],
+                  'environment': {'PATH': '/usr/bin:/bin'}, 'build_scratch_dir': str(self.scratch)}
+        config.update(extra)
+        policy = bridge.Policy(config)
+        self.vm_calls, self.host_calls = [], []
+        policy.run_vm_build = lambda argv, timeout: (self.vm_calls.append(list(argv))
+                                                     or {'exit_code': 0, 'stdout': '', 'stderr': ''})
+        policy._run_host_command = lambda argv, build, timeout: (self.host_calls.append(list(argv))
+                                                                 or {'exit_code': 0, 'stdout': '', 'stderr': ''})
+        return policy
+
+    def vm_policy(self, **extra):
+        return self.policy(build_vm_config=str(Path(self.temp.name) / 'runtime.json'), **extra)
+
+    def test_repository_test_recipes_run_in_the_build_vm(self):
+        for command in self.ALLOWED + ['python3 ' + str(self.root / 'scripts/tests/gateway_wrappers_test.py')]:
+            with self.subTest(command=command):
+                policy = self.vm_policy()
+                outcome = policy.run_command(command)
+                self.assertEqual(outcome['runner'], 'vm', outcome)
+                self.assertEqual(self.vm_calls, [bridge.literal_command_argv(command)])
+                self.assertEqual(self.host_calls, [])
+
+    def test_near_miss_commands_are_refused_before_anything_runs(self):
+        for command in self.REFUSED:
+            with self.subTest(command=command):
+                policy = self.vm_policy()
+                with self.assertRaises(bridge.Denied) as raised:
+                    policy.run_command(command)
+                self.assertNotIsInstance(raised.exception, bridge.Readiness)
+                self.assertEqual((self.vm_calls, self.host_calls), ([], []))
+
+    def test_server_refuses_near_misses_before_dispatch(self):
+        policy = self.vm_policy()
+        for command in ("python3 -c 'print(1)'", 'bash -c true', 'python3 scripts/tests/../../x.py'):
+            with self.subTest(command=command):
+                response = bridge.Server(policy).dispatch({'method': 'tools/call', 'params': {
+                    'name': 'Bash', 'arguments': {'command': command}}})
+                self.assertTrue(response['isError'], response)
+        self.assertEqual((self.vm_calls, self.host_calls), ([], []))
+
+    def test_recipes_never_run_on_the_host(self):
+        command = 'python3 scripts/tests/gateway_wrappers_test.py'
+        for runner in ({}, {'build_runner': 'unavailable'}, {'build_runner': 'vm'}):
+            with self.subTest(runner=runner):
+                with self.assertRaises(bridge.Readiness) as raised:
+                    self.policy(**runner).run_command(command)
+                self.assertIn('JARVIS_READINESS:build_vm_unavailable', str(raised.exception))
+                self.assertEqual(self.host_calls, [])
+        # The operator's host opt-out covers cargo/npm, never repository scripts.
+        policy = self.policy(build_runner='host')
+        for command in ('python3 scripts/tests/gateway_wrappers_test.py', 'bash scripts/tests/aa-journal-guard.test.sh'):
+            with self.subTest(command=command), self.assertRaises(bridge.Denied):
+                policy.run_command(command)
+        self.assertEqual((self.vm_calls, self.host_calls), ([], []))
+
+    def test_each_grant_admits_only_its_own_recipe(self):
+        cases = {
+            'Bash(python3 scripts/tests/*)': 'python3 scripts/tests/gateway_wrappers_test.py',
+            'Bash(python3 scripts/test-*)': 'python3 scripts/test-native-provider-vm.py',
+            'Bash(python3 -m unittest *)': 'python3 -m unittest scripts.tests.gateway_wrappers_test',
+            'Bash(python3 -m pytest *)': 'python3 -m pytest scripts/tests/gateway_wrappers_test.py',
+            'Bash(bash scripts/tests/*)': 'bash scripts/tests/aa-journal-guard.test.sh',
+        }
+        for grant, admitted in cases.items():
+            policy = self.vm_policy(tools=[grant])
+            for command in cases.values():
+                with self.subTest(grant=grant, command=command):
+                    if command == admitted:
+                        self.assertEqual(policy.run_command(command)['runner'], 'vm')
+                    else:
+                        with self.assertRaises(bridge.Denied):
+                            policy.run_command(command)
+
+    def test_profiles_without_recipe_grants_still_refuse_test_recipes(self):
+        policy = self.vm_policy(tools=[])
+        for command in self.ALLOWED:
+            with self.subTest(command=command), self.assertRaises(bridge.Denied):
+                policy.run_command(command)
+        self.assertEqual((self.vm_calls, self.host_calls), ([], []))
+
+    def test_a_broad_interpreter_grant_keeps_its_host_sandbox_route(self):
+        # The yolo workspace shell (#2217) grants `Bash(python3 *)` for host
+        # sandboxed scratch work; recipe grants do not change that profile.
+        policy = self.vm_policy(tools=['Bash(python3 *)'])
+        self.assertEqual(policy.run_command('python3 -c pass')['runner'], 'host')
+        self.assertEqual(self.host_calls, [['python3', '-c', 'pass']])
+        self.assertEqual(self.vm_calls, [])
+
+    def test_recipe_grants_require_the_build_vm_at_preflight(self):
+        for grant in self.RECIPES:
+            with self.subTest(grant=grant), self.assertRaises(bridge.Readiness):
+                self.policy(tools=[grant]).preflight_builds()
+        self.assertEqual(self.policy(tools=[]).preflight_builds(), {'ready': True, 'builds_required': False})
+
+
 class AbandonedCleanupHoldTests(unittest.TestCase):
     """#2799: a hold left by a bridge that died mid-command must not wedge builds.
 
@@ -3861,6 +4049,17 @@ class BuildScratchTests(unittest.TestCase):
 
     def under(self, path, root):
         return Path(path).resolve().is_relative_to(Path(root).resolve())
+
+    @requires_build_cache
+    def test_test_recipes_run_the_trusted_guest_interpreter_without_the_cargo_cache(self):
+        policy = self.policy(allowed_tools=['Read', 'Write', 'Bash(python3 scripts/tests/*)', 'Bash(bash scripts/tests/*)'])
+        policy.run_command('python3 ' + str(self.root.resolve() / 'scripts/tests/x_test.py') + ' -v')
+        policy.run_command('bash scripts/tests/a.test.sh')
+        self.assertEqual([call['argv'] for call in self.calls],
+                         [['/usr/bin/python3', '/workspace/scripts/tests/x_test.py', '-v'],
+                          ['/usr/bin/bash', 'scripts/tests/a.test.sh']])
+        self.assertEqual([call['build_cache'] for call in self.calls], [None, None])
+        self.assertEqual([call['environment'] for call in self.calls], [{}, {}])
 
     @requires_build_cache
     def test_snapshot_control_and_cache_paths_resolve_under_the_scratch_root(self):
