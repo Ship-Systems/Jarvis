@@ -443,7 +443,9 @@ fn sender_volume(store: &Store, since_ms: i64) -> (HashMap<String, usize>, HashM
 pub fn relationship_gaps(store: &Store, w: Window, limit: usize) -> Vec<Candidate> {
     use crate::store_ext::HeartbeatStore;
 
-    let rows = store.overdue_warm_touches(w.now_ms, limit).unwrap_or_default();
+    let rows = store
+        .overdue_warm_touches(w.now_ms, limit)
+        .unwrap_or_default();
     rows.into_iter()
         .filter_map(|row| {
             let period = w.now_ms / (row.cadence_days * DAY_MS);

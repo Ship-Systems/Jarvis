@@ -194,9 +194,10 @@ impl HeartbeatConfig {
                 _ => c.warnings.push(format!("AUGMENTAGENT_HEARTBEAT_TIMEOUT_SECS `{raw}` is not a positive number; using 300")),
             }
         }
-        c.relationship_gaps_enabled = get("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAPS").is_some_and(|v| {
-            matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-        });
+        c.relationship_gaps_enabled =
+            get("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAPS").is_some_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            });
         if let Some(raw) = get("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS") {
             match raw.parse::<i64>() {
                 Ok(days) if days > 0 => c.relationship_gap_default_cadence_days = days,
@@ -447,7 +448,10 @@ mod tests {
     fn relationship_gap_options_are_opt_in_and_validate() {
         let c = cfg(&[
             ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAPS", "on"),
-            ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS", "14"),
+            (
+                "AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS",
+                "14",
+            ),
             ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_MAX_ITEMS", "2"),
         ]);
         assert!(c.relationship_gaps_enabled);
@@ -455,11 +459,20 @@ mod tests {
         assert_eq!(c.relationship_gap_max_items, 2);
 
         let c = cfg(&[
-            ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS", "zero"),
+            (
+                "AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_DEFAULT_CADENCE_DAYS",
+                "zero",
+            ),
             ("AUGMENTAGENT_HEARTBEAT_RELATIONSHIP_GAP_MAX_ITEMS", "0"),
         ]);
-        assert_eq!(c.relationship_gap_default_cadence_days, DEFAULT_RELATIONSHIP_GAP_CADENCE_DAYS);
-        assert_eq!(c.relationship_gap_max_items, DEFAULT_RELATIONSHIP_GAP_MAX_ITEMS);
+        assert_eq!(
+            c.relationship_gap_default_cadence_days,
+            DEFAULT_RELATIONSHIP_GAP_CADENCE_DAYS
+        );
+        assert_eq!(
+            c.relationship_gap_max_items,
+            DEFAULT_RELATIONSHIP_GAP_MAX_ITEMS
+        );
         assert_eq!(c.warnings.len(), 2);
     }
 

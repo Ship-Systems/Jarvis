@@ -261,7 +261,8 @@ fn important_contacts(root: &Path, default_cadence_days: i64) -> Result<Vec<Warm
         };
         let value = |key: &str| {
             frontmatter.lines().find_map(|line| {
-                line.split_once(':').and_then(|(k, v)| (k.trim() == key).then(|| v.trim()))
+                line.split_once(':')
+                    .and_then(|(k, v)| (k.trim() == key).then(|| v.trim()))
             })
         };
         if value("close") != Some("true")

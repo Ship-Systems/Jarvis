@@ -58,7 +58,8 @@ pub trait HeartbeatStore {
     /// Refresh eligible contacts from indexed messages, retaining their snoozes.
     fn refresh_warm_touch(&self, contacts: &[WarmTouchContact]) -> StoreResult<()>;
     /// Overdue, non-snoozed warm-touch rows, oldest interaction first.
-    fn overdue_warm_touches(&self, now_ms: i64, limit: usize) -> StoreResult<Vec<OverdueWarmTouch>>;
+    fn overdue_warm_touches(&self, now_ms: i64, limit: usize)
+        -> StoreResult<Vec<OverdueWarmTouch>>;
     /// Insert a `running` row; returns its id.
     fn start_run(&self, now_ms: i64) -> StoreResult<i64>;
     fn finish_run(&self, id: i64, now_ms: i64, outcome: &Outcome<'_>) -> StoreResult<()>;
@@ -212,7 +213,11 @@ impl HeartbeatStore for Store {
         })
     }
 
-    fn overdue_warm_touches(&self, now_ms: i64, limit: usize) -> StoreResult<Vec<OverdueWarmTouch>> {
+    fn overdue_warm_touches(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> StoreResult<Vec<OverdueWarmTouch>> {
         self.with_conn(|c| {
             let mut stmt = c.prepare(
                 "SELECT wiki_slug, last_interaction_ms, cadence_days FROM warm_touch_state                  WHERE last_interaction_ms IS NOT NULL AND cadence_days > 0                    AND last_interaction_ms + cadence_days * 86400000 <= ?1                    AND (snoozed_until_ms IS NULL OR snoozed_until_ms <= ?1)                  ORDER BY last_interaction_ms ASC, wiki_slug ASC LIMIT ?2",
