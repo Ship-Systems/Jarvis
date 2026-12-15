@@ -306,6 +306,10 @@ pub static PRODUCERS: &[Producer] = &[
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_digest(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_flag_notice(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_owner_alert(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
+    // #2873 — the dashboard inbox writes one row, then forwards unchanged.
+    p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_digest(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
+    p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_flag_notice(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
+    p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_owner_alert(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
     p("broker_fan_out", "crates/augmentagent-approval-discord/src/sync.rs", ".post_digest(", 1, BROKER, "MultiSurfaceBroker fan-out"),
     p("broker_fan_out", "crates/augmentagent-approval-discord/src/sync.rs", ".post_flag_notice(", 1, BROKER, "MultiSurfaceBroker fan-out"),
     p("broker_default_notice", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "ApprovalBroker default notice"),
@@ -767,6 +771,8 @@ pub struct NotifyRouter {
     slack: Option<Arc<dyn NotificationSink>>,
     whatsapp: Option<Arc<dyn NotificationSink>>,
     discord: BTreeMap<DiscordTarget, Arc<dyn NotificationSink>>,
+    /// #2873 — the dashboard inbox: every routed notice is written once.
+    inbox: Option<Arc<Store>>,
     clock: Clock,
 }
 
@@ -784,6 +790,7 @@ impl NotifyRouter {
             slack: None,
             whatsapp: None,
             discord: BTreeMap::new(),
+            inbox: None,
             clock: Arc::new(system_now_ms),
         }
     }
@@ -803,6 +810,11 @@ impl NotifyRouter {
         self
     }
 
+    pub fn with_inbox(mut self, store: Arc<Store>) -> Self {
+        self.inbox = Some(store);
+        self
+    }
+
     #[cfg(test)]
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
@@ -810,10 +822,15 @@ impl NotifyRouter {
     }
 
     /// The router `serve` and the one-shot commands use: routes from the
-    /// environment, Slack when `store` is given (its destination is resolved
-    /// on first use), Discord where its credentials are set.
+    /// environment, the dashboard inbox and Slack when `store` is given
+    /// (Slack's destination is resolved on first use), Discord where its
+    /// credentials are set. The inbox does not depend on any surface being
+    /// configured: a Discord-only deployment records every routed notice too.
     pub fn from_env(store: Option<Arc<Store>>) -> Self {
         let mut router = Self::new(Routes::from_env());
+        if let Some(store) = &store {
+            router = router.with_inbox(Arc::clone(store));
+        }
         if let Some(store) = store {
             let channel = SlackChannel::parse(std::env::var(SLACK_CHANNEL_ENV).ok().as_deref())
                 .unwrap_or_else(|word| {
@@ -898,6 +915,9 @@ impl NotifyRouter {
             body: notice.body,
             due_at_ms: notice.due_at_ms.unwrap_or(now),
         };
+        if let Some(store) = &self.inbox {
+            crate::web_inbox::record_routed(store, &resolved, now);
+        }
         let routing = self.routes.for_class(class);
         let discord = match target {
             DiscordTarget::Origin => origin,
