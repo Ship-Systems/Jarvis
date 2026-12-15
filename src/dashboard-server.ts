@@ -19,6 +19,7 @@ import path from "path";
 import { initDb, listPushSubscriptions, removePushSubscription } from "./db";
 import webpush from "web-push";
 import { startInboxPush } from "./web/inboxPush";
+import { startApprovalPush } from "./web/approvalPush";
 import { webReadDb } from "./web/routes";
 import dashboardRouter from "./dashboard";
 import apiV1Router from "./apiV1";
@@ -86,6 +87,16 @@ function main(): void {
     remove: removePushSubscription,
   });
   console.log(inboxPush ? "Inbox push notifications on" : "Inbox push notifications off (no VAPID keys)");
+  // Approval cards push too, so a card is not seen only in Discord. A tap
+  // opens the app's approvals pane.
+  const approvalPush = startApprovalPush({
+    env: process.env,
+    webpush,
+    readDb: webReadDb(),
+    subscriptions: listPushSubscriptions,
+    remove: removePushSubscription,
+  });
+  console.log(approvalPush ? "Approval push notifications on" : "Approval push notifications off (no VAPID keys)");
 
   // Adopt the port held by augmentagent-dashboard.socket when systemd passes
   // it (restarts then queue requests instead of refusing them); else bind.
