@@ -143,6 +143,33 @@ pub enum Transition {
     Closed,
 }
 
+/// Read-only, non-sensitive state for the auto-PR health collector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthSnapshot {
+    pub started_at: DateTime<Utc>,
+    pub alerted: bool,
+}
+
+const HEALTH_MARKER: &str = " [gateway-degraded:";
+
+fn health_snapshot(reason: &str) -> Option<HealthSnapshot> {
+    let value = reason.strip_suffix(']')?.split_once(HEALTH_MARKER)?.1;
+    let (started_at, alert_state) = value.split_once(';')?;
+    let alerted = match alert_state {
+        "pending" => false,
+        "alerted" => true,
+        _ => return None,
+    };
+    Some(HealthSnapshot {
+        started_at: DateTime::from_timestamp_millis(started_at.parse().ok()?)?,
+        alerted,
+    })
+}
+
+fn reason_with_health(reason: String, health: HealthSnapshot) -> String {
+    format!("{reason}{HEALTH_MARKER}{};{}]", health.started_at.timestamp_millis(), if health.alerted { "alerted" } else { "pending" })
+}
+
 fn threshold_from(raw: Option<&str>) -> u32 {
     raw.and_then(|raw| raw.trim().parse::<u32>().ok())
         .filter(|threshold| *threshold > 0)
@@ -194,6 +221,29 @@ impl GatewayBreaker {
             Some(_) => RouteDecision::Probe,
             None => RouteDecision::Gateway,
         }
+    }
+
+    /// Current degradation episode, if a routed failure has been recorded.
+    /// Legacy or malformed entries deliberately produce no health signal.
+    pub fn health_snapshot(&self) -> Option<HealthSnapshot> {
+        self.latch.entry(GATEWAY_KEY).and_then(|entry| health_snapshot(&entry.reason))
+    }
+
+    /// Acknowledge the current episode after an owner notification. The start
+    /// instant identifies the episode, so a recovery and later outage cannot
+    /// be accidentally acknowledged by a stale health run.
+    pub fn acknowledge_health(&self, started_at: DateTime<Utc>) -> bool {
+        let mut acknowledged = false;
+        self.latch.update_entry(GATEWAY_KEY, |existing| {
+            let Some(mut entry) = existing else { return None; };
+            let Some(health) = health_snapshot(&entry.reason) else { return Some(entry); };
+            if health.started_at == started_at && !health.alerted {
+                entry.reason = reason_with_health(entry.reason.split(HEALTH_MARKER).next().unwrap_or_default().to_owned(), HealthSnapshot { alerted: true, ..health });
+                acknowledged = true;
+            }
+            Some(entry)
+        });
+        acknowledged
     }
 
     /// Record what a routed call (or a due probe) did, and report the state
@@ -258,13 +308,16 @@ impl GatewayBreaker {
             if open && !was_open {
                 opened = Some((until, failures));
             }
+            let health = existing.as_ref().and_then(|entry| health_snapshot(&entry.reason))
+                .unwrap_or(HealthSnapshot { started_at: now, alerted: false });
+            let reason = if open {
+                format!("model gateway breaker open after {failures} routed {} failure(s)", outcome.label())
+            } else {
+                format!("{failures} consecutive routed {} failure(s) at the model gateway", outcome.label())
+            };
             Some(CooldownEntry {
                 until,
-                reason: if open {
-                    format!("model gateway breaker open after {failures} routed {} failure(s)", outcome.label())
-                } else {
-                    format!("{failures} consecutive routed {} failure(s) at the model gateway", outcome.label())
-                },
+                reason: reason_with_health(reason, health),
                 strikes: None,
                 breaker: Some(BreakerState { failures, cooldown_secs }),
             })
@@ -354,6 +407,34 @@ mod tests {
             "two qualifying failures are below the threshold");
         assert_eq!(breaker.record(RoutedOutcome::ServerError, t(3)), Some(Transition::Opened));
         assert_eq!(breaker.decide(t(4)), RouteDecision::Direct { until: t(13) });
+    }
+
+    #[test]
+    fn a_direct_rescue_keeps_the_routed_failure_episode_until_a_probe_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let breaker = breaker(&dir);
+        breaker.record(RoutedOutcome::Unauthorized, t(0));
+
+        // The successful direct retry never calls record: only a successful
+        // routed probe is evidence that the gateway recovered.
+        assert_eq!(breaker.health_snapshot(), Some(HealthSnapshot { started_at: t(0), alerted: false }));
+        breaker.record(RoutedOutcome::Success, t(15));
+        assert_eq!(breaker.health_snapshot(), None);
+    }
+
+    #[test]
+    fn degradation_episode_survives_restart_and_success_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cooldowns.json");
+        let first = breaker_at(path.clone());
+        first.record(RoutedOutcome::ServerError, t(0));
+        assert_eq!(first.health_snapshot(), Some(HealthSnapshot { started_at: t(0), alerted: false }));
+        let restarted = breaker_at(path);
+        assert_eq!(restarted.health_snapshot(), Some(HealthSnapshot { started_at: t(0), alerted: false }));
+        assert!(restarted.acknowledge_health(t(0)));
+        assert_eq!(restarted.health_snapshot(), Some(HealthSnapshot { started_at: t(0), alerted: true }));
+        restarted.record(RoutedOutcome::Success, t(1));
+        assert_eq!(restarted.health_snapshot(), None);
     }
 
     #[test]
@@ -467,6 +548,21 @@ mod tests {
         let gateway = legacy.get(GATEWAY_KEY).expect("the breaker writes one reserved key");
         assert_eq!(gateway.until, t(10));
         assert!(!gateway.reason.is_empty(), "an operator reading the file must see a cause");
+    }
+
+    #[test]
+    fn malformed_health_metadata_stays_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("malformed-health.json");
+        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
+            GATEWAY_KEY: {
+                "until": t(30),
+                "reason": format!("gateway failure{HEALTH_MARKER}{};unknown]", t(0).timestamp_millis()),
+                "breaker": { "failures": 1, "cooldown_secs": 600 },
+            },
+        })).unwrap()).unwrap();
+
+        assert_eq!(breaker_at(path).health_snapshot(), None);
     }
 
     #[test]

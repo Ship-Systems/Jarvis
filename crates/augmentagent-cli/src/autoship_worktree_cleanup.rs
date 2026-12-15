@@ -33,7 +33,7 @@ pub fn prune(repo: &Path, dry_run: bool, refs: &References) -> Result<Vec<RootRe
     prune_at(repo, dry_run, refs, SystemTime::now(), &locks)
 }
 
-struct LaneLocks(Vec<std::fs::File>);
+pub(crate) struct LaneLocks(Vec<std::fs::File>);
 impl Drop for LaneLocks {
     fn drop(&mut self) {
         for file in &self.0 {
@@ -43,7 +43,7 @@ impl Drop for LaneLocks {
         }
     }
 }
-fn acquire(paths: &[PathBuf]) -> Result<Option<LaneLocks>> {
+pub(crate) fn acquire(paths: &[PathBuf]) -> Result<Option<LaneLocks>> {
     let mut locks = LaneLocks(Vec::new());
     let mut paths = paths.to_vec();
     paths.sort();

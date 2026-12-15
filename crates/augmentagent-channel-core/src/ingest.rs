@@ -36,7 +36,7 @@ use tracing::{debug, info, warn};
 
 use crate::decision::DecisionKind;
 use crate::prompt::sanitize_untrusted;
-use crate::reasoner::{ingest_opts, Reasoner};
+use crate::reasoner::{ingest_opts, Reasoner, ReasonerError};
 
 /// What the ingest call should know about the outcome of the surrounding flow.
 /// Drives the log.md entry and any commitment tracking.
@@ -124,6 +124,51 @@ pub fn ingest_user_message(
         trigger = trigger.label(),
         platform = sanitize_untrusted(&email.platform),
     )
+}
+
+/// Local parts of a mailbox that belongs to a company or a mailing system
+/// rather than a person (`noreply@`, `newsletter@`, `receipts@` …).
+const AUTOMATED_LOCAL_PARTS: &[&str] = &[
+    "noreply", "no-reply", "donotreply", "do-not-reply", "notifications", "notification", "notify",
+    "newsletter", "newsletters", "news", "digest", "mailer", "marketing", "promo", "promotions",
+    "offers", "deals", "updates", "update", "alerts", "alert", "receipts", "receipt", "billing",
+    "invoice", "invoices", "support", "hello", "info", "team", "bounce", "bounces", "etickets",
+    "orders", "shipping", "account", "accounts", "security", "events", "rewards", "membership",
+];
+
+/// Sending platforms whose addresses are always a publication or a bulk sender.
+const AUTOMATED_DOMAINS: &[&str] = &[
+    "substack.com", "beehiiv.com", "mailchimp.com", "mcsv.net", "sendgrid.net", "hubspotemail.net",
+    "luma-mail.com", "convertkit.com", "kit-mail.com", "ghost.io", "sailthru.com", "braze.com",
+];
+
+/// #3319 — an automated or shared company sender (a newsletter, a no-reply,
+/// a store's marketing list) is an organization, never a person: without this
+/// the ingest model filed hundreds of them as `people/` pages. `None` for any
+/// other sender, and for chat platforms, where an address is a person.
+pub fn automated_sender_note(platform: &str, from: &str) -> Option<String> {
+    if !matches!(platform, "gmail" | "email" | "outlook" | "test") {
+        return None;
+    }
+    let from = from.trim();
+    let address = match (from.rfind('<'), from.strip_suffix('>')) {
+        (Some(open), Some(inner)) => &inner[open + 1..],
+        _ => from,
+    }
+    .to_ascii_lowercase();
+    let (local, domain) = address.split_once('@')?;
+    let local_hit = AUTOMATED_LOCAL_PARTS.iter().any(|p| {
+        local == *p || local.starts_with(&format!("{p}-")) || local.starts_with(&format!("{p}.")) || local.starts_with(&format!("{p}_"))
+    }) || local.contains("noreply") || local.contains("no-reply") || local.contains("donotreply");
+    let domain_hit = AUTOMATED_DOMAINS.iter().any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
+        || domain.split('.').any(|label| matches!(label, "newsletter" | "newsletters" | "mail" | "email" | "e" | "em" | "mailer" | "news" | "info"))
+            && domain.split('.').count() > 2;
+    if !(local_hit || domain_hit) {
+        return None;
+    }
+    Some(format!(
+        "\n\n<sender_note>\nThe sender address {address} is an automated, marketing, newsletter or shared company address, not a person's own. Put durable facts in orgs/<slug>.md. Do not create or update a people/ page for this sender unless the message is clearly written and signed by a named individual.\n</sender_note>\n"
+    ))
 }
 
 /// #3183 — resolve before create for LLM ingest. When the sender's identity
@@ -243,6 +288,10 @@ pub struct IngestStats {
     pub deduped: usize,
     /// Finished (ok or failed) — lifetime.
     pub completed: usize,
+    /// Failed ingest calls — lifetime.
+    pub failed: usize,
+    /// Failed ingest calls caused by a provider-side error — lifetime.
+    pub provider_failed: usize,
     /// `index.md` regenerations actually run — lifetime.
     pub index_rebuilds: usize,
 }
@@ -257,6 +306,8 @@ pub struct IngestPool {
     dropped: AtomicUsize,
     deduped: AtomicUsize,
     completed: AtomicUsize,
+    failed: AtomicUsize,
+    provider_failed: AtomicUsize,
     index_rebuilds: AtomicUsize,
     /// `message_id`s admitted and not yet finished.
     active_ids: Mutex<HashSet<String>>,
@@ -285,6 +336,8 @@ impl IngestPool {
             dropped: AtomicUsize::new(0),
             deduped: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
+            failed: AtomicUsize::new(0),
+            provider_failed: AtomicUsize::new(0),
             index_rebuilds: AtomicUsize::new(0),
             active_ids: Mutex::new(HashSet::new()),
             rebuild_scheduled: Mutex::new(HashSet::new()),
@@ -318,6 +371,8 @@ impl IngestPool {
             dropped: self.dropped.load(Ordering::SeqCst),
             deduped: self.deduped.load(Ordering::SeqCst),
             completed: self.completed.load(Ordering::SeqCst),
+            failed: self.failed.load(Ordering::SeqCst),
+            provider_failed: self.provider_failed.load(Ordering::SeqCst),
             index_rebuilds: self.index_rebuilds.load(Ordering::SeqCst),
         }
     }
@@ -524,7 +579,7 @@ pub fn spawn_ingest_on<R>(
             (wiki_root.clone(), email.platform.clone(), email.from.clone());
         let note = tokio::task::spawn_blocking(move || {
             let index = IdentityIndex::build(&WikiLayout::new(root)).ok()?;
-            known_person_note(&index, &platform, &from)
+            known_person_note(&index, &platform, &from).or_else(|| automated_sender_note(&platform, &from))
         })
         .await
         .ok()
@@ -549,11 +604,29 @@ pub fn spawn_ingest_on<R>(
                 );
             }
             Err(e) => {
-                warn!(
-                    message_id = %email.message_id,
-                    trigger = trigger.label(),
-                    "wiki ingest failed: {e:#}"
-                );
+                pool.failed.fetch_add(1, Ordering::SeqCst);
+                if let Some(reasoner_error) = ReasonerError::find_in(&e)
+                    .filter(|reasoner_error| reasoner_error.is_provider_side())
+                {
+                    pool.provider_failed.fetch_add(1, Ordering::SeqCst);
+                    let kind = match reasoner_error {
+                        ReasonerError::RateLimited { .. } => "rate_limited",
+                        ReasonerError::Timeout { .. } => "timeout",
+                        ReasonerError::Unavailable { .. } => "unavailable",
+                        _ => unreachable!("provider-side reasoner error must have a typed kind"),
+                    };
+                    warn!(
+                        message_id = %email.message_id,
+                        trigger = trigger.label(),
+                        "wiki ingest lost: provider unavailable ({kind}); message not re-ingested"
+                    );
+                } else {
+                    warn!(
+                        message_id = %email.message_id,
+                        trigger = trigger.label(),
+                        "wiki ingest failed: {e:#}"
+                    );
+                }
             }
         }
         pool.finished(&email.message_id);
@@ -564,7 +637,7 @@ pub fn spawn_ingest_on<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reasoner::ReasonerOpts;
+    use crate::reasoner::{ReasonerError, ReasonerOpts};
 
     #[test]
     fn known_person_note_names_the_page_for_any_sender_format() {
@@ -588,6 +661,32 @@ mod tests {
         assert_eq!(known_person_note(&index, "whatsapp", "123456789012345@lid"), None);
         assert_eq!(known_person_note(&index, "gmail", "Stranger <s@example.org>"), None);
         assert_eq!(known_person_note(&index, "imessage", "me"), None);
+    }
+
+    #[test]
+    fn automated_company_senders_get_an_orgs_note() {
+        for from in [
+            "Petal <hello@example.com>",
+            "noreply@example.com",
+            "Rail <etickets@example.org>",
+            "Letter <letter@substack.com>", // pii-ok synthetic
+            "Research <account@example.net>",
+            "Store <deals@e.example.com>",
+            "Bank <alerts-noreply@example.com>",
+        ] {
+            let note = automated_sender_note("gmail", from).unwrap_or_default();
+            assert!(note.contains("orgs/<slug>.md") && note.contains("people/"), "{from}: {note:?}");
+        }
+        for (platform, from) in [
+            ("gmail", "Pat Doe <pat@example.com>"),
+            ("gmail", "jane.smith@example.org"),
+            ("gmail", "Chris <chris@example.net>"),
+            ("imessage", "+14155550123"),
+            ("whatsapp", "info@example.com"),
+            ("gmail", "not an address"),
+        ] {
+            assert_eq!(automated_sender_note(platform, from), None, "{platform} {from}");
+        }
     }
 
     #[test]
@@ -639,6 +738,25 @@ mod tests {
             calls: AtomicUsize::new(0),
             delay,
         })
+    }
+
+    struct FailingReasoner {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Reasoner for FailingReasoner {
+        async fn call(&self, _opts: &ReasonerOpts, _msg: &str) -> anyhow::Result<String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(ReasonerError::RateLimited {
+                    provider: "test".into(),
+                    message: "synthetic rate limit".into(),
+                    reset_at: None,
+                }
+                .into());
+            }
+            Err(anyhow::anyhow!("synthetic local failure"))
+        }
     }
 
     fn email(id: &str) -> Email {
@@ -721,6 +839,36 @@ mod tests {
         assert_eq!(s.completed, 10, "{s:?}");
         assert_eq!(s.dropped, 190, "{s:?}");
         assert_eq!(s.completed + s.dropped, 200);
+        assert_eq!(s.failed, 0, "{s:?}");
+        assert_eq!(s.provider_failed, 0, "{s:?}");
+    }
+
+    #[tokio::test]
+    async fn provider_side_failure_is_counted_separately_from_other_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(8, 1, 10);
+        let reasoner = Arc::new(FailingReasoner {
+            calls: AtomicUsize::new(0),
+        });
+        for id in ["provider-failure", "local-failure"] {
+            spawn_ingest_on(
+                Arc::clone(&pool),
+                Arc::clone(&reasoner),
+                dir.path().to_path_buf(),
+                "schema".into(),
+                email(id),
+                DecisionKind::Skip,
+                None,
+                None,
+                IngestTrigger::Triaged,
+            );
+        }
+
+        drain(&pool).await;
+        let stats = pool.stats();
+        assert_eq!(stats.completed, 2, "{stats:?}");
+        assert_eq!(stats.failed, 2, "{stats:?}");
+        assert_eq!(stats.provider_failed, 1, "{stats:?}");
     }
 
     #[tokio::test]

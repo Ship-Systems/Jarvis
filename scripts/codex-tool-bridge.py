@@ -2234,6 +2234,15 @@ class Policy:
             if argv[2] not in {'search', 'list-attachments', 'get-attachment', 'accounts',
                                'compose', 'update-draft'}:
                 raise Denied('this Gmail operation is not available through the approval-gated agent')
+        if name == 'augmentagent' and len(argv) > 1 and argv[1] == 'wiki':
+            # #2940: `attach <image> <page-key>` is the only wiki operation a
+            # turn may run, and it copies a file, so its image is held to the
+            # same scope as a Read — inside the workspace, or one allowed
+            # attachment of this turn.
+            if len(argv) < 4 or argv[2] != 'attach':
+                raise Denied('this wiki operation is not available through the approval-gated agent')
+            if not self._read_allowance(os.path.abspath(os.path.join(str(self.cwd), argv[3]))):
+                self._relative(argv[3])
         inputs = {'--body-file', '--reply-to-body-file', '--attach', '--attachment',
                   '--input', '-F', '--body-file'}
         outputs = {'--out', '--output'}
@@ -2583,7 +2592,9 @@ class Policy:
                     result = vm.run(runtime, snapshot.root, guest, build_environment, timeout=timeout,
                         node_workspaces=[] if install else dependencies, download_info=downloads,
                         scratch_dir=str(scratch.tmp), build_cache=build_cache, storage_lease=self._active_command_storage,
-                        cleanup_receipt=cleanup_receipt)
+                        cleanup_receipt=cleanup_receipt,
+                        # #3259: outside the session, which close() deletes.
+                        failure_evidence=str(scratch.root / 'supervisor-failures'))
                 except vm.CleanupUnverified:
                     try:scratch.command_cleanup(cleanup_receipt,unverified=True)
                     except (OSError,ValueError):pass  # The existing marker still holds storage.

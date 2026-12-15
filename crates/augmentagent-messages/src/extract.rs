@@ -158,6 +158,27 @@ pub fn extract(row: &EmailRowView, owner: &OwnerHandles) -> IndexFields {
             if f.conv_kind == "dm" && !f.from_me {
                 f.counterpart_handle = Some(f.sender_handle.clone());
             }
+            // #3273 — the owner's own DM names the other party in its
+            // subject: "[Instagram DM to pat <socialapi:instagram:77>]".
+            if f.from_me {
+                if let Some(to) = row
+                    .subject
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.split_once(" DM to "))
+                    .map(|(_, to)| to.trim())
+                {
+                    let handle = to.rfind('<').filter(|_| to.ends_with('>'));
+                    f.conversation_title = match handle {
+                        Some(open) => non_empty(&to[..open]),
+                        None => non_empty(to),
+                    };
+                    if f.conv_kind == "dm" && handle.is_some() {
+                        f.counterpart_handle = Some(handles::canonical(to));
+                    }
+                }
+            }
         }
         _ => {
             f.conv_kind = match row.kind.as_str() {
@@ -620,6 +641,34 @@ mod tests {
             &owner(),
         );
         assert_eq!(g.sender_handle, "instagram:77");
+    }
+
+    /// #3273 — the owner's own social DM: sent by the owner, to the person
+    /// its subject names.
+    #[test]
+    fn an_owner_social_dm_is_from_me_and_names_its_counterpart() {
+        let f = extract(
+            &row("socialapi", "me", "c1", "[Instagram DM to pat <socialapi:instagram:77>]", "dm"),
+            &owner(),
+        );
+        assert!(f.from_me);
+        assert_eq!(f.sender_handle, "me");
+        assert_eq!(f.conv_kind, "dm");
+        assert_eq!(f.conversation_title.as_deref(), Some("pat"));
+        assert_eq!(f.counterpart_handle.as_deref(), Some("instagram:77"));
+        // The counterpart is unknown when the subject carries no handle.
+        let g = extract(&row("socialapi", "me", "c1", "[Instagram DM to pat]", "dm"), &owner());
+        assert!(g.from_me);
+        assert_eq!(g.conversation_title.as_deref(), Some("pat"));
+        assert_eq!(g.counterpart_handle, None);
+        // An inbound row whose sender is literally named "to" is unchanged.
+        let h = extract(
+            &row("socialapi", "pat <socialapi:instagram:77>", "c1", "[Instagram DM from pat to go]", "dm"),
+            &owner(),
+        );
+        assert!(!h.from_me);
+        assert_eq!(h.conversation_title.as_deref(), Some("pat to go"));
+        assert_eq!(h.counterpart_handle.as_deref(), Some("instagram:77"));
     }
 
     #[test]

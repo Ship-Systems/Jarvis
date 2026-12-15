@@ -3,7 +3,9 @@
 // <img> through object URLs (the previous one is revoked), the caption shows
 // the page, the last step and the status, and on `end` the panel swaps to the
 // turn's replay with htmx. Problems arrive as `note` events and show as one
-// muted line. The panel stops when it leaves the page.
+// muted line. The panel stops when it leaves the page. A panel attaches only
+// once web.js marks it data-live-ready, when the turn's activity shows the
+// browser (#3210): other turns open no stream and show nothing.
 (function () {
   "use strict";
   var RETRY_MS = 15000;
@@ -28,16 +30,30 @@
 
   var active = [];
 
+  // #3491 — TabAgent sends a frame only when the page changes, so say how
+  // fresh the frame is instead of a fixed frame rate.
+  function badgeText(lastFrameAt, now) {
+    if (!lastFrameAt) return "Live · waiting for the browser";
+    var s = Math.floor((now - lastFrameAt) / 1000);
+    if (s < 3) return "Live";
+    if (s < 60) return "Live · no change for " + s + "s";
+    return "Live · no change for " + Math.floor(s / 60) + "m";
+  }
+
   function attach(panel) {
-    if (panel.dataset.liveStarted) return;
+    if (panel.dataset.liveStarted || !panel.dataset.liveReady) return;
     panel.dataset.liveStarted = "1";
     var fig = panel.querySelector(".j-live-screen");
     var img = fig && fig.querySelector("img");
     var cap = fig && fig.querySelector(".j-live-caption");
     var badge = fig && fig.querySelector(".j-live-badge");
     var noteEl = panel.querySelector(".j-stream-note");
-    var state = { url: null, where: "", step: "", status: "", es: null, done: false, retry: null, frames: 0 };
-    if (badge) badge.textContent = "Live · " + (panel.dataset.fps || "2") + " fps";
+    var state = { url: null, where: "", step: "", status: "", es: null, done: false, retry: null, frames: 0, lastFrameAt: 0, tick: null };
+    function freshness() { if (badge) badge.textContent = badgeText(state.lastFrameAt, Date.now()); }
+    freshness();
+    state.tick = setInterval(function () { if (!gone()) freshness(); }, 1000);
+    // A frame that fails to draw hides the panel instead of a broken image.
+    if (img) img.onerror = function () { fig.hidden = true; };
 
     function caption() {
       if (!cap) return;
@@ -57,6 +73,7 @@
       if (state.es) state.es.close();
       state.es = null;
       clearTimeout(state.retry);
+      if (state.tick) clearInterval(state.tick);
       revoke();
     }
     // The rest of the page drew the panel away (the turn ended, a thread switch).
@@ -84,6 +101,8 @@
       img.src = state.url;
       if (old) URL.revokeObjectURL(old);
       state.frames++;
+      state.lastFrameAt = Date.now();
+      freshness();
       state.where = (f.origin || "") + (f.path || "");
       if (state.status === STATUS.waiting || state.status === STATUS.offline) state.status = "";
       caption();
@@ -111,8 +130,16 @@
       // A turn that has not reached the browser in TabAgent's 10 minutes of
       // waiting keeps watching; anything else is over: show the replay.
       if (s.reason === "timeout" && !state.frames) { reconnect(1000); return; }
+      // The frame is an object URL that stop() frees, after which it can only
+      // draw as a broken image: take it off the page first. data-live-ended
+      // tells web.js the replay, not the polled frame, shows the browser now.
+      fig.hidden = true;
+      img.removeAttribute("src");
+      panel.dataset.liveEnded = "1";
       stop();
       panel.classList.remove("is-streaming");
+      // No frames and no TabAgent recording: there is nothing to replay.
+      if (!state.frames && !panel.dataset.liveRecorded) { panel.hidden = true; return; }
       if (window.htmx && panel.dataset.replay) {
         window.htmx.ajax("GET", panel.dataset.replay, { target: panel, swap: "outerHTML" });
       }
@@ -149,7 +176,7 @@
   }
 
   function scan() {
-    document.querySelectorAll("[data-live-stream]").forEach(attach);
+    document.querySelectorAll("[data-live-stream][data-live-ready]").forEach(attach);
   }
   scan();
   document.body.addEventListener("htmx:afterSettle", scan);
@@ -158,5 +185,5 @@
   setInterval(function () {
     active = active.filter(function (p) { return !p.gone(); });
   }, 3000);
-  window.jarvisLive = { attach: attach, scan: scan };
+  window.jarvisLive = { attach: attach, scan: scan, badgeText: badgeText };
 })();

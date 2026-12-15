@@ -3,11 +3,15 @@
 // The handler functions are exported so the HTML fragment routes can reuse them;
 // they throw DaemonError for every failure, and errors.ts maps it to HTTP.
 
+import { threadModelInfo } from "./modelLabel";
+import { authKindOf } from "../security";
 import { Router, type Request, type Response } from "express";
-import { getActions, getDb, getScheduledActions } from "../db";
+import { getActions, getDb, getScheduledActions, listAutoRsvps, type AutoRsvpRecord } from "../db";
 import type { ActionRecord, ScheduledActionRecord } from "../types";
 import * as daemon from "./daemonClient";
 import { DaemonError } from "./errors";
+import { isRefinePreset } from "./refinePresets";
+import { BrainGraphCache, webBrainGraph } from "./brainGraph";
 import { ChangeWatcher, type WatchEvent } from "./changeWatcher";
 import { fillApproval } from "./fillAsk";
 import { MAX_MESSAGE_LIMIT, ReadDb, type ThreadLog } from "./readDb";
@@ -26,6 +30,9 @@ const VERBS: readonly daemon.ApprovalVerb[] = [
   "send_now",
   "cancel_schedule",
   "back_to_queue",
+  "quick_refine",
+  "recompose",
+  "cal_decline",
 ];
 // UUID shape with version nibble 7 (D12: the browser mints UUIDv7 turn ids).
 export const TURN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -103,8 +110,30 @@ export function threadLog(db: ReadDb, threadId: string, query: { before?: unknow
   return db.threadLog(threadId, { before, limit: limit === undefined ? undefined : Math.min(limit, MAX_MESSAGE_LIMIT) });
 }
 
+/** #3491 — whether this request's turn runs in owner full mode: only when
+ *  `requireAuth` admitted it by a Cloudflare Access login (spec D3). */
+export function fullModeFor(req: object): boolean {
+  return authKindOf(req) === "access";
+}
+
+/** The `turn.submit` arguments. Old daemons refuse unknown fields, so
+ *  `attachments` and `full_mode` are sent only when set. */
+export function turnSubmitArgs(
+  threadId: string,
+  turnId: string,
+  text: string,
+  attachments: string[],
+  fullMode: boolean,
+): { thread_id: string; turn_id: string; text: string; attachments?: string[]; full_mode?: boolean } {
+  const args: { thread_id: string; turn_id: string; text: string; attachments?: string[]; full_mode?: boolean } =
+    { thread_id: threadId, turn_id: turnId, text };
+  if (attachments.length) args.attachments = attachments;
+  if (fullMode) args.full_mode = true;
+  return args;
+}
+
 /** Validates in Node first (413 before the socket), then turn.submit. A message may be only attachments. */
-export function submitTurn(threadId: string, body: unknown): Promise<daemon.TurnResult> {
+export function submitTurn(threadId: string, body: unknown, fullMode = false): Promise<daemon.TurnResult> {
   const b = asBody(body);
   const turnId = b.turn_id;
   const text = b.text;
@@ -115,10 +144,7 @@ export function submitTurn(threadId: string, body: unknown): Promise<daemon.Turn
   }
   const attachments = parseAttachments(b.attachments);
   if (!text.trim() && attachments.length === 0) throw badRequest("Message is empty");
-  // Old daemons refuse unknown fields, so `attachments` is sent only when set.
-  return daemon.turnSubmit(
-    attachments.length ? { thread_id: threadId, turn_id: turnId, text, attachments } : { thread_id: threadId, turn_id: turnId, text },
-  );
+  return daemon.turnSubmit(turnSubmitArgs(threadId, turnId, text, attachments, fullMode));
 }
 
 export function cancelTurn(turnId: string): Promise<daemon.TurnResult> {
@@ -134,10 +160,37 @@ export function resolveLoopReminder(turnId: string, body: unknown): Promise<daem
   return daemon.loopResolve({ turn_id: turnId, verb });
 }
 
-export function listApprovals(): { actions: ActionRecord[]; scheduled: ScheduledActionRecord[] } {
+/** #3234 — a page of an approval's conversation; `before` is the previous page's cursor. */
+export function readConversation(actionId: string, before: unknown): Promise<daemon.ConversationPage> {
+  if (before === undefined || before === "") return daemon.conversationRead({ action_id: actionId });
+  const cursor = Number(before);
+  if (typeof before !== "string" || !/^-?\d+$/.test(before) || !Number.isSafeInteger(cursor)) {
+    throw badRequest("before must be an integer");
+  }
+  return daemon.conversationRead({ action_id: actionId, before: cursor });
+}
+
+const ALERT_VERBS: daemon.AlertVerb[] = ["ack", "snooze", "resolve"];
+
+/** #3233 — run an owner alert control through the daemon. */
+export function controlAlert(alertId: string, body: unknown): Promise<daemon.AlertResult> {
+  const verb = asBody(body).verb as daemon.AlertVerb;
+  if (!ALERT_VERBS.includes(verb)) throw badRequest("verb must be ack, snooze or resolve");
+  return daemon.alertControl({ alert_id: alertId, verb });
+}
+
+// #3234 — how far back the rail lists calendar auto-answers to Decline.
+const AUTO_RSVP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function listApprovals(): {
+  actions: ActionRecord[];
+  scheduled: ScheduledActionRecord[];
+  autoRsvps: AutoRsvpRecord[];
+} {
   return {
     actions: getActions({ status: "pending", limit: MAX_APPROVALS }),
     scheduled: getScheduledActions(MAX_APPROVALS),
+    autoRsvps: listAutoRsvps(Date.now() - AUTO_RSVP_WINDOW_MS),
   };
 }
 
@@ -150,6 +203,11 @@ export function resolveApproval(actionId: string, body: unknown): Promise<daemon
     if (!when) throw badRequest("schedule needs a send time");
     if (when.length > MAX_WHEN_CHARS) throw badRequest("send time is too long");
     return daemon.actionResolve({ action_id: actionId, verb, when });
+  }
+  if (verb === "quick_refine") {
+    const preset = optionalString(b, "preset")?.trim() ?? "";
+    if (!isRefinePreset(preset)) throw badRequest("Pick a refine preset.");
+    return daemon.actionResolve({ action_id: actionId, verb, preset });
   }
   const note = optionalString(b, "note");
   if (verb === "revise" && !note?.trim()) throw badRequest("revise needs a note");
@@ -170,7 +228,8 @@ export function webReadDb(): ReadDb {
 /** The process-wide change watcher; started on first use and never stopped. */
 export function webWatcher(): ChangeWatcher {
   if (!defaultWatcher) {
-    defaultWatcher = new ChangeWatcher(webReadDb());
+    const brain = webBrainGraph();
+    defaultWatcher = new ChangeWatcher(webReadDb(), { wikiKey: () => brain.key() });
     defaultWatcher.setMaxListeners(0);
     defaultWatcher.start();
   }
@@ -180,6 +239,7 @@ export function webWatcher(): ChangeWatcher {
 export interface WebRoutesOptions {
   readDb?: () => ReadDb;
   watcher?: () => ChangeWatcher;
+  brainGraph?: () => BrainGraphCache;
   heartbeatMs?: number;
 }
 
@@ -212,8 +272,8 @@ function streamEvents(watcher: ChangeWatcher, heartbeatMs: number, req: Request,
   res.flushHeaders();
   res.write(": connected\n\n");
   const onEvent = (ev: WatchEvent) => {
-    const data = ev.type === "changed" ? { thread_id: ev.thread_id } : {};
-    res.write(`event: ${ev.type}\ndata: ${JSON.stringify(data)}\n\n`);
+    const { type, ...data } = ev;
+    res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
   };
   const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), heartbeatMs);
   watcher.on("event", onEvent);
@@ -227,6 +287,7 @@ function streamEvents(watcher: ChangeWatcher, heartbeatMs: number, req: Request,
 export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
   const db = opts.readDb ?? webReadDb;
   const watcher = opts.watcher ?? webWatcher;
+  const brain = opts.brainGraph ?? webBrainGraph;
   const heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
   const id = (req: Request) => String(req.params.id);
   const router = Router();
@@ -239,12 +300,15 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
     "/api/web/threads/:id/messages",
     json(200, (req) => threadLog(db(), id(req), req.query as { before?: unknown; limit?: unknown })),
   );
-  router.post("/api/web/threads/:id/turns", json(202, (req) => submitTurn(id(req), req.body)));
+  router.post("/api/web/threads/:id/turns", json(202, (req) => submitTurn(id(req), req.body, fullModeFor(req))));
+  // #3491 — the model chip in the thread header.
+  router.get("/api/web/threads/:id/model", json(200, (req) => threadModelInfo(id(req), fullModeFor(req))));
   router.use(createUploadRoutes());
   router.post("/api/web/turns/:id/cancel", json(200, (req) => cancelTurn(id(req))));
   router.post("/api/web/approvals/:id/fill", json(200, (req) => fillApproval(id(req), req.body)));
   router.get("/api/web/approvals", json(200, () => listApprovals()));
   router.post("/api/web/approvals/:id", json(200, (req) => resolveApproval(id(req), req.body)));
+  router.get("/api/web/brain/graph", json(200, () => brain().get()));
   router.get("/api/web/events", (req, res) => {
     try {
       streamEvents(watcher(), heartbeatMs, req, res);
