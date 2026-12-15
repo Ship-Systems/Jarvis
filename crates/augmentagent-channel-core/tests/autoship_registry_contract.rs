@@ -4,7 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const REGISTRY: &str = include_str!("../../../docs/autoship/current-state-registry.md");
+fn registry() -> String {
+    fs::read_to_string(docs_root().join("current-state-registry.md"))
+        .expect("registry document is readable")
+}
 const HISTORICAL_MARKER: &str = "<!-- AUTOSHIP-HISTORICAL:";
 const REQUIRED_COLUMNS: [&str; 7] = [
     "Reason",
@@ -195,8 +198,9 @@ fn require_coverage(entries: &[Entry], emitted: &BTreeSet<(String, String)>) -> 
 
 #[test]
 fn registry_is_complete_and_historical_documents_link_to_it() {
-    let stages = registered_stages(REGISTRY).expect("stage registry parses");
-    let entries = table_rows(REGISTRY).expect("registry parses");
+    let registry = registry();
+    let stages = registered_stages(&registry).expect("stage registry parses");
+    let entries = table_rows(&registry).expect("registry parses");
     validate(&entries, &stages).expect("registry is internally consistent");
     require_coverage(&entries, &source_emitted_pairs().expect("autoship sources parse"))
         .expect("every emitted pair is registered");
@@ -237,5 +241,5 @@ fn registry_rejects_unregistered_pair_duplicate_owner_and_malformed_rows() {
     let original_stage_table = "| From | Legal next stages |\n| --- | --- |\n| intake | scope, held, retired |\n| scope | build, held, retired |\n| held | intake, scope, retired |\n| retired | retired |";
     assert!(registered_stages(original_stage_table).is_ok());
     assert!(registered_stages(&original_stage_table.replace("scope, held, retired", "scope, unregistered")).is_err());
-    assert!(registered_stages(&format!("{original_stage_table}\n| scope | held |"))).is_err();
+    assert!(registered_stages(&format!("{original_stage_table}\n| scope | held |")).is_err());
 }
