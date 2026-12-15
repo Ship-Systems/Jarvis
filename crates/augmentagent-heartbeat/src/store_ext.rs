@@ -453,6 +453,21 @@ impl HeartbeatStore for Store {
                  WHERE item_key = ?1",
                 params![key, state, snooze_until_ms, now_ms],
             )?;
+            if changed == 1 && state == item_state::DONE {
+                let promises_exist: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'heartbeat_promises')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if promises_exist {
+                    c.execute(
+                        "UPDATE heartbeat_promises SET resolved_at_ms = ?2 \
+                         WHERE message_id = substr(?1, 9) AND resolved_at_ms IS NULL \
+                           AND ?1 LIKE 'promise:%'",
+                        params![key, now_ms],
+                    )?;
+                }
+            }
             Ok(changed == 1)
         })
     }
@@ -481,6 +496,29 @@ impl HeartbeatStore for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marking_a_promise_item_done_resolves_the_promise() {
+        let (_dir, store) = store();
+        store.with_conn(|c| c.execute_batch(
+            "INSERT INTO heartbeat_promises VALUES ('m1', 1, 'I will send it', 2, NULL);\
+             INSERT INTO heartbeat_items (item_key, ref, source, state, first_seen_ms, updated_ms) VALUES ('promise:m1', 'r', 'promise', 'surfaced', 1, 1);",
+        )).unwrap();
+
+        assert!(store
+            .set_item_state("promise:m1", item_state::DONE, None, 3)
+            .unwrap());
+        let resolved: Option<i64> = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT resolved_at_ms FROM heartbeat_promises WHERE message_id = 'm1'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(resolved, Some(3));
+    }
 
     fn store() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();
