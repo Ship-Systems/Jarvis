@@ -96,6 +96,18 @@ The thread's instruction not to send directly is a discipline: a full-mode
 turn could send. It holds because the owner is in that conversation (spec D6,
 R1).
 
+## In the dashboard
+
+- The thread header always shows the model the thread runs on, for example
+  `Claude Opus · full mode`, refined to the exact model once a turn reports it.
+  A thread that selected another provider shows `Codex · limited mode`.
+- The browser panel says `Live` only while frames arrive. TabAgent sends a
+  frame only when the page changes, so a still page reads
+  `Live · no change for 12s`. The polled picture is labelled `Latest step`.
+- The live browser and every browser replay open full screen (the corner
+  button). The newest replay in a thread opens by itself; older turns keep
+  theirs under "Browser replay".
+
 ## Related
 
 - The auto-updater now tells the owner once when the deployed checkout is
