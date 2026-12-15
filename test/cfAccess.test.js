@@ -187,7 +187,7 @@ function run(req, handler = security.requireAuth) {
     const res = {
       status(n) { out.status = n; return this; },
       type() { return this; },
-      setHeader() { return this; },
+      setHeader(k, v) { out.headers = { ...(out.headers || {}), [k.toLowerCase()]: v }; return this; },
       json(b) { out.body = b; resolve(out); return this; },
       send(b) { out.body = b; resolve(out); return this; },
       redirect(a, b) { out.status = typeof a === "number" ? a : 302; out.redirect = b ?? a; resolve(out); },
@@ -239,7 +239,7 @@ test("Access mode: a refused token on a navigation gets a 403 page and a log lin
   assert.match(out.body, /other@example\.com/);
   assert.match(out.body, /allow list/);
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /Access token rejected: reason=email email=other@example\.com GET \//);
+  assert.match(lines[0], /Access token rejected: reason=email kid=kid-1 email=other@example\.com GET \//);
   const aud = await run(nav({ "cf-access-jwt-assertion": sign(K1, { aud: ["other-app"] }) }));
   assert.equal(aud.status, 403);
   assert.match(lines[1], /reason=aud/);
@@ -252,6 +252,30 @@ test("Access mode: an expired token still redirects to the Access login, and is 
   assert.equal(out.status, 302);
   assert.equal(out.redirect, `https://${TEAM}/cdn-cgi/access/login/dash.example.com`);
   assert.match(lines[0], /reason=expired/);
+});
+
+// A sleeping laptop comes back with an Access token signed by a key Cloudflare
+// has since rotated: Access still admits it, Jarvis does not know the key. The
+// Access login mints a fresh token, so send the navigation there once; a
+// marker cookie stops a loop if the fresh token is refused too.
+test("Access mode: an unknown signing key goes back through the Access login once, then gets the 403", async (t) => {
+  useAccessMode();
+  const lines = captureWarn(t);
+  const token = sign(K2);
+  const first = await run(nav({ "cf-access-jwt-assertion": token }));
+  assert.equal(first.status, 302);
+  assert.equal(first.redirect, `https://${TEAM}/cdn-cgi/access/login/dash.example.com`);
+  assert.match(String(first.headers?.["set-cookie"]), /^jarvis_reauth=1;.*Max-Age=60/);
+  assert.match(lines[0], /reason=unknown_kid kid=kid-2 /);
+  const again = await run(nav({ "cf-access-jwt-assertion": token, cookie: "jarvis_reauth=1" }));
+  assert.equal(again.status, 403, "no redirect loop");
+  assert.match(again.body, /key Access does not publish/);
+});
+
+test("Access mode: an unknown signing key on htmx/API is a 401, so the page reloads through the login", async () => {
+  useAccessMode();
+  const out = await run(request({ headers: { "cf-access-jwt-assertion": sign(K2), "hx-request": "true" } }));
+  assert.equal(out.status, 401);
 });
 
 test("Access mode: no token is not logged; repeats of one reason are throttled", async (t) => {
