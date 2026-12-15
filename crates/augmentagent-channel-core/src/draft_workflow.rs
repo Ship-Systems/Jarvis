@@ -420,6 +420,12 @@ pub enum EditResponse {
     ProposeEvent(ProposedEvent),
 }
 
+/// The machine payload the staged card carries. `approve_gcal` parses that
+/// body as `augmentagent_channel_calendar::EventDraft`, which this crate
+/// cannot name (calendar depends on channel-core, not the other way round),
+/// so the field names and types here are that type's one-off subset — its
+/// `recurrence`/`time_zone` default when absent. `channel-calendar`'s
+/// `tests/revise_proposal_payload.rs` fails if the two ever drift apart.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposedEvent {
@@ -841,8 +847,11 @@ async fn revise_inner(
                     "Could not attach revision evidence receipt"
                 );
             }
+            // The write is staged, but this revision produced no new draft
+            // text, and the draft is the only value this seam can return. The
+            // caller surfaces the message on the card it was revising.
             anyhow::bail!(
-                "Calendar event proposal staged for approval as action {staged_id}; approve it, then Revise again to add its link"
+                "no revised draft: calendar event proposal staged for approval as action {staged_id}; approve it, then Revise again to add its link"
             )
         }
         Some(EditResponse::NeedsContext(need)) => {

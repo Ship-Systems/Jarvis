@@ -522,7 +522,9 @@ async fn propose_event_answer_stages_one_pending_calendar_card() {
         &config(), &f.store, &agent, &f.email, &f.action, PREVIOUS,
         "schedule a meeting", Some(&f.wiki), "Write a reply",
     ).await.unwrap_err();
-    assert!(error.to_string().contains("Calendar event proposal staged for approval as action"));
+    assert!(error
+        .to_string()
+        .contains("calendar event proposal staged for approval as action"));
     assert_eq!(agent.kinds(), vec![Kind::Edit]);
     let pending = f.store.oldest_pending_actions(10).unwrap();
     assert_eq!(pending.len(), 2);
@@ -534,6 +536,12 @@ async fn propose_event_answer_stages_one_pending_calendar_card() {
     let row = f.store.get_action_with_email(&staged).unwrap().unwrap();
     assert_eq!(row.email.platform, "gcal");
     assert_eq!(row.email.kind, "create_event");
+    // The emails row carries the machine payload approve executes; the human
+    // summary is the card text. See channel-calendar's revise_proposal_payload.
+    let payload: Value = serde_json::from_str(&row.email.body).unwrap();
+    assert_eq!(payload["summary"], "Planning");
+    assert_eq!(payload["duration_minutes"], 30);
+    assert_eq!(payload["attendees"], json!(["peer@example.invalid"]));
     assert!(row
         .action
         .draft_body
