@@ -69,6 +69,10 @@ impl Evidence {
 /// Nothing invalidates an entry but its age and the size bounds; a missing,
 /// corrupt or other-version file is an empty cache. Only a worker tick
 /// writes the file; a one-shot command keeps its answers in memory.
+///
+/// It also carries the reader's `etag:` entries: the validator and trimmed
+/// body of a re-polled mutable read. GitHub is still asked every time; the
+/// body is used only on a 304, which costs no request.
 pub(super) struct EvidenceStore {
     path: Option<PathBuf>,
     /// Key to (when stored, answer).
@@ -1311,10 +1315,22 @@ else:
         let gh = dir.join("gh");
         let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
         let script = format!(r#"#!/usr/bin/env python3
-import base64, glob, hashlib, json, os, sys
+import atexit, base64, glob, hashlib, io, json, os, sys
 args = sys.argv[1:]
 open({log:?}, 'a').write(' '.join(args) + '\n')
 repo = {repo:?}
+# `etags` (a file beside the log): answer `-i` reads with headers and an
+# ETag, and a matching If-None-Match with 304 (exit 1), as gh does.
+if '-i' in args and os.path.exists(os.path.join(os.path.dirname({log:?}), 'etags')):
+    real, sys.stdout = sys.stdout, io.StringIO()
+    def reply():
+        body = sys.stdout.getvalue()
+        tag = '"%s"' % hashlib.sha256(body.encode()).hexdigest()
+        if 'If-None-Match: ' + tag in args:
+            real.write('HTTP/2.0 304 Not Modified\nEtag: ' + tag + '\r\n\r\n'); real.flush()
+            sys.stderr.write('gh: HTTP 304\n'); sys.stderr.flush(); os._exit(1)
+        real.write('HTTP/2.0 200 OK\nEtag: ' + tag + '\r\n\r\n' + body); real.flush()
+    atexit.register(reply)
 def head(n): return '%040x' % (0xa00 + n)
 base = 'b' * 40
 def blob(path):
@@ -1334,7 +1350,9 @@ elif rest.startswith('contents/'):
 elif rest.startswith('actions/runs?'):
     sha = rest.split('head_sha=', 1)[1].split('&', 1)[0]
     n = int(sha, 16) - 0xa00
-    print(json.dumps({{'total_count': 1, 'workflow_runs': [{{'id': n * 10, 'run_attempt': 1, 'status': 'in_progress', 'head_sha': sha,
+    # `rerun`: a new run replaced the first one.
+    run = n * 10 + os.path.exists(os.path.join(os.path.dirname({log:?}), 'rerun'))
+    print(json.dumps({{'total_count': 1, 'workflow_runs': [{{'id': run, 'run_attempt': 1, 'status': 'in_progress', 'head_sha': sha,
         'head_branch': 'work', 'event': 'pull_request', 'path': '.github/workflows/rust.yml',
         'repository': {{'full_name': 'Quota/PRs'}}, 'pull_requests': [{{'number': n}}]}}]}}))
 elif rest.startswith('actions/runs/'):
@@ -1390,6 +1408,66 @@ else:
         for calls in [&per_tick[2], &per_tick[4]] {
             assert!(calls.iter().all(|c| c.starts_with("api repos/quota/prs/pulls/") && !c.contains("/files")), "{calls:?}");
         }
+    }
+
+    /// 2026-12-15: the worker spent its hour on re-reads of PRs whose CI had
+    /// not moved. PR identity and the run and job inventories are read
+    /// conditionally; GitHub answers an unchanged one with 304, which costs
+    /// no request. Six open PRs read in full on every tick (no backoff):
+    /// billed requests per tick fall from five a PR to one (the required
+    /// checks, a GraphQL read with no validator).
+    #[tokio::test]
+    async fn unchanged_prs_cost_one_billed_request_with_conditional_reads() {
+        let measure = |etags: bool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (gh, log) = open_prs_gh(dir.path());
+            if etags { std::fs::write(dir.path().join("etags"), "").unwrap(); }
+            let store = std::sync::Mutex::new(EvidenceStore::open(None, 0));
+            let now = std::time::Instant::now();
+            let mut billed = Vec::new();
+            for _ in 0..3 {
+                let mut tick = 0;
+                for pr in 1..=6u64 {
+                    let evidence = observe_in(&Reading { backoff: std::time::Duration::ZERO, ..reading(&gh, &store, now) }, Some(pr), None).await.unwrap();
+                    assert_eq!(evidence.state, "pending", "{}", evidence.reason);
+                    assert_eq!(evidence.head, format!("{:040x}", 0xa00 + pr));
+                    tick += evidence.calls;
+                }
+                drain_calls(&log);
+                billed.push(tick);
+            }
+            billed
+        };
+        let plain = measure(false).await;
+        let conditional = measure(true).await;
+        eprintln!("billed GitHub requests per tick for six unchanged PRs: {plain:?} without validators, {conditional:?} with");
+        assert_eq!(&plain[1..], &[30, 30], "{plain:?}");
+        assert_eq!(&conditional[1..], &[6, 6], "{conditional:?}");
+        // A first read still pays in full, but for the PR re-check at its end.
+        assert_eq!(conditional[0], plain[0] - 6, "{conditional:?}");
+    }
+
+    /// A changed run inventory is read in full and the verdict follows it.
+    #[tokio::test]
+    async fn a_changed_resource_is_read_in_full_under_conditional_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = open_prs_gh(dir.path());
+        std::fs::write(dir.path().join("etags"), "").unwrap();
+        let store = std::sync::Mutex::new(EvidenceStore::open(None, 0));
+        let now = std::time::Instant::now();
+        let full = Reading { backoff: std::time::Duration::ZERO, ..reading(&gh, &store, now) };
+        let read = || observe_in(&full, Some(1), None);
+        assert_eq!(read().await.unwrap().state, "pending");
+        assert_eq!(read().await.unwrap().calls, 1);
+        // A new run replaces the first: the inventory changed, so it and the
+        // new run's jobs are billed, and the evidence names the new run.
+        std::fs::write(dir.path().join("rerun"), "").unwrap();
+        drain_calls(&log);
+        let rerun = read().await.unwrap();
+        assert_eq!(rerun.state, "pending", "{}", rerun.reason);
+        assert_eq!(rerun.calls, 3, "run inventory, the new run's jobs and required checks");
+        assert_eq!(rerun.receipts[0]["run"], 11, "{:?}", rerun.receipts);
+        assert_eq!(read().await.unwrap().calls, 1, "and is free again once it stands");
     }
 
     /// #2929: a deploy restarts the worker several times an hour. With the
