@@ -16,7 +16,8 @@ impl QueryHandler for Queries {
     async fn answer(&self, ctx: &AuditCtx, _: &str) -> anyhow::Result<String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.ctx.lock().unwrap() = Some(ctx.clone());
-        if let Some((started, release)) = self.gate.lock().unwrap().clone() {
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some((started, release)) = gate {
             started.notify_one();
             release.notified().await;
         }
