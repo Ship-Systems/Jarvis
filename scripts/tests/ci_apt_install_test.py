@@ -25,6 +25,17 @@ DEB_DOWN = ('E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/p/pop
             '503  Service Unavailable [IP: 185.125.190.36 80]\n'
             'E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?\n')
 LOOKUP = 'E: Unable to locate package poppler-utils\n'
+# Real hosted output from 2026-12-14 (Ship-Systems/Jarvis run 49187114193, the
+# pdf job): Microsoft's feed answered 403, and APT then calls the repository
+# "no longer signed" because no Release file arrived. Ubuntu sources were fine.
+MICROSOFT_403 = ('Err:6 https://packages.microsoft.com/ubuntu/24.04/prod noble InRelease\n'
+                 '  403  Forbidden [IP: 13.107.246.40 443]\n'
+                 'E: Failed to fetch https://packages.microsoft.com/ubuntu/24.04/prod/dists/noble/InRelease  '
+                 '403  Forbidden [IP: 13.107.246.40 443]\n'
+                 "E: The repository 'https://packages.microsoft.com/ubuntu/24.04/prod noble InRelease' is no longer signed.\n")
+UBUNTU_UNSIGNED = ('E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease  '
+                   '403  Forbidden [IP: 185.125.190.36 80]\n'
+                   "E: The repository 'http://archive.ubuntu.com/ubuntu noble InRelease' is no longer signed.\n")
 
 
 class AptInstallTests(unittest.TestCase):
@@ -102,6 +113,24 @@ class AptInstallTests(unittest.TestCase):
         self.assertIn('poppler-utils', calls[-1])
         self.assertIn('ripgrep', calls[-1])
         self.assertEqual((sources, self.sleeps), ([], []))
+
+    def test_unrelated_microsoft_403_and_unsigned_feed_does_not_block_ubuntu_packages(self):
+        code, calls, sources = self.exercise([(100, MICROSOFT_403), (0, '')],
+                                             packages=['fonts-liberation', 'poppler-utils'])
+        self.assertEqual(code, 0, 'a refused third-party feed failed a job whose packages are Ubuntu packages')
+        self.assertIn('install', calls[1])
+        self.assertEqual((sources, self.sleeps), ([], []), 'no retries and no source changes')
+
+    def test_the_same_failure_on_an_ubuntu_source_stays_fatal(self):
+        code, calls, sources = self.exercise([(100, UBUNTU_UNSIGNED)])
+        self.assertEqual((code, sources, self.sleeps), (100, [], []))
+
+    def test_a_real_trust_failure_beside_a_refused_feed_stays_fatal(self):
+        for other in ['W: GPG error NO_PUBKEY 871920D1991BC93C', 'W: Hash Sum mismatch',
+                      'E: Could not get lock /var/lib/dpkg/lock']:
+            with self.subTest(other=other):
+                code, calls, sources = self.exercise([(100, MICROSOFT_403 + other + '\n')])
+                self.assertEqual((code, sources, self.sleeps), (100, [], []))
 
     def test_dns_and_unrouted_ipv6_update_failures_are_tolerated(self):
         dns = "E: Failed to fetch https://archive.ubuntu.com/dists/resolute/InRelease Temporary failure resolving 'archive.ubuntu.com'\n"

@@ -108,6 +108,10 @@ pub struct WaMessageMetadata {
     #[serde(default)]
     pub agent_outbound: Option<bool>,
 
+    /// Provider-verified alternate sender identity, used for LID messages.
+    #[serde(default)]
+    pub sender_alt: String,
+
     /// Message being quoted, or the target of a revoke event.
     #[serde(default)]
     pub quoted_message_id: String,
