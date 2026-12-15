@@ -171,24 +171,12 @@ Header `x-csrftoken` required. Response `id` on success; HTTP 400 with
 **Every comment goes through Discord approval** — there is no auto-post path
 (#19).
 
-### Browser posting (feed image) — `crates/augmentagent-browser-client`
+### Browser posting (retired)
 
-Instagram's feed-create endpoint (`/api/v1/media/configure/`) requires a
-multi-step rupload handshake with signed parameters that rotate aggressively
-and are the highest ban-risk surface. Per #50/#76 we therefore drive a real
-logged-in Chromium via the browser sidecar (Playwright/CDP) instead of the
-private upload API:
-
-1. `navigate https://www.instagram.com/`
-2. Click the **New post / Create** entry (selector registry, layered).
-3. CDP `setFileInputFiles` on the hidden `<input type=file>` (file chooser
-   never opens — this is why CDP, not a real OS dialog).
-4. Click **Next** past the crop step (×2: crop → filter → caption).
-5. Fill the caption contenteditable.
-6. **Share is gated by Discord approval** — the sidecar stops before the
-   final Share click until the approval handler fires.
-
-Reels, carousels, and stories are deferred (`Refs #76 — deferred`).
+Browser-driven feed posting (Playwright/CDP through the browser sidecar,
+#50/#76) was retired with the sidecar. Instagram posting and replies go
+through SocialAPI (`crates/augmentagent-channel-socialapi`). Jarvis's TabAgent
+tools do not offer file uploads, so TabAgent is not a posting path either.
 
 ---
 

@@ -3,7 +3,7 @@
 Go sidecar (`go.mau.fi/whatsmeow`) that owns the WhatsApp linked-device
 session. The Rust daemon talks to it via NDJSON over
 `${XDG_RUNTIME_DIR}/augmentagent/wa.sock` — same wire shape as the browser
-sidecar (`sidecars/browser/`).
+sidecar (#75 §6, since retired).
 
 Implements [#12](https://github.com/nolanmak/AugmentAgent/issues/12) (DM
 channel) and [#102](https://github.com/nolanmak/AugmentAgent/issues/102)

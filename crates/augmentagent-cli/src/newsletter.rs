@@ -20,6 +20,22 @@ const ACCOUNT: &str = augmentagent_auth::DEFAULT_ACCOUNT;
 /// The audience-approval / release / delivery-status endpoints require a
 /// distinct editorial credential; the research token cannot reach them.
 const EDITORIAL_ACCOUNT: &str = "editorial";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(75);
+
+#[derive(Debug)]
+pub(crate) struct NewsletterError {
+    pub(crate) code: &'static str,
+    pub(crate) http_status: Option<u16>,
+}
+
+impl std::fmt::Display for NewsletterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "NewsletterBuddy {} error", self.code)
+    }
+}
+
+impl std::error::Error for NewsletterError {}
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -716,7 +732,7 @@ fn readiness_task(task: &Value) -> Value {
     })
 }
 
-fn research_readiness(run: &Value, tasks: &Value) -> Readiness {
+fn run_readiness(run: &Value, tasks: &Value) -> Readiness {
     let evidence_ingested = run
         .get("evidenceIngested")
         .and_then(Value::as_bool)
@@ -780,6 +796,8 @@ struct Api {
     base: Url,
     token: String,
     client: Client,
+    #[cfg(test)]
+    timeouts: (Duration, Duration),
 }
 
 /// Load a NewsletterBuddy bearer token: an explicit private file
@@ -825,15 +843,40 @@ impl Api {
             &std::env::var("NEWSLETTERBUDDY_URL")
                 .context("NEWSLETTERBUDDY_URL is not configured")?,
         )?;
+        Self::with_production_timeouts(base, token)
+    }
+
+    fn with_production_timeouts(base: Url, token: String) -> Result<Self> {
+        Self::with_timeouts(base, token, CONNECT_TIMEOUT, TOTAL_TIMEOUT)
+    }
+
+    fn with_timeouts(
+        base: Url,
+        token: String,
+        connect_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Self> {
         Ok(Self {
             base,
             token,
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(75))
+                .connect_timeout(connect_timeout)
+                .timeout(total_timeout)
                 .build()?,
+            #[cfg(test)]
+            timeouts: (connect_timeout, total_timeout),
         })
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        base: Url,
+        token: String,
+        connect_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Self> {
+        Self::with_timeouts(base, token, connect_timeout, total_timeout)
     }
 
     async fn call(
@@ -847,6 +890,7 @@ impl Api {
             .base
             .join(path)
             .context("invalid NewsletterBuddy API path")?;
+        let is_delete = method == Method::DELETE;
         let mut request = self.client.request(method, url).bearer_auth(&self.token);
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key);
@@ -854,27 +898,208 @@ impl Api {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request
-            .send()
-            .await
-            .context("NewsletterBuddy unavailable; check NEWSLETTERBUDDY_URL and the server")?;
+        let response = request.send().await.map_err(|error| {
+            let code = if error.is_timeout() {
+                "timeout"
+            } else {
+                "unavailable"
+            };
+            NewsletterError {
+                code,
+                http_status: None,
+            }
+        })?;
         let status = response.status();
+        let http_error = |code: &'static str| NewsletterError {
+            code,
+            http_status: Some(status.as_u16()),
+        };
+        if status.is_redirection() {
+            return Err(http_error("redirect_refused").into());
+        }
+        if let Some(code) = match status.as_u16() {
+            401 => Some("unauthorized"),
+            403 => Some("forbidden"),
+            404 => Some("not_found"),
+            409 => Some("conflict"),
+            429 => Some("rate_limited"),
+            500..=599 => Some("server_error"),
+            _ => None,
+        } {
+            return Err(http_error(code).into());
+        }
         if status == reqwest::StatusCode::NO_CONTENT {
-            return Ok(json!({"cancelled": true}));
+            return if is_delete {
+                Ok(json!({"cancelled": true}))
+            } else {
+                Err(http_error("unexpected_empty_response").into())
+            };
         }
-        let value: Value = response
-            .json()
-            .await
-            .context("NewsletterBuddy returned non-JSON data")?;
         if !status.is_success() {
-            let code = value
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            bail!("NewsletterBuddy HTTP {}: {}", status.as_u16(), code);
+            return Err(http_error("http_error").into());
         }
-        Ok(value)
+        let bytes = response.bytes().await.map_err(|error| NewsletterError {
+            code: if error.is_timeout() {
+                "timeout"
+            } else {
+                "unavailable"
+            },
+            http_status: Some(status.as_u16()),
+        })?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            NewsletterError {
+                code: "invalid_json",
+                http_status: Some(status.as_u16()),
+            }
+            .into()
+        })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "class", rename_all = "snake_case")]
+enum CaptureClass {
+    Verified,
+    Unverified { missing: Vec<String> },
+    Failed,
+}
+
+fn non_empty_field(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+}
+
+fn artifact_hashes(capture: &Value) -> Vec<String> {
+    let mut hashes = capture
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|artifact| artifact.get("sha256").and_then(Value::as_str))
+        .filter(|hash| !hash.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    hashes.sort();
+    hashes.dedup();
+    hashes
+}
+
+fn classify_capture(capture: &Value) -> CaptureClass {
+    if matches!(
+        capture.get("status").and_then(Value::as_str),
+        Some("failed" | "failure")
+    ) {
+        return CaptureClass::Failed;
+    }
+
+    let mut missing = Vec::new();
+    if !non_empty_field(capture.get("taskId")) {
+        missing.push("taskId".to_owned());
+    }
+    if !non_empty_field(capture.get("sourceUrl")) {
+        missing.push("sourceUrl".to_owned());
+    }
+    if !capture
+        .get("retrievedAt")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty() && chrono::DateTime::parse_from_rfc3339(value).is_ok())
+    {
+        missing.push("retrievedAt".to_owned());
+    }
+    if !non_empty_field(capture.pointer("/worker/os")) {
+        missing.push("worker.os".to_owned());
+    }
+    if !non_empty_field(capture.pointer("/worker/backend")) {
+        missing.push("worker.backend".to_owned());
+    }
+    if artifact_hashes(capture).is_empty() {
+        missing.push("artifacts[].sha256".to_owned());
+    }
+
+    if missing.is_empty() {
+        CaptureClass::Verified
+    } else {
+        CaptureClass::Unverified { missing }
+    }
+}
+
+fn dedupe_captures(captures: &[Value]) -> Vec<Value> {
+    let mut deduplicated = Vec::new();
+    let mut positions: BTreeMap<_, usize> = BTreeMap::new();
+
+    for capture in captures {
+        let source_url = capture.get("sourceUrl").and_then(Value::as_str).filter(|url| !url.is_empty());
+        let hashes = artifact_hashes(capture);
+        let Some(source_url) = source_url.filter(|_| !hashes.is_empty()) else {
+            deduplicated.push(capture.clone());
+            continue;
+        };
+        let key = (source_url.to_owned(), hashes);
+        if let Some(&position) = positions.get(&key) {
+            if let Some(task_id) = capture.get("taskId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                if let Some(object) = deduplicated[position].as_object_mut() {
+                    let task_ids = object
+                        .entry("taskIds")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                        .expect("deduplicated capture task IDs");
+                    if !task_ids.iter().any(|id| id.as_str() == Some(task_id)) {
+                        task_ids.push(json!(task_id));
+                        task_ids.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut capture = capture.clone();
+        if let Some(task_id) = capture.get("taskId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned) {
+            if let Some(object) = capture.as_object_mut() {
+                object.insert("taskIds".to_owned(), json!([task_id]));
+            }
+        }
+        positions.insert(key, deduplicated.len());
+        deduplicated.push(capture);
+    }
+    deduplicated
+}
+
+fn research_readiness(captures: &[Value]) -> Value {
+    json!({
+        "ingestedEvidence": captures
+            .iter()
+            .filter(|capture| classify_capture(capture) == CaptureClass::Verified)
+            .count()
+    })
+}
+
+fn annotated_captures(captures: &[Value]) -> Vec<Value> {
+    dedupe_captures(captures)
+        .into_iter()
+        .map(|mut capture| {
+            let class = serde_json::to_value(classify_capture(&capture))
+                .expect("capture class serializes");
+            if let Some(object) = capture.as_object_mut() {
+                object.insert("captureClass".to_owned(), class);
+            }
+            capture
+        })
+        .collect()
+}
+
+fn displayed_captures(mut response: Value) -> Value {
+    if let Some(captures) = response.as_array() {
+        return Value::Array(annotated_captures(captures));
+    }
+    for field in ["captures", "tasks", "evidence", "items"] {
+        let Some(captures) = response.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        response[field] = Value::Array(annotated_captures(captures));
+        return response;
+    }
+    response
 }
 
 fn citation_check(draft: &Value, evidence: &Value) -> Value {
@@ -1151,7 +1376,7 @@ pub async fn run(command: &Command) -> Result<()> {
             )
             .await?;
             json!({
-                "readiness": research_readiness(&run_result, &tasks),
+                "readiness": run_readiness(&run_result, &tasks),
                 "run": run_result,
                 "tasks": tasks,
             })
@@ -1206,13 +1431,15 @@ pub async fn run(command: &Command) -> Result<()> {
         } => {
             let id = uuid(newsletter_id)?;
             let run = uuid(run_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),
-                None,
-                None,
+            displayed_captures(
+                api.call(
+                    Method::GET,
+                    &format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),
+                    None,
+                    None,
+                )
+                .await?,
             )
-            .await?
         }
         Command::BrowserTaskGet {
             newsletter_id,
@@ -1244,13 +1471,15 @@ pub async fn run(command: &Command) -> Result<()> {
         }
         Command::Evidence { newsletter_id } => {
             let id = uuid(newsletter_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/evidence"),
-                None,
-                None,
+            displayed_captures(
+                api.call(
+                    Method::GET,
+                    &format!("v1/newsletters/{id}/evidence"),
+                    None,
+                    None,
+                )
+                .await?,
             )
-            .await?
         }
         Command::Feedback {
             newsletter_id,
@@ -1492,7 +1721,248 @@ pub async fn run(command: &Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_missing_provenance_is_unverified_with_missing_fields() {
+        let capture = json!({
+            "taskId": "task-a",
+            "sourceUrl": "https://news.example/article",
+            "retrievedAt": "2026-01-02T03:04:05Z",
+            "worker": { "os": "linux" }
+        });
+
+        assert_eq!(
+            classify_capture(&capture),
+            CaptureClass::Unverified {
+                missing: vec!["worker.backend".into(), "artifacts[].sha256".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn capture_requires_valid_retrieval_provenance() {
+        let mut capture = verified_capture("task-a", "https://news.example/article");
+        capture["retrievedAt"] = json!("not-a-timestamp");
+
+        assert_eq!(
+            classify_capture(&capture),
+            CaptureClass::Unverified {
+                missing: vec!["retrievedAt".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn duplicate_captures_collapse_and_keep_task_ids() {
+        let captures = vec![
+            json!({"taskId": "task-a", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "first"}, {"sha256": "second"}]}),
+            json!({"taskId": "task-b", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "second"}, {"sha256": "first"}, {"sha256": "first"}]}),
+        ];
+
+        let deduplicated = dedupe_captures(&captures);
+
+        assert_eq!(deduplicated.len(), 1);
+        assert_eq!(deduplicated[0]["taskIds"], json!(["task-a", "task-b"]));
+    }
+
+    #[test]
+    fn duplicate_capture_task_ids_are_deterministic() {
+        let captures = vec![
+            json!({"taskId": "task-b", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "artifact"}]}),
+            json!({"taskId": "task-a", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "artifact"}]}),
+        ];
+
+        let deduplicated = dedupe_captures(&captures);
+
+        assert_eq!(deduplicated[0]["taskIds"], json!(["task-a", "task-b"]));
+    }
+
+    #[test]
+    fn readiness_ignores_unverified_captures() {
+        let captures = vec![
+            verified_capture("task-a", "https://news.example/verified"),
+            json!({"taskId": "task-b", "sourceUrl": "https://news.example/incomplete"}),
+            json!({"status": "failed", "taskId": "task-c"}),
+        ];
+
+        assert_eq!(research_readiness(&captures), json!({"ingestedEvidence": 1}));
+    }
+
+    #[test]
+    fn displayed_capture_arrays_are_classified_and_deduplicated() {
+        let response = displayed_captures(json!({"captures": [
+            verified_capture("task-a", "https://news.example/article"),
+            verified_capture("task-b", "https://news.example/article"),
+            json!({"status": "failed", "taskId": "task-c"})
+        ]}));
+
+        assert_eq!(response["captures"].as_array().unwrap().len(), 2);
+        assert_eq!(response["captures"][0]["taskIds"], json!(["task-a", "task-b"]));
+        assert_eq!(response["captures"][0]["captureClass"]["class"], "verified");
+        assert_eq!(response["captures"][1]["captureClass"]["class"], "failed");
+    }
+
+    fn verified_capture(task_id: &str, source_url: &str) -> Value {
+        json!({
+            "taskId": task_id,
+            "sourceUrl": source_url,
+            "retrievedAt": "2026-01-02T03:04:05Z",
+            "worker": {"os": "linux", "backend": "browser"},
+            "artifacts": [{"sha256": "artifact"}]
+        })
+    }
+
     use super::*;
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert!(count > 0);
+            bytes.extend_from_slice(&buffer[..count]);
+            if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                return;
+            }
+        }
+    }
+
+    fn test_api(address: std::net::SocketAddr, timeout: Duration) -> Api {
+        Api::for_test(
+            validated_url(&format!("http://{address}")).unwrap(),
+            "test-token".into(),
+            timeout,
+            timeout,
+        )
+        .unwrap()
+    }
+
+    fn newsletter_error(error: anyhow::Error) -> NewsletterError {
+        error.downcast::<NewsletterError>().unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_failures_map_to_stable_codes_with_one_attempt() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use tokio::io::AsyncWriteExt;
+
+        let cases = [
+            (401, "unauthorized"),
+            (403, "forbidden"),
+            (404, "not_found"),
+            (409, "conflict"),
+            (422, "http_error"),
+            (429, "rate_limited"),
+            (500, "server_error"),
+            (204, "unexpected_empty_response"),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let responder = tokio::spawn(async move {
+            for (status, _) in cases {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut socket).await;
+                let body = if status == 500 { "<html>bad gateway</html>" } else { "{}" };
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let api = test_api(address, Duration::from_secs(1));
+        for (status, code) in cases {
+            let error = newsletter_error(api.call(Method::POST, "test", None, None).await.unwrap_err());
+            assert_eq!(error.code, code);
+            assert_eq!(error.http_status, Some(status));
+        }
+        assert_eq!(
+            api.call(Method::DELETE, "test", None, None).await.unwrap(),
+            json!({"cancelled": true})
+        );
+        responder.await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), cases.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn transport_failures_map_to_unavailable_and_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_address = closed.local_addr().unwrap();
+        drop(closed);
+        let error = newsletter_error(test_api(closed_address, Duration::from_millis(200))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(error.http_status, None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stalled = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let error = newsletter_error(test_api(address, Duration::from_millis(200))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "timeout");
+        stalled.await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json").await.unwrap();
+        });
+        let error = newsletter_error(test_api(address, Duration::from_secs(1))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "invalid_json");
+        assert_eq!(error.http_status, Some(200));
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_to_other_origin_is_refused_without_forwarding_bearer() {
+        use tokio::io::AsyncWriteExt;
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_address = origin.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_address}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let error = newsletter_error(test_api(origin_address, Duration::from_secs(1))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "redirect_refused");
+        assert_eq!(error.http_status, Some(307));
+        responder.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(200), target.accept()).await.is_err());
+    }
+
+    #[test]
+    fn production_timeout_configuration_uses_named_bounds() {
+        let api = Api::with_production_timeouts(
+            validated_url("http://127.0.0.1:1").unwrap(),
+            "test-token".into(),
+        )
+        .unwrap();
+
+        assert_eq!(api.timeouts, (CONNECT_TIMEOUT, TOTAL_TIMEOUT));
+        assert_eq!(
+            (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
+            (Duration::from_secs(10), Duration::from_secs(75))
+        );
+    }
 
     #[test]
     fn readiness_is_pending_while_a_browser_task_is_queued() {
@@ -1500,7 +1970,7 @@ mod tests {
         let tasks = json!({"tasks": [{"id": "browser-1", "status": "queued"}]});
 
         assert_eq!(
-            research_readiness(&run, &tasks),
+            run_readiness(&run, &tasks),
             Readiness::Pending {
                 waiting: vec![json!({"id": "browser-1", "status": "queued"})],
             }
@@ -1512,9 +1982,9 @@ mod tests {
         let run = json!({"status": "completed", "evidenceIngested": true});
         let tasks = json!({"tasks": [{"id": "browser-1", "status": "completed"}]});
 
-        assert_eq!(research_readiness(&run, &tasks), Readiness::Ready);
+        assert_eq!(run_readiness(&run, &tasks), Readiness::Ready);
         assert_eq!(
-            research_readiness(&json!({"status": "completed"}), &tasks),
+            run_readiness(&json!({"status": "completed"}), &tasks),
             Readiness::Pending { waiting: vec![] }
         );
     }
@@ -1528,26 +1998,26 @@ mod tests {
         ]});
 
         assert_eq!(
-            research_readiness(&run, &terminal),
+            run_readiness(&run, &terminal),
             Readiness::Partial {
                 failed: vec![json!({"id": "browser-1", "status": "failed"})],
                 cancelled: vec![json!({"id": "browser-2", "status": "cancelled"})],
             }
         );
         assert_eq!(
-            research_readiness(&run, &json!([{"id": "browser-3", "status": "mystery"}])),
+            run_readiness(&run, &json!([{"id": "browser-3", "status": "mystery"}])),
             Readiness::Pending {
                 waiting: vec![json!({"id": "browser-3", "status": "mystery"})],
             }
         );
         assert_eq!(
-            research_readiness(&run, &json!({"tasks": [{"id": "browser-4"}]})),
+            run_readiness(&run, &json!({"tasks": [{"id": "browser-4"}]})),
             Readiness::Pending {
                 waiting: vec![json!({"id": "browser-4", "status": null})],
             }
         );
         assert_eq!(
-            research_readiness(&run, &json!({"tasks": {}})),
+            run_readiness(&run, &json!({"tasks": {}})),
             Readiness::Pending {
                 waiting: vec![json!({"id": null, "status": null})],
             }
@@ -1890,6 +2360,7 @@ mod tests {
             base: validated_url(&format!("http://{address}")).unwrap(),
             token: "test-secret".into(),
             client: Client::new(),
+            timeouts: (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
         };
 
         let task = api.call(Method::GET, "v1/tasks/synthetic", None, None).await.unwrap();
@@ -2033,6 +2504,7 @@ mod tests {
             base: validated_url(&format!("http://{address}")).unwrap(),
             token: "test-secret".into(),
             client: Client::new(),
+            timeouts: (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
         };
         let value = api
             .call(

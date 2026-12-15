@@ -106,7 +106,31 @@ class EvalAskEffortTest(unittest.TestCase):
         self.cases = inside
         out = self.run_cli()
         self.assertNotEqual(out.returncode, 0)
-        self.assertIn("outside the repository", out.stderr)
+        self.assertIn("could be committed", out.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_cases_in_an_ignored_folder_of_the_checkout_are_allowed(self):
+        # The private wiki is a separate repo nested in the checkout and
+        # ignored by it; the public repo can never commit a file there.
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / ".gitignore").write_text("wiki/*\n")
+        inside = self.repo / "wiki" / "evals" / "cases.json"
+        inside.parent.mkdir(parents=True)
+        inside.write_text(json.dumps(CASES))
+        self.cases = inside
+        out = self.run_cli("--levels", "default")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_cases_the_checkout_could_commit_are_still_refused(self):
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / ".gitignore").write_text("wiki/*\n")
+        inside = self.repo / "eval" / "cases.json"
+        inside.parent.mkdir(parents=True)
+        inside.write_text(json.dumps(CASES))
+        self.cases = inside
+        out = self.run_cli()
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("could be committed", out.stderr)
         self.assertFalse(self.log.exists())
 
     def test_an_active_claude_latch_stops_before_any_run(self):

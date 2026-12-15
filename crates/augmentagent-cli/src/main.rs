@@ -41,6 +41,7 @@ mod deferred_filing;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
+mod web_inbox;
 mod web_loop_commands;
 mod person_consolidate_cmd;
 mod person_suggest;
@@ -57,6 +58,7 @@ mod discord_phone;
 mod computer_tool;
 mod tabagent_handoff;
 mod tabagent_tool;
+mod discord_live;
 #[cfg(test)]
 mod provider_channel_tests;
 #[cfg(test)]
@@ -77,6 +79,8 @@ mod web_turn_runner_tests;
 mod web_command_tests;
 #[cfg(test)]
 mod web_surface_action_tests;
+#[cfg(test)]
+mod web_inbox_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
@@ -141,6 +145,34 @@ use augmentagent_store::email_guards::EmailGuard;
 use augmentagent_store::{ActionStatus, GmailRateRefusal, Store, TriageResult};
 use async_trait::async_trait;
 
+struct DiscordLatchNoticeSink {
+    broker: Arc<dyn ApprovalBroker>,
+}
+
+#[async_trait]
+impl latch_notices::NoticeSink for DiscordLatchNoticeSink {
+    async fn post(&self, text: &str) -> Result<()> {
+        let notice = augmentagent_store::Email {
+            attachments: Vec::new(),
+            to: String::new(),
+            cc: String::new(),
+            message_id: "reasoner-latch-notice".into(),
+            thread_id: None,
+            from: "reasoner".into(),
+            subject: "Reasoner availability changed".into(),
+            body: text.into(),
+            date: String::new(),
+            account_entity_id: None,
+            platform: "daemon".into(),
+            kind: "reasoner_latch_notice".into(),
+        };
+        self.broker
+            .post_flag_notice(&notice, text)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+}
+
 mod whatsapp_history;
 mod whatsapp_phone;
 mod socialapi_compose_identity;
@@ -153,9 +185,11 @@ mod triage_prefilter_cmd;
 mod apple_notes;
 mod imessage_send;
 mod imessage_owner;
+mod whatsapp_owner;
 mod imessage_compose;
 mod whatsapp_compose;
 mod owner_alerts;
+mod latch_notices;
 mod autopr_eval;
 mod autopr_health;
 mod session_reap;
@@ -216,6 +250,7 @@ mod doctor;
 mod env_cfg;
 mod gmail_attach;
 mod google_cmd;
+mod gateway_cmd;
 mod gdrive_query;
 mod repo_docs;
 mod wiki_attach;
@@ -229,6 +264,7 @@ mod ops_archive;
 mod newsletter;
 mod notify;
 mod loop_cmd;
+mod inbound_cmd;
 mod loops;
 mod platform;
 mod research;
@@ -281,6 +317,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Gateway settings for interactive native CLI wrappers.
+    Gateway {
+        #[command(subcommand)]
+        op: gateway_cmd::Command,
+    },
     /// Research and draft newsletters through NewsletterBuddy.
     Newsletter {
         #[command(subcommand)]
@@ -375,6 +416,11 @@ enum Cmd {
     Wiki {
         #[command(subcommand)]
         op: WikiOp,
+    },
+    /// Read-only guides for conversation recall.
+    Recall {
+        #[command(subcommand)]
+        op: RecallOp,
     },
     /// FlyOnTheWall meeting transcripts (#915).
     Transcripts {
@@ -485,6 +531,12 @@ enum Cmd {
     Journal {
         #[command(subcommand)]
         op: JournalOp,
+    },
+    /// Inbound trust (docs/INBOUND-TRUST.md): withheld messages, owner
+    /// overrides, the backfill, and the hook acting agents run.
+    Inbound {
+        #[command(subcommand)]
+        op: inbound_cmd::Op,
     },
     /// iMessage history bundle → KB (#882). Opt-in: inert unless
     /// AUGMENTAGENT_IMESSAGE_REPO_DIR points at the bundle repo.
@@ -618,12 +670,6 @@ enum Cmd {
     Proactive {
         #[command(subcommand)]
         op: ProactiveOp,
-    },
-    /// Headless-browser client (CDP-driven Chromium) for channels that fall
-    /// back to DOM automation. All ops stubs in foundation/swarm-v1.
-    Browser {
-        #[command(subcommand)]
-        op: BrowserOp,
     },
     /// Render a vertical (1080x1920) branded short-card mp4 from JSON props
     /// via the Remotion renderer sidecar (Phase 0 — see docs/REMOTION.md).
@@ -992,8 +1038,7 @@ enum Cmd {
         json: bool,
     },
     /// #6 — install a component by shelling out to the matching
-    /// `scripts/install-*.sh` (or the systemd unit-template copy for
-    /// `browser-sidecar`). Idempotent — re-running is safe.
+    /// `scripts/install-*.sh`. Idempotent — re-running is safe.
     ///
     /// Each component subcommand accepts `--rebuild` (cargo + npm build
     /// before the install script) and `--json` (suppress live stream, emit
@@ -1078,7 +1123,7 @@ enum Cmd {
         #[command(subcommand)]
         op: service::ServiceOp,
         /// Unit alias: `daemon` (default) | `dashboard` | `updater` | `digest`
-        /// | `tone-refresh` | `browser-sidecar` | `tenant:<name>` | `all`, or
+        /// | `tone-refresh` | `tenant:<name>` | `all`, or
         /// a full systemd unit name (e.g. `augmentagent-digest.timer`).
         #[arg(long, default_value = "daemon")]
         unit: String,
@@ -1115,8 +1160,7 @@ enum Cmd {
         refresh: bool,
     },
     /// #6 — uninstall a component by shelling out to the matching
-    /// `scripts/uninstall-*.sh` (or undoing the systemd unit-file copy for
-    /// `browser-sidecar`). Idempotent — safe on a never-installed system.
+    /// `scripts/uninstall-*.sh`. Idempotent — safe on a never-installed system.
     ///
     /// Each component subcommand accepts `--json` (suppress live stream,
     /// emit a single JSON summary).
@@ -2459,34 +2503,6 @@ enum ProactiveOp {
 }
 
 #[derive(Subcommand)]
-enum BrowserOp {
-    /// Start the browser sidecar stack (Xvfb + Chromium + Python sidecar)
-    /// via systemd, or (macOS) the Chromium + sidecar launchd agents from
-    /// `install browser-sidecar`. Idempotent.
-    Start,
-    /// Stop the browser sidecar stack.
-    Stop,
-    /// Import cookies from the local Chrome profile into the managed jar.
-    /// Stub — wire when the cookie-jar story lands (out of scope for #75 v0).
-    ImportCookies {
-        #[arg(long)]
-        profile: Option<String>,
-    },
-    /// Probe the sidecar (`ping`) and print connection info.
-    Status {
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        json: bool,
-    },
-    /// Run the §10 acceptance test: navigate twitter.com, screenshot, and
-    /// check for a logged-in DOM marker. Pass criterion = the spike works.
-    AcceptanceTest {
-        /// Where to save the screenshot.
-        #[arg(long, default_value = "/tmp/twitter-acceptance.png")]
-        out: PathBuf,
-    },
-}
-
-#[derive(Subcommand)]
 enum SlackOp {
     /// Validate + persist Slack auth JSON to Keychain. Keyed by team_id so
     /// multiple workspaces can coexist.
@@ -3531,6 +3547,21 @@ enum WikiOp {
 }
 
 #[derive(Subcommand)]
+enum RecallOp {
+    /// Print the recall-tool selection and usage guide.
+    Guide,
+}
+
+fn recall_guide() -> &'static str {
+    include_str!("../../../schema/recall-guide.md")
+}
+
+fn print_recall_guide(mut writer: impl std::io::Write) -> Result<()> {
+    std::io::Write::write_all(&mut writer, recall_guide().as_bytes())?;
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum RatelimitOp {
     /// Dump rate_events for one account in `[since, until]`. The artifact
     /// you'd attach to a LinkedIn / X appeal. Defaults to the last 7 days
@@ -3673,9 +3704,23 @@ enum SessionOp {
     },
 }
 
+/// The database the daemon uses, absolute, for tool subprocesses (the
+/// inbound hook) that run with another working directory.
+fn daemon_db_path() -> PathBuf {
+    let db = std::env::var("AUGMENTAGENT_DB").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("data.db"));
+    if db.is_absolute() {
+        db
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(&db)).unwrap_or(db)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Recall { op: RecallOp::Guide } = cli.cmd {
+        return print_recall_guide(std::io::stdout().lock());
+    }
     if let Cmd::Imessage { op: ImessageOp::Alerts { op: owner_alerts::Op::Calibrate { ref input } } } = cli.cmd {
         return owner_alerts::calibrate(input);
     }
@@ -3782,6 +3827,9 @@ async fn main() -> Result<()> {
     }
     if let Cmd::AutoPrWorker { dry_run } = cli.cmd {
         return autoship_worker::run(std::env::current_dir()?, dry_run).await;
+    }
+    if let Cmd::Gateway { ref op } = cli.cmd {
+        return gateway_cmd::run(op.clone());
     }
     if let Cmd::ComposioAuthTool = cli.cmd {
         return composio_auth_tool::serve().await;
@@ -4603,6 +4651,15 @@ async fn main() -> Result<()> {
             });
             // Collect the enabled channels' runners + optional digest scheduler.
             let mut tasks: Vec<Tracked> = Vec::new();
+            if !dry_run {
+                let sink = Arc::new(DiscordLatchNoticeSink {
+                    broker: Arc::clone(&broker),
+                });
+                track(
+                    &mut tasks,
+                    tokio::spawn(latch_notices::LatchWatcher::system(sink).run(shutdown.clone())),
+                );
+            }
             // The phone transport is stopped last, after the other runners drain
             // (`drain_then_stop_phone`), so Twilio webhooks are answered during a stop.
             let mut phone_task = None;
@@ -5227,7 +5284,7 @@ async fn main() -> Result<()> {
                 let nudge = Arc::new(augmentagent_approval_discord::NudgeScheduler::new(
                     Arc::clone(&store),
                     Arc::clone(&broker),
-                ));
+                ).with_time_check(augmentagent_channel_core::stale_time::card_time_warnings));
                 if let Some(ref approver) = approver {
                     approver
                         .nudge
@@ -5251,10 +5308,23 @@ async fn main() -> Result<()> {
                     std::env::var("DISCORD_BOT_TOKEN").ok(),
                     cli.wiki_dir.clone(),
                 ) {
-                    (token, Some(wiki_root)) if token.is_some() || slack_ready => {
+                    (token, Some(wiki_root)) if token.is_some() || slack_ready || augmentagent_channel_whatsapp::control_enabled() => {
                         use augmentagent_channel_slack::commands::{
                             SlackLoopPoster, SurfaceGatedRunner, SurfaceLoopPoster,
                         };
+                        use augmentagent_channel_whatsapp::loop_delivery::{
+                            WhatsappAwareLoopPoster, WhatsappAwareRunner, WhatsappLoopPoster,
+                        };
+                        let whatsapp_ready = augmentagent_channel_whatsapp::control_enabled();
+                        let whatsapp_poster = if whatsapp_ready {
+                            let (events_tx, _events_rx) = tokio::sync::mpsc::channel(1);
+                            match augmentagent_channel_whatsapp::WaClient::connect(
+                                augmentagent_channel_whatsapp::default_socket_path(), events_tx,
+                            ).await {
+                                Ok(client) => Some(Arc::new(WhatsappLoopPoster::new(client, Arc::clone(&store))) as Arc<dyn LoopPoster>),
+                                Err(e) => { warn!("WhatsApp loop delivery unavailable: {e}"); None }
+                            }
+                        } else { None };
                         let loop_wiki_root = wiki_root.clone();
                         let repo_root = std::env::current_dir()
                             .unwrap_or_else(|_| PathBuf::from("."));
@@ -5272,10 +5342,15 @@ async fn main() -> Result<()> {
                                 allowed_owner_id: std::env::var("DISCORD_ALLOWED_USER_ID").ok(),
                             }),
                         };
-                        let runner = Arc::new(SurfaceGatedRunner {
-                            inner,
+                        let surface_runner: Arc<dyn LoopRunner> = Arc::new(SurfaceGatedRunner {
+                            inner: Arc::clone(&inner),
                             slack: slack_ready,
                             discord: token.is_some(),
+                        });
+                        let runner: Arc<dyn LoopRunner> = Arc::new(WhatsappAwareRunner {
+                            whatsapp: whatsapp_ready,
+                            inner,
+                            other: surface_runner,
                         });
                         let surfaces = Arc::new(SurfaceLoopPoster {
                             slack: slack_ready.then(|| {
@@ -5292,7 +5367,10 @@ async fn main() -> Result<()> {
                         // post back into that thread.
                         let poster = Arc::new(augmentagent_approval_discord::WebAwareLoopPoster::new(
                             Arc::clone(&store),
-                            Some(surfaces as Arc<dyn LoopPoster>),
+                            Some(Arc::new(WhatsappAwareLoopPoster {
+                                whatsapp: whatsapp_poster,
+                                other: surfaces as Arc<dyn LoopPoster>,
+                            }) as Arc<dyn LoopPoster>),
                         ));
                         // #2246 — loops may read their instructions from the
                         // wiki and email findings to allowlisted owner addresses.
@@ -5348,6 +5426,24 @@ async fn main() -> Result<()> {
                 // staleness in #449. Opt out with
                 // AUGMENTAGENT_OUTBOUND_OBSERVER=0. Self-disables on
                 // Gmail-less ("--no-email") tenants.
+                // Inbound trust D4 — re-classify verdicts from an older
+                // classifier version (and anything never classified) once per
+                // start, off the async runtime; resumable because it selects
+                // only stale rows. Also prunes 90-day-old link provenance.
+                {
+                    let sweep_store = Arc::clone(&store);
+                    tokio::task::spawn_blocking(move || {
+                        match inbound_cmd::backfill(&sweep_store, 365, true, None) {
+                            Ok((g, i)) if g + i > 0 => info!(gmail = g, imessage = i, "inbound trust: startup sweep classified messages"),
+                            Ok(_) => {}
+                            Err(e) => warn!("inbound trust: startup sweep failed: {e:#}"),
+                        }
+                        let cutoff = chrono::Utc::now().timestamp_millis() - 90 * 86_400_000;
+                        if let Err(e) = sweep_store.prune_link_provenance(cutoff) {
+                            warn!("inbound trust: provenance prune failed: {e:#}");
+                        }
+                    });
+                }
                 let outbound_enabled = std::env::var("AUGMENTAGENT_OUTBOUND_OBSERVER")
                     .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                     .unwrap_or(true);
@@ -5460,6 +5556,7 @@ async fn main() -> Result<()> {
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
+        Cmd::Recall { .. } => unreachable!("handled before database initialization"),
         Cmd::Digest {
             since,
             post_discord,
@@ -6021,6 +6118,7 @@ async fn main() -> Result<()> {
         Cmd::WhatsappHistory { op } => whatsapp_history::policy_command(&store, &op),
         Cmd::Messages { op } => messages_cmd::run(store, op, cli.wiki_dir.clone()).await,
         Cmd::Embeddings { op } => embeddings_cmd::run(store, op).await,
+        Cmd::Inbound { op } => inbound_cmd::run(&store, op).await,
         Cmd::TriageCalibration { op } => self_improve::triage_calibration::run(store, op).await,
         Cmd::TriagePrefilter { op } => triage_prefilter_cmd::run(store, op).await,
         Cmd::Uploads { op } => uploads_cmd::run(op).await,
@@ -6469,17 +6567,6 @@ async fn main() -> Result<()> {
                 run_proactive_dismiss(Arc::clone(&store), id.clone())
             }
         },
-        Cmd::Browser { op } => match op {
-            BrowserOp::Start => run_browser_start().await,
-            BrowserOp::Stop => run_browser_stop().await,
-            BrowserOp::Status { json } => run_browser_status(json).await,
-            BrowserOp::AcceptanceTest { out } => run_browser_acceptance(out).await,
-            BrowserOp::ImportCookies { .. } => {
-                // Out of scope for #75 v0 — cookie jar lands later (depends
-                // on the persistent profile having been logged-in via VNC).
-                unimplemented!("cookie import deferred — see follow-up to #75")
-            }
-        },
         Cmd::Render { props, out, codec } => run_render(props, out, codec).await,
         Cmd::Tone { op } => match op {
             ToneOp::Backfill { account, limit, since } => {
@@ -6703,6 +6790,7 @@ async fn main() -> Result<()> {
         Cmd::TabagentTool { ref session, ref tools } => tabagent_tool::serve(session, tools).await,
         Cmd::TabagentHandoffUrl => tabagent_handoff::print_url(),
         Cmd::ComposioAuthTool => composio_auth_tool::serve().await,
+        Cmd::Gateway { ref op } => gateway_cmd::run(op.clone()),
         Cmd::VoiceTool => voice_tool::serve(),
         Cmd::PhoneTool => Ok(augmentagent_phone::mcp::serve()?),
         Cmd::Phone { op: PhoneOp::Metrics { last } } => phone_metrics::run(&store, last),
@@ -7252,214 +7340,6 @@ fn indent_body(body: &str, cols: usize) -> String {
         .map(|l| format!("{pad}{l}"))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-// ---------------------------------------------------------------------------
-// Browser sidecar CLI handlers (issue #75 v0).
-//
-// `start`/`stop`/`status` are thin systemd wrappers; `acceptance-test` does
-// the §10 round-trip through the sidecar. `import-cookies` is unimplemented
-// — deferred to a follow-up issue.
-// ---------------------------------------------------------------------------
-
-const BROWSER_UNITS: &[&str] = &[
-    "augmentagent-xvfb.service",
-    "augmentagent-chromium.service",
-    "augmentagent-browser-sidecar.service",
-];
-
-/// #1079 — macOS has a real display, so its stack has no Xvfb job.
-const BROWSER_UNITS_LAUNCHD: &[&str] = &[
-    "augmentagent-chromium.service",
-    "augmentagent-browser-sidecar.service",
-];
-
-fn browser_units() -> &'static [&'static str] {
-    if platform::ServiceManager::detect().is_launchd() {
-        BROWSER_UNITS_LAUNCHD
-    } else {
-        BROWSER_UNITS
-    }
-}
-
-fn run_systemctl(args: &[&str]) -> Result<std::process::Output> {
-    use std::process::Command;
-    let out = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to spawn systemctl --user {}", args.join(" ")))?;
-    Ok(out)
-}
-
-async fn run_browser_start() -> Result<()> {
-    if platform::ServiceManager::detect().is_launchd() {
-        for unit in BROWSER_UNITS_LAUNCHD {
-            service::run_service(service::ServiceOp::Start, unit, false).await?;
-            println!("started {unit}");
-        }
-        println!(
-            "\nchromium + sidecar agents up. socket: {:?}",
-            augmentagent_browser_client::default_socket_path()
-        );
-        println!("if this is a fresh profile: complete one-time login per sidecars/browser/README.md");
-        return Ok(());
-    }
-    for unit in BROWSER_UNITS {
-        let out = run_systemctl(&["start", unit])?;
-        if !out.status.success() {
-            eprintln!(
-                "systemctl start {unit} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            return Err(anyhow::anyhow!("systemctl start {unit} failed"));
-        }
-        println!("started {unit}");
-    }
-    println!(
-        "\nall three units up. socket: {:?}",
-        augmentagent_browser_client::default_socket_path()
-    );
-    println!("if this is a fresh profile: complete one-time login per sidecars/browser/README.md");
-    Ok(())
-}
-
-async fn run_browser_stop() -> Result<()> {
-    if platform::ServiceManager::detect().is_launchd() {
-        for unit in BROWSER_UNITS_LAUNCHD.iter().rev() {
-            match service::run_service(service::ServiceOp::Stop, unit, false).await {
-                Ok(()) => println!("stopped {unit}"),
-                Err(e) => eprintln!("stop {unit} failed (continuing): {e:#}"),
-            }
-        }
-        return Ok(());
-    }
-    // Stop in reverse order so dependents go down first.
-    for unit in BROWSER_UNITS.iter().rev() {
-        let out = run_systemctl(&["stop", unit])?;
-        if !out.status.success() {
-            eprintln!(
-                "systemctl stop {unit} failed (continuing): {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        } else {
-            println!("stopped {unit}");
-        }
-    }
-    Ok(())
-}
-
-async fn run_browser_status(json: bool) -> Result<()> {
-    use augmentagent_browser_client::{default_socket_path, BrowserClient};
-
-    let mut units_state = Vec::new();
-    for unit in browser_units() {
-        let state = if platform::ServiceManager::detect().is_launchd() {
-            match platform::unit_is_active(unit) {
-                Some(true) => "active",
-                Some(false) => "inactive",
-                None => "unknown",
-            }
-            .to_string()
-        } else {
-            let out = run_systemctl(&["is-active", unit])?;
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        units_state.push((*unit, state));
-    }
-
-    let sock = default_socket_path();
-    let sock_exists = sock.exists();
-    let mut ping_ok = false;
-    let mut ping_err: Option<String> = None;
-    if sock_exists {
-        match BrowserClient::connect(&sock).await {
-            Ok(client) => match client.ping().await {
-                Ok(()) => ping_ok = true,
-                Err(e) => ping_err = Some(e.to_string()),
-            },
-            Err(e) => ping_err = Some(e.to_string()),
-        }
-    } else {
-        ping_err = Some(format!("socket not present at {:?}", sock));
-    }
-
-    if json {
-        let body = serde_json::json!({
-            "units": units_state.iter().map(|(u, s)| {
-                serde_json::json!({"unit": u, "state": s})
-            }).collect::<Vec<_>>(),
-            "socket": sock.to_string_lossy(),
-            "socket_exists": sock_exists,
-            "ping_ok": ping_ok,
-            "ping_error": ping_err,
-        });
-        println!("{}", serde_json::to_string_pretty(&body)?);
-    } else {
-        for (u, s) in &units_state {
-            println!("{u}: {s}");
-        }
-        println!("socket: {} (exists={})", sock.display(), sock_exists);
-        if ping_ok {
-            println!("ping: OK");
-        } else if let Some(e) = ping_err {
-            println!("ping: FAIL — {e}");
-        }
-    }
-    Ok(())
-}
-
-async fn run_browser_acceptance(out_path: PathBuf) -> Result<()> {
-    use augmentagent_browser_client::{default_socket_path, BrowserClient};
-
-    let sock = default_socket_path();
-    println!("connecting to sidecar at {}", sock.display());
-    let client = BrowserClient::connect(&sock).await.with_context(|| {
-        format!(
-            "connect failed — is augmentagent-browser-sidecar.service running? socket: {}",
-            sock.display()
-        )
-    })?;
-
-    println!("ping...");
-    client.ping().await.context("ping failed")?;
-
-    println!("navigate https://twitter.com");
-    if let Err(e) = client.navigate("https://twitter.com").await {
-        if e.is_auth_required() {
-            println!(
-                "FAIL — AuthRequired: complete one-time login per sidecars/browser/README.md"
-            );
-            return Err(anyhow::anyhow!("auth required"));
-        }
-        return Err(e).context("navigate failed");
-    }
-
-    println!("screenshot -> {}", out_path.display());
-    let _bytes = client
-        .screenshot(&out_path)
-        .await
-        .context("screenshot failed")?;
-
-    println!("evaluate logged-in DOM marker");
-    let v = client
-        .evaluate(
-            "!!document.querySelector(\"[data-testid='SideNav_AccountSwitcher_Button']\")",
-        )
-        .await
-        .context("evaluate failed")?;
-    let logged_in = v.as_bool().unwrap_or(false);
-    if logged_in {
-        println!("PASS — screenshot at {}", out_path.display());
-        Ok(())
-    } else {
-        println!(
-            "FAIL — logged-out DOM. Complete one-time login per sidecars/browser/README.md\n\
-             screenshot saved to {} for inspection.",
-            out_path.display()
-        );
-        Err(anyhow::anyhow!("not logged in"))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8449,6 +8329,7 @@ async fn run_gmail_compose(
     let cc = normalize_recipients("--cc", &cc)?;
     let bcc = normalize_recipients("--bcc", &bcc)?;
     let body = read_body(body, body_file)?;
+    inbound_cmd::refuse_low_trust_links(&store, &format!("{subject}\n{body}"))?;
     // #994 — the inbound is read here, ahead of the body gate, so a reply
     // is held to the recipient's own casing before any Gmail write.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
@@ -10824,6 +10705,19 @@ async fn run_digest(
         Ok(None) => {}
         Err(error) => warn!("LinkedIn session state unavailable for the digest: {error:#}"),
     }
+    // Inbound trust D15 — appended after composition, like the LinkedIn
+    // line: counts only, so no attacker-written text reaches the digest model.
+    match store.quarantined_counts_since(since_ms) {
+        Ok((junk, scam)) if junk + scam > 0 => {
+            let mut line = format!("{} messages withheld ({junk} junk, {scam} possible scam); run `augmentagent inbound list`.", junk + scam);
+            if scam > 0 {
+                line = format!("⚠ {line} Possible scams: `augmentagent inbound list --level scam`.");
+            }
+            digest = format!("{}\n\n{line}", digest.trim_end());
+        }
+        Ok(_) => {}
+        Err(error) => warn!("inbound trust counts unavailable for the digest: {error:#}"),
+    }
 
     println!("{digest}");
 
@@ -10978,6 +10872,21 @@ fn read_wiki_question(mut reader: impl std::io::Read) -> Result<String> {
     anyhow::ensure!(question.len() as u64 <= MAX_QUESTION_BYTES, "wiki question exceeds size limit");
     anyhow::ensure!(!question.trim().is_empty(), "wiki question is required");
     Ok(question)
+}
+
+#[cfg(test)]
+mod recall_guide_tests {
+    use super::*;
+
+    #[test]
+    fn recall_guide_parses_and_uses_compiled_schema() {
+        let cli = Cli::try_parse_from(["augmentagent", "recall", "guide"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Recall { op: RecallOp::Guide }));
+
+        let mut output = Vec::new();
+        print_recall_guide(&mut output).unwrap();
+        assert_eq!(output, include_str!("../../../schema/recall-guide.md").as_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -13145,6 +13054,9 @@ impl QueryHandler for WikiQuerier {
         self.running_text_turns.get(session).map(|r|r.cancel.clone())
     }
     async fn owner_command(&self,ctx:&augmentagent_approval_discord::AuditCtx,text:&str)->Option<String> {
+        if let Some(reply) = whatsapp_owner::owner_command(self, ctx, text).await {
+            return Some(reply);
+        }
         imessage_owner::owner_command(self,ctx,text).await
     }
     fn autoship_bound(&self, context: &augmentagent_approval_discord::autoship::Context) -> anyhow::Result<bool> {
@@ -13162,7 +13074,14 @@ impl QueryHandler for WikiQuerier {
     fn autoship_ack_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainAcknowledgement>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::ack_uncertain(&db,bot,owner)}
     fn autoship_progress_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainProgress>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::progress_uncertain(&db,bot,owner)}
     fn autoship_progress_pending(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::ProgressDelivery>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::progress_pending(&db,bot,owner)}
-    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {autoship_discord_command::progress_claim(&wiki_autoship_db()?,delivery)}
+    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {
+        let reply=autoship_discord_command::progress_claim(&wiki_autoship_db()?,delivery)?;
+        // #2873 — the dashboard inbox shows the same progress, one row per workflow.
+        if let (Some(store),Some(reply))=(&self.conversation_store,&reply) {
+            web_inbox::record_autoship_progress(store,&delivery.workflow,&reply.content,chrono::Utc::now().timestamp_millis());
+        }
+        Ok(reply)
+    }
     fn autoship_progress_confirm(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,message:u64)->anyhow::Result<()> {autoship_discord_command::progress_confirm(&wiki_autoship_db()?,delivery,message)}
     fn autoship_progress_defer(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,retry_after_ms:Option<i64>)->anyhow::Result<()> {autoship_discord_command::progress_defer(&wiki_autoship_db()?,delivery,retry_after_ms)}
     fn autoship_progress_edit_target(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<u64>> {autoship_discord_command::progress_edit_target(&wiki_autoship_db()?,delivery)}
@@ -13253,6 +13172,18 @@ impl QueryHandler for WikiQuerier {
             }
         }
 
+        set_origin_session(&mut opts, ctx);
+
+        // Inbound trust D9/D10 — the agent's tools know its session and
+        // whether the owner is in the turn; the hook checks outbound links.
+        augmentagent_channel_core::reasoner::install_trust_guard(
+            &mut opts,
+            &self.repo_root.join("target/release/augmentagent"),
+            &ctx.session_id,
+            ctx.owner_authorized,
+            &daemon_db_path(),
+        );
+
         // #1288 — per-turn environment from the surface running this turn
         // (Slack's inbound file directory, which the scope guard and the
         // Codex bridge grant read-only). Empty for Discord turns.
@@ -13268,6 +13199,13 @@ impl QueryHandler for WikiQuerier {
         #[cfg(not(test))]
         let auth_bin = std::env::current_exe()?;
         tabagent_tool::configure(&mut opts, ctx, &auth_bin);
+        // #3091 — a Discord message turn's browser, live in its channel
+        // (JARVIS_DISCORD_LIVE=1). Dropped when this turn returns, however
+        // it ends, which edits the status to "Done".
+        let _discord_live = discord_live::start(
+            ctx,
+            opts.allowed_tools.iter().any(|tool| tool.starts_with("mcp__tabagent__")),
+        );
         composio_auth_tool::configure(
             &mut opts,
             ctx,
@@ -13674,6 +13612,18 @@ fn enable_newsletter_tools(
     configure_newsletter_tools(opts, ctx, std::env::var("NEWSLETTERBUDDY_URL").ok().as_deref());
 }
 
+/// Dashboard approval links: a card created during a web turn records which
+/// turn made it (`action_origins`), so the session shows it with a link to
+/// the approvals rail. Set for every surface and in full mode too, so all
+/// turns keep one tool surface (surface conformance); the store records only
+/// `web:<thread>:<turn>` values.
+pub(crate) fn set_origin_session(
+    opts: &mut augmentagent_channel_core::reasoner::ReasonerOpts,
+    ctx: &augmentagent_approval_discord::AuditCtx,
+) {
+    opts.env.push(("AUGMENTAGENT_ORIGIN_SESSION".into(), ctx.session_id.clone()));
+}
+
 fn configure_newsletter_tools(
     opts: &mut augmentagent_channel_core::reasoner::ReasonerOpts,
     ctx: &augmentagent_approval_discord::AuditCtx,
@@ -13920,6 +13870,15 @@ impl LoopRunner for LoopReasonerRunner {
     ) -> anyhow::Result<String> {
         let mut opts = ask_opts(self.wiki_root.clone(), self.repo_root.clone());
         opts.session_id = Some(request_id.to_string());
+        // Inbound trust D10 — loops are unattended: memory tools defang an
+        // unknown sender's links and the hook refuses to fetch or send them.
+        augmentagent_channel_core::reasoner::install_trust_guard(
+            &mut opts,
+            &self.repo_root.join("target/release/augmentagent"),
+            &format!("loop:{request_id}"),
+            false,
+            &daemon_db_path(),
+        );
         let mut newsletter_ctx = augmentagent_approval_discord::AuditCtx::empty();
         newsletter_ctx.session_id = request_id.to_string();
         newsletter_ctx.owner_authorized = self.allowed_owner_id.as_deref() == Some(owner);
@@ -15701,6 +15660,16 @@ impl ReplyApprover {
                 }
             };
         }
+        if matches!(action.email.kind.as_str(), "dm" | "post_engagement") {
+            match self.store.claim_action_for_send(action_id, ActionStatus::Pending, "linkedin-approval") {
+                Ok(true) => {}
+                Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+                Err(error) => return ApprovalActionOutcome::Failed {
+                    message: format!("could not claim LinkedIn approval: {error}"),
+                },
+            }
+            return self.send_claimed_linkedin(action_id, action, "linkedin-approval").await;
+        }
         if action.email.kind == "post_engagement" {
             let post_urn = action.email.message_id.as_str();
             match linkedin.post_comment(post_urn, body).await {
@@ -15790,6 +15759,101 @@ impl ReplyApprover {
                     let _ = self.store.finish_send_error(action_id, &msg, None, "linkedin-approval");
                     ApprovalActionOutcome::Failed { message: msg }
                 }
+            }
+        }
+    }
+
+    /// Send a LinkedIn DM or post comment after the caller has claimed it.
+    async fn send_claimed_linkedin(
+        &self,
+        action_id: &str,
+        action: augmentagent_store::ActionWithEmail,
+        source: &str,
+    ) -> ApprovalActionOutcome {
+        let Some(linkedin) = self.linkedin.as_ref() else {
+            let message = "LinkedIn is not configured (no cookies); run `linkedin login`";
+            let _ = self.store.finish_send_error(
+                action_id,
+                message,
+                Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT),
+                source,
+            );
+            return ApprovalActionOutcome::Failed {
+                message: message.into(),
+            };
+        };
+        let Some(draft) = action.action.draft_body.as_deref().filter(|body| !body.trim().is_empty()) else {
+            let message = "no draft body on action; cannot send";
+            let _ = self.store.finish_send_error(
+                action_id,
+                message,
+                Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT),
+                source,
+            );
+            return ApprovalActionOutcome::Failed {
+                message: message.into(),
+            };
+        };
+        let body = augmentagent_approval_discord::strip_assumes_for_send(draft);
+        let result = if action.email.kind == "post_engagement" {
+            linkedin.post_comment(&action.email.message_id, &body).await.map(|_| ())
+        } else if action.email.kind == "dm" {
+            let Some(conversation) = action.email.thread_id.as_deref() else {
+                let message = "no conversationUrn on email; cannot send";
+                let _ = self.store.finish_send_error(
+                    action_id,
+                    message,
+                    Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT),
+                    source,
+                );
+                return ApprovalActionOutcome::Failed {
+                    message: message.into(),
+                };
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(30), linkedin.send_message(conversation, &body)).await {
+                Ok(result) => result.map(|_| ()),
+                Err(_) => {
+                    let message = "LinkedIn send timed out after 30s; delivery is unknown. Check the conversation before resending.";
+                    let _ = self.store.finish_send_error(action_id, message, Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT), source);
+                    return ApprovalActionOutcome::Failed { message: message.into() };
+                }
+            }
+        } else {
+            let message = "scheduled LinkedIn sends support only dm and post_engagement cards";
+            let _ = self.store.finish_send_error(
+                action_id,
+                message,
+                Some(augmentagent_channel_email::RETRY_EXEMPT_RETRY_COUNT),
+                source,
+            );
+            return ApprovalActionOutcome::Failed {
+                message: message.into(),
+            };
+        };
+        match result {
+            Ok(()) => {
+                if !matches!(self.store.finish_send_sent(action_id, source), Ok(true)) {
+                    return ApprovalActionOutcome::Failed {
+                        message: "LinkedIn accepted the reply, but its receipt could not be recorded; do not resend".into(),
+                    };
+                }
+                let _ = self.store.mark_email_processed(&action.email.message_id, TriageResult::Reply);
+                if action.email.kind == "post_engagement" {
+                    let _ = self.store.log_linkedin_action(
+                        &uuid::Uuid::new_v4().to_string(),
+                        "post_engagement",
+                        Some(&action.email.message_id),
+                        "ok",
+                        chrono::Utc::now().timestamp_millis(),
+                        None,
+                    );
+                }
+                ApprovalActionOutcome::Approved
+            }
+            Err(error) => {
+                let message = format!("linkedin send: {error}");
+                let _ = self.store.finish_send_error(action_id, &message, None, source);
+                ApprovalActionOutcome::Failed { message }
             }
         }
     }
@@ -16730,6 +16794,7 @@ impl augmentagent_channel_email::ScheduledPlatformSender for ReplyApprover {
     fn handles(&self, platform: &str) -> bool {
         platform == augmentagent_channel_slack::PLATFORM
             || platform == imessage_send::PLATFORM
+            || platform == "linkedin"
             || platform == augmentagent_channel_socialapi::PLATFORM
     }
 
@@ -16749,6 +16814,26 @@ impl augmentagent_channel_email::ScheduledPlatformSender for ReplyApprover {
         };
         if let Some(message) = do_not_contact_refusal(self.wiki_root.as_deref(), &action.email) {
             return PlatformFire::NotStarted(message);
+        }
+        if action.email.account_entity_id.as_deref().is_some_and(|id| id.starts_with("linkedin:")) {
+            if !matches!(action.email.kind.as_str(), "dm" | "post_engagement") {
+                return PlatformFire::NotStarted(
+                    "scheduled LinkedIn sends support only dm and post_engagement cards".into(),
+                );
+            }
+            match self.store.claim_due_action_for_send(action_id, now_ms, "linkedin-scheduled") {
+                Ok(true) => {}
+                Ok(false) => return PlatformFire::LostClaim,
+                Err(error) => return PlatformFire::NotStarted(format!("could not claim LinkedIn send: {error}")),
+            }
+            let Some(claimed) = self.handle_load(action_id) else {
+                return PlatformFire::LostClaim;
+            };
+            return match self.send_claimed_linkedin(action_id, claimed, "linkedin-scheduled").await {
+                ApprovalActionOutcome::Approved => PlatformFire::Sent,
+                ApprovalActionOutcome::Failed { message } => PlatformFire::Failed(message),
+                _ => PlatformFire::LostClaim,
+            };
         }
         if action.email.platform == augmentagent_channel_socialapi::PLATFORM {
             if let Err(message) = self.socialapi_schedule_preflight(
@@ -17758,16 +17843,33 @@ impl ReplyApprover {
         let slack = action.email.platform == augmentagent_channel_slack::PLATFORM;
         let imessage = action.email.platform == imessage_send::PLATFORM;
         let socialapi = action.email.platform == augmentagent_channel_socialapi::PLATFORM;
+        let linkedin = action.email.account_entity_id.as_deref().is_some_and(|id| id.starts_with("linkedin:"));
         let unsupported = matches!(
             action.email.platform.as_str(),
             "discord" | "telegram" | "github" | "gcal"
-        ) || is_linkedin_email(&action.email);
+        ) || (is_linkedin_email(&action.email) && !linkedin);
         if unsupported {
             return ApprovalActionOutcome::Failed {
                 message: "scheduling is only supported for email drafts, Slack messages, iMessages, SocialAPI replies and LinkedIn messages".into(),
             };
         }
-        if socialapi {
+        if linkedin {
+            if self.linkedin.is_none() {
+                return ApprovalActionOutcome::Failed {
+                    message: "LinkedIn is not configured (no cookies); run `linkedin login`".into(),
+                };
+            }
+            if !matches!(action.email.kind.as_str(), "dm" | "post_engagement") {
+                return ApprovalActionOutcome::Failed {
+                    message: "scheduling is only supported for LinkedIn dm and post_engagement cards".into(),
+                };
+            }
+            if action.action.draft_body.as_deref().is_none_or(|d| d.trim().is_empty()) {
+                return ApprovalActionOutcome::Failed {
+                    message: "no draft to send; cannot schedule LinkedIn reply".into(),
+                };
+            }
+        } else if socialapi {
             if let Err(message) = self.socialapi_schedule_preflight(
                 &action,
                 chrono::DateTime::from_timestamp_millis(at_ms).unwrap_or_else(chrono::Utc::now),
@@ -18567,6 +18669,11 @@ async fn build_approval_surfaces(
     } else {
         Arc::new(augmentagent_approval_discord::MultiSurfaceBroker::new(brokers))
     };
+    // #2873 — every owner notice is also written to the dashboard inbox,
+    // and a web decision on an owner alert redraws its Discord card.
+    web_inbox::set_card_refresher(Arc::clone(&surfaces_broker));
+    let surfaces_broker: Arc<dyn ApprovalBroker> =
+        Arc::new(web_inbox::InboxBroker::new(surfaces_broker, Arc::clone(&approver.store)));
     // #1833 D6 — every channel's post_approval passes through here: wrap the
     // final broker in the autonomy gate (a pass-through unless
     // AUGMENTAGENT_AUTONOMY=on; see autonomy_cmd).
@@ -18661,6 +18768,7 @@ async fn start_discord_broker(
         allowed_user_id,
         query_handler: query_handler.clone().map(|query| query as Arc<dyn QueryHandler>),
         action_handler: Some(handler),
+        heartbeat_action_handler: Some(Arc::new(heartbeat_cmd::DiscordHeartbeatActions::new(Arc::clone(&store)))),
         store: Some(store),
         loop_parser,
         wiki_root: cli.wiki_dir.clone(),
@@ -20257,12 +20365,14 @@ async fn imessage_poll_loop(
         for delta in deltas
             .iter()
             .filter(|d| !d.first_run && !augmentagent_channel_imessage::only_own_sends(&store, d))
+            // Inbound trust D14: each entry gated for the wiki by its own verdict.
+            .filter_map(|d| augmentagent_channel_imessage::gated_delta(&store, d))
         {
             augmentagent_channel_core::ingest::spawn_ingest(
                 Arc::clone(&reasoner),
                 root.clone(),
                 schema.clone(),
-                augmentagent_channel_imessage::batched_delta_email(delta),
+                augmentagent_channel_imessage::batched_delta_email(&delta),
                 augmentagent_channel_core::decision::DecisionKind::Capture,
                 Some("imessage history sync".to_string()),
                 None,
@@ -26740,6 +26850,9 @@ mod whatsapp_approval_tests;
 
 #[cfg(test)]
 mod linkedin_approval_tests;
+
+#[cfg(test)]
+mod linkedin_schedule_tests;
 
 #[cfg(test)]
 mod socialapi_window_tests;

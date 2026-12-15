@@ -276,8 +276,8 @@ augmentagent service restart --unit <name>
 ```
 
 Without `--unit`, this restarts the main `augmentagent.service`. With
-`--unit`, it restarts a specific sidecar (for example the dashboard, the
-whatsmeow bridge, or the browser sidecar). Confirm with AskUserQuestion
+`--unit`, it restarts a specific sidecar (for example the dashboard or the
+whatsmeow bridge). Confirm with AskUserQuestion
 before running; restarts drop in-flight approval windows.
 
 After restart, re-run `augmentagent status --json` and confirm the unit came
@@ -708,10 +708,6 @@ email-triage skill), tell them to invoke it directly.
 
 ## Gotchas
 
-- SSH and headless hosts. The browser sidecar (Instagram, Twitter login
-  flows) needs a display or a headed launch profile; if the user is on a
-  pure SSH session with no DISPLAY, channel validation for those channels
-  will fail with a sidecar timeout. Surface this; do not retry blindly.
 - Keyring locked. The agent stores some tokens in the user's D-Bus secret
   service (gnome-keyring or kwallet). On a fresh login with no graphical
   session, the keyring is locked and reads return empty. Tell the user to
