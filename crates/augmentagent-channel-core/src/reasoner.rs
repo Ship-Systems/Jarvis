@@ -2397,6 +2397,64 @@ pub fn lint_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
     }
 }
 
+/// Inbound trust D9/D10 — mark an acting agent's turn: its session id and
+/// whether the owner is present go to its tools (the memory server gates
+/// what it returns, the send/compose CLIs check links), and a PreToolUse
+/// hook runs `augmentagent inbound hook` before WebFetch, outbound send
+/// commands and Write/Edit, refusing links this session saw from a sender
+/// ranked `unknown` or lower. No tool is removed (N9).
+pub fn install_trust_guard(
+    opts: &mut ReasonerOpts,
+    bin: &std::path::Path,
+    session: &str,
+    owner_present: bool,
+    db: &std::path::Path,
+) {
+    opts.env.push(("AUGMENTAGENT_AGENT_SESSION".into(), session.to_string()));
+    opts.env.push(("AUGMENTAGENT_OWNER_PRESENT".into(), if owner_present { "1" } else { "0" }.into()));
+    opts.env.push(("AUGMENTAGENT_DB".into(), db.display().to_string()));
+    let mut settings: serde_json::Value = opts
+        .settings_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let quoted = shell_quote(&bin.display().to_string());
+    let group = serde_json::json!({
+        "matcher": augmentagent_trust::hook::HOOK_MATCHER,
+        "hooks": [{"type": "command", "command": format!("{quoted} {}", augmentagent_trust::hook::HOOK_SUBCOMMAND)}],
+    });
+    if !settings.is_object() {
+        settings = serde_json::json!({});
+    }
+    let hooks = settings
+        .as_object_mut()
+        .expect("object")
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}));
+    if !hooks.is_object() {
+        *hooks = serde_json::json!({});
+    }
+    let pre = hooks
+        .as_object_mut()
+        .expect("object")
+        .entry("PreToolUse")
+        .or_insert_with(|| serde_json::json!([]));
+    if let Some(groups) = pre.as_array_mut() {
+        groups.push(group);
+    } else {
+        *pre = serde_json::json!([group]);
+    }
+    opts.settings_json = Some(settings.to_string());
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// Preset for ad-hoc wiki queries (CLI `wiki ask`, Discord DMs, `/loop`).
 ///
 /// Not read-only (#1047). Whichever provider serves the call gets the same
@@ -4297,6 +4355,28 @@ mod tests {
     /// path-scopes Read/Write/Edit/Glob/Grep to the wiki root. Without
     /// this, the `wiki-ask.md` "scoped to the wiki root" claim is
     /// prompt-as-policy, not policy.
+    /// Inbound trust D9/D10: the guard adds the session env and one
+    /// PreToolUse hook running `<bin> inbound hook`, and keeps every hook the
+    /// preset already had.
+    #[test]
+    fn install_trust_guard_adds_session_env_and_the_inbound_hook() {
+        let mut opts = ask_opts(std::path::PathBuf::from("/wiki"), std::path::PathBuf::from("/repo"));
+        let before: serde_json::Value = serde_json::from_str(opts.settings_json.as_deref().unwrap_or("{}")).unwrap();
+        let before_groups = before["hooks"]["PreToolUse"].as_array().map_or(0, Vec::len);
+        install_trust_guard(&mut opts, std::path::Path::new("/repo/target/release/augmentagent"), "web:t:u", true, std::path::Path::new("/data/agent.db"));
+        // The last value wins when the CLI is spawned.
+        let env = |k: &str| opts.env.iter().rev().find(|(name, _)| name == k).map(|(_, v)| v.clone());
+        assert_eq!(env("AUGMENTAGENT_AGENT_SESSION").as_deref(), Some("web:t:u"));
+        assert_eq!(env("AUGMENTAGENT_OWNER_PRESENT").as_deref(), Some("1"));
+        assert_eq!(env("AUGMENTAGENT_DB").as_deref(), Some("/data/agent.db"));
+        let after: serde_json::Value = serde_json::from_str(opts.settings_json.as_deref().unwrap()).unwrap();
+        let groups = after["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), before_groups + 1, "existing hooks are kept");
+        let last = groups.last().unwrap();
+        assert_eq!(last["matcher"], augmentagent_trust::hook::HOOK_MATCHER);
+        assert_eq!(last["hooks"][0]["command"], "/repo/target/release/augmentagent inbound hook");
+    }
+
     #[test]
     fn ask_opts_installs_pretool_use_hook_for_file_tools() {
         let repo = tempfile::tempdir().expect("repo tmpdir");
