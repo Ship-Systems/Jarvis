@@ -359,7 +359,7 @@
       "shell": "bash"
     },
     "macos/platform-macos/8": {
-      "body": "cargo test -p augmentagent-loops -p augmentagent-browser-client -p augmentagent-renderer-client",
+      "body": "cargo test -p augmentagent-loops -p augmentagent-renderer-client",
       "shell": "bash"
     },
     "macos/platform-macos/9": {
@@ -647,7 +647,7 @@
       "shell": "bash"
     },
     "platform/platform/9": {
-      "body": "cargo test -p augmentagent-loops -p augmentagent-browser-client -p augmentagent-renderer-client",
+      "body": "cargo test -p augmentagent-loops -p augmentagent-renderer-client",
       "shell": "bash"
     },
     "privacy/node-release/2": {
@@ -1206,11 +1206,6 @@
       },
       "role": "validation",
       "sha256": "31fee34abc5e38cbc836d902ad0db3b23008aeaaaaa0ff184281bdea0f48e276"
-    },
-    ".github/workflows/browser-sidecar.yml": {
-      "reason": "retired Playwright browser sidecar, removed by #3513; no longer PR validation",
-      "role": "excluded",
-      "sha256": "6fc1983042d445884eeca15c17ac6cd71f5550cb10ba51c8383b8aab6e5f1aa1"
     },
     ".github/workflows/claude-pr-review.yml": {
       "reason": "optional comment-only external review",

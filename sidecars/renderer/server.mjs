@@ -6,7 +6,7 @@
  * `${XDG_RUNTIME_DIR}/augmentagent/renderer.sock`.
  *
  * Wire protocol — identical envelope to the browser sidecar
- * (see sidecars/browser/sidecar.py):
+ * (from the retired browser sidecar, #75 §6):
  *
  *   Request : {"request_id": "<uuid>", "op": "<name>", "params": {...},
  *              "timeout_ms": 120000}

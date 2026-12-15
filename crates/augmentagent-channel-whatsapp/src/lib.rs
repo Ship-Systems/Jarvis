@@ -4,7 +4,7 @@
 //! linked-device noise session, the QR pairing flow, and the persisted store.
 //! The Rust crate speaks JSON-RPC to it over a Unix socket
 //! (`${XDG_RUNTIME_DIR}/augmentagent/wa.sock`), mirroring the NDJSON/UDS
-//! shape of `sidecars/browser/sidecar.py`.
+//! shape of the retired browser sidecar (#75 §6).
 //!
 //! Two consumers share the *single* [`api::WaClient`]:
 //!
