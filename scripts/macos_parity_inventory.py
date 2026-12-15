@@ -74,6 +74,7 @@ def valid_evidence(evidence):
     if any(not isinstance(evidence.get(key), str) or
            evidence[key].strip().lower() in ("", "todo", "tbd", "...") for key in required):
         return False
+    # Artifact locations vary across CI and other artifact stores; require only a non-placeholder string.
     return (re.fullmatch(r"[0-9a-f]{40}", evidence["commit"]) is not None
             and evidence["macos_version"].lower().startswith("macos ")
             and evidence["architecture"] in ("arm64", "x86_64")

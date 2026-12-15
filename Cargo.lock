@@ -536,6 +536,7 @@ dependencies = [
  "augmentagent-approval-discord",
  "augmentagent-auth",
  "augmentagent-channel-core",
+ "augmentagent-channel-email",
  "augmentagent-store",
  "augmentagent-wiki",
  "futures",
