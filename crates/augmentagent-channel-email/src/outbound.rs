@@ -178,7 +178,7 @@ pub fn owner_replied_on_thread(
     owner_addresses: &[String],
     inbound_ms: i64,
 ) -> Option<i64> {
-    let mut newest_owner_reply = None;
+    let mut newest_owner_reply: Option<i64> = None;
 
     for message in messages {
         let timestamp = parse_rfc2822_or_ms(&message.date);
