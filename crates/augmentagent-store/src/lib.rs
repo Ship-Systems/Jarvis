@@ -11,6 +11,7 @@ pub mod email_guards;
 pub mod conversation_context;
 pub mod draft_context_receipts;
 pub mod approval_cards;
+pub mod schedule_notices;
 pub mod approval_history;
 pub mod triage_outcomes;
 pub mod document_signatures;
@@ -18,6 +19,7 @@ pub mod alert_schedule;
 pub mod daemon_report;
 pub mod delivery;
 pub mod imessage;
+pub mod inbound_trust;
 pub mod imessage_owner;
 pub mod whatsapp_outbox;
 pub mod models;
@@ -29,6 +31,9 @@ pub mod owner;
 // #2284 — cross-channel "has the owner replied?" signal.
 pub mod owner_reply;
 pub mod phone;
+// #3406 — per-call timing for chat turns.
+pub mod chat_metrics;
+pub use chat_metrics::{ChatTurnKeys, ChatTurnMetric, ChatTurnMetricRow};
 mod local_chat;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
@@ -36,6 +41,7 @@ pub mod owner_alert_digest;
 pub mod recipients;
 pub mod redact;
 pub mod team_coverage;
+pub mod rework_threads;
 pub mod yolo_threads;
 // #1290 — Slack contact send targets and the per-action send ledger.
 pub mod slack_contact;
@@ -50,6 +56,7 @@ pub mod surface_health;
 pub mod surface_reply_modes;
 // Jarvis Dashboard chat threads, turns and messages (web-dashboard-v2 §5.1).
 pub mod web_chat;
+pub mod web_notifications;
 
 pub use loop_declared::{DeclaredLoop, UpsertOutcome};
 pub use merge_suggestions::{MergeSuggestion, ProposeOutcome};
@@ -74,7 +81,7 @@ pub use models::{
 };
 pub use store::{
     ActionCodeModeFields, ActionWithEmail, BodyCompaction, ComposeQueueRow, ComposeQueueStatus,
-    DiscordConversation, InterruptedDiscordTurn,
+    CrmStrengthRow, DiscordConversation, InterruptedDiscordTurn, NEVER_HEARD_DAYS,
     JournalSyncCursor, LoopFinding, LoopOccurrence, LoopOptions, loop_delivery_footer,
     NativeConversation, NewComposeQueueEntry, PendingActionRow, whatsapp_default_coverable, MANUAL_SEND_PENDING,
     MANUAL_SEND_UNCONFIRMED, PendingNudge, RetryableReply, RevisionRecord, Store,

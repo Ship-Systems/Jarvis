@@ -70,6 +70,10 @@ class Readiness(Denied):
                                'free space on that volume or wait for other build sessions to finish.',
         'build_cache_full': 'VM build cache ran out of space at {path} ({detail}); the build did not complete. '
                             'Free space on that volume, or narrow the build, before retrying.',
+        'build_fd_limit': 'The build sandbox open-file limit is too low ({detail}); a gVisor build shares the daemon '
+                          'or worker process limit and fails with EMFILE below it. Set AUGMENTAGENT_UNIT_NOFILE=65536 '
+                          '(LimitNOFILE in the systemd unit), re-run scripts/ensure-autopr-worker.sh or '
+                          'scripts/install-autostart.sh, and restart the service (see docs/BUILD-VM.md).',
         'build_scratch_limits': 'VM build scratch admission limits are out of range or malformed ({detail}); set '
                                 'AUGMENTAGENT_BUILD_SCRATCH_HEADROOM_GIB, AUGMENTAGENT_BUILD_SCRATCH_IMAGE_CAP_GIB and '
                                 'AUGMENTAGENT_BUILD_SCRATCH_BUDGET_GIB in the daemon environment within the documented '
@@ -1166,6 +1170,51 @@ TABAGENT_REPEATABLE = frozenset('mcp__tabagent__' + leaf for leaf in (
     # nolanmak/tabagent#61: a second solve after CAPTCHA_UNSOLVED, or a new
     # handoff after the owner cancelled one, is a new, intended action.
     'captcha_solve', 'auth_handoff'))
+# A wedged Chrome tab makes every TabAgent call run to its deadline (140-180 s
+# each). After this many such timeouts in a row in one request, the primary
+# hooks refuse further TabAgent calls for that request, so the model tells the
+# owner instead of retrying for many minutes. Any successful TabAgent call
+# resets the count; other errors leave it unchanged.
+BROWSER_STUCK_LIMIT = 2
+# TabAgent's own deadline ("TIMEOUT: act.type did not finish in 140s") and the
+# jarvis-tabagent proxy's ("TabAgent did not answer within 90 s"). A nav_wait
+# whose condition never appeared ("TIMEOUT: Timed out after 15000ms waiting
+# for ...") answered on time, so it is not a stuck tab; nor is PROMPT_TIMEOUT.
+BROWSER_STUCK_RESULT = re.compile(
+    r'(?:Error: )?(?:TIMEOUT: \S+ did not finish in \d+\s*m?s\b|TabAgent did not answer within \d+\s*s\b)')
+BROWSER_STUCK_MESSAGE = (
+    'TabAgent is stopped for the rest of this turn: two browser calls in a row timed out. '
+    'Do not call any TabAgent tool again in this turn. Stop and tell the owner: '
+    '"The browser tab stopped responding (two calls timed out). It may be waiting on a popup '
+    "or an approval in TabAgent's side panel on Legion.\"")
+# How long a count update waits for the journal lock before it is dropped.
+BROWSER_COUNT_WAIT = 2.0
+
+
+def browser_outcome(event):
+    """'stuck', 'ok' or None (no evidence either way) for a TabAgent result."""
+    name = event.get('tool_name')
+    if not isinstance(name, str) or not name.startswith('mcp__tabagent__') or event.get('is_interrupt'):
+        return None
+    phase = event.get('hook_event_name')
+    if phase == 'PostToolUseFailure':
+        text = event.get('error')
+    elif phase == 'PostToolUse':
+        response = event.get('tool_response')
+        if not (isinstance(response, dict) and response.get('isError')):
+            return 'ok'
+        content = response.get('content')
+        text = '\n'.join(block.get('text', '') for block in content if isinstance(block, dict)) \
+            if isinstance(content, list) else None
+    else:
+        return None
+    return 'stuck' if isinstance(text, str) and BROWSER_STUCK_RESULT.match(text) else None
+
+
+class BrowserStuck(Denied):
+    pass
+
+
 # A server's `toolTimeouts` may give named tools a longer wait than the 120 s
 # default cap (TabAgent's auth_handoff waits for a person). Codex's own
 # tool_timeout_sec for this bridge is raised to match (codex_tools.rs).
@@ -1469,6 +1518,44 @@ class HandoffJournal:
             return result
 
     def observe_hook(self, event):
+        name = event.get('tool_name')
+        if (event.get('hook_event_name') == 'PreToolUse' and isinstance(name, str)
+                and name.startswith('mcp__tabagent__') and self.browser_stuck()):
+            # Refused before any receipt is recorded: the call never runs.
+            raise BrowserStuck(BROWSER_STUCK_MESSAGE)
+        self._observe_operation(event)
+        self.count_browser_timeout(event)
+
+    def browser_stuck(self):
+        # Without the lock: save() replaces the file atomically, and parallel
+        # browser reads must not contend for it.
+        count = self.load().get('browser_timeouts', 0)
+        return isinstance(count, int) and count >= BROWSER_STUCK_LIMIT
+
+    def count_browser_timeout(self, event):
+        """Best effort: never blocks a tool or a receipt. If the lock stays
+        busy, the update is dropped and the count may run one short."""
+        outcome = browser_outcome(event)
+        if outcome is None or (outcome == 'ok' and not self.load().get('browser_timeouts')):
+            return  # nothing to reset: parallel successful reads take no lock
+        deadline = time.monotonic() + BROWSER_COUNT_WAIT
+        while True:
+            try:
+                with self.locked():
+                    state = self.load()
+                    count = state.get('browser_timeouts', 0)
+                    count = count if isinstance(count, int) and count >= 0 else 0
+                    updated = count + 1 if outcome == 'stuck' else 0
+                    if updated != count:
+                        state['browser_timeouts'] = updated
+                        self.save(state)
+                return
+            except (Denied, OSError):
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.02)
+
+    def _observe_operation(self, event):
         name = event.get('tool_name')
         arguments = event.get('tool_input')
         identifier = event.get('tool_use_id')
@@ -2234,6 +2321,15 @@ class Policy:
             if argv[2] not in {'search', 'list-attachments', 'get-attachment', 'accounts',
                                'compose', 'update-draft'}:
                 raise Denied('this Gmail operation is not available through the approval-gated agent')
+        if name == 'augmentagent' and len(argv) > 1 and argv[1] == 'wiki':
+            # #2940: `attach <image> <page-key>` is the only wiki operation a
+            # turn may run, and it copies a file, so its image is held to the
+            # same scope as a Read — inside the workspace, or one allowed
+            # attachment of this turn.
+            if len(argv) < 4 or argv[2] != 'attach':
+                raise Denied('this wiki operation is not available through the approval-gated agent')
+            if not self._read_allowance(os.path.abspath(os.path.join(str(self.cwd), argv[3]))):
+                self._relative(argv[3])
         inputs = {'--body-file', '--reply-to-body-file', '--attach', '--attachment',
                   '--input', '-F', '--body-file'}
         outputs = {'--out', '--output'}
@@ -2641,6 +2737,10 @@ class Policy:
             # Guest error prose and arbitrary runtime failures stay sanitized.
             raise CommandTimeout() from exc
         except vm.Unavailable as exc:
+            # A controller type, raised before the sandbox starts; guest text cannot forge it.
+            if isinstance(exc, getattr(vm, 'FdLimitTooLow', ())):
+                raise Readiness('build_fd_limit', detail=f'limit {int(exc.limit)}, '
+                                f'need at least {int(exc.minimum)}') from exc
             if str(exc) == 'VM build cache is full':
                 raise Readiness('build_cache_full', scratch.cache, 'the session build cache image is full') from exc
             if scratch.volume_full():
@@ -3508,6 +3608,71 @@ def serve(config_path):
             os.close(parent_fd)
 
 
+def observe_composed_pre_hook(journal_path, guards_path, event):
+    """Run retained Claude PreToolUse guards before recording the operation."""
+    try:
+        groups = json.loads(Path(guards_path).read_text())
+        if not isinstance(groups, list):
+            raise Denied('invalid preserved hooks')
+        tool = event.get('tool_name')
+        if not isinstance(tool, str):
+            raise Denied('invalid hook event')
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get('hooks'), list):
+                raise Denied('invalid preserved hooks')
+            matcher = re.compile(group.get('matcher', '.*'))
+            if not matcher.fullmatch(tool):
+                continue
+            for hook in group['hooks']:
+                if (not isinstance(hook, dict) or hook.get('type') != 'command'
+                        or hook.get('async', False) or not isinstance(hook.get('command'), str)):
+                    raise Denied('unsupported enforcement hook')
+                command = shlex.split(hook['command'])
+                if not command:
+                    raise Denied('empty enforcement hook')
+                try:
+                    outcome = subprocess.run(command, input=json.dumps(event), text=True,
+                                             capture_output=True, timeout=10)
+                except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                    raise Denied('enforcement hook failed closed') from exc
+                if outcome.returncode:
+                    if outcome.stderr:
+                        print(outcome.stderr, end='', file=sys.stderr)
+                    raise Denied('enforcement hook failed')
+                if outcome.stdout.strip():
+                    decision = json.loads(outcome.stdout)
+                    if (not isinstance(decision, dict)
+                            or not isinstance(decision.get('hookSpecificOutput', {}), dict)):
+                        raise Denied('invalid enforcement decision')
+                    if (decision.get('decision') == 'block'
+                            or decision.get('hookSpecificOutput', {}).get('permissionDecision') == 'deny'):
+                        if outcome.stderr:
+                            print(outcome.stderr, end='', file=sys.stderr)
+                        raise Denied('enforcement hook denied the operation')
+    except Denied:
+        # A retained guard refused (its own stderr was relayed) or was malformed.
+        return 2
+    except Exception:
+        # Malformed retained hooks may not leave a call running unrecorded.
+        print('Handoff checkpoint unavailable or uncertain; reconciliation required.', file=sys.stderr)
+        return 2
+    try:
+        HandoffJournal(journal_path).observe_hook(event)
+    except BrowserStuck:
+        print(BROWSER_STUCK_MESSAGE, file=sys.stderr)
+        return 2
+    except CompletedOperation:
+        print('External operation already completed for this request; use its prior result instead of repeating it.',
+              file=sys.stderr)
+        return 2
+    except Exception:
+        # Same as the standalone checkpoint: an unavailable or uncertain
+        # journal denies the call and says reconciliation is required.
+        print('Handoff checkpoint unavailable or uncertain; reconciliation required.', file=sys.stderr)
+        return 2
+    return 0
+
+
 if __name__ == '__main__':
     import sys
     if len(sys.argv) == 3 and sys.argv[1] == '--inspect-build-readiness':
@@ -3544,9 +3709,14 @@ if __name__ == '__main__':
         except Exception:
             print('Handoff recovery refused: invalid/stale decision, untrusted state, or unverified request cleanup.', file=sys.stderr)
             sys.exit(2)
+    elif len(sys.argv) == 4 and sys.argv[1] == '--handoff-pre-hook':
+        sys.exit(observe_composed_pre_hook(sys.argv[2], sys.argv[3], json.load(sys.stdin)))
     elif len(sys.argv) == 3 and sys.argv[1] == '--handoff-hook':
         try:
             HandoffJournal(sys.argv[2]).observe_hook(json.load(sys.stdin))
+        except BrowserStuck:
+            print(BROWSER_STUCK_MESSAGE, file=sys.stderr)
+            sys.exit(2)
         except CompletedOperation:
             print('External operation already completed for this request; use its prior result instead of repeating it.', file=sys.stderr)
             sys.exit(2)

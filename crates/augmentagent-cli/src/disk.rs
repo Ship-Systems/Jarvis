@@ -447,11 +447,52 @@ pub struct BuildProc {
     pub target_arg: Option<PathBuf>,
 }
 
-/// Running cargo/rustc processes. `None` = cannot tell (no `/proc`), which
-/// callers must treat as "everything is in use".
+/// Running cargo/rustc processes. `None` = cannot tell (no `/proc`, or a
+/// build whose evidence this uid cannot read), which callers must treat as
+/// "everything is in use".
 pub fn build_procs() -> Option<Vec<BuildProc>> {
+    let scan = scan_build_procs()?;
+    // Registered external targets are not necessarily owner-private.
+    // Another uid (especially root) may write them, so uid alone cannot turn
+    // unreadable build evidence into proof of idleness. Only
+    // `build_procs_for` may set opaque builds aside, after proving the
+    // specific paths it guards are private.
+    scan.opaque.is_empty().then_some(scan.procs)
+}
+
+/// Like `build_procs`, but for admitting writes to `paths` only: an
+/// unreadable cargo/rustc of another unprivileged uid is set aside when every
+/// path is provably unreachable for other uids (`foreign_unwritable`). A
+/// remote builder running as its own user on the same host otherwise keeps
+/// every target "possibly in use" for as long as it is busy.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn build_procs_for(paths: &[PathBuf]) -> Option<Vec<BuildProc>> {
+    use std::os::unix::fs::MetadataExt;
+    let scan = scan_build_procs()?;
+    if scan.opaque.is_empty() {
+        return Some(scan.procs);
+    }
+    // A path that does not exist yet is created inside its nearest existing
+    // ancestor, so that ancestor is what has to be private.
+    let existing: Option<Vec<PathBuf>> = paths.iter()
+        .map(|p| p.ancestors().find_map(|a| std::fs::canonicalize(a).ok()))
+        .collect();
+    let meta = |p: &Path| std::fs::symlink_metadata(p).ok()
+        .map(|m| DirMeta { uid: m.uid(), mode: m.mode(), is_dir: m.is_dir() });
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    opaque_procs_ignorable(&scan.opaque, me, &existing?, &meta).then_some(scan.procs)
+}
+
+struct ProcScan {
+    procs: Vec<BuildProc>,
+    opaque: Vec<OpaqueProc>,
+}
+
+fn scan_build_procs() -> Option<ProcScan> {
     let rd = std::fs::read_dir("/proc").ok()?;
     let mut out = Vec::new();
+    let mut opaque = Vec::new();
     for entry in rd.flatten() {
         let pid = entry.file_name();
         if !pid.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
@@ -476,10 +517,12 @@ pub fn build_procs() -> Option<Vec<BuildProc>> {
                 .unwrap_or_default()
         };
         if std::fs::read(dir.join("environ")).is_err() || std::fs::read(dir.join("cmdline")).is_err() {
-            // Registered external targets are not necessarily owner-private.
-            // Another uid (especially root) may write them, so uid alone
-            // cannot turn unreadable build evidence into proof of idleness.
-            if dir.exists() { return None; } else { continue; }
+            match std::fs::read_to_string(dir.join("status")) {
+                Ok(status) => opaque.push(parse_opaque_status(&status)),
+                Err(_) if dir.exists() => return None,
+                Err(_) => {}
+            }
+            continue;
         }
         out.push(BuildProc {
             cwd: std::fs::read_link(dir.join("cwd")).ok(),
@@ -496,7 +539,81 @@ pub fn build_procs() -> Option<Vec<BuildProc>> {
             cmdline: nul_sep("cmdline").join(" "),
         });
     }
-    Some(out)
+    Some(ProcScan { procs: out, opaque })
+}
+
+/// A running cargo/rustc whose environment or command line this uid cannot
+/// read, as `/proc/<pid>/status` (world-readable) describes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpaqueProc {
+    /// Real, effective, saved and filesystem uids. Empty when unknown.
+    pub uids: Vec<u32>,
+    /// Effective capability mask, `None` when unknown.
+    pub cap_eff: Option<u64>,
+}
+
+/// The parts of `lstat` the private-target proof needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirMeta {
+    pub uid: u32,
+    pub mode: u32,
+    pub is_dir: bool,
+}
+
+pub fn parse_opaque_status(status: &str) -> OpaqueProc {
+    let field = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)).map(str::trim);
+    OpaqueProc {
+        uids: field("Uid:")
+            .and_then(|v| v.split_whitespace().map(|u| u.parse().ok()).collect::<Option<Vec<u32>>>())
+            .unwrap_or_default(),
+        cap_eff: field("CapEff:").and_then(|v| u64::from_str_radix(v, 16).ok()),
+    }
+}
+
+/// Can no process of another unprivileged uid write under `path` (canonical)?
+///
+/// Rule: walking up from `path`, every directory must be owned by `me` until
+/// an owner-only one (`mode & 0o077 == 0`) is reached. Other uids cannot
+/// traverse that boundary, so the group-writable directories cargo creates
+/// beneath it under umask 0002 are still out of their reach. Above the
+/// boundary, every ancestor up to `/` must be owned by `me` or root and must
+/// not let anyone else rename or replace its child: no group/other write bit
+/// unless the sticky bit is set. A chain with no owner-only boundary is never
+/// accepted, even when no directory on it is writable, because the target's
+/// own descendants are created group-writable. Missing metadata refuses.
+pub fn foreign_unwritable(path: &Path, me: u32, meta: &dyn Fn(&Path) -> Option<DirMeta>) -> bool {
+    let mut boundary = false;
+    for ancestor in path.ancestors() {
+        let Some(m) = meta(ancestor) else { return false };
+        if !m.is_dir {
+            return false;
+        }
+        if !boundary {
+            if m.uid != me {
+                return false;
+            }
+            boundary = m.mode & 0o077 == 0;
+        } else if (m.uid != me && m.uid != 0) || (m.mode & 0o022 != 0 && m.mode & 0o1000 == 0) {
+            return false;
+        }
+    }
+    boundary
+}
+
+/// May `opaque` (unreadable builds) be ignored when proving `paths`
+/// (canonical, existing) idle? Only if each is an unprivileged process of
+/// another uid (no uid is root or `me`, no effective capabilities) and every
+/// path is `foreign_unwritable`.
+pub fn opaque_procs_ignorable(
+    opaque: &[OpaqueProc],
+    me: u32,
+    paths: &[PathBuf],
+    meta: &dyn Fn(&Path) -> Option<DirMeta>,
+) -> bool {
+    let foreign = |p: &OpaqueProc| !p.uids.is_empty()
+        && p.uids.iter().all(|u| *u != 0 && *u != me)
+        && p.cap_eff == Some(0);
+    opaque.iter().all(foreign) && paths.iter().all(|p| foreign_unwritable(p, me, meta))
 }
 
 /// Is `root` (already canonical) the target dir of any running build?
@@ -768,7 +885,11 @@ pub fn merge_by_device(probes: &[(String, u64, f64)]) -> Vec<FsReading> {
     let mut out: Vec<FsReading> = Vec::new();
     for (label, dev, free_gb) in probes {
         match out.iter_mut().find(|r| r.dev == *dev) {
-            Some(r) => r.labels.push(label.clone()),
+            Some(r) => {
+                if !r.labels.contains(label) {
+                    r.labels.push(label.clone());
+                }
+            }
             None => out.push(FsReading { labels: vec![label.clone()], dev: *dev, free_gb: *free_gb }),
         }
     }
@@ -1603,6 +1724,101 @@ mod tests {
         assert!(!root_in_use(Path::new("/big/gate"), &[], &resolve));
     }
 
+    /// Fake directory tree for the private-target proof. The live worker pin
+    /// (GalaxyGate, uid 1000) at the time of #pin-starvation:
+    /// `/` 0755 root, `/home` 0755 root, `/home/jarvis` 0700 jarvis, and every
+    /// directory below it 0775 jarvis (umask 0002).
+    fn tree(entries: &[(&str, u32, u32)]) -> impl Fn(&Path) -> Option<DirMeta> {
+        let map: std::collections::HashMap<PathBuf, DirMeta> = entries.iter()
+            .map(|(p, uid, mode)| (PathBuf::from(p), DirMeta { uid: *uid, mode: *mode, is_dir: true }))
+            .collect();
+        move |p: &Path| map.get(p).copied()
+    }
+    const ME: u32 = 1000;
+    const PIN: &str = "/home/jarvis/.cache/augmentagent/autoship-pinned/target";
+    fn live_pin() -> Vec<(&'static str, u32, u32)> {
+        vec![("/", 0, 0o755), ("/home", 0, 0o755), ("/home/jarvis", ME, 0o700),
+            ("/home/jarvis/.cache", ME, 0o775), ("/home/jarvis/.cache/augmentagent", ME, 0o775),
+            ("/home/jarvis/.cache/augmentagent/autoship-pinned", ME, 0o775), (PIN, ME, 0o775)]
+    }
+    fn foreign_builder() -> OpaqueProc { OpaqueProc { uids: vec![1001; 4], cap_eff: Some(0) } }
+
+    #[test]
+    fn the_live_worker_pin_is_private_behind_its_owner_only_home() {
+        let meta = tree(&live_pin());
+        assert!(foreign_unwritable(Path::new(PIN), ME, &meta),
+            "0775 dirs under a 0700 owner-only home are unreachable for other uids");
+        assert!(opaque_procs_ignorable(&[foreign_builder()], ME, &[PathBuf::from(PIN)], &meta),
+            "the remote builder's unreadable cargo cannot be building into the pin");
+        assert!(opaque_procs_ignorable(&[], ME, &[PathBuf::from(PIN)], &meta));
+    }
+
+    #[test]
+    fn an_owner_only_boundary_is_required_even_when_no_dir_is_writable() {
+        let meta = tree(&[("/", 0, 0o755), ("/srv", 0, 0o755), ("/srv/pin", ME, 0o755), ("/srv/pin/target", ME, 0o755)]);
+        assert!(!foreign_unwritable(Path::new("/srv/pin/target"), ME, &meta),
+            "without an owner-only boundary, umask-0002 descendants cargo creates stay group-writable: refuse");
+        let sticky = tree(&[("/", 0, 0o755), ("/tmp", 0, 0o1777), ("/tmp/me", ME, 0o700), ("/tmp/me/target", ME, 0o775)]);
+        assert!(foreign_unwritable(Path::new("/tmp/me/target"), ME, &sticky),
+            "a sticky root-owned parent cannot have its owner-only child replaced");
+    }
+
+    #[test]
+    fn unprovable_targets_still_defer_on_an_unreadable_foreign_build() {
+        let refuse = |entries: Vec<(&'static str, u32, u32)>, why: &str| {
+            let meta = tree(&entries);
+            assert!(!foreign_unwritable(Path::new(PIN), ME, &meta), "{why}");
+            assert!(!opaque_procs_ignorable(&[foreign_builder()], ME, &[PathBuf::from(PIN)], &meta), "{why}");
+        };
+        let with = |path: &'static str, uid: u32, mode: u32| {
+            live_pin().into_iter().map(|e| if e.0 == path { (path, uid, mode) } else { e }).collect::<Vec<_>>()
+        };
+        refuse(with("/home/jarvis", ME, 0o750), "group-traversable home: the 0775 descendants are exposed");
+        refuse(with("/home/jarvis", ME, 0o701), "other-traversable home: the 0775 descendants are exposed");
+        refuse(with("/home", 0, 0o775), "group-writable ancestor above the boundary can replace it");
+        refuse(with("/home", 0, 0o777), "world-writable non-sticky ancestor can replace the boundary");
+        refuse(with("/home", 1001, 0o755), "foreign-owned ancestor can replace the boundary");
+        refuse(with("/home/jarvis", 1001, 0o700), "a foreign-owned 0700 dir is not our boundary");
+        refuse(with("/home/jarvis/.cache/augmentagent", 1001, 0o775), "foreign-owned dir under the boundary");
+        refuse(with(PIN, 1001, 0o755), "a foreign-owned target");
+        refuse(live_pin().into_iter().filter(|e| e.0 != "/home").collect(), "unreadable ancestor metadata");
+        // A registered external target that isn't private.
+        let external = tree(&[("/", 0, 0o755), ("/mnt", 0, 0o755), ("/mnt/build", 0, 0o1777), ("/mnt/build/pin", ME, 0o775)]);
+        assert!(!opaque_procs_ignorable(&[foreign_builder()], ME, &[PathBuf::from("/mnt/build/pin")], &external));
+        let file = |p: &Path| Some(DirMeta { uid: ME, mode: 0o700, is_dir: p != Path::new(PIN) });
+        assert!(!foreign_unwritable(Path::new(PIN), ME, &file), "a non-directory is not a target");
+    }
+
+    #[test]
+    fn only_unprivileged_foreign_processes_can_be_ignored() {
+        let meta = tree(&live_pin());
+        let paths = [PathBuf::from(PIN)];
+        let ignorable = |p: OpaqueProc| opaque_procs_ignorable(&[foreign_builder(), p], ME, &paths, &meta);
+        assert!(!ignorable(OpaqueProc { uids: vec![ME, ME, ME, ME], cap_eff: Some(0) }),
+            "an unreadable same-uid build keeps the old refusal");
+        assert!(!ignorable(OpaqueProc { uids: vec![0; 4], cap_eff: Some(0) }), "root writes anywhere");
+        assert!(!ignorable(OpaqueProc { uids: vec![1001, 0, 1001, 1001], cap_eff: Some(0) }),
+            "a setuid-root effective uid writes anywhere");
+        assert!(!ignorable(OpaqueProc { uids: vec![1001, 1001, 1001, ME], cap_eff: Some(0) }),
+            "our fsuid writes as us");
+        assert!(!ignorable(OpaqueProc { uids: vec![1001; 4], cap_eff: Some(0x2) }),
+            "CAP_DAC_OVERRIDE bypasses directory modes");
+        assert!(!ignorable(OpaqueProc { uids: vec![1001; 4], cap_eff: None }), "unknown capabilities");
+        assert!(!ignorable(OpaqueProc { uids: vec![], cap_eff: Some(0) }), "unknown uid");
+        // Every admitted path must be private, not just one.
+        let mixed = tree(&[live_pin(), vec![("/srv", 0, 0o777)]].concat());
+        assert!(!opaque_procs_ignorable(&[foreign_builder()], ME, &[PathBuf::from(PIN), PathBuf::from("/srv")], &mixed));
+    }
+
+    #[test]
+    fn proc_status_yields_every_uid_and_effective_capabilities() {
+        let status = "Name:\tcargo\nUid:\t1001\t1001\t1001\t1002\nGid:\t1001\t1001\t1001\t1001\nCapEff:\t0000000000000000\n";
+        assert_eq!(parse_opaque_status(status), OpaqueProc { uids: vec![1001, 1001, 1001, 1002], cap_eff: Some(0) });
+        let root = "Uid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n";
+        assert_eq!(parse_opaque_status(root), OpaqueProc { uids: vec![0; 4], cap_eff: Some(0x1ff_ffff_ffff) });
+        assert_eq!(parse_opaque_status("Name:\tcargo\n"), OpaqueProc { uids: vec![], cap_eff: None });
+    }
+
     #[test]
     fn worktree_porcelain_parses_paths_heads_and_branches() {
         let text = "worktree /repo\nHEAD aaa\nbranch refs/heads/main\n\n\
@@ -1639,6 +1855,17 @@ mod tests {
         assert_eq!(merged[0].label(), "/ and the state dir and the release target");
         assert_eq!(merged[2].label(), "the debug target");
         assert_eq!(merged[2].free_gb, 4.0);
+    }
+
+    #[test]
+    fn repeated_labels_on_one_filesystem_render_once() {
+        // #3492 — 27 registered targets on /mnt/build rendered as
+        // "registered build output and registered build output and …".
+        let probes: Vec<_> = (0..27)
+            .map(|_| ("registered build output".to_string(), 5u64, 90.0))
+            .chain([("the gate target".to_string(), 5, 90.0)])
+            .collect();
+        assert_eq!(merge_by_device(&probes)[0].label(), "registered build output and the gate target");
     }
 
     #[test]

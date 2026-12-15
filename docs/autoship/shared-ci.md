@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Shared GitHub and Autoship CI commands
 
 `scripts/ci-contract.json` owns validation command bodies. Every `run` step in

@@ -34,6 +34,14 @@
     </div>
   </div>
   <% } %>
+  <% ((locals.approvalsByTurn && approvalsByTurn.get(r.turnId)) || []).forEach((ap) => { const open = ap.status === 'pending' || ap.status === 'dry_run'; %>
+  <div class="j-approval-link" data-approval-id="<%= ap.id %>">
+    <span class="j-tag"><%= platformLabel(ap.platform) %></span>
+    <span class="j-approval-link-to">Draft to <%= ap.recipient || 'contact' %></span>
+    <span class="j-approval-link-status<%= open ? ' is-open' : '' %>"><%= approvalStatusLabel(ap.status) %></span>
+    <% if (open) { %><button type="button" class="j-chip" data-action="open-approval" data-id="<%= ap.id %>">Open in approvals</button><% } %>
+  </div>
+  <% }) %>
   <% if (r.turn) { %>
   <div class="j-turn" data-status="<%= r.turn.status %>" data-key="t-<%= r.turnId %>">
     <span class="j-mark j-avatar" aria-hidden="true">J</span>
@@ -56,7 +64,7 @@
         <div class="j-live-head"><span class="j-live-phase j-shimmer"><%= r.turn.status === 'queued' ? 'Your message will run when Jarvis is ready' : 'Starting' %></span></div>
         <div class="j-live-stats"></div>
         <figure class="j-live-screen" hidden>
-          <div class="j-live-frame"><img alt="Jarvis's browser right now" decoding="async" referrerpolicy="no-referrer"><span class="j-live-badge">Live</span></div>
+          <div class="j-live-frame"><img alt="Jarvis's browser, latest step" decoding="async" referrerpolicy="no-referrer"><span class="j-live-badge">Latest step</span><button type="button" class="j-frame-full" data-action="fullscreen" aria-label="Full screen" title="Full screen">⤢</button></div>
           <figcaption class="j-live-caption"></figcaption>
         </figure>
         <%# The browser live (#3090), streamed by web-live.js from the SSE proxy;
@@ -64,7 +72,7 @@
             until web.js sees the turn use the browser (#3210). %>
         <div class="j-stream" data-live-stream="/web/turns/<%= encodeURIComponent(r.turnId) %>/live" data-replay="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay" data-fps="2" hidden>
           <figure class="j-live-screen is-live" hidden>
-            <div class="j-live-frame"><img alt="Jarvis's browser, live" decoding="async"><span class="j-live-badge">Live · 2 fps</span></div>
+            <div class="j-live-frame"><img alt="Jarvis's browser, live" decoding="async"><span class="j-live-badge">Live</span><button type="button" class="j-frame-full" data-action="fullscreen" aria-label="Full screen" title="Full screen">⤢</button></div>
             <figcaption class="j-live-caption"></figcaption>
           </figure>
           <p class="j-replay-note j-stream-note" hidden></p>

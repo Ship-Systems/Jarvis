@@ -572,3 +572,44 @@ async fn web_cal_decline_runs_the_discord_notice_handler() {
     assert_eq!(out["outcome"]["kind"], "calendar_responded");
     assert_eq!(*handler.0.lock().unwrap(), vec!["r-1".to_string()]);
 }
+
+
+/// #3491 (spec D6) — `action.set_text` hands the exact text to the handler
+/// and refuses an empty draft without calling it.
+struct TextSetter(Mutex<Vec<(String, String)>>);
+
+#[async_trait]
+impl ApprovalActionHandler for TextSetter {
+    async fn approve(&self, _: &str) -> ApprovalActionOutcome { unreachable!() }
+    async fn revise(&self, _: &str, _: &str) -> ApprovalActionOutcome { unreachable!() }
+    async fn skip(&self, _: &str) -> ApprovalActionOutcome { unreachable!() }
+    async fn is_resolved(&self, _: &str) -> bool { false }
+    async fn set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        self.0.lock().unwrap().push((action_id.into(), text.into()));
+        if action_id == "act-sent" {
+            return ApprovalActionOutcome::AlreadyResolved { status: "sent".into(), detail: None };
+        }
+        ApprovalActionOutcome::Revised {
+            email: augmentagent_store::Email {
+                message_id: "m".into(), thread_id: None, from: "a@example.com".into(), to: String::new(),
+                cc: String::new(), attachments: Vec::new(), subject: "s".into(), body: "b".into(),
+                date: String::new(), account_entity_id: None, platform: "gmail".into(), kind: "email".into(),
+            },
+            draft: text.into(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn set_text_passes_the_exact_text_and_refuses_an_empty_draft() {
+    use crate::web_surface::set_text_action;
+    let handler = TextSetter(Mutex::new(Vec::new()));
+    let ok = set_text_action(&handler, "act-1", "Thanks, Tuesday works.").await.unwrap();
+    assert_eq!(ok["outcome"]["kind"], "revised", "{ok}");
+    assert_eq!(handler.0.lock().unwrap()[0].1, "Thanks, Tuesday works.", "the exact text reaches the handler");
+    let empty = set_text_action(&handler, "act-1", "   ").await.unwrap_err();
+    assert_eq!(empty.code, "bad_request");
+    let resolved = set_text_action(&handler, "act-sent", "late").await.unwrap_err();
+    assert_eq!(resolved.code, "already_resolved");
+    assert_eq!(handler.0.lock().unwrap().len(), 2, "the empty draft never reached the handler");
+}

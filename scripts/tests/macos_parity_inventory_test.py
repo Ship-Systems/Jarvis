@@ -14,10 +14,24 @@ class ParityInventoryTests(unittest.TestCase):
     def test_every_discovered_capability_has_an_owned_row(self):
         self.assertEqual(validate(json.loads(MANIFEST.read_text()), discover()), [])
 
+    def test_account_management_routes_have_parity_rows(self):
+        rows = {row["id"] for row in json.loads(MANIFEST.read_text())}
+        self.assertTrue({
+            "route:modelRouterRoutes:POST:/model-accounts/accounts/:id/test",
+            "route:modelRouterRoutes:POST:/model-accounts/claude/setup-token",
+        } <= rows)
+
     def test_new_capability_without_row_fails(self):
         rows = json.loads(MANIFEST.read_text())
         found = {**discover(), "channel:synthetic-new-channel": "crates/new/Cargo.toml"}
         self.assertIn("untracked capability: channel:synthetic-new-channel", validate(rows, found))
+
+    def test_log_rotate_installers_are_owned(self):
+        rows = {row["id"]: row for row in json.loads(MANIFEST.read_text())}
+        self.assertEqual(rows["installer:install-log-rotate.sh"]["source"],
+                         "scripts/install-log-rotate.sh")
+        self.assertEqual(rows["installer:uninstall-log-rotate.sh"]["source"],
+                         "scripts/uninstall-log-rotate.sh")
 
     def test_sidecar_without_readme_is_discovered(self):
         self.assertIn("sidecar:discord-voice", discover())
@@ -66,7 +80,7 @@ class ParityInventoryTests(unittest.TestCase):
             "architecture": "arm64",
             "test_command": "cargo test -p augmentagent-channel-apple-notes",
             "result": "pass",
-            "artifact": "https://github.com/nolanmak/Jarvis/actions/runs/123",
+            "artifact": "https://example.test/actions/runs/123",
         }}
         self.assertEqual(validate(rows, discover()), [])
 

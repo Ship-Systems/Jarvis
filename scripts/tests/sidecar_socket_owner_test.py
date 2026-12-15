@@ -106,5 +106,14 @@ class SocketOwnerTests(unittest.TestCase):
         self.assertEqual(allowed.stdout.strip(), 'synthetic-test-key')
 
 
+class RetiredSidecarTests(unittest.TestCase):
+    def test_browser_sidecar_name_is_refused(self):
+        # The Playwright browser sidecar is retired; TabAgent drives the owner's Chrome.
+        result = subprocess.run([sys.executable, str(WRAPPER), 'browser', '/tmp/unused.sock', 'true'],
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('usage: start-sidecar.py fetch|renderer', result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

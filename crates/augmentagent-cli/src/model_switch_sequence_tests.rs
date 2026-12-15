@@ -62,7 +62,7 @@ for line in sys.stdin:
     let finance = release.join("augmentagent");
     augmentagent_test_support::write_executable(
         &finance,
-        "#!/bin/sh\nif [ \"$1\" = model-tool ] || [ \"$1\" = composio-auth-tool ]; then exec \"$(dirname \"$0\")/augmentagent-mcp-memory\"; fi\n[ \"$#\" -eq 2 ] && [ \"$1\" = finance ] && [ \"$2\" = status ] || exit 64\nprintf 'SHELL_FIXTURE_OK\\n'\n",
+        "#!/bin/sh\nif [ \"$1\" = model-tool ] || [ \"$1\" = composio-auth-tool ]; then exec \"$(dirname \"$0\")/augmentagent-mcp-memory\"; fi\n# Inbound trust hook (PreToolUse): the probe writes no links, so allow.\nif [ \"$1\" = inbound ] && [ \"$2\" = hook ]; then cat >/dev/null; exit 0; fi\n[ \"$#\" -eq 2 ] && [ \"$1\" = finance ] && [ \"$2\" = status ] || exit 64\nprintf 'SHELL_FIXTURE_OK\\n'\n",
     )
     .unwrap();
     std::fs::set_permissions(&finance, std::fs::Permissions::from_mode(0o700)).unwrap();

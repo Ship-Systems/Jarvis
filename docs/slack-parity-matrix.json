@@ -515,12 +515,9 @@
         },
         "whatsapp": {
           "tests": [
-            {"package": "augmentagent-channel-whatsapp", "target": "lib", "name": "free_text_is_a_query"}
-          ],
-          "gap": {
-            "issue": 1225,
-            "reason": "The WhatsApp control chat parses its own verbs and free-text queries; it is not on the shared owner-command registry."
-          }
+            {"package": "augmentagent-channel-whatsapp", "target": "lib", "name": "free_text_is_a_query"},
+            {"package": "augmentagent-channel-whatsapp", "target": "lib", "name": "whatsapp_registry_recognizes_supported_command_forms"}
+          ]
         }
       }
     },
