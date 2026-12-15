@@ -1167,6 +1167,8 @@ impl Store {
         // #2284 — owner messages for channels that never index them.
         crate::owner_reply::migrate(conn)?;
         crate::phone::migrate(conn)?;
+        // #3406 — per-call timing for chat turns.
+        crate::chat_metrics::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
         crate::web_chat::migrate(conn)?;
         // #1287 — live listener health reported by interactive surfaces.

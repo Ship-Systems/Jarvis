@@ -99,7 +99,7 @@ test("missing socket file is jarvis_offline", async (t) => {
   const dir = tempDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   withEnv(t, path.join(dir, "nope.sock"));
-  await rejectsWith(client.threadCreate({}), "jarvis_offline", 503);
+  await rejectsWith(client.threadCreate({}, { offlineWaitMs: 0 }), "jarvis_offline", 503);
 });
 
 test("a socket file with no listener (ECONNREFUSED) is jarvis_offline", async (t) => {
@@ -112,7 +112,7 @@ test("a socket file with no listener (ECONNREFUSED) is jarvis_offline", async (t
   assert.ok(fs.lstatSync(socketPath).isSocket());
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   withEnv(t, socketPath);
-  await rejectsWith(client.threadCreate({}), "jarvis_offline", 503);
+  await rejectsWith(client.threadCreate({}, { offlineWaitMs: 0 }), "jarvis_offline", 503);
 });
 
 test("connect that never completes within the connect timeout is jarvis_offline", async (t) => {
@@ -120,7 +120,7 @@ test("connect that never completes within the connect timeout is jarvis_offline"
   withEnv(t, daemon.socketPath);
   const started = Date.now();
   await rejectsWith(
-    client.threadCreate({}, { connectTimeoutMs: 50, connect: () => new net.Socket() }),
+    client.threadCreate({}, { connectTimeoutMs: 50, connect: () => new net.Socket(), offlineWaitMs: 0 }),
     "jarvis_offline", 503);
   assert.ok(Date.now() - started < 2000);
 });
@@ -228,4 +228,47 @@ test("caller args cannot override v or op", async (t) => {
   withEnv(t, daemon.socketPath);
   await client.turnCancel({ turn_id: "t", v: 9, op: "thread.create" });
   assert.deepEqual(daemon.requests[0], { v: 1, op: "turn.cancel", turn_id: "t" });
+});
+
+// A deploy restarts the daemon: for ~20 s its socket is missing or refuses.
+// Offline errors happen before anything is sent, so waiting them out can never
+// deliver a request twice.
+test("a request waits out a daemon restart and reaches the new daemon", async (t) => {
+  const dir = tempDir();
+  const socketPath = path.join(dir, "web.sock");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  withEnv(t, socketPath);
+  const seen = [];
+  const server = net.createServer((conn) => {
+    conn.on("data", (chunk) => {
+      seen.push(JSON.parse(chunk.toString("utf8").split("\n")[0]));
+      conn.end(line({ ok: true, thread: { id: "th-1" } }));
+    });
+  });
+  t.after(() => server.close());
+  setTimeout(() => server.listen(socketPath, () => fs.chmodSync(socketPath, 0o600)), 300);
+  const res = await client.threadCreate({}, { offlineWaitMs: 5000, retryDelayMs: 50 });
+  assert.equal(res.thread.id, "th-1");
+  assert.equal(seen.length, 1, "delivered exactly once");
+});
+
+test("waiting gives up as jarvis_offline once offlineWaitMs has passed", async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  withEnv(t, path.join(dir, "nope.sock"));
+  const started = Date.now();
+  await rejectsWith(client.threadCreate({}, { offlineWaitMs: 300, retryDelayMs: 50 }), "jarvis_offline", 503);
+  const took = Date.now() - started;
+  assert.ok(took >= 300 && took < 2000, `took ${took} ms`);
+});
+
+test("errors from a running daemon are never retried", async (t) => {
+  const daemon = await fakeDaemon(t, () => line({ ok: false, code: "bad_request", error: "no" }));
+  withEnv(t, daemon.socketPath);
+  await assert.rejects(client.threadCreate({}, { offlineWaitMs: 5000, retryDelayMs: 50 }), (err) => err.code === "bad_request");
+  assert.equal(daemon.requests.length, 1);
+});
+
+test("by default a request waits up to 30 s for the daemon", () => {
+  assert.equal(client.OFFLINE_WAIT_MS, 30_000);
 });
