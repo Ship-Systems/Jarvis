@@ -40,6 +40,7 @@ augmentagent-finance = { path = "../augmentagent-finance" }
 augmentagent-sd-listen = { path = "../augmentagent-sd-listen" }
 augmentagent-phone = { path = "../augmentagent-phone" }
 augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-trust = { path = "../augmentagent-trust" }
 augmentagent-autonomy = { path = "../augmentagent-autonomy" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
 augmentagent-channel-reddit = { path = "../augmentagent-channel-reddit" }
