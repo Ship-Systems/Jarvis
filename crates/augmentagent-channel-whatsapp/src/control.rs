@@ -668,12 +668,30 @@ impl WhatsappControlSurface {
                     ControlCommand::Query(_) | ControlCommand::Status(_) | ControlCommand::Presets
                     | ControlCommand::Pending(_) => unreachable!(),
                 }}).await;
+                // Only a terminal outcome retires the card. A scheduled,
+                // requeued, recomposed or failed draft is still addressable
+                // (reschedule, sendnow, cancel, retry) through this card.
+                let settles = matches!(
+                    &outcome,
+                    ApprovalActionOutcome::Approved
+                        | ApprovalActionOutcome::CalendarCreated { .. }
+                        | ApprovalActionOutcome::CalendarResponded { .. }
+                        | ApprovalActionOutcome::CalendarRescheduled { .. }
+                        | ApprovalActionOutcome::DocumentSigned { .. }
+                        | ApprovalActionOutcome::ManualSendReady { .. }
+                        | ApprovalActionOutcome::Skipped
+                        | ApprovalActionOutcome::AlreadyResolved { .. }
+                        | ApprovalActionOutcome::NotFound
+                        | ApprovalActionOutcome::CancelledSchedule
+                );
                 self.ack_outcome(&chat_jid, &action_id, outcome).await;
-                if let Err(error) = self.store.mark_approval_card(
-                    &card.message, ApprovalCardState::Settled, &card.draft_digest,
-                    "settled", now_millis(),
-                ) {
-                    warn!(%error, "control: could not settle approval card");
+                if settles {
+                    if let Err(error) = self.store.mark_approval_card(
+                        &card.message, ApprovalCardState::Settled, &card.draft_digest,
+                        "settled", now_millis(),
+                    ) {
+                        warn!(%error, "control: could not settle approval card");
+                    }
                 }
                 Ok(true)
             }
