@@ -4838,5 +4838,19 @@
     "test_plan": "Unit tests build real origin/mirror repos in a tempdir: config drift, lock skip, re-shallow under cap, still over cap, rewritten origin, local commits and dirty tree kept, ops-archive excluded.",
     "status": "unverified",
     "evidence": null
+  },
+  {
+    "id": "route:web/routes:GET:/api/web/threads/:id/model",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/threads/:id/model with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/threads/:id/model with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic model-selection file"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/threads/:id/model in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
   }
 ]
