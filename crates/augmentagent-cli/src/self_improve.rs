@@ -5347,6 +5347,14 @@ fn fix_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
             "Bash(./scripts/cargo-managed.sh *)".into(),
             "Bash(scripts/cargo-managed.sh *)".into(),
             "Bash(npm *)".into(),
+            // The repository's own script test recipes. The tool bridge checks
+            // each token (no `-c`, no paths outside scripts/tests or
+            // scripts/test-*.py) and runs them only in the build VM.
+            "Bash(python3 scripts/tests/*)".into(),
+            "Bash(python3 scripts/test-*)".into(),
+            "Bash(python3 -m unittest *)".into(),
+            "Bash(python3 -m pytest *)".into(),
+            "Bash(bash scripts/tests/*)".into(),
             "Bash(git diff*)".into(),
             "Bash(git status*)".into(),
             "Bash(ls *)".into(),
@@ -5380,6 +5388,10 @@ would fail without it will be rejected by the QA review that follows you, \
 unless the behaviour is genuinely untestable (say so in your summary).\n\
 - Run the targeted tests for the crates you touched (cargo test -p <crate>) \
 before finishing — do NOT run workspace-wide test builds.\n\
+- Script tests run in the same isolated build sandbox: `python3 scripts/tests/<file>.py`, \
+`python3 scripts/test-<name>.py`, `python3 -m unittest scripts.tests.<module>[.<Case>]`, \
+`python3 -m unittest discover -s scripts/tests -p <pattern>`, `python3 -m pytest scripts/tests/<file>.py`, \
+and `bash scripts/tests/<name>.test.sh`. Other interpreter forms (`-c`, other paths) are refused.\n\
 - Follow the surrounding code's conventions: naming, error handling, logging, \
 comment density. Comments only where the code can't speak for itself.\n\
 - Review your own diff (git diff) before finishing: no unrelated edits, no \
@@ -15355,6 +15367,22 @@ for tool, arguments in [
     }
 
     // ---- #692: shared gate target cache + stable worktree path ----
+
+    #[test]
+    fn builder_may_run_repository_test_recipes_but_no_broad_interpreter() {
+        // TEST-PROOF lines read "sandbox denied Python execution": the
+        // builder had cargo/npm grants only. The bridge checks these recipe
+        // grants token by token and runs them only in the build VM.
+        let opts = fix_opts(PathBuf::from("/tmp/wt"));
+        for grant in ["Bash(python3 scripts/tests/*)", "Bash(python3 scripts/test-*)",
+                      "Bash(python3 -m unittest *)", "Bash(python3 -m pytest *)", "Bash(bash scripts/tests/*)"] {
+            assert!(opts.allowed_tools.iter().any(|tool| tool == grant), "missing {grant}");
+        }
+        for broad in ["Bash", "Bash(python3 *)", "Bash(bash *)", "Bash(sh *)", "Bash(python *)"] {
+            assert!(!opts.allowed_tools.iter().any(|tool| tool == broad), "broad grant {broad}");
+        }
+        assert!(SELF_IMPROVE_SYSTEM.contains("python3 scripts/tests/"), "the builder is told the recipe forms");
+    }
 
     #[test]
     fn builder_env_contains_temp_files_inside_the_gate_cache() {
