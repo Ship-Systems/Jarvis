@@ -172,6 +172,16 @@ def setting(name,override,fallback):
  if not re.fullmatch(r'(?:[0-9]+[KMGTPE]?|infinity)',value):
   raise RuntimeError('invalid resource setting '+name)
  return value
+# The gVisor build sandbox serves guest files under the worker's open-file
+# limit, so the whole sandbox shares it; at 4096 parallel cargo builds hit
+# EMFILE and every build failed as a supervisor failure. A daemon value below
+# the build floor is not inherited; an explicit AUGMENTAGENT_UNIT_NOFILE wins.
+NOFILE_DEFAULT='65536'
+def nofile():
+ value=setting('LimitNOFILE','AUGMENTAGENT_UNIT_NOFILE',NOFILE_DEFAULT)
+ if not os.environ.get('AUGMENTAGENT_UNIT_NOFILE') and value.isdigit() and int(value)<int(NOFILE_DEFAULT):
+  value=NOFILE_DEFAULT
+ return value
 
 if worker_only:
  # The worker's own environment: required, owner-private, a regular file.
@@ -278,7 +288,7 @@ values={'REPO_ROOT':escaped(str(repo)), 'WORKING_DIR':str(repo).replace('%','%%'
  'EXTRA_ENV':'\n'.join(extra),
  'MEMORY_HIGH':worker_high,'MEMORY_MAX':worker_max,'TASKS_MAX':tasks,
  'DELEGATION':delegation,'CPU_QUOTA':cpu,
- 'NOFILE':setting('LimitNOFILE','AUGMENTAGENT_UNIT_NOFILE','4096')}
+ 'NOFILE':nofile()}
 template=(repo/'scripts/systemd/augmentagent-autopr.service').read_text()
 template=re.sub(r'@([A-Z_]+)@',lambda match:values[match.group(1)],template)
 if not remote:write(unit_dir/'augmentagent-autopr.service',template)
