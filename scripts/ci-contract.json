@@ -528,7 +528,7 @@
       "shell": "bash"
     },
     "model-router/mac-paths/1": {
-      "body": "if [ -z \"${MACOS_PATHS_BASE:-}\" ]; then\n  echo \"macos=true\" | tee -a \"$GITHUB_OUTPUT\"\n  exit 0\nfi\nchanged=\"$(git diff --name-only \"${MACOS_PATHS_BASE}...${MACOS_PATHS_HEAD}\")\"\nmacos=false\nwhile IFS= read -r path; do\n  case \"$path\" in\n    scripts/*omniroute*|scripts/*runpod-adapter*|scripts/*model-router*|scripts/tests/model_router*|\\\n    scripts/lib/install-launchd-plist.sh|scripts/macos_parity_inventory.py|scripts/tests/macos_parity_inventory_test.py|\\\n    docs/macos-parity-inventory.json|.github/workflows/model-router.yml|\\\n    scripts/ci-contract.py|scripts/ci-contract.json|scripts/ci-contract-sync.py|scripts/tests/ci_contract_test.py)\n      echo \"macOS-relevant: $path\"\n      macos=true ;;\n  esac\ndone <<< \"$changed\"\necho \"macos=$macos\" | tee -a \"$GITHUB_OUTPUT\"\n",
+      "body": "if [ \"${GITHUB_EVENT_NAME:-}\" = merge_group ]; then\n  echo \"macos=false\" | tee -a \"$GITHUB_OUTPUT\"\n  exit 0\nfi\nif [ -z \"${MACOS_PATHS_BASE:-}\" ]; then\n  echo \"macos=true\" | tee -a \"$GITHUB_OUTPUT\"\n  exit 0\nfi\nchanged=\"$(git diff --name-only \"${MACOS_PATHS_BASE}...${MACOS_PATHS_HEAD}\")\"\nmacos=false\nwhile IFS= read -r path; do\n  case \"$path\" in\n    scripts/*omniroute*|scripts/*runpod-adapter*|scripts/*model-router*|scripts/tests/model_router*|\\\n    scripts/lib/install-launchd-plist.sh|scripts/macos_parity_inventory.py|scripts/tests/macos_parity_inventory_test.py|\\\n    docs/macos-parity-inventory.json|.github/workflows/model-router.yml|\\\n    scripts/ci-contract.py|scripts/ci-contract.json|scripts/ci-contract-sync.py|scripts/tests/ci_contract_test.py)\n      echo \"macOS-relevant: $path\"\n      macos=true ;;\n  esac\ndone <<< \"$changed\"\necho \"macos=$macos\" | tee -a \"$GITHUB_OUTPUT\"\n",
       "shell": "bash"
     },
     "model-router/pinned-gateway/1": {
@@ -1106,6 +1106,11 @@
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": {
           "paths": [
             "scripts/apple-notes/**",
@@ -1157,7 +1162,7 @@
         }
       },
       "role": "validation",
-      "sha256": "5bc76db36b34f9f211d6005a854a53fbca8659bb336b124c47aec3fd91b479b1"
+      "sha256": "ba3c56812b8c33bcb9c008b0d7a39c885f9de4bebe07a3110e91f8b3581af4c3"
     },
     ".github/workflows/autonomous-code-scanner.yml": {
       "reason": "scheduled autonomous scanner and issue reporting",
@@ -1168,6 +1173,11 @@
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": null,
         "push": {
           "branches": [
@@ -1223,12 +1233,17 @@
         }
       },
       "role": "validation",
-      "sha256": "26f54edc2167585d49c090cef230adcbe01b1446837b7774902aa27206f3c589"
+      "sha256": "4681691f531960651436bc195a31d8086714514ea09eb3a4718b9277a6dda021"
     },
     ".github/workflows/browser-sidecar.yml": {
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": {
           "paths": [
             "sidecars/browser/**",
@@ -1313,6 +1328,7 @@
             "cancel-in-progress": false,
             "group": "${{ github.workflow }}-synthetic-page-macos-${{ github.event.pull_request.number || github.ref }}"
           },
+          "if": "github.event_name != 'merge_group'",
           "name": "synthetic-page (macos-latest)",
           "needs": [
             "synthetic-page"
@@ -1346,7 +1362,7 @@
         }
       },
       "role": "validation",
-      "sha256": "8f1c8717480ba5755364e273c8c5bd0948891cad437a64ff60c109ced8cef629"
+      "sha256": "0a1c738646587032878c63719f710fb5ba096a2e36b2c1dfdc2cfc0e62a3e779"
     },
     ".github/workflows/claude-pr-review.yml": {
       "reason": "optional comment-only external review",
@@ -1357,6 +1373,11 @@
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": {
           "paths": [
             "sidecars/computer-use/**",
@@ -1441,6 +1462,7 @@
             "cancel-in-progress": false,
             "group": "${{ github.workflow }}-browser-macos-${{ github.event.pull_request.number || github.ref }}"
           },
+          "if": "github.event_name != 'merge_group'",
           "name": "browser (macos-latest)",
           "needs": [
             "browser"
@@ -1486,12 +1508,17 @@
         }
       },
       "role": "validation",
-      "sha256": "a6590bcb91beeb653fe4ac2b5bcc424c405c582701b9a499cc15af428520f69c"
+      "sha256": "419ecae366f2ba7d15475c6dfaac3c3db140e86b624556eb710cb76e54989d81"
     },
     ".github/workflows/dashboard-sessions.yml": {
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": {
           "paths": [
             "src/**",
@@ -1580,6 +1607,7 @@
             "cancel-in-progress": false,
             "group": "${{ github.workflow }}-sessions-macos-${{ github.event.pull_request.number || github.ref }}"
           },
+          "if": "github.event_name != 'merge_group'",
           "name": "sessions (macos-latest)",
           "needs": [
             "sessions"
@@ -1621,12 +1649,17 @@
         }
       },
       "role": "validation",
-      "sha256": "66cbbba07f891a3b58545a3951f75168511c03bd575c9f19dcc648c99f857f70"
+      "sha256": "9920a24b429e6b5e8eca7bf358230c23095265301775104f7d77d6d74bd0c9c9"
     },
     ".github/workflows/discord-voice.yml": {
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": {
           "paths": [
             "sidecars/discord-voice/**",
@@ -1699,7 +1732,7 @@
         }
       },
       "role": "validation",
-      "sha256": "2d73f657173af44ceaed93529f3cc1cb489dc7c32d3f7660bdb5034031d68f81"
+      "sha256": "c3febe83954e264473eeeb6ed4d2a0fdf899f87f19bfe8738509237fdebdb2e4"
     },
     ".github/workflows/gvisor-conformance.yml": {
       "reason": "main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation",
@@ -1710,6 +1743,11 @@
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": {
           "paths": [
             "scripts/imessage/**",
@@ -1751,7 +1789,7 @@
         }
       },
       "role": "validation",
-      "sha256": "a1688061546408f7835a0a4948b980ed12459dedadba9ecff3f3868d891e4e1b"
+      "sha256": "acd9415e36ef0c442ef2b72e2efdf90af995a0fa0e69f0afbedd24231c379cf0"
     },
     ".github/workflows/issue-to-pr.yml": {
       "reason": "issue-driven implementation and publication, not PR validation",
@@ -2158,6 +2196,11 @@
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": {
           "paths": [
             "README.md",
@@ -2475,12 +2518,17 @@
         }
       },
       "role": "validation",
-      "sha256": "991e5ba16700f0b664c9ab10dcb592b858de73a4f3ef5fada2ee1eb76373bda2"
+      "sha256": "17d5bef592e48b53c7b9562abe1c492f11ac9008eae750bb64ae8822a3d6ead0"
     },
     ".github/workflows/no-gmail-authors.yml": {
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": null
       },
       "jobs": {
@@ -2502,12 +2550,17 @@
         }
       },
       "role": "validation",
-      "sha256": "c9f617a7630fdad3b58946f28cac9e31a8585314cc1187eb2dceedc4e8a1b292"
+      "sha256": "053cbf8fc4cc25d1ee74d472d5dcf0db6ee60d813e5f0d56d18d795d23913053"
     },
     ".github/workflows/platform.yml": {
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": {
           "paths": [
             "**",
@@ -2723,12 +2776,17 @@
         }
       },
       "role": "validation",
-      "sha256": "4b7bd8283dfecbaa037cddc805641ee9a6693782669c6bc8c0ed210cf384d45d"
+      "sha256": "c06da6b0c37ef39fe7021fb083d2e4b28e91f52cc5d1e49ea69717fd344e96b4"
     },
     ".github/workflows/privacy.yml": {
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": null,
         "push": {
           "branches": [
@@ -2805,7 +2863,7 @@
         }
       },
       "role": "validation",
-      "sha256": "3f504dfae00685432887a4b327ed1d1c38818e643037f3320a766a6051fc0c46"
+      "sha256": "117666d66711674df27d8405efee8a80cf926ed43229e55e4d8e4341a681a773"
     },
     ".github/workflows/rust-cache.yml": {
       "reason": "main-branch Rust dependency cache warming, not PR validation",
@@ -2816,6 +2874,11 @@
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": {
           "paths": [
             "**",
@@ -3261,6 +3324,7 @@
             "CARGO_PROFILE_DEV_DEBUG": 0,
             "CARGO_PROFILE_TEST_DEBUG": 0
           },
+          "if": "github.event_name != 'merge_group'",
           "name": "check (macos-latest)",
           "runs-on": "macos-latest",
           "steps": [
@@ -3529,12 +3593,17 @@
         }
       },
       "role": "validation",
-      "sha256": "3e35f88969babd09efe5e7905321d81775dee5c012824a42da02f99570de38e1"
+      "sha256": "43ce0e1259c219b155e7fa46522a523efb9df284f94976193b204ad35c28bdc2"
     },
     ".github/workflows/security.yml": {
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": null,
         "push": {
           "branches": [
@@ -3598,12 +3667,17 @@
         }
       },
       "role": "validation",
-      "sha256": "fa63bef89bc62f86bd730837ac8d004fedcd996dd93f29166bc430dd0c678e46"
+      "sha256": "2c025cf6d244e34e6b023f5f2f757ecf83a6fb32bcf9099a5c2b847e663d13e0"
     },
     ".github/workflows/targeted.yml": {
       "defaults": {},
       "env": {},
       "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
         "pull_request": null
       },
       "jobs": {
@@ -3692,7 +3766,7 @@
         }
       },
       "role": "validation",
-      "sha256": "d13808c4bf72eb670c0039c815f488c58d636ef97ab8e0df0c40c9c5659dc175"
+      "sha256": "29d70e8068dcc8ce2433229184223dc2276c8caa37c03923d3466b4d46e6a314"
     }
   }
 }
