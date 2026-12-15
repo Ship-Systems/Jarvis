@@ -4007,7 +4007,7 @@ mod tests {
 
         assert!(draft_pieces.len() > 1);
         assert!(draft_pieces.iter().all(|piece| piece.len() <= DISCORD_MSG_LIMIT));
-        assert_eq!(draft_pieces.concat(), draft);
+        assert_eq!(draft_pieces.iter().map(|piece| piece.as_str()).collect::<String>(), draft);
     }
 
     #[test]
