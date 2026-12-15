@@ -253,6 +253,11 @@ a fresh ref, so it would not batch, and main's push run covers macOS after
 the merge. `scripts/tests/ci_contract_test.py` and
 `scripts/tests/ci_targeted_test.py` pin both rules.
 
+To merge a PR, enqueue it: `gh pr merge <n> --auto` (no method flag; the
+queue merges with a merge commit). With checks still running this enables
+auto-merge and the PR joins the queue once they pass. Nobody updates the
+branch by hand.
+
 ## Where the goals are not met
 
 - **`macos.yml` and `check (macos-latest)` do not wait for Linux.**
