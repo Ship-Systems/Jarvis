@@ -367,6 +367,28 @@ impl WhatsappControlSurface {
         })
     }
 
+    /// Run the unbound owner's `phone number set`, then reply only if the
+    /// command produced a binding for this control chat. A message that is not
+    /// a verified linked-device command is consumed silently.
+    async fn initialize_owner_binding(&self, msg: &WaMessage) -> Result<(), ApprovalError> {
+        let (Some(phone), Some(linked_owner)) = (&self.phone, &self.linked_owner) else {
+            return Ok(());
+        };
+        if !msg.is_verified_self_command(linked_owner)
+            || !augmentagent_phone::commands::sets_number(&msg.text)
+            || self.check_send_gate(&msg.chat.bare()).is_err()
+        {
+            return Ok(());
+        }
+        let reply = phone.execute(msg).await.map_err(|_| {
+            ApprovalError::Discord("private phone command failed; check phone status before retrying".into())
+        })?;
+        if let (Some(reply), Some(revision)) = (reply, self.admitted_revision(msg)) {
+            self.send_admitted_to_control(revision, &reply).await?;
+        }
+        Ok(())
+    }
+
     async fn send_admitted_to_control(&self, revision: i64, text: &str) -> Result<(), ApprovalError> {
         if !self.binding_is_current(revision) {
             return Ok(());
@@ -522,6 +544,10 @@ impl WhatsappControlSurface {
         // routing hint; the linked-device identity and stored owner binding
         // must both match before any command or query can run.
         let Some(binding_revision) = self.admitted_revision(msg) else {
+            // First-time setup: `phone number set` from the verified linked
+            // device is the command that creates the owner binding, so it
+            // cannot require one. Everything else waits for the binding.
+            self.initialize_owner_binding(msg).await?;
             return Ok(true);
         };
         // Reserve phone controls before generic queries, even while no phone
@@ -761,7 +787,7 @@ impl WhatsappControlSurface {
                     .map(|preset| format!("{}: {}", preset.id, preset.label))
                     .collect::<Vec<_>>()
                     .join("\n");
-                self.send_to_control(&presets).await.ok();
+                self.send_admitted_to_control(binding_revision, &presets).await.ok();
                 Ok(true)
             }
             ControlCommand::Pending(offset) => {
@@ -770,7 +796,7 @@ impl WhatsappControlSurface {
                 for row in rows.iter().skip(offset).take(5) {
                     if let Ok(Some(presentation)) = self.store.get_action_with_email(&row.id) {
                         if let Some(draft) = presentation.action.draft_body.as_deref() {
-                            if self.post_card(&row.id, &presentation.email, draft).await.is_ok() {
+                            if self.post_card(Some(binding_revision), &row.id, &presentation.email, draft).await.is_ok() {
                                 shown += 1;
                             }
                         }
@@ -782,7 +808,7 @@ impl WhatsappControlSurface {
                 } else {
                     String::new()
                 };
-                self.send_to_control(&format!(
+                self.send_admitted_to_control(binding_revision, &format!(
                     "{} pending drafts. Showing {}–{}.{}",
                     rows.len(),
                     offset.saturating_add(1).min(rows.len()),
