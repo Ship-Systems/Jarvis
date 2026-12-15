@@ -6479,6 +6479,7 @@ async fn main() -> Result<()> {
         Cmd::TabagentTool { ref session, ref tools } => tabagent_tool::serve(session, tools).await,
         Cmd::TabagentHandoffUrl => tabagent_handoff::print_url(),
         Cmd::ComposioAuthTool => composio_auth_tool::serve().await,
+        Cmd::Gateway { ref op } => gateway_cmd::run(op.clone()),
         Cmd::VoiceTool => voice_tool::serve(),
         Cmd::PhoneTool => Ok(augmentagent_phone::mcp::serve()?),
         Cmd::Phone { op: PhoneOp::Metrics { last } } => phone_metrics::run(&store, last),
