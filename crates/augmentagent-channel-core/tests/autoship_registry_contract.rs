@@ -3,13 +3,31 @@
 //! dependency-free and offline so the registry stays plain readable Markdown and
 //! this test never reaches the network, the environment or production data.
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+fn registry() -> String {
+    fs::read_to_string(docs_root().join("current-state-registry.md"))
+        .expect("registry document is readable")
+}
+const HISTORICAL_MARKER: &str = "<!-- AUTOSHIP-HISTORICAL:";
+const REQUIRED_COLUMNS: [&str; 7] = [
+    "Reason",
+    "Action",
+    "Stage",
+    "Owner",
+    "Automatic exit",
+    "Backoff",
+    "Spend limit",
+];
 
 /// The controller `Stage` vocabulary in its serialized snake-case form, as
-/// declared by `augmentagent-cli`'s `autoship_workflow::Stage`.
-const STAGES: &[&str] = &[
+/// declared by `augmentagent-cli`'s `autoship_workflow::Stage`. Every variant
+/// needs a legal-next-stage row.
+const STAGES: [&str; 12] = [
     "intake",
     "scope",
     "build",
@@ -24,313 +42,336 @@ const STAGES: &[&str] = &[
     "merged",
 ];
 
-const REGISTRY_HEADERS: &[&str] = &[
-    "stage",
-    "reason",
-    "action",
-    "sole owner",
-    "automatic exit",
-    "backoff",
-    "spend limit",
-];
+fn registered_stages(document: &str) -> Result<BTreeSet<String>, String> {
+    let start = document
+        .lines()
+        .position(|line| line.trim() == "| From | Legal next stages |")
+        .ok_or("stage table header missing")?;
+    let rows: Vec<_> = document
+        .lines()
+        .skip(start + 2)
+        .map(str::trim)
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| {
+            let cells: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+            if cells.len() != 2 || cells.iter().any(|cell| cell.is_empty()) {
+                return Err(format!("malformed stage row: {line}"));
+            }
+            Ok((cells[0], cells[1]))
+        })
+        .collect::<Result<_, _>>()?;
+    let stages: BTreeSet<_> = rows.iter().map(|(stage, _)| (*stage).to_owned()).collect();
+    if stages.is_empty() {
+        return Err("registry has no stages".into());
+    }
+    if stages.len() != rows.len() {
+        return Err("duplicate stage row".into());
+    }
+    for (_, next) in rows {
+        if next.split(", ").any(|stage| !stages.contains(stage)) {
+            return Err(format!("unknown legal next stage: {next}"));
+        }
+    }
+    Ok(stages)
+}
 
-const TRANSITION_HEADERS: &[&str] = &["stage", "legal next stages"];
+/// Every `Stage` variant needs its own legal-next-stage row; an undocumented
+/// stage is a state no reader can place.
+fn require_stage_vocabulary(stages: &BTreeSet<String>) -> Result<(), String> {
+    let vocabulary: BTreeSet<String> = STAGES.iter().map(|stage| (*stage).to_owned()).collect();
+    if *stages != vocabulary {
+        return Err(format!("stage table does not match the controller stages: {stages:?}"));
+    }
+    Ok(())
+}
 
-/// The seed pair this registry was created to document (#3458).
-const SEED_PAIR: (&str, &str) = (
-    "acceptance_contract_invalid",
-    "await_acceptance_input_change",
-);
-
-#[derive(Debug)]
-struct Row {
-    stage: String,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Entry {
     reason: String,
     action: String,
+    stage: String,
     owner: String,
-    automatic_exit: String,
+    exit: String,
     backoff: String,
-    spend_limit: String,
+    spend: String,
 }
 
-fn registry_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/autoship/current-state-registry.md")
-}
-
-fn registry_document() -> String {
-    fs::read_to_string(registry_path()).expect("checked-in current-state registry")
-}
-
-/// Splits one Markdown table row. A blank cell is a missing required field, so
-/// it is rejected here rather than silently read as an empty value.
-fn cells(line: &str) -> Result<Vec<String>, String> {
-    let line = line.trim();
-    if !line.starts_with('|') || !line.ends_with('|') || line.len() < 2 {
-        return Err("table row must begin and end with a pipe".into());
-    }
-    let values: Vec<String> = line[1..line.len() - 1]
-        .split('|')
-        .map(|cell| cell.trim().to_owned())
-        .collect();
-    if values.iter().any(String::is_empty) {
-        return Err("table row has a blank cell".into());
-    }
-    Ok(values)
-}
-
-fn is_separator(line: &str, columns: usize) -> bool {
-    cells(line).is_ok_and(|cells| {
-        cells.len() == columns
-            && cells.iter().all(|cell| {
-                let dashes = cell.trim_matches(':');
-                dashes.len() >= 3 && dashes.bytes().all(|byte| byte == b'-')
-            })
-    })
-}
-
-/// Locates the table whose header is exactly `headers` and returns its body
-/// rows. Misaligned, malformed or absent rows fail instead of being skipped.
-fn table(markdown: &str, headers: &[&str]) -> Result<Vec<Vec<String>>, String> {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let header = lines
-        .iter()
-        .position(|line| cells(line).is_ok_and(|cells| cells == headers))
-        .ok_or_else(|| format!("missing table headers: {}", headers.join(", ")))?;
-    if !lines
-        .get(header + 1)
-        .is_some_and(|line| is_separator(line, headers.len()))
-    {
-        return Err("table header must be followed by a valid separator".into());
-    }
-
+fn table_rows(document: &str) -> Result<Vec<Entry>, String> {
+    let header = format!("| {} |", REQUIRED_COLUMNS.join(" | "));
+    let start = document
+        .lines()
+        .position(|line| line.trim() == header)
+        .ok_or("registry table header missing")?;
     let mut rows = Vec::new();
-    for line in lines[header + 2..]
-        .iter()
-        .take_while(|line| line.trim_start().starts_with('|'))
-    {
-        let row = cells(line)?;
-        if row.len() != headers.len() {
-            return Err("table row has a different cell count than its header".into());
+    for line in document.lines().skip(start + 2) {
+        let line = line.trim();
+        if !line.starts_with('|') {
+            break;
         }
-        rows.push(row);
+        let cells: Vec<_> = line
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cells.len() != REQUIRED_COLUMNS.len() || cells.iter().any(|cell| cell.is_empty()) {
+            return Err(format!("malformed registry row: {line}"));
+        }
+        rows.push(Entry {
+            reason: cells[0].into(),
+            action: cells[1].into(),
+            stage: cells[2].into(),
+            owner: cells[3].into(),
+            exit: cells[4].into(),
+            backoff: cells[5].into(),
+            spend: cells[6].into(),
+        });
     }
     if rows.is_empty() {
-        return Err("table has no rows".into());
+        return Err("registry has no rows".into());
     }
     Ok(rows)
 }
 
-/// `none`, or an unsigned count of seconds, minutes or hours (`30s`, `15m`, `1h`).
-fn valid_backoff(value: &str) -> bool {
-    value == "none"
-        || value.strip_suffix(['s', 'm', 'h']).is_some_and(|count| {
-            !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
-        })
+/// An unsigned count of seconds, minutes or hours (`30s`, `15m`, `1h`).
+fn valid_duration(value: &str) -> bool {
+    value.strip_suffix(['s', 'm', 'h']).is_some_and(|count| {
+        !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
-/// `none`, or an unsigned budget in one of the `Snapshot` spend units
-/// (`4 model_calls`, `20000 tokens`).
+/// `none`, `fixed polling` (observation, not retry), or an exponential range
+/// written as `exponential <from>-<to>` (`exponential 5m-60m`).
+fn valid_backoff(value: &str) -> bool {
+    value == "none"
+        || value == "fixed polling"
+        || value
+            .strip_prefix("exponential ")
+            .and_then(|range| range.split_once('-'))
+            .is_some_and(|(from, to)| valid_duration(from) && valid_duration(to))
+}
+
+/// `none`, or an unsigned budget with its unit (`bounded 8 attempts`).
 fn valid_spend_limit(value: &str) -> bool {
     value == "none"
         || value
-            .strip_suffix(" model_calls")
-            .or_else(|| value.strip_suffix(" tokens"))
-            .is_some_and(|count| !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
+            .strip_prefix("bounded ")
+            .and_then(|budget| budget.split_once(' '))
+            .is_some_and(|(count, unit)| {
+                !count.is_empty()
+                    && count.bytes().all(|byte| byte.is_ascii_digit())
+                    && !unit.is_empty()
+            })
 }
 
-fn registry_rows(markdown: &str) -> Result<Vec<Row>, String> {
-    table(markdown, REGISTRY_HEADERS)?
-        .into_iter()
-        .map(|cells| {
-            let row = Row {
-                stage: cells[0].clone(),
-                reason: cells[1].clone(),
-                action: cells[2].clone(),
-                owner: cells[3].clone(),
-                automatic_exit: cells[4].clone(),
-                backoff: cells[5].clone(),
-                spend_limit: cells[6].clone(),
-            };
-            if !STAGES.contains(&row.stage.as_str()) {
-                return Err(format!("unknown stage: {}", row.stage));
-            }
-            if !matches!(row.automatic_exit.as_str(), "yes" | "no") {
-                return Err(format!("automatic exit must be yes or no: {}", row.automatic_exit));
-            }
-            if !valid_backoff(&row.backoff) {
-                return Err(format!("invalid backoff: {}", row.backoff));
-            }
-            if !valid_spend_limit(&row.spend_limit) {
-                return Err(format!("invalid spend limit: {}", row.spend_limit));
-            }
-            Ok(row)
-        })
-        .collect()
-}
-
-/// Validates the registry table and asserts every `emitted` reason/action pair
-/// the controller can produce has exactly one registry entry.
-fn validate_registry(markdown: &str, emitted: &[(&str, &str)]) -> Result<(), String> {
-    let rows = registry_rows(markdown)?;
-    let mut pairs = HashSet::new();
-    let mut owners: HashMap<&str, &str> = HashMap::new();
-    for row in &rows {
-        if !pairs.insert((row.reason.as_str(), row.action.as_str())) {
-            return Err(format!("duplicate reason/action row: {}", row.reason));
+fn validate(entries: &[Entry], stages: &BTreeSet<String>) -> Result<(), String> {
+    let mut pairs = BTreeSet::new();
+    let mut owners = BTreeMap::new();
+    for entry in entries {
+        if !stages.contains(entry.stage.as_str()) {
+            return Err(format!("unknown stage {}", entry.stage));
         }
-        if let Some(owner) = owners.insert(&row.reason, &row.owner) {
-            if owner != row.owner {
-                return Err(format!("reason has more than one sole owner: {}", row.reason));
+        if !pairs.insert((entry.reason.clone(), entry.action.clone())) {
+            return Err(format!("duplicate reason/action pair {}/{}", entry.reason, entry.action));
+        }
+        if let Some(previous) = owners.insert(entry.reason.clone(), entry.owner.clone()) {
+            if previous != entry.owner {
+                return Err(format!("duplicate component ownership for {}", entry.reason));
             }
+        }
+        if !valid_backoff(&entry.backoff) {
+            return Err(format!("invalid backoff {}", entry.backoff));
+        }
+        if !valid_spend_limit(&entry.spend) {
+            return Err(format!("invalid spend limit {}", entry.spend));
         }
     }
+    Ok(())
+}
+
+fn docs_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/autoship")
+}
+
+fn emitted_pairs(source: &str, declaration: &str) -> Result<BTreeSet<(String, String)>, String> {
+    let start = source
+        .find(declaration)
+        .ok_or_else(|| format!("missing bounded declaration {declaration}"))?;
+    let declaration = &source[start..];
+    let end = declaration
+        .find("];")
+        .ok_or_else(|| format!("unterminated bounded declaration {declaration}"))?;
+    let declaration = &declaration[..end];
+    let mut pairs = BTreeSet::new();
+    let mut rest = declaration;
+    while let Some(start) = rest.find("(\"") {
+        rest = &rest[start + 2..];
+        let Some((reason, tail)) = rest.split_once("\",") else {
+            return Err("malformed emitted reason".into());
+        };
+        let tail = tail.trim_start();
+        let Some(tail) = tail.strip_prefix("\"") else {
+            return Err("emitted action is dynamic".into());
+        };
+        let Some((action, tail)) = tail.split_once("\"") else {
+            return Err("malformed emitted action".into());
+        };
+        if !reason
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            || !action
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        {
+            return Err("emitted reason/action must be a literal machine code".into());
+        }
+        pairs.insert((reason.into(), action.into()));
+        rest = tail;
+    }
+    if pairs.is_empty() {
+        return Err(format!("no emitted pairs in {declaration}"));
+    }
+    Ok(pairs)
+}
+
+fn source_emitted_pairs() -> Result<BTreeSet<(String, String)>, String> {
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../augmentagent-cli/src/autoship_workflow.rs"),
+    )
+    .map_err(|error| error.to_string())?;
+    let mut pairs = emitted_pairs(&source, "const TERMINAL_PARK_RECOVERY_REASONS")?;
+    pairs.extend(emitted_pairs(&source, "const INITIAL_INPUT_WAITS")?);
+    Ok(pairs)
+}
+
+fn require_coverage(entries: &[Entry], emitted: &BTreeSet<(String, String)>) -> Result<(), String> {
+    let registered: BTreeSet<_> = entries
+        .iter()
+        .map(|entry| (entry.reason.clone(), entry.action.clone()))
+        .collect();
     for pair in emitted {
-        if !pairs.contains(pair) {
-            return Err(format!("unregistered emitted pair: {} / {}", pair.0, pair.1));
+        if !registered.contains(pair) {
+            return Err(format!("unregistered emitted pair {}/{}", pair.0, pair.1));
         }
     }
     Ok(())
 }
 
-/// Every `Stage` variant needs exactly one entry whose legal next stages are
-/// either `none` (terminal) or known distinct stages.
-fn validate_transitions(markdown: &str) -> Result<(), String> {
-    let mut documented = HashSet::new();
-    for row in table(markdown, TRANSITION_HEADERS)? {
-        if !STAGES.contains(&row[0].as_str()) {
-            return Err(format!("unknown transition stage: {}", row[0]));
-        }
-        if !documented.insert(row[0].clone()) {
-            return Err(format!("duplicate transition stage: {}", row[0]));
-        }
-        if row[1] != "none" {
-            let mut next = HashSet::new();
-            for stage in row[1].split(',').map(str::trim) {
-                if !STAGES.contains(&stage) || !next.insert(stage) {
-                    return Err(format!("invalid legal next stages for {}: {}", row[0], row[1]));
-                }
-            }
-        }
-    }
-    for stage in STAGES {
-        if !documented.contains(*stage) {
-            return Err(format!("missing transition entry for stage: {stage}"));
-        }
-    }
-    Ok(())
-}
-
-fn registry_fixture(rows: &[&str]) -> String {
+/// Fixtures are built from `REQUIRED_COLUMNS` so a header change cannot leave a
+/// "valid" fixture that the parser silently rejects.
+fn fixture(rows: &[&str]) -> String {
     let mut lines = vec![
-        format!("| {} |", REGISTRY_HEADERS.join(" | ")),
-        "| --- | --- | --- | --- | --- | --- | --- |".to_owned(),
+        format!("| {} |", REQUIRED_COLUMNS.join(" | ")),
+        format!("|{}", " --- |".repeat(REQUIRED_COLUMNS.len())),
     ];
     lines.extend(rows.iter().map(|row| (*row).to_owned()));
     lines.join("\n")
 }
 
-fn complete_fixture() -> String {
-    registry_fixture(&[
-        "| scope | acceptance_contract_invalid | await_acceptance_input_change | acceptance_contract | no | none | none |",
-        "| await_checks | ci_pending | await_check_completion | hosted_checks | yes | 15m | 4 model_calls |",
-    ])
+const VALID_ROW: &str =
+    "| known | continue | scope | scope-controller | completion | none | bounded 1 attempt |";
+
+fn fixture_stages() -> BTreeSet<String> {
+    BTreeSet::from([String::from("scope")])
 }
 
 #[test]
-fn complete_valid_fixture_is_accepted() {
-    assert_eq!(validate_registry(&complete_fixture(), &[SEED_PAIR]), Ok(()));
+fn registry_is_complete_and_historical_documents_link_to_it() {
+    let registry = registry();
+    let stages = registered_stages(&registry).expect("stage registry parses");
+    require_stage_vocabulary(&stages).expect("every controller stage is documented");
+    let entries = table_rows(&registry).expect("registry parses");
+    validate(&entries, &stages).expect("registry is internally consistent");
+    require_coverage(&entries, &source_emitted_pairs().expect("autoship sources parse"))
+        .expect("every emitted pair is registered");
+
+    for path in fs::read_dir(docs_root()).unwrap().map(Result::unwrap) {
+        let path = path.path();
+        if path.file_name().unwrap() == "current-state-registry.md"
+            || path.extension().is_none_or(|extension| extension != "md")
+        {
+            continue;
+        }
+        let document = fs::read_to_string(&path).unwrap();
+        assert!(
+            document.contains(HISTORICAL_MARKER)
+                && document.contains("current-state-registry.md"),
+            "{} is not visibly historical", path.display()
+        );
+    }
 }
 
 #[test]
-fn malformed_rows_are_rejected() {
-    let unfenced = registry_fixture(&[
-        "| scope | acceptance_contract_invalid | await_acceptance_input_change | acceptance_contract | no | none | none",
+fn registry_rejects_unregistered_pair_duplicate_owner_and_malformed_rows() {
+    let valid = fixture(&[VALID_ROW]);
+    let entries = table_rows(&valid).unwrap();
+    let stages = fixture_stages();
+    validate(&entries, &stages).unwrap();
+
+    let emitted = BTreeSet::from([(String::from("unknown"), String::from("continue"))]);
+    assert!(require_coverage(&entries, &emitted).is_err());
+
+    let duplicate_owner = fixture(&[
+        VALID_ROW,
+        "| known | wait | scope | recovery-sweep | completion | none | bounded 1 attempt |",
     ]);
-    assert!(registry_rows(&unfenced).is_err());
+    assert!(validate(&table_rows(&duplicate_owner).unwrap(), &stages).is_err());
+    assert!(table_rows(&fixture(&["| broken |"])).is_err());
 
-    let bad_separator = complete_fixture().replace("| --- | --- | --- | --- | --- | --- | --- |", "| -- | x |");
-    assert!(registry_rows(&bad_separator).is_err());
-
-    let misaligned = registry_fixture(&[
-        "| scope | acceptance_contract_invalid | await_acceptance_input_change | acceptance_contract | no | none | none | extra |",
-    ]);
-    assert!(registry_rows(&misaligned).is_err());
-
-    assert!(registry_rows(&registry_fixture(&[])).is_err());
+    let original_stage_table = "| From | Legal next stages |\n| --- | --- |\n| intake | scope, held, retired |\n| scope | held, retired |\n| held | intake, scope, retired |\n| retired | retired |";
+    assert!(registered_stages(original_stage_table).is_ok());
+    assert!(registered_stages(&original_stage_table.replace("scope, held, retired", "scope, unregistered")).is_err());
+    assert!(registered_stages(&format!("{original_stage_table}\n| scope | held |")).is_err());
+    assert!(require_stage_vocabulary(&registered_stages(original_stage_table).unwrap()).is_err());
 }
 
 #[test]
 fn missing_required_fields_are_rejected() {
-    let blank_owner = complete_fixture().replace("| acceptance_contract | no |", "|  | no |");
-    assert!(registry_rows(&blank_owner).is_err());
+    let blank_owner = fixture(&[&VALID_ROW.replace("| scope-controller |", "|  |")]);
+    assert!(table_rows(&blank_owner).is_err());
 
     let missing_column = [
-        "| stage | reason | action | sole owner | automatic exit | backoff |",
+        "| Reason | Action | Stage | Owner | Automatic exit | Backoff |",
         "| --- | --- | --- | --- | --- | --- |",
-        "| scope | acceptance_contract_invalid | await_acceptance_input_change | acceptance_contract | no | none |",
+        "| known | continue | scope | scope-controller | completion | none |",
     ]
     .join("\n");
-    assert!(registry_rows(&missing_column).is_err());
+    assert!(table_rows(&missing_column).is_err());
+
+    let extra_column = fixture(&[&VALID_ROW.replace("bounded 1 attempt |", "bounded 1 attempt | extra |")]);
+    assert!(table_rows(&extra_column).is_err());
+
+    assert!(table_rows(&fixture(&[])).is_err());
 }
 
 #[test]
-fn unknown_stages_are_rejected() {
-    let unknown = complete_fixture().replace("| scope |", "| triage |");
-    assert!(registry_rows(&unknown).is_err());
+fn unknown_stages_and_duplicate_pairs_are_rejected() {
+    let unknown_stage = fixture(&[&VALID_ROW.replace("| scope |", "| triage |")]);
+    assert!(validate(&table_rows(&unknown_stage).unwrap(), &fixture_stages()).is_err());
+
+    let duplicate_pair = fixture(&[VALID_ROW, VALID_ROW]);
+    assert!(validate(&table_rows(&duplicate_pair).unwrap(), &fixture_stages()).is_err());
 }
 
 #[test]
 fn invalid_backoff_and_spend_limit_formats_are_rejected() {
-    for backoff in ["soon", "15 minutes", "-5s", "s", "1w"] {
-        let fixture = complete_fixture().replace("| 15m | 4 model_calls |", &format!("| {backoff} | none |"));
-        assert!(registry_rows(&fixture).is_err(), "accepted backoff {backoff}");
+    for backoff in ["soon", "15 minutes", "exponential 5-60", "exponential 5m", "polling"] {
+        let entries =
+            table_rows(&fixture(&[&VALID_ROW.replace("| none |", &format!("| {backoff} |"))]))
+                .unwrap();
+        assert!(
+            validate(&entries, &fixture_stages()).is_err(),
+            "accepted backoff {backoff}"
+        );
     }
-    for spend in ["many", "4 calls", "4model_calls", "tokens"] {
-        let fixture = complete_fixture().replace("| 15m | 4 model_calls |", &format!("| none | {spend} |"));
-        assert!(registry_rows(&fixture).is_err(), "accepted spend limit {spend}");
+    for spend in ["many", "bounded attempts", "bounded 4", "4 attempts"] {
+        let entries = table_rows(&fixture(&[
+            &VALID_ROW.replace("| bounded 1 attempt |", &format!("| {spend} |"))
+        ]))
+        .unwrap();
+        assert!(
+            validate(&entries, &fixture_stages()).is_err(),
+            "accepted spend limit {spend}"
+        );
     }
-}
-
-#[test]
-fn duplicate_pairs_and_conflicting_owners_are_rejected() {
-    let duplicate = registry_fixture(&[
-        "| scope | acceptance_contract_invalid | await_acceptance_input_change | acceptance_contract | no | none | none |",
-        "| held | acceptance_contract_invalid | await_acceptance_input_change | acceptance_contract | no | none | none |",
-    ]);
-    assert!(validate_registry(&duplicate, &[]).is_err());
-
-    let conflicting_owner = registry_fixture(&[
-        "| scope | acceptance_contract_invalid | await_acceptance_input_change | acceptance_contract | no | none | none |",
-        "| held | acceptance_contract_invalid | retry_acceptance_contract | hosted_checks | yes | 15m | none |",
-    ]);
-    assert!(validate_registry(&conflicting_owner, &[]).is_err());
-}
-
-#[test]
-fn emitted_pair_without_a_registry_entry_is_rejected() {
-    let unregistered = ("readiness_assessment_invalid", "await_readiness_input_change");
-    assert!(validate_registry(&complete_fixture(), &[SEED_PAIR, unregistered]).is_err());
-}
-
-#[test]
-fn incomplete_transition_tables_are_rejected() {
-    let header = format!("| {} |\n| --- | --- |\n", TRANSITION_HEADERS.join(" | "));
-    let duplicate = format!("{header}| intake | scope |\n| intake | retired |\n");
-    assert!(validate_transitions(&duplicate).is_err());
-
-    let missing_stage = format!("{header}| intake | scope |\n");
-    assert!(validate_transitions(&missing_stage).is_err());
-
-    let unknown_next = format!("{header}| intake | triage |\n");
-    assert!(validate_transitions(&unknown_next).is_err());
-}
-
-#[test]
-fn checked_in_registry_is_a_valid_offline_contract() {
-    validate_registry(&registry_document(), &[SEED_PAIR]).expect("valid registry contract");
-}
-
-#[test]
-fn checked_in_registry_documents_every_stage_transition() {
-    validate_transitions(&registry_document()).expect("complete stage transition table");
 }

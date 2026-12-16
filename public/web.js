@@ -37,11 +37,29 @@
     var xhr = e.detail.xhr;
     if (xhr.status >= 400 && xhr.status !== 401 && !xhr.getResponseHeader("X-Jarvis-Error")) {
       e.detail.shouldSwap = false;
-      noAnswer();
+      // A send that got no answer retries itself (see the composer below).
+      if (!isComposer(e.detail.elt)) noAnswer();
     }
   });
-  body.addEventListener("htmx:sendError", noAnswer);
-  body.addEventListener("htmx:timeout", noAnswer);
+  // An Access sign-in that expired while the page sat open turns every
+  // request into a cross-origin redirect the browser blocks: a network error,
+  // not an outage. One probe tells them apart; an expired sign-in reloads
+  // through the login instead of a toast that cannot help.
+  function networkFailure(e) {
+    // A send that got no answer retries itself; only the sign-in probe runs.
+    var quiet = isComposer(e && e.detail && e.detail.elt);
+    var fail = function () { if (!quiet) noAnswer(); };
+    if (typeof fetch !== "function") { fail(); return; }
+    fetch("/web/alerts", { redirect: "manual", credentials: "same-origin", headers: { "HX-Request": "true" } })
+      .then(function (r) {
+        if (r.type === "opaqueredirect" || r.status === 401) location.reload();
+        else fail();
+      })
+      .catch(fail);
+  }
+  function isComposer(elt) { return !!elt && elt.id === "composer"; }
+  body.addEventListener("htmx:sendError", networkFailure);
+  body.addEventListener("htmx:timeout", networkFailure);
 
   // UUIDv7 (D12): 48-bit ms timestamp, version 7, RFC 4122 variant, random rest.
   function uuidv7() {
@@ -95,6 +113,21 @@
   }
   phone.addEventListener("change", function () { showPane(body.dataset.pane); });
   showPane(body.dataset.pane);
+
+  // Open one approval in the rail from a chat link: show the rail (or the
+  // approvals pane on a phone), scroll to the card, highlight it and open
+  // its conversation. A card resolved meanwhile refreshes the rail instead.
+  function openApproval(id) {
+    if (phone.matches) showPane("approvals");
+    else if (!railVisible()) setRail("open");
+    var card = document.querySelector('.j-card[data-action-id="' + CSS.escape(id) + '"]');
+    if (!card) { refresh("#approvals"); return; }
+    document.querySelectorAll(".j-card.is-focus").forEach(function (c) { c.classList.remove("is-focus"); });
+    card.classList.add("is-focus");
+    card.scrollIntoView({ block: "start", behavior: "smooth" });
+    var convo = card.querySelector("details.j-conv");
+    if (convo && !convo.open) convo.open = true;
+  }
 
   // Approvals rail. From 1200 px it sits inline and its open/closed state is
   // saved. Between 768 and 1199 px it is an overlay drawer that starts closed
@@ -152,8 +185,32 @@
   var turnId = composer && composer.querySelector("[name=turn_id]");
   var chat = document.querySelector(".j-chat-body");
   function grow() { input.style.height = "auto"; input.style.height = input.scrollHeight + "px"; }
+  // A send is kept as a draft until it succeeds, so a sign-in reload (Access
+  // expired or rotated its key) cannot lose it: the next page restores it and
+  // resends it once with the same turn_id, which the daemon de-duplicates.
+  // Attached files are not kept.
+  var DRAFT_TTL_MS = 15 * 60 * 1000;
+  var draftKey = composer ? "jarvis:draft:" + (composer.getAttribute("hx-post") || "") : "";
+  function readDraft() { try { return JSON.parse(localStorage.getItem(draftKey) || "null"); } catch (err) { return null; } }
+  function writeDraft(d) { try { localStorage.setItem(draftKey, JSON.stringify(d)); } catch (err) {} }
+  function clearDraft() { try { localStorage.removeItem(draftKey); } catch (err) {} }
+  // A send that gets no answer (a dropped connection, a gateway 5xx, a
+  // timeout) retries with the same turn_id; Jarvis's own errors do not.
+  var RETRY_MS = [1500, 4000, 9000];
+  var sendRetries = 0;
   if (composer) {
     turnId.value = uuidv7();
+    var draft = readDraft();
+    if (draft && Date.now() - (draft.at || 0) > DRAFT_TTL_MS) { clearDraft(); draft = null; }
+    if (draft && draft.text && !input.value) {
+      input.value = draft.text;
+      turnId.value = draft.turnId;
+      if (!draft.resent) {
+        draft.resent = true;
+        writeDraft(draft);
+        setTimeout(function () { composer.requestSubmit(); }, 300);
+      }
+    }
     input.addEventListener("input", function () { turnId.value = uuidv7(); grow(); });
     input.addEventListener("keydown", function (e) {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); composer.requestSubmit(); }
@@ -348,7 +405,7 @@
     var data = null;
     try { data = JSON.parse(d.dataset.replay || "null"); } catch (err) {}
     if (!el || !data || !window.TabAgentReplay) {
-      if (el) el.textContent = "The replay player is not available.";
+      if (el) { el.textContent = "The replay player is not available."; el.dataset.mounted = "1"; }
       return (d.replayPlayer = Promise.resolve(null));
     }
     var base = d.dataset.replayBase;
@@ -356,13 +413,92 @@
       manifest: data.manifest,
       steps: data.steps,
       frameUrl: function (name) { return base + name.slice("frames/".length); },
-    }).catch(function () { return null; });
+    }).then(function (player) { el.dataset.mounted = "1"; return player; }, function () { el.dataset.mounted = "1"; return null; });
     return d.replayPlayer;
   }
   document.addEventListener("toggle", function (e) {
     var d = e.target;
     if (d.classList && d.classList.contains("j-replay") && d.open) mountReplay(d);
   }, true);
+  // #3491 — the live browser and replays open full screen; again leaves it.
+  function toggleFullscreen(el) {
+    if (document.fullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      return;
+    }
+    var target = el.closest(".j-live-frame, .j-replay-stage");
+    if (!target) return;
+    var enter = target.requestFullscreen || target.webkitRequestFullscreen;
+    if (enter) {
+      var p = enter.call(target);
+      if (p && p.catch) p.catch(function () {});
+    }
+  }
+  // #3491 — the newest browser replay in a thread opens by itself, once, so a
+  // finished task's browser is one glance away. One the owner closed stays closed.
+  function openNewestReplay() {
+    var all = document.querySelectorAll("#log details.j-replay");
+    var newest = all[all.length - 1];
+    if (!newest || newest.dataset.autoOpened) return;
+    newest.dataset.autoOpened = "1";
+    newest.open = true;
+    mountReplay(newest);
+  }
+  body.addEventListener("htmx:afterSettle", openNewestReplay);
+
+  // #3491 — the model chip in the thread header: the thread's model from the
+  // server, refined with the exact model each turn reports.
+  // The header is re-sent out of band by other swaps (the SSE sidebar
+  // refresh), each time as an empty, hidden chip: refill it from the answer
+  // already in hand, and fetch only for a thread not yet asked about.
+  var modelInfo = null;
+  var modelUrl = "";
+  var modelActual = "";
+  function modelChip() { return document.getElementById("thread-model"); }
+  function paintModel(chip) {
+    if (!modelInfo) return;
+    chip.textContent = modelActual ? actualText(modelActual) : modelInfo.text;
+    chip.setAttribute("title", modelActual ? "Last turn ran on " + modelActual : (modelInfo.title || ""));
+    chip.hidden = false;
+  }
+  function loadModel() {
+    var chip = modelChip();
+    if (!chip || !chip.dataset.model || typeof fetch !== "function") return;
+    var url = chip.dataset.model;
+    if (url === modelUrl) { if (!chip.textContent) paintModel(chip); return; }
+    modelUrl = url;
+    modelInfo = null;
+    modelActual = "";
+    fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (info) {
+        if (!info || url !== modelUrl) return;
+        modelInfo = info;
+        var now = modelChip();
+        if (now && now.dataset.model === url) paintModel(now);
+      })
+      .catch(function () { if (url === modelUrl) modelUrl = ""; });
+  }
+  function prettyModel(id) {
+    var name = String(id || "").trim().replace(/^claude-/, "").replace(/-\d{8}$/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-/g, " ");
+    return name ? name.charAt(0).toUpperCase() + name.slice(1) : "";
+  }
+  function actualText(id) {
+    var claude = /^claude-|^(opus|sonnet|haiku)/.test(id);
+    return (claude ? "Claude " : "") + prettyModel(id) + (modelInfo && modelInfo.fullMode && claude ? " · full mode" : "");
+  }
+  function noteActual(id) {
+    var chip = modelChip();
+    if (!chip || !id) return;
+    modelActual = id;
+    chip.textContent = actualText(id);
+    chip.setAttribute("title", "Last turn ran on " + id);
+    chip.hidden = false;
+  }
+  window.jarvisModel = { load: loadModel, noteActual: noteActual };
+  loadModel();
+  body.addEventListener("htmx:afterSettle", loadModel);
+
   function seekReplay(el) {
     var d = el.closest("details.j-replay");
     var index = Number(el.dataset.index);
@@ -449,6 +585,7 @@
     var stats = panel.querySelector(".j-live-stats");
     stats.textContent = "";
     if (a.model) stats.appendChild(chip(a.model.replace(/^claude-/, ""), "Model"));
+    if (a.model && window.jarvisModel) window.jarvisModel.noteActual(a.model);
     if (tools.length) stats.appendChild(chip(tools.length + " tool call" + (tools.length === 1 ? "" : "s")));
     var failed = tools.filter(function (s) { return s.status === "error"; }).length;
     if (failed) stats.appendChild(chip(failed + " failed")).classList.add("is-error");
@@ -595,11 +732,30 @@
   setInterval(tickClocks, 1000);
   body.addEventListener("htmx:afterSettle", function (e) { if (e.detail.target.id === "log") tickClocks(); });
 
+  body.addEventListener("htmx:beforeRequest", function (e) {
+    if (!composer || e.detail.elt !== composer) return;
+    var prev = readDraft();
+    writeDraft({ text: input.value, turnId: turnId.value, at: Date.now(), resent: !!(prev && prev.turnId === turnId.value && prev.resent) });
+  });
   body.addEventListener("htmx:afterRequest", function (e) {
     var xhr = e.detail.xhr;
     if (composer && e.detail.elt === composer) {
       var code = xhr.getResponseHeader("X-Jarvis-Error");
       input.readOnly = false;
+      if (e.detail.successful) {
+        sendRetries = 0;
+        clearDraft();
+      } else if (!code && (xhr.status === 0 || xhr.status >= 500)) {
+        if (sendRetries < RETRY_MS.length) {
+          composerError("Couldn\u2019t reach Jarvis. Retrying\u2026");
+          setTimeout(function () { composer.requestSubmit(); }, RETRY_MS[sendRetries++]);
+        } else {
+          sendRetries = 0;
+          composerError("Jarvis didn\u2019t answer, so your message wasn\u2019t sent. It\u2019s still here: press Send to try again.");
+        }
+      } else {
+        sendRetries = 0;
+      }
       if (e.detail.successful) {
         input.value = "";
         if (attachList) clearAttachments();
@@ -678,8 +834,10 @@
   });
 
   // Thread search filters the loaded list; reapplied after each refetch.
+  // Absent on standalone pages (a Discord turn's browser, #3091), as is the palette.
   var search = document.getElementById("thread-search");
   function filterThreads() {
+    if (!search) return;
     var q = search.value.trim().toLowerCase();
     var shown = 0;
     document.querySelectorAll("#threads .j-group").forEach(function (g) {
@@ -695,7 +853,7 @@
     var none = document.querySelector("#threads .j-no-match");
     if (none) none.hidden = !q || shown > 0;
   }
-  search.addEventListener("input", filterThreads);
+  if (search) search.addEventListener("input", filterThreads);
   body.addEventListener("htmx:afterSwap", function (e) {
     if (e.detail.target.id === "threads" || document.getElementById("threads") === e.detail.elt) filterThreads();
     if (e.detail.target.id === "j-toast") toastLater();
@@ -703,9 +861,9 @@
 
   // Command palette.
   var palette = document.getElementById("palette");
-  var paletteInput = palette.querySelector("input");
+  var paletteInput = palette && palette.querySelector("input");
   function openPalette() {
-    if (palette.open) return;
+    if (!palette || palette.open) return;
     paletteInput.value = "";
     palette.showModal();
     paletteInput.focus();
@@ -721,18 +879,19 @@
     next.classList.add("is-active");
     next.scrollIntoView({ block: "nearest" });
   }
-  paletteInput.addEventListener("keydown", function (e) {
+  if (palette) paletteInput.addEventListener("keydown", function (e) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); move(e.key === "ArrowDown" ? 1 : -1); }
     if (e.key === "Enter") {
       var active = palette.querySelector(".is-active");
       if (active) { e.preventDefault(); active.click(); }
     }
   });
-  palette.addEventListener("click", function (e) { if (e.target === palette) palette.close(); });
+  if (palette) palette.addEventListener("click", function (e) { if (e.target === palette) palette.close(); });
 
   function newThread() {
-    if (palette.open) palette.close();
-    document.getElementById("new-thread").click();
+    if (palette && palette.open) palette.close();
+    var button = document.getElementById("new-thread");
+    if (button) button.click();
   }
 
   // #3232: subscribe this device to web push so Inbox notices reach it.
@@ -810,7 +969,9 @@
       case "dismiss-toast": document.getElementById("j-toast").innerHTML = ""; return;
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
+      case "open-approval": return openApproval(el.dataset.id);
       case "replay-seek": return seekReplay(el);
+      case "fullscreen": return toggleFullscreen(el);
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
         el.closest("form").querySelector(".j-schedule").hidden = true;

@@ -7,6 +7,9 @@
 //! additionally implement [`Trigger`] so Phase 2 digests and Phase 3 feed engagement can share
 //! one work-source contract instead of inventing their own per platform.
 
+#[cfg(test)]
+mod test_env;
+
 pub mod archetype;
 pub mod audit_chain;
 pub mod autoship_scope;
@@ -21,7 +24,9 @@ pub mod codex_tools;
 mod native_tool_readiness;
 pub mod cooldown;
 pub mod conversation_view;
+pub mod crm_review;
 pub mod crm_ship_leads;
+pub mod crm_strength;
 pub mod crm_tags;
 pub mod decision;
 // #2422 — default-off, per-platform "a new DM arrived" owner-alert policy.
@@ -40,6 +45,7 @@ mod review_history;
 mod process_identity;
 mod process_tree;
 pub mod images;
+pub mod known_contact;
 pub mod link_context;
 pub mod ingest;
 pub mod mcp;
@@ -47,10 +53,12 @@ pub mod memory_nudge;
 pub mod outbound_scrub;
 pub mod prompt;
 pub mod public_net;
+pub mod safe_fetch;
 pub mod providers;
 pub mod public_report;
 pub mod reasoner;
 pub mod relative_dates;
+pub mod stale_time;
 pub mod resolve;
 pub mod run_resources;
 pub mod secret_loader;
@@ -105,6 +113,7 @@ pub use fallback::{build_workflow_builder, build_workflow_pinned, build_workflow
 pub use handoff_outcome::CompletedWithoutSummary;
 pub use turn_failure::{FailureClass, TurnFailure};
 pub use images::{extract_image_markers, image_marker_line, IMAGE_MARKER_PREFIX};
+pub use safe_fetch::{safe_image_fetch, FetchMiss, SafeFetch, TempImage};
 pub use providers::{CapabilityClass, ModelTier, ProviderKind};
 pub use skills::{SkillEntry, SkillRegistry};
 // #501 — deterministic send-time parsing for scheduled sends (shared with
@@ -124,6 +133,8 @@ pub use trigger::{
 pub mod model_router;
 pub mod model_selection;
 pub mod yolo;
+pub mod draft_research;
+pub mod readonly_lookups;
 pub mod yolo_preset;
 pub mod native_session;
 pub mod native_vm;
@@ -132,6 +143,8 @@ pub mod native_vm;
 // fixtures.
 pub mod surface_conformance;
 pub mod surface_turn;
+// #3406 — chat-turn context and per-call timing.
+pub mod chat_turn;
 
 pub mod phone_agent;
 pub mod phone_attention;

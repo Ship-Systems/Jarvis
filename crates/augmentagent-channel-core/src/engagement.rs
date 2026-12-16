@@ -421,6 +421,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use augmentagent_approval_discord::{ApprovalError, NoopBroker};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -592,6 +593,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_silently_skips_preview_card() {
+        let _env = test_env_lock();
         std::env::set_var("AUGMENTAGENT_TWITTER_AUTO_POST_MODE", "post_silently");
         let (_d, store) = test_store();
         let cards = Arc::new(AtomicUsize::new(0));

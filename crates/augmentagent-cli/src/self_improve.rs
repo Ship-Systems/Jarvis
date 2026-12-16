@@ -121,12 +121,21 @@ mod integration;
 mod integration_tests;
 #[path = "self_improve_policy_hold.rs"]
 mod policy_hold;
+#[path = "self_improve_enqueue.rs"]
+mod enqueue;
 #[path = "self_improve_legacy_readmission.rs"]
 mod legacy_readmission;
 #[path = "self_improve_closed_targets.rs"]
 mod closed_targets;
+#[path = "self_improve_superseded_prs.rs"]
+mod superseded_prs;
+#[cfg(test)]
+#[path = "self_improve_superseded_prs_tests.rs"]
+mod superseded_prs_tests;
 #[path = "self_improve_attempt_cap.rs"]
 mod attempt_cap;
+#[path = "self_improve_pause_reminder.rs"]
+mod pause_reminder;
 #[path="self_improve_scope_policy.rs"]
 mod scope_policy;
 #[path = "self_improve_owner_requalification.rs"]
@@ -148,6 +157,12 @@ mod stale_loop;
 #[cfg(test)]
 #[path = "self_improve_stale_loop_tests.rs"]
 mod stale_loop_tests;
+
+#[path = "self_improve_resume_noop.rs"]
+mod resume_noop;
+#[cfg(test)]
+#[path = "self_improve_resume_noop_tests.rs"]
+mod resume_noop_tests;
 
 #[path = "self_improve_provider_readiness.rs"]
 pub(crate) mod provider_readiness;
@@ -412,11 +427,10 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
 
 /// Does this staged file list touch anything the PR-verify hook guards?
 fn touches_verify_gated_path(names: &str) -> Option<String> {
-    names
-        .lines()
-        .map(str::trim)
-        .filter(|f| !f.is_empty())
-        .find(|f| VERIFY_GATED_PATHS.iter().any(|p| glob_matches(p, f)))
+    let files = || names.lines().map(str::trim).filter(|f| !f.is_empty());
+    // An owner-gated file wins, so the owner-gate hold cannot miss it.
+    files().find(|f| owner_gated(f))
+        .or_else(|| files().find(|f| VERIFY_GATED_PATHS.iter().any(|p| glob_matches(p, f))))
         .map(str::to_string)
 }
 
@@ -1207,6 +1221,10 @@ async fn pick_issue(repo_root: &Path, dry_run: bool) -> Result<Option<Issue>> {
             info!(issue=iss.number,"skip: inside a deterministic-refusal backoff (#2610)");
             continue;
         }
+        if let Some(why)=resume_noop::hold(&workflow::path(),&repository,iss.number,chrono::Utc::now().timestamp_millis()) {
+            info!(issue=iss.number,%why,"skip: its workflow has nothing for resume to do (#3519)");
+            continue;
+        }
         // An open GitHub issue can outlive its completed workflow. Do not
         // spend another selection turn on work the claim gate cannot restart.
         match owner_controls.terminal(&repository,iss.number) {
@@ -1418,6 +1436,7 @@ pub(crate) fn scope_opts(worktree: PathBuf) -> augmentagent_channel_core::Reason
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -1977,6 +1996,8 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
     let mut merged = adopted.unwrap_or_else(|error| { warn!("adopted merge reconciliation failed: {error:#}"); 0 });
 
     let mut examined = 0usize;
+    // Read once, and only if a PR gets as far as its hosted CI read.
+    let mut merge_queue = gh_budget::SweepQueue::new(&gh, &gh_budget::api_repository(&repository));
     // Start where the last tick left off, so a wall of ineligible drafts at
     // the front cannot hide an eligible one behind it forever.
     let mut ordered: Vec<&serde_json::Value> = rows.iter().collect();
@@ -2069,20 +2090,28 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
             info!("merge sweep skipped {why}");
             continue;
         }
+        // Ratebudget: a PR queued at this head needs no CI read; the queue
+        // runs CI itself, and the enqueue below would find it queued.
+        if merge_queue.holds(repo_root, pr, head_sha.as_deref()).await {
+            info!(pr, "merge sweep skipped: already in the merge queue at this head; no hosted CI read");
+            continue;
+        }
         // The two gates the fresh path computes from real state.
         let (issue_body, author) = issue_facts(repo_root, issue).await;
         let research_filed = is_research_filed(&issue_body);
         let gated = pr_gated_path(repo_root, pr).await;
+        // Ratebudget: an unchanged red PR is not re-read. Pending CI
+        // counts as enqueueable: the merge queue waits for it.
+        let ci = gh_budget::sweep_checks(pr, gh_budget::ci_fingerprint(row),
+            gh_budget::below_floor(gh_budget::remaining(repo_root).await, gh_budget::floor()),
+            || checks_enqueueable(repo_root, pr)).await;
         let candidate = SweepCandidate {
             pr,
             issue,
             ours,
             loop_authored,
             mergeable,
-            // Ratebudget: an unchanged not-green PR is not re-read.
-            checks_green: gh_budget::sweep_checks(pr, gh_budget::ci_fingerprint(row),
-                gh_budget::below_floor(gh_budget::remaining(repo_root).await, gh_budget::floor()),
-                || checks_green(repo_root, pr)).await,
+            checks_green: ci.verdict,
             review_approved: approval.reviewed,
             review_mode,
             policy: MergePolicy {
@@ -2120,9 +2149,12 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
         let candidate_head = head_sha.clone();
         // #2583: a red draft behind main gets judged as if green, but only so
         // it can take the main-update step below; it is never merged red.
+        // #3564: so does a head whose CI ran under an older CI contract, in
+        // any mode and merge state; nothing else would ever re-run its CI.
+        let stale_policy = finalize::refresh_stale_policy(ci);
         let heal = finalize::heal_by_main_update(
             review_mode == crate::autoship_review::ReviewMode::Nightly,
-            candidate.checks_green, finalize::merge_state(row));
+            candidate.checks_green, finalize::merge_state(row)) || stale_policy;
         let judged = if heal { SweepCandidate { checks_green: Some(true), ..candidate.clone() } } else { candidate.clone() };
         match sweep_verdict(&judged) {
             SweepVerdict::Skip(why) => {
@@ -2136,27 +2168,11 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 // readied and really merged. `gh pr ready` is the first state
                 // change, so this sits above it rather than beside the merge.
                 if dry_run {
-                    info!(
-                        pr = candidate.pr,
-                        issue = candidate.issue,
-                        "merge sweep (dry-run): would merge this approved draft"
-                    );
+                    info!(pr = candidate.pr, issue = candidate.issue,
+                        "merge sweep (dry-run): would enqueue this approved PR");
                     continue;
                 }
                 let head = candidate_head.clone().unwrap_or_default();
-                // #2800: without strict protection GitHub reports a head that
-                // lacks main as CLEAN; ask whether a green one contains main.
-                let merge_state = match finalize::merge_state(row) {
-                    finalize::MergeState::Other if !heal && candidate.checks_green == Some(true) => {
-                        let contains = finalize::head_contains_main(repo_root, &repository, &head).await;
-                        let state = finalize::effective_merge_state(finalize::MergeState::Other, contains);
-                        if state == finalize::MergeState::Behind {
-                            info!(pr, "merge sweep: green head lacks current main; merging main in before merge");
-                        }
-                        state
-                    }
-                    state => state,
-                };
                 let Ok(recorded) = serde_json::to_string(&record) else {
                     warn!(pr, "merge sweep skipped: opened-PR record not serializable"); continue;
                 };
@@ -2180,10 +2196,19 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                         }
                     }
                 }
-                // #2458: green but BEHIND main under strict protection. Merge
-                // main in with a merge commit; checks rerun on it and a later
-                // tick merges it once green. No worker slot, no model call.
-                if heal || finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch {
+                // #2583: a red nightly draft behind main takes a main update to
+                // heal; it is never enqueued red. Everything else goes to the
+                // merge queue, which integrates with main itself.
+                if heal {
+                    // #3564: once per head per retry interval, so a refused or
+                    // racing stale-policy update cannot loop every tick.
+                    if stale_policy {
+                        match sweep_lease.main_update_requested_at() {
+                            Ok(at) if finalize::stale_policy_update_due(at, chrono::Utc::now().timestamp_millis()) => {}
+                            Ok(_) => { info!(pr, "merge sweep: stale-CI-policy main update already requested at this head"); continue; }
+                            Err(error) => { warn!(pr, "merge sweep main update record unavailable: {error:#}"); continue; }
+                        }
+                    }
                     let main = match sweep_lease.validate_for_main_update(repo_root, pr, &head).await {
                         Ok(main) => main,
                         Err(error) => { warn!(pr, "merge sweep cannot update stale or unowned candidate: {error:#}"); continue; }
@@ -2195,119 +2220,38 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                         warn!(pr, "merge sweep main update unavailable: {error:#}"); continue;
                     }
                     match finalize::update_branch(repo_root, &repository, pr, &head).await {
-                        Ok(()) => info!(pr, issue, "merge sweep: merged main into the approved head; merging once checks pass on it"),
+                        Ok(()) => info!(pr, issue, stale_policy, "merge sweep: merged main into the red head to heal it"),
                         Err(error) => warn!(pr, "merge sweep: update-branch refused: {error:#}"),
                     }
                     continue;
                 }
                 if let Err(error) = sweep_lease.validate_remote(repo_root, pr, &head).await {
-                    warn!(pr, "merge sweep cannot ready stale or unowned candidate: {error:#}"); continue;
+                    warn!(pr, "merge sweep cannot enqueue stale or unowned candidate: {error:#}"); continue;
                 }
-                // Preserve the original state when a merge must be retried.
                 if selected.is_none() && !manual_routing::allowed(repo_root,&repository,pr,Some(issue)).await {
                     continue;
                 }
-                let Some(readied) = ready_for_merge(repo_root, pr,
-                    row.get("isDraft").and_then(serde_json::Value::as_bool),||sweep_lease.validate_note_dispatch()).await else {
-                    warn!(pr, "merge sweep skipped: draft state unknown or `gh pr ready` refused; retrying next sweep");
-                    continue;
-                };
-                // Codex: a check can go green-to-red without a new commit —
-                // a CI re-run, a flaky job retried, a required check added.
-                // `--match-head-commit` catches a moved HEAD, not a changed
-                // verdict on the same one, so the checks are re-read after
-                // readying and immediately before merging.
-                if checks_green(repo_root, pr).await != Some(true) {
-                    warn!(pr, "merge sweep: checks are no longer green; leaving it alone");
-                    if readied && sweep_lease.validate_remote(repo_root, pr, &head).await.is_ok() {
-                        let _ = run(&gh, &["pr", "ready", &pr.to_string(), "--undo"], repo_root)
-                            .await;
-                    }
-                    continue;
-                }
-
                 if source_reconcile::reconcile(repo_root, pr, issue, false, selected.is_none()).await
                     != source_reconcile::SourceAction::Continue {
                     continue;
                 }
-
-                // Pin the head. Everything above was read from a snapshot;
-                // a commit pushed between that read and this call would
-                // otherwise merge without either codex pass having seen it.
-                // `--match-head-commit` makes GitHub refuse instead, which
-                // turns a silent TOCTOU into a failed merge — and a failed
-                // merge restores the draft below.
-                if selected.is_none() && !manual_routing::allowed(repo_root,&repository,pr,Some(issue)).await {
-                    if readied && sweep_lease.validate_remote(repo_root,pr,&head).await.is_ok() {
-                        let _=run(&gh,&["pr","ready",&pr.to_string(),"--undo"],repo_root).await;
+                // `--match-head-commit` pins the approved head: a commit pushed
+                // after the reads above makes GitHub refuse instead of queueing it.
+                let outcome = enqueue::enqueue(repo_root, &repository, pr, &head).await;
+                let delegated = delegated_owner_reviews(&candidate.policy);
+                match &outcome {
+                    enqueue::Outcome::Queued => {
+                        info!(pr, issue, ?delegated, "merge sweep: approved PR enqueued in the merge queue");
+                        notify_review_unless(sweep_lease.legacy_notice_suppressed(), &format!(
+                            "🚦 auto-PR enqueued (sweep): #{pr} for issue #{issue}")).await;
                     }
-                    continue;
-                }
-                let merge_intent = match sweep_lease.merge_intent() {
-                    Ok(intent) => intent,
-                    Err(error) => { warn!(pr, "merge sweep skipped: merge intent unavailable: {error:#}"); continue; }
-                };
-                if let Err(error) = sweep_lease.validate_remote(repo_root, pr, &head).await {
-                    warn!(pr, "merge sweep ownership/head changed before merge: {error:#}"); continue;
-                }
-                let lease = match sweep_lease.merge_lease() {
-                    Ok(lease) => lease,
-                    Err(error) => { warn!(pr, "merge lease unavailable: {error:#}"); continue; }
-                };
-                let mutation = publication::merge_exact(repo_root,&repository,pr,&head,&merge_intent,&lease,publication::MergeRouting {automatic:selected.is_none(),source_issue:Some(issue)}).await;
-                if let Ok(Some(receipt)) = &mutation {
-                    if let Err(error) = sweep_lease.record_merge_mutation(&merge_intent,&serde_json::to_value(receipt).expect("serializable mutation receipt")) {
-                        warn!(pr,"merge response could not be recorded; retain intent: {error:#}");
-                        continue;
-                    }
-                }
-                let ok = mutation.is_ok();
-                let e = mutation.err().map(|e|format!("{e:#}")).unwrap_or_default();
-                let observed = sweep_merged_exact(repo_root, pr, &head).await;
-                if !observed && readied && sweep_lease.validate_remote(repo_root, pr, &head).await.is_ok() {
-                    let (undone, ..) =
-                        run(&gh, &["pr", "ready", &pr.to_string(), "--undo"], repo_root)
-                            .await
-                            .unwrap_or((false, String::new(), String::new()));
-                    if !undone {
-                        warn!(
-                            pr = candidate.pr,
-                            "merge sweep: merge failed AND the draft state could \
-                             not be restored; this PR needs a human"
-                        );
-                    }
-                }
-                if observed {
-                    if let Err(error) = sweep_lease.merged(&merge_intent, pr) {
-                        warn!(pr, "remote merge observed but receipt needs reconciliation: {error:#}");
-                    }
-                    merged += 1;
-                    info!(
-                        pr = candidate.pr,
-                        issue = candidate.issue,
-                        "merge sweep: merged an already-approved draft"
-                    );
-                    notify_review_unless(sweep_lease.legacy_notice_suppressed(), &format!(
-                        "✅ auto-PR merged (sweep): #{} for issue #{}",
-                        candidate.pr, candidate.issue
-                    ))
-                    .await;
-                } else {
-                    warn!(pr, command_ok=ok, "merge sweep: merge not observed, retained intent: {}", truncate(&e, 200));
+                    enqueue::Outcome::Failed(_) => warn!(pr, "merge sweep: {}", outcome.summary()),
+                    _ => info!(pr, "merge sweep: {}", outcome.summary()),
                 }
             }
         }
     }
     merged
-}
-
-async fn sweep_merged_exact(repo_root: &Path, pr: u64, expected: &str) -> bool {
-    match run(&gh_bin(), &["pr", "view", &pr.to_string(), "--json", "state,headRefOid"], repo_root).await {
-        Ok((true, out, _)) => serde_json::from_str::<serde_json::Value>(&out).ok().is_some_and(|v|
-            v.get("state").and_then(|s| s.as_str()) == Some("MERGED") &&
-            v.get("headRefOid").and_then(|s| s.as_str()) == Some(expected)),
-        _ => false,
-    }
 }
 
 /// Return whether this attempt changed a draft to ready. Unknown state or a
@@ -2341,6 +2285,27 @@ async fn checks_green(repo_root: &Path, pr: u64) -> Option<bool> {
 /// changed reads "unknown" with a stale-policy reason (#2305): that is
 /// not-green-yet, so a BEHIND draft takes the nightly main-update step that
 /// fixes it. Any other unknown stays unknown and never updates or merges.
+/// May the merge queue take this head? Pending is fine (the queue waits);
+/// red is CI repair's; unknown is not acted on.
+fn sweep_ci_enqueueable(state: &str, reason: &str) -> Option<bool> {
+    match state {
+        "pending" => Some(true),
+        _ => sweep_ci_verdict(state, reason),
+    }
+}
+
+async fn checks_enqueueable(repo_root: &Path, pr: u64) -> gh_budget::SweepCi {
+    match hosted_ci::observe(repo_root, Some(pr), None).await {
+        Ok(evidence) => sweep_ci_read(&evidence.state, &evidence.reason),
+        Err(_) => gh_budget::SweepCi { verdict: None, stale_policy: false },
+    }
+}
+
+fn sweep_ci_read(state: &str, reason: &str) -> gh_budget::SweepCi {
+    gh_budget::SweepCi { verdict: sweep_ci_enqueueable(state, reason),
+        stale_policy: state == "unknown" && ci_repair::unknown_dependency(reason) == "hosted_ci_policy_stale" }
+}
+
 fn sweep_ci_verdict(state: &str, reason: &str) -> Option<bool> {
     match state {
         "passed" => Some(true),
@@ -2829,32 +2794,58 @@ fn may_automerge(p: &MergePolicy) -> bool {
     merge_policy_blocker(p).is_none()
 }
 
+/// Owner ruling #404: prompts and the reasoner. The only files that may still
+/// hold an approved PR for a human, and only with
+/// `AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD=1|true`.
+const OWNER_GATED_PATHS: &[&str] = &[
+    "schema/*.md",
+    "skills/*/SKILL.md",
+    "skills/*/*.md",
+    "skills/*.md",
+    "crates/augmentagent-channel-core/src/reasoner.rs",
+];
+
+fn owner_gated(file: &str) -> bool {
+    file == UNREADABLE_DIFF || OWNER_GATED_PATHS.iter().any(|p| glob_matches(p, file))
+}
+
+fn owner_gate_hold_value(v: Option<&str>) -> bool {
+    automerge_enabled_value(v)
+}
+
 /// Named policy dependencies shared by merge and free resume admission.
 fn merge_policy_blocker(p: &MergePolicy) -> Option<&'static str> {
+    merge_policy_blocker_with(p, owner_gate_hold_value(
+        std::env::var("AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD").ok().as_deref()))
+}
+
+/// The owner delegated owner reviews (2026-12-15): an approved PR goes to the
+/// merge queue. Complexity, research-filed issues, the issue author and
+/// receipt-gated files no longer hold it; they are only reported. What still
+/// holds: the automerge switch, a missing approval, and (when
+/// `owner_hold` is on) a diff touching prompts or `reasoner.rs`.
+fn merge_policy_blocker_with(p: &MergePolicy, owner_hold: bool) -> Option<&'static str> {
     if !p.automerge_enabled { return Some("automerge-disabled"); }
     if !p.reviews_approved { return Some("review-required"); }
-    if p.research_filed { return Some("research-authorization-required"); }
-    // #828 — an independent LGTM is REQUIRED, and with the override set it
-    // also releases the `hard` band: two independent reviewers is a real
-    // answer to blast radius where one model grading its own family's work
-    // was not.
-    let complexity_ok = p.complexity.auto_mergeable() || (p.codex_approved && codex_unlocks_hard());
-    if !complexity_ok {
-        return Some("complexity-authorization-required");
+    if owner_hold && p.receipt_gated_file.as_deref().is_some_and(owner_gated) {
+        return Some("owner-gate-hold");
     }
-    if !automerge_receipt_ok(
-        p.receipt_gated_file.as_deref(),
-        p.codex_approved,
-        p.lgtm_overrides_receipt.as_deref(),
-    ) {
-        return Some("receipt-required");
-    }
-    if !automerge_eligible(
-        &p.issue_author,
-        p.repo_owner.as_deref(),
-        p.automerge_authors.as_deref(),
-    ) { return Some("author-authorization-required"); }
     None
+}
+
+/// Reasons that used to hold a PR for the owner and are now delegated.
+/// Logged when the PR is enqueued; never blocking.
+fn delegated_owner_reviews(p: &MergePolicy) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if p.research_filed { out.push("research-filed"); }
+    if !(p.complexity.auto_mergeable() || (p.codex_approved && codex_unlocks_hard())) { out.push("complexity"); }
+    if !automerge_receipt_ok(p.receipt_gated_file.as_deref(), p.codex_approved, p.lgtm_overrides_receipt.as_deref()) {
+        out.push("receipt-gated");
+    }
+    if !automerge_eligible(&p.issue_author, p.repo_owner.as_deref(), p.automerge_authors.as_deref()) {
+        out.push("issue-author");
+    }
+    out
 }
 
 /// #1029 — one open draft, as the sweep sees it through `gh`.
@@ -2946,7 +2937,7 @@ fn sweep_verdict(c: &SweepCandidate) -> SweepVerdict {
         return SweepVerdict::Skip(why);
     }
     if c.checks_green != Some(true) {
-        return skip("checks are not green, or their state is unknown");
+        return skip("a required check is red, or the checks state is unknown");
     }
     // Unknown must DENY, and it must do so where nothing can release it.
     // Codex: routing an unreadable diff through the receipt gate as a gated
@@ -2967,7 +2958,7 @@ fn sweep_verdict(c: &SweepCandidate) -> SweepVerdict {
         crate::autoship_review::ReviewMode::Nightly => nightly_merge_policy(&c.policy),
     };
     if !may_automerge(&policy) {
-        return skip("the merge policy withholds it (complexity, receipt gate, or author)");
+        return skip("the merge policy withholds it (automerge off, or the owner gate hold is on)");
     }
     SweepVerdict::Merge
 }
@@ -3697,6 +3688,7 @@ fn review_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -3902,6 +3894,7 @@ fn codex_review_opts(worktree: PathBuf, system_prompt: &str) -> augmentagent_cha
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -4537,6 +4530,10 @@ async fn find_resumable_draft(
         if held { info!(pr=candidate.pr, issue=?candidate.source_issue, "skip: draft inside a deterministic-refusal backoff"); }
         !held
     });
+    // #3519: a workflow waiting on the owner, an `--until pr` merge
+    // authorization or the merge sweep, or one whose last resume did
+    // nothing, is not handed out again until something changes.
+    resume_noop::retain_resumable(&workflow::path(), &mut adopted, now);
     // #3280: an approved head waiting on CI, or a red head already parked
     // with its one comment, is not handed out again until something changes.
     let main = resume_gate::local_main(repo_root).await;
@@ -5365,6 +5362,14 @@ fn fix_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
             "Bash(./scripts/cargo-managed.sh *)".into(),
             "Bash(scripts/cargo-managed.sh *)".into(),
             "Bash(npm *)".into(),
+            // The repository's own script test recipes. The tool bridge checks
+            // each token (no `-c`, no paths outside scripts/tests or
+            // scripts/test-*.py) and runs them only in the build VM.
+            "Bash(python3 scripts/tests/*)".into(),
+            "Bash(python3 scripts/test-*)".into(),
+            "Bash(python3 -m unittest *)".into(),
+            "Bash(python3 -m pytest *)".into(),
+            "Bash(bash scripts/tests/*)".into(),
             "Bash(git diff*)".into(),
             "Bash(git status*)".into(),
             "Bash(ls *)".into(),
@@ -5378,6 +5383,7 @@ fn fix_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         audit_notifier: None,
         session_id: None,
         handoff_path: None,
+        full_mode: false,
     }
 }
 
@@ -5397,6 +5403,10 @@ would fail without it will be rejected by the QA review that follows you, \
 unless the behaviour is genuinely untestable (say so in your summary).\n\
 - Run the targeted tests for the crates you touched (cargo test -p <crate>) \
 before finishing — do NOT run workspace-wide test builds.\n\
+- Script tests run in the same isolated build sandbox: `python3 scripts/tests/<file>.py`, \
+`python3 scripts/test-<name>.py`, `python3 -m unittest scripts.tests.<module>[.<Case>]`, \
+`python3 -m unittest discover -s scripts/tests -p <pattern>`, `python3 -m pytest scripts/tests/<file>.py`, \
+and `bash scripts/tests/<name>.test.sh`. Other interpreter forms (`-c`, other paths) are refused.\n\
 - Follow the surrounding code's conventions: naming, error handling, logging, \
 comment density. Comments only where the code can't speak for itself.\n\
 - Review your own diff (git diff) before finishing: no unrelated edits, no \
@@ -7568,7 +7578,7 @@ async fn resume_draft_pr(
         .await);
     }
 
-    use crate::autoship_workflow::{OperationKind, Stage};
+    use crate::autoship_workflow::Stage;
     if dry_run {
         return Ok(RunReport::held(format!("PR #{pr}: DRY RUN — would resume preserved work")));
     }
@@ -7840,22 +7850,35 @@ async fn resume_draft_pr(
     ci_findings = ci_repair::current_input(&worktree, &workflow, ci_findings).await?;
     // #3280: a required check red on the bound head is repaired, never
     // re-reviewed; without a diagnosis it parks once, with one comment.
-    if ci_findings.is_none() {
-        let head = workflow.binding().head.clone();
-        match resume_gate::red_repair(&worktree, pr, &head, gate_row.as_ref()).await {
-            resume_gate::Red::Green => {}
-            resume_gate::Red::Repair(input) => ci_findings = Some(input),
-            resume_gate::Red::Park => {
-                workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
-                if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
-                        &format!("Auto-resume: a required check failed on head `{}` and no CI diagnosis is available to repair it. \
-                                  Parked: no further review until the head changes or the check passes.", short_sha(&head))).await? {
-                    return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
-                }
-                resume_gate::record_parked(pr, &head);
-                return Ok(RunReport::held(format!("PR #{pr}: required check red on {}; parked for repair", short_sha(&head))));
+    // #3383: read the PR's checks now, after integration. A `main` merge on a
+    // red head is not a repair, so the red carries to it (see `route_red`).
+    let parked: Option<String> = 'red: {
+        if ci_findings.is_none() {
+            let head = workflow.binding().head.clone();
+            match resume_gate::red_repair(&worktree, pr, &head, resume_gate::pr_row(repo_root, pr).await.as_ref()).await {
+                resume_gate::Red::Green => {}
+                resume_gate::Red::Repair(input) => ci_findings = Some(input),
+                resume_gate::Red::Park { head: published } => break 'red Some(published),
             }
         }
+        // With revise rounds off, a repair input is never consumed and the
+        // review below would approve over the red check. Park instead.
+        if ci_findings.is_some() && revise_rounds() == 0 {
+            break 'red Some(resume_gate::pr_row(repo_root, pr).await
+                .and_then(|row| row.get("headRefOid").and_then(|v| v.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| workflow.binding().head.clone()));
+        }
+        None
+    };
+    if let Some(parked) = parked {
+        workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
+        if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
+                &format!("Auto-resume: a required check failed on head `{}` and no CI repair is available for it. \
+                          Parked: no further review until the head changes or the check passes.", short_sha(&parked))).await? {
+            return Ok(RunReport::held(format!("PR #{pr}: linked resume note routing held")));
+        }
+        resume_gate::record_parked(pr, &parked);
+        return Ok(RunReport::held(format!("PR #{pr}: required check red on {}; parked for repair", short_sha(&parked))));
     }
     let mut notes_log: Vec<String> = Vec::new();
     // #889 — the reviewer's previous round's findings, fed back so it judges
@@ -8370,7 +8393,10 @@ async fn resume_draft_pr(
                 workflow.finish()?;
                 return Ok(RunReport::built(format!("PR #{pr}: validated revision published; PR milestone complete")));
             }
-            if !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
+            // #3383: one LGTM note per head; a head already approved gets no
+            // second identical comment.
+            if !resume_gate::lgtm_posted(resume_gate::get(pr).as_ref(), reviewed_head)
+                && !manual_routing::published_note(repo_root,&mut workflow,pr,issue_no,expected_head.is_none(),manual_routing::NoteTarget::Pr,
                     &format!("Auto-resume: LGTM from internal reviewers (QA approve; independent: {}) \
                             after {rounds_done} revision round(s) against current \
                             `main`.\n\n{}",
@@ -8380,77 +8406,30 @@ async fn resume_draft_pr(
             }
             resume_gate::record_lgtm(pr, reviewed_head, &resume_gate::local_main(&worktree).await);
             if !policy_allows {
+                // Only explicit config holds now: the automerge switch or the
+                // owner gate (`AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD`).
                 workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
                 notify_review_unless(workflow.legacy_notice_suppressed(), &format!(
-                    "📝 resumed draft has double LGTM but needs a human merge: {} — PR #{pr}",
+                    "📝 resumed draft has double LGTM, held by config (automerge off or owner gate): {} — PR #{pr}",
                     issue.title
                 ))
                 .await;
                 return Ok(RunReport::built(format!(
-                    "PR #{pr}: double LGTM, left for human merge (policy)"
+                    "PR #{pr}: double LGTM, held by config (automerge off or owner gate)"
                 )));
             }
-            if let Some(reason) = integration_checks::wait_reason(repo_root, pr, reviewed_head).await {
-                workflow.transition(Stage::AwaitChecks, reason, "reconcile_checks", chrono::Utc::now().timestamp_millis()).await?;
-                return Ok(RunReport::built(format!(
-                    "PR #{pr}: LGTM recorded; awaiting CI, merge sweep will retry"
-                )));
-            }
-            let draft = match run(&gh, &["pr", "view", &pr.to_string(), "--json", "isDraft"], repo_root).await {
-                Ok((true, out, _)) => serde_json::from_str::<serde_json::Value>(&out).ok()
-                    .and_then(|v| v.get("isDraft").and_then(serde_json::Value::as_bool)),
-                _ => None,
-            };
             if !manual_routing::permit_mutation(repo_root,pr,Some(issue_no),expected_head.is_none(),&mut workflow).await? {
                 return Ok(RunReport::held(format!("PR #{pr}: automatic publication routing held")));
             }
-            let Some(readied) = ready_for_merge(repo_root, pr, draft,||workflow.validate_note_dispatch()).await else {
-                workflow.transition(Stage::AwaitChecks, "ready_state_unavailable", "reconcile_checks", chrono::Utc::now().timestamp_millis()+60_000).await?;
-                return Ok(RunReport::built(format!(
-                    "PR #{pr}: LGTM recorded; ready state unavailable, merge sweep will retry"
-                )));
-            };
-            workflow.transition(Stage::Merge, "approval_and_checks_ready", "merge_exact_head", 0).await?;
-            anyhow::ensure!(workflow.binding().head == reviewed_head, "reviewed head changed before merge");
             if let (Some(prepared_acceptance), Some(acceptance_receipt)) = (prepared_slot.as_ref(), acceptance_receipt.as_ref()) {
             acceptance::assert_receipt_current(&worktree, prepared_acceptance, acceptance_receipt).await?;
             }
-            if !manual_routing::permit_mutation(repo_root,pr,Some(issue_no),expected_head.is_none(),&mut workflow).await? {
-                manual_routing::restore_draft(repo_root,pr,readied,&workflow).await;
-                return Ok(RunReport::held(format!("PR #{pr}: automatic merge routing held")));
-            }
-            let merge_intent = workflow.intent(OperationKind::MergePr)?;
-            workflow.validate_binding(&reviewed_binding).await?;
-            let mutation = publication::merge_exact(repo_root,workflow.repository(),pr,reviewed_head,&merge_intent,&workflow.merge_lease()?,publication::MergeRouting {automatic:expected_head.is_none(),source_issue:Some(issue_no)}).await;
-            if let Ok(Some(receipt)) = &mutation {
-                workflow.record_merge_mutation(&merge_intent,&serde_json::to_value(receipt)?)?;
-            }
-            if mutation.as_ref().err().is_some_and(|error|error.downcast_ref::<manual_routing::Hold>().is_some()) {
-                manual_routing::restore_draft(repo_root,pr,readied,&workflow).await;
-                workflow.transition(Stage::Held,"automatic_pr_routing_held","retry_automatic_pr_routing",chrono::Utc::now().timestamp_millis()+300_000).await?;
-                return Ok(RunReport::held(format!("PR #{pr}: automatic merge routing held")));
-            }
-            let e = mutation.err().map(|e|format!("{e:#}")).unwrap_or_default();
-            if !publication::merged_exact(repo_root,pr,reviewed_head).await {
-                if readied {
-                    let _ = run(&gh, &["pr", "ready", &pr.to_string(), "--undo"], repo_root).await;
-                }
-                warn!(pr, "resume auto-merge failed; approval retained for the next sweep: {e}");
-                return Ok(RunReport::built(format!(
-                    "PR #{pr}: double LGTM but merge FAILED (left open)"
-                )));
-            }
-            workflow.observe_remote(&merge_intent, &format!("github:pr:{pr}:merged:{}", reviewed_head), Some(pr))?;
-            workflow.transition(Stage::Merged, "remote_merge_observed", "complete", 0).await?;
-            let legacy_quiet = workflow.legacy_notice_suppressed();
-            workflow.finish()?;
-            let _ = run("git", &["worktree", "remove", &worktree.to_string_lossy()], repo_root).await;
-            notify_review_unless(legacy_quiet, &format!(
-                "✅ resumed draft merged: {} — PR #{pr}",
-                issue.title
-            ))
-            .await;
-            return Ok(RunReport::built(format!("PR #{pr}: resumed and MERGED")));
+            // The merge queue merges it once the required checks pass; a red
+            // head stays with CI repair and a refused enqueue is retried.
+            let outcome = enqueue::enqueue(repo_root, workflow.repository(), pr, reviewed_head).await;
+            if let enqueue::Outcome::Failed(_) = &outcome { warn!(pr, "resume: {}", outcome.summary()); }
+            workflow.transition(Stage::AwaitChecks, outcome.wait_reason(), "reconcile_checks", chrono::Utc::now().timestamp_millis()).await?;
+            return Ok(RunReport::built(format!("PR #{pr}: LGTM recorded; {}", outcome.summary())));
         }
 
         // Whichever reviewer still objects; QA first.
@@ -8844,6 +8823,16 @@ fn finish_selected_command_attempt(
 
 /// Drive one self-improvement attempt. `dry_run` stops before opening the PR
 /// (prints what it would do) so the loop can be exercised safely.
+/// #3493 (D5): `resource watch` keeps `autoship-intake-paused` in the state
+/// dir while any governed volume is critical. Runs in flight finish; no new
+/// one starts, and the held tick is not billed.
+fn intake_hold(state_dir: &Path) -> Option<RunReport> {
+    state_dir.join(crate::resource_watch::INTAKE_MARKER).exists().then(|| {
+        RunReport::held("auto-PR held: intake paused by resource watch (a disk is critical); \
+            resumes when every governed volume has room".into())
+    })
+}
+
 pub async fn run_once(repo_root: &Path, dry_run: bool) -> Result<RunReport> {
     run_once_with_dispatch(repo_root,dry_run,dispatch_selected).await
 }
@@ -8857,6 +8846,10 @@ fn dispatch_selected(repo:&Path,dry_run:bool,selected:Option<targeted::Resolved>
 // tests can observe the exact handoff without admitting a native execution.
 async fn run_once_with_dispatch<F>(repo_root:&Path,dry_run:bool,dispatch:F)->Result<RunReport>
 where F:for<'a> FnOnce(&'a Path,bool,Option<targeted::Resolved>)->futures::future::BoxFuture<'a,Result<RunReport>> {
+    // #3493 (D5): a governed volume is critical; start nothing new.
+    if let Some(held) = augmentagent_channel_core::state_dir::state_dir().and_then(|d| intake_hold(&d)) {
+        return Ok(held);
+    }
     if !dry_run {
         // An empty/legacy store preserves the existing read-only readiness path.
         let queued = crate::autoship_workflow::WorkflowStore::open_read_only(&workflow::path())?
@@ -10764,60 +10757,35 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
         return Ok(RunReport::held("fresh publication observation note held".into()));
     }
 
-    // Persisted approval lets the free sweep finish when CI catches up.
-    if pr_number.is_none() || published_head.is_empty()
-        || head_sha != published_head
-        || checks_green(repo_root, pr_number.unwrap()).await != Some(true)
-    {
+    // Persisted approval lets the free sweep enqueue it on a later tick.
+    let Some(pr) = pr_number.filter(|_| !published_head.is_empty() && head_sha == published_head) else {
         workflow_guard.transition(crate::autoship_workflow::Stage::AwaitChecks, "ci_pending", "reconcile_checks", chrono::Utc::now().timestamp_millis()).await?;
         workflow_guard.finish()?;
         return Ok(RunReport::built(format!(
             "issue #{}: approved PR awaiting current-head CI; merge sweep will retry — {pr_url}",
             issue.number
         )));
-    }
-    if source_reconcile::reconcile(repo_root, pr_number.unwrap(), issue.number, false, automatic_routing).await
+    };
+    if source_reconcile::reconcile(repo_root, pr, issue.number, false, automatic_routing).await
         != source_reconcile::SourceAction::Continue {
         return Ok(RunReport::built(format!("issue #{}: source changed before merge; reconciliation retained — {pr_url}", issue.number)));
     }
-    if !manual_routing::permit_mutation(repo_root,pr_number.unwrap(),Some(issue.number),automatic_routing,&mut workflow_guard).await? {
-        return Ok(RunReport::held(format!("PR #{}: automatic fresh merge routing held",pr_number.unwrap())));
+    if !manual_routing::permit_mutation(repo_root,pr,Some(issue.number),automatic_routing,&mut workflow_guard).await? {
+        return Ok(RunReport::held(format!("PR #{pr}: automatic fresh merge routing held")));
     }
     workflow_guard.validate_binding(workflow_guard.binding()).await?;
-    // #2464: a plan-bound merge rests on the green required checks above and
-    // the independent approval; there is no executable receipt to assert.
+    // #2464: a plan-bound PR rests on the required checks and the
+    // independent approval; there is no executable receipt to assert.
     if let Some(prepared_acceptance) = prepared_slot.as_ref() {
     acceptance::assert_receipt_current(&worktree, prepared_acceptance,
         acceptance_receipt.as_ref().context("merge lacks executable acceptance receipt")?).await?;
     }
-    let merge_intent = workflow_guard.intent(crate::autoship_workflow::OperationKind::MergePr)?;
-    let mutation = publication::merge_exact(repo_root,workflow_guard.repository(),pr_number.unwrap(),published_head,&merge_intent,&workflow_guard.merge_lease()?,publication::MergeRouting {automatic:automatic_routing,source_issue:Some(issue.number)}).await;
-    if let Ok(Some(receipt)) = &mutation {
-        workflow_guard.record_merge_mutation(&merge_intent,&serde_json::to_value(receipt)?)?;
-    }
-    if mutation.as_ref().err().is_some_and(|error|error.downcast_ref::<manual_routing::Hold>().is_some()) {
-        workflow_guard.transition(crate::autoship_workflow::Stage::Held,"automatic_pr_routing_held","retry_automatic_pr_routing",chrono::Utc::now().timestamp_millis()+300_000).await?;
-        return Ok(RunReport::held(format!("PR #{}: automatic fresh merge routing held",pr_number.unwrap())));
-    }
-    let ok = mutation.is_ok();
-    let e = mutation.err().map(|e|format!("{e:#}")).unwrap_or_default();
-    let merged_observed = publication::merged_exact(repo_root, pr_number.unwrap(), published_head).await;
-    if !merged_observed {
-        warn!(issue = issue.number, command_ok=ok, "auto-merge not confirmed; preserving pending intent: {e}");
-        return Ok(RunReport::built(format!(
-            "issue #{}: PR opened but auto-merge FAILED (left open for review) — {pr_url}",
-            issue.number
-        )));
-    }
-    workflow_guard.observe_remote(&merge_intent, &format!("github:pr:{}:merged:{}", pr_number.unwrap(), published_head), pr_number)?;
-    workflow_guard.transition(crate::autoship_workflow::Stage::Merged, "merge_observed", "complete", chrono::Utc::now().timestamp_millis()).await?;
-    let legacy_quiet = workflow_guard.legacy_notice_suppressed();
+    // The merge queue merges it once the required checks pass.
+    let outcome = enqueue::enqueue(repo_root, workflow_guard.repository(), pr, published_head).await;
+    if let enqueue::Outcome::Failed(_) = &outcome { warn!(issue = issue.number, "{}", outcome.summary()); }
+    workflow_guard.transition(crate::autoship_workflow::Stage::AwaitChecks, outcome.wait_reason(), "reconcile_checks", chrono::Utc::now().timestamp_millis()).await?;
     workflow_guard.finish()?;
-    notify_review_unless(legacy_quiet, &format!("✅ auto-PR merged: {} — {pr_url}", issue.title)).await;
-    Ok(RunReport::built(format!(
-        "issue #{}: PR auto-merged (owner-authored) — {pr_url}",
-        issue.number
-    )))
+    Ok(RunReport::built(format!("issue #{}: approved PR {} — {pr_url}", issue.number, outcome.summary())))
     }.await;
     if let Some(report) = capacity_accounting.settle_family_wait().await? { return Ok(report); }
     if let Some(report) = capacity_accounting.report()? { return Ok(report); }
@@ -11354,7 +11322,48 @@ pub(crate) async fn readmit(
             }
         }
     }
+    let mut matched = matched;
+    for n in readmit_workflows(repo_root, wanted, dry_run).await? {
+        if !matched.contains(&n) {
+            matched.push(n);
+        }
+    }
     Ok(matched)
+}
+
+/// Never give up: `autopr readmit` also reopens workflows the old close-out
+/// retired for a cap (`--reason cap`, `attempts`, `attempt_cap_reached`, …),
+/// label or no label, and clears matching slow-repair episodes, each with a
+/// fresh budget so the picker selects it again.
+async fn readmit_workflows(repo_root: &Path, wanted: &str, dry_run: bool) -> Result<Vec<u64>> {
+    let path = workflow::path();
+    let matching = |reason: &str| reason == wanted || reason_matches(&attempt_cap::reason_code(reason), wanted);
+    let candidates: Vec<String> = {
+        let Some(store) = crate::autoship_workflow::WorkflowStore::open_read_only(&path)? else { return Ok(Vec::new()) };
+        let repository = match workflow::canonical_repository(repo_root).await {
+            Ok(repository) => repository,
+            Err(error) => {
+                warn!("workflow readmission skipped: {error:#}");
+                return Ok(Vec::new());
+            }
+        };
+        let mut ids: Vec<String> = store.retired_for_caps(&repository)?.into_iter()
+            .filter(|(_, reason)| matching(reason)).map(|(id, _)| id).collect();
+        ids.extend(store.clearable_give_ups(&repository)?.into_iter().filter(|g| matching(&g.reason)).map(|g| g.workflow));
+        ids
+    };
+    let mut readmitted = Vec::new();
+    let mut store = (!dry_run && !candidates.is_empty()).then(|| crate::autoship_workflow::WorkflowStore::open(&path)).transpose()?;
+    for id in candidates {
+        let Some(n) = crate::autoship_workflow::attempt_cap::issue_number(&id) else { continue };
+        if let Some(store) = store.as_mut() {
+            if !store.clear_give_up(&id, "owner_readmit", chrono::Utc::now().timestamp_millis())? {
+                continue;
+            }
+        }
+        readmitted.push(n);
+    }
+    Ok(readmitted)
 }
 
 /// #1214 — the health watchdog's breakdown; `None` when `gh` cannot say.
@@ -11442,7 +11451,83 @@ fn gave_up_note(reason: &str, detail: &str) -> String {
     note
 }
 
+/// Never give up (2026-12-15): the hidden marker of a stuck episode's one
+/// escalation comment.
+const STUCK_ESCALATION_MARKER_PREFIX: &str = "<!-- autoship-stuck-escalation reason=";
+
+/// Verdicts that used to label an issue out but now only mark it stuck: the
+/// attempt and spend caps, a repeated failure, a repeated refusal. The issue
+/// stays in the pool, paced by its backoff (the attempt ledger, the refusal
+/// backoff, the workflow's slow repair). Safety and routing verdicts (blast
+/// radius, untrusted author, owner holds) still label.
+fn never_gives_up(reason: &str) -> bool {
+    reason.starts_with("attempts") || reason.starts_with("stuck:") || reason.starts_with("cap:")
+        || reason == stale_loop::GIVE_UP_REPEATED_REFUSAL
+}
+
+fn stuck_escalation_note(reason: &str, detail: &str) -> String {
+    let mut note = format!(
+        "{STUCK_ESCALATION_MARKER_PREFIX}{reason} -->\nAutoship is stuck on this issue (`{reason}`) and needs an \
+         owner's look. It has not given up: the issue stays queued and is retried slowly, with a backoff of up to \
+         a day between tries. This is the only notice for this stuck episode. Add `{MANUAL_ENGINEERING_LABEL}`, \
+         pause it or close the issue to stop it."
+    );
+    if !detail.is_empty() {
+        note.push_str("\n\n");
+        note.push_str(detail);
+    }
+    note
+}
+
+/// The escalation comment, then the owner notice. Routing is re-observed
+/// first: a manually routed issue is a person's.
+async fn post_stuck_escalation(repo_root: &Path, issue: u64, reason: &str, automatic: bool, pr: Option<u64>, detail: &str) -> Result<()> {
+    anyhow::ensure!(manual_routing::terminal_allowed(repo_root, issue, pr, automatic).await,
+        "terminal controls or routing held before the stuck escalation");
+    let (ok, _, error) = run(&gh_bin(), &["issue", "comment", &issue.to_string(), "--body", &stuck_escalation_note(reason, detail)], repo_root).await?;
+    anyhow::ensure!(ok, "stuck escalation comment on #{issue} failed: {}", truncate(&error, 300));
+    notify_stuck(issue, reason).await;
+    Ok(())
+}
+
+/// The owner notice of a stuck episode, through the ordinary owner router
+/// (Discord DM / Slack). Best-effort; never from tests.
+async fn notify_stuck(issue: u64, reason: &str) {
+    if cfg!(test) {
+        return;
+    }
+    notify_review(&format!(
+        "Autoship is stuck on issue #{issue} (`{reason}`). It keeps retrying slowly (up to a day between tries); \
+         see the issue for what was tried. Add `{MANUAL_ENGINEERING_LABEL}` to take it over."
+    ))
+    .await;
+}
+
+/// A [`never_gives_up`] verdict: one escalation per stuck episode, and no
+/// label. The episode runs until the attempt count is reset (readmit, or a
+/// new episode after progress), so a later stuck verdict in the same
+/// episode only backs off.
+async fn escalate_stuck_once(repo_root: &Path, issue: u64, reason: &str, automatic: bool, pr: Option<u64>, note: GaveUpNote<'_>) -> Result<()> {
+    let detail = match note {
+        GaveUpNote::Reason => "",
+        GaveUpNote::Detailed(detail) => detail,
+        GaveUpNote::AlreadyPosted => return Ok(()),
+    };
+    if let Ok((true, comments, _)) = run(&gh_bin(), &["issue", "view", &issue.to_string(), "--json", "comments"], repo_root).await {
+        if after_last_reset(&comments).contains(STUCK_ESCALATION_MARKER_PREFIX) {
+            info!(issue, reason, "still stuck; already escalated this episode, backing off");
+            return Ok(());
+        }
+    }
+    post_stuck_escalation(repo_root, issue, reason, automatic, pr, detail).await?;
+    warn!(issue, reason, "autoship is stuck on the issue; escalated to the owner, slow repair continues");
+    Ok(())
+}
+
 async fn label_gave_up(repo_root: &Path, issue: u64, reason: &str, automatic:bool, pr:Option<u64>, note: GaveUpNote<'_>) -> Result<()> {
+    if never_gives_up(reason) {
+        return escalate_stuck_once(repo_root, issue, reason, automatic, pr, note).await;
+    }
     let gh = gh_bin();
     // #1214 — the reason first: a labelled issue always says why, and a
     // reason comment on an issue whose label then failed is harmless.
@@ -13396,6 +13481,8 @@ impl AutoPrLoop {
                     // #2467: issues over their attempt or spend cap get one
                     // comment, the label and retirement. Model-free.
                     if let Err(error)=attempt_cap::sweep(root,&workflow::path()).await {warn!("give-up sweep deferred: {error:#}");}
+                    // Owner-paused workflows: one reminder a week, never an unpause.
+                    if let Err(error)=pause_reminder::sweep(&workflow::path()).await {warn!("owner-pause reminder deferred: {error:#}");}
                     // `autoship-working` follows the store, so a crash or an
                     // ending outside the builder cannot leave it on an issue.
                     if let Err(error)=agent_claims::sweep(root,&workflow::path()).await {warn!("autoship-working sweep deferred: {error:#}");}
@@ -13594,6 +13681,10 @@ impl AutoPrLoop {
                 let reservation = DailyCounter::update(&counter_path,
                     |counter| Ok(counter.begin_attempt(started_day)))?;
                 let _ = std::fs::write(&tick_stamp, b"");
+                // #2642: a failure is only this tick's issue's once this tick
+                // commits to one. A run that fails before selection (the
+                // execution preflight) must not inherit the previous tick's.
+                note_current_issue(0);
                 let outcome = {
                     let run = async {
                         match &points {
@@ -13649,6 +13740,17 @@ impl AutoPrLoop {
                     }
                     _ => {}
                 }
+                // #3519: every resume pass records its outcome; a no-op backs
+                // the workflow off instead of being handed straight back.
+                if let Ok(report) = &outcome {
+                    if report.resumed {
+                        match workflow::canonical_repository(&self.repo_root).await {
+                            Ok(repository) => { resume_noop::settle(&self.workflow_path, &repository,
+                                stale_loop::current_issue(), report, (self.clock)().timestamp_millis()); }
+                            Err(error) => warn!("resume outcome not recorded: {error:#}"),
+                        }
+                    }
+                }
                 if let Ok(report) = &outcome {
                     if report.billed {
                         FairSched::update_persist(&self.fair_path, |fair| fair.record_billed(report.resumed));
@@ -13664,7 +13766,10 @@ impl AutoPrLoop {
                         info!(triaged,attempts_today=runs_today,"auto-PR: paid deferred turn yielded to eligible peers: {r}");
                         if triaged>=Self::MAX_TRIAGE_PER_TICK {break;}
                     }
-                    Ok(r) if r.is_idle() => break,
+                    Ok(r) if r.is_idle() => {
+                        if r.message != IDLE_MSG { info!("auto-PR held: {r}"); }
+                        break;
+                    }
                     Ok(r) if r.billed => {
                         info!(attempts_today=runs_today, merge_cap=self.daily_cap, "auto-PR: {r}");
                         break;
@@ -15293,6 +15398,22 @@ for tool, arguments in [
     }
 
     // ---- #692: shared gate target cache + stable worktree path ----
+
+    #[test]
+    fn builder_may_run_repository_test_recipes_but_no_broad_interpreter() {
+        // TEST-PROOF lines read "sandbox denied Python execution": the
+        // builder had cargo/npm grants only. The bridge checks these recipe
+        // grants token by token and runs them only in the build VM.
+        let opts = fix_opts(PathBuf::from("/tmp/wt"));
+        for grant in ["Bash(python3 scripts/tests/*)", "Bash(python3 scripts/test-*)",
+                      "Bash(python3 -m unittest *)", "Bash(python3 -m pytest *)", "Bash(bash scripts/tests/*)"] {
+            assert!(opts.allowed_tools.iter().any(|tool| tool == grant), "missing {grant}");
+        }
+        for broad in ["Bash", "Bash(python3 *)", "Bash(bash *)", "Bash(sh *)", "Bash(python *)"] {
+            assert!(!opts.allowed_tools.iter().any(|tool| tool == broad), "broad grant {broad}");
+        }
+        assert!(SELF_IMPROVE_SYSTEM.contains("python3 scripts/tests/"), "the builder is told the recipe forms");
+    }
 
     #[test]
     fn builder_env_contains_temp_files_inside_the_gate_cache() {
@@ -17148,8 +17269,8 @@ CODEX-REVIEW: lgtm").0);
         let body = &src[start..end];
         assert!(!body.contains("--delete-branch"));
         assert!(!body.contains("reclaim_worktree("));
-        assert!(body.find("workflow.observe_remote(&merge_intent").unwrap()
-            < body.find("\"worktree\", \"remove\"").unwrap());
+        // Enqueued is not merged: the worktree stays until the merge lands.
+        assert!(!body.contains("\"worktree\", \"remove\""));
         // Head pinning is behavior-tested through publication::merge_mutation.
 
     }
@@ -17686,39 +17807,99 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         );
     }
 
-    /// The policy itself: every gate the fresh path applies still applies.
+    /// Owner delegation (2026-12-15): approved PRs go to the merge queue.
+    /// Complexity, research-filed issues, the issue author and receipt-gated
+    /// files no longer hold a PR for a human. The automerge switch and the
+    /// approval itself still gate.
     #[test]
-    fn the_shared_policy_keeps_every_gate_it_had() {
+    fn the_shared_policy_holds_only_for_the_switch_and_approval() {
         assert!(may_automerge(&policy(Complexity::Simple)));
-        assert!(may_automerge(&policy(Complexity::Medium)));
-
-        // Hard needs the codex override, exactly as before.
-        let hard = policy(Complexity::Hard);
-        assert_eq!(may_automerge(&hard), codex_unlocks_hard());
+        assert!(may_automerge(&policy(Complexity::Hard)), "hard work no longer needs a human");
 
         type Mutation = (&'static str, fn(&mut MergePolicy));
-        let mutations: [Mutation; 4] = [
-            ("automerge disabled", |p| p.automerge_enabled = false),
-            ("reviews not approved", |p| p.reviews_approved = false),
+        let delegated: [Mutation; 5] = [
             ("research-filed issue", |p| p.research_filed = true),
             ("someone else's issue", |p| p.issue_author = "a-stranger".into()),
+            ("hard without the codex unlock", |p| { p.complexity = Complexity::Hard; p.codex_approved = false; }),
+            ("receipt-gated file without override", |p| {
+                p.receipt_gated_file = Some("crates/augmentagent-channel-email/src/outbound.rs".into());
+                p.lgtm_overrides_receipt = None;
+            }),
+            ("prompt file, owner gate off", |p| p.receipt_gated_file = Some("schema/wiki-ask.md".into())),
         ];
-        for (label, mutate) in mutations {
+        for (label, mutate) in delegated {
             let mut p = policy(Complexity::Simple);
             mutate(&mut p);
-            assert!(!may_automerge(&p), "{label} must still withhold the merge");
+            assert_eq!(merge_policy_blocker_with(&p, false), None, "{label} must not hold the merge");
         }
+        let still: [Mutation; 2] = [
+            ("automerge disabled", |p| p.automerge_enabled = false),
+            ("reviews not approved", |p| p.reviews_approved = false),
+        ];
+        for (label, mutate) in still {
+            let mut p = policy(Complexity::Simple);
+            mutate(&mut p);
+            assert!(merge_policy_blocker_with(&p, false).is_some(), "{label} must still withhold the merge");
+        }
+    }
 
-        // The receipt gate: only a double codex LGTM may override it, and only
-        // when the owner opted in.
-        let mut gated = policy(Complexity::Simple);
-        gated.receipt_gated_file = Some("crates/augmentagent-channel-core/src/reasoner.rs".into());
-        assert!(may_automerge(&gated), "a double LGTM may override, per owner policy");
-        gated.lgtm_overrides_receipt = None;
-        assert!(!may_automerge(&gated), "without the opt-in the receipt gate holds");
-        gated.lgtm_overrides_receipt = Some("1".into());
-        gated.codex_approved = false;
-        assert!(!may_automerge(&gated), "and never without the codex approval");
+    /// Owner ruling #404: prompts and `reasoner.rs` hold for a human only
+    /// when `AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD` is on. Default: enqueue.
+    #[test]
+    fn owner_gate_holds_prompts_and_reasoner_only_when_the_flag_is_on() {
+        for file in ["crates/augmentagent-channel-core/src/reasoner.rs", "schema/wiki-ask.md",
+            "skills/email/SKILL.md", "skills/notes.md", UNREADABLE_DIFF] {
+            let mut p = policy(Complexity::Simple);
+            p.receipt_gated_file = Some(file.into());
+            assert_eq!(merge_policy_blocker_with(&p, false), None, "{file}: default enqueues");
+            assert_eq!(merge_policy_blocker_with(&p, true), Some("owner-gate-hold"), "{file}: flag holds");
+        }
+        // Receipt-gated but not owner-gated: enqueued even with the flag on.
+        let mut p = policy(Complexity::Simple);
+        p.receipt_gated_file = Some("crates/augmentagent-channel-email/src/outbound.rs".into());
+        assert_eq!(merge_policy_blocker_with(&p, true), None);
+        assert_eq!(merge_policy_blocker_with(&policy(Complexity::Simple), true), None);
+        assert!(!owner_gate_hold_value(None));
+        assert!(!owner_gate_hold_value(Some("0")));
+        assert!(owner_gate_hold_value(Some("1")));
+        assert!(owner_gate_hold_value(Some("true")));
+    }
+
+    /// The gated-file reader names an owner-gated file when the diff has one,
+    /// even if another gated file sorts first, or the flag could miss it.
+    #[test]
+    fn gated_path_reader_prefers_the_owner_gated_file() {
+        let names = "crates/augmentagent-channel-email/src/channel.rs\ncrates/augmentagent-channel-core/src/reasoner.rs\n";
+        assert_eq!(touches_verify_gated_path(names).as_deref(), Some("crates/augmentagent-channel-core/src/reasoner.rs"));
+        assert_eq!(touches_verify_gated_path("crates/augmentagent-channel-email/src/channel.rs\n").as_deref(),
+            Some("crates/augmentagent-channel-email/src/channel.rs"));
+        for p in OWNER_GATED_PATHS { assert!(VERIFY_GATED_PATHS.contains(p), "{p} must stay receipt-gated too"); }
+    }
+
+    /// The merge sweep enqueues on pending CI (the queue waits) and never on red.
+    #[test]
+    fn sweep_ci_enqueues_pending_and_refuses_red() {
+        assert_eq!(sweep_ci_enqueueable("passed", ""), Some(true));
+        assert_eq!(sweep_ci_enqueueable("pending", ""), Some(true));
+        assert_eq!(sweep_ci_enqueueable("failed", ""), Some(false));
+        assert_eq!(sweep_ci_enqueueable("unknown", ""), None);
+    }
+
+    /// Every approved-PR path ends in the merge queue, not a direct merge
+    /// and not a human hold.
+    #[test]
+    fn approved_paths_enqueue_instead_of_merging_directly() {
+        let src = include_str!("self_improve.rs");
+        let body = |name: &str| {
+            let i = src.find(name).expect(name);
+            &src[i..i + src[i..].find("\n}\n").expect("end")]
+        };
+        for name in ["async fn merge_sweep_selected(", "async fn resume_draft_pr(", "async fn run_selected("] {
+            let f = body(name);
+            assert!(f.contains("enqueue::enqueue("), "{name} must enqueue approved PRs");
+            assert!(!f.contains("publication::merge_exact("), "{name} must not merge directly past the queue");
+        }
+        assert!(!src.contains(&["left for human merge", " (policy)"].concat()), "policy no longer parks for a human");
     }
 
     /// C3, C4, C6 — what the sweep refuses to touch, and why each refusal is
@@ -17793,8 +17974,6 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
                 |c| c.ours = Some(false),
                 |c| c.loop_authored = false,
                 |c| c.policy.automerge_enabled = false,
-                |c| c.policy.research_filed = true,
-                |c| c.policy.issue_author = "a-stranger".into(),
                 |c| c.policy.receipt_gated_file = Some(UNREADABLE_DIFF.into()),
             ] {
                 let mut c = SweepCandidate { review_mode: mode, review_approved: true, ..draft.clone() };
@@ -17827,17 +18006,15 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         both.policy.receipt_gated_file = gated.policy.receipt_gated_file.clone();
         for c in [&hard, &gated, &both] {
             assert_eq!(sweep_verdict(c), SweepVerdict::Merge, "nightly merges on green: {:?}", c.policy);
-            // Pre-merge, even with a recorded non-Codex approval, still withholds.
+            // Pre-merge with a recorded approval enqueues too (owner delegation).
             let mut pre = SweepCandidate { review_mode: PreMerge, review_approved: true, ..c.clone() };
             pre.policy.reviews_approved = true;
-            assert!(matches!(sweep_verdict(&pre), SweepVerdict::Skip(why) if why.contains("merge policy withholds")),
-                "pre-merge unchanged: {:?}", pre.policy);
-            // Nightly still needs green checks and the loop's own authorship.
+            assert_eq!(sweep_verdict(&pre), SweepVerdict::Merge, "pre-merge: {:?}", pre.policy);
+            // Never on red, and never without the loop's own authorship.
             let red = SweepCandidate { checks_green: Some(false), ..c.clone() };
             assert!(matches!(sweep_verdict(&red), SweepVerdict::Skip(_)));
-            let mut foreign = c.clone();
-            foreign.policy.issue_author = "a-stranger".into();
-            assert!(matches!(sweep_verdict(&foreign), SweepVerdict::Skip(why) if why.contains("merge policy withholds")));
+            let foreign = SweepCandidate { loop_authored: false, ..c.clone() };
+            assert!(matches!(sweep_verdict(&foreign), SweepVerdict::Skip(_)));
         }
     }
 
@@ -18382,14 +18559,13 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         let rec = OpenedPr { pr: 71010, head: REVIEWED_HEAD.into(), verdict: Some(verdict("claude", true)) };
         let approval = recorded_approval(Some(&rec), 71010, Some(REVIEWED_HEAD));
         assert_eq!(approval, Approval { reviewed: true, codex: false });
-        match sweep_verdict(&gated_draft(approval)) {
-            SweepVerdict::Skip(why) => assert!(why.contains("policy"), "{why}"),
-            SweepVerdict::Merge => panic!("a Claude approval must not release the Codex-only receipt override"),
-        }
+        // Owner delegation (2026-12-15): any approving independent review
+        // sends a gated or hard PR to the merge queue; Codex is not required.
+        assert_eq!(sweep_verdict(&gated_draft(approval)), SweepVerdict::Merge);
         let mut hard = gated_draft(approval).policy;
         hard.receipt_gated_file = None;
         hard.complexity = Complexity::Hard;
-        assert!(!may_automerge(&hard), "the hard band opens only on a Codex approval, whatever the env says");
+        assert_eq!(merge_policy_blocker_with(&hard, false), None);
 
         // The fresh lane holds the same facts and reaches the same answer.
         let claude = IndependentReview {
@@ -18449,23 +18625,20 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         assert!(run_body.contains("independent.recorded_verdict()"), "the fresh lane records its verdict");
     }
 
-    /// #2800: with strict protection off GitHub reports CLEAN for a head
-    /// that lacks main. The sweep must consult the head's main ancestry
-    /// before choosing merge over update-branch, or it either strands the
-    /// PR (merge refused forever) or merges a head never tested on main.
+    /// #2800 is moot under the merge queue: the queue tests each PR merged
+    /// with current main, so the sweep no longer merges main into a green
+    /// head. Only the nightly heal of a red head behind main updates it.
     #[test]
-    fn sweep_takes_update_branch_for_a_green_head_lacking_main() {
+    fn sweep_leaves_main_integration_to_the_merge_queue() {
         let src = include_str!("self_improve.rs");
         let start = src.find("async fn merge_sweep_selected(").expect("the sweep");
         let sweep = code_only(&src[start..start + src[start..].find("\n}\n").expect("end")]);
-        let ancestry = sweep.find("finalize::head_contains_main(").expect("the sweep reads main ancestry");
-        let effective = sweep.find("finalize::effective_merge_state(").expect("and folds it into the merge state");
-        let update = sweep.find("finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch")
-            .expect("update-branch is chosen from the effective state");
-        let lease = sweep.find("workflow::SweepGuard::acquire(").expect("the lease");
-        assert!(ancestry < effective && effective < lease && lease < update, "ancestry is read before the lease and the step");
-        assert!(!sweep.contains("finalize::step(candidate.checks_green, finalize::merge_state(row))"),
-            "GitHub's raw state alone cannot see a head behind main without strict protection");
+        let heal = sweep.find("if heal {").expect("the heal branch");
+        let update = sweep.find("finalize::update_branch(").expect("the heal update");
+        let enqueue = sweep.find("enqueue::enqueue(").expect("the enqueue");
+        assert!(heal < update && update < enqueue, "only the heal branch updates the head");
+        assert_eq!(sweep.matches("finalize::update_branch(").count(), 1);
+        assert!(!sweep.contains("finalize::Step::UpdateBranch"));
     }
 
     /// TDD 3 / C3 (#1076) — a genuine Codex approval still unlocks the
@@ -18680,7 +18853,7 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         let merge_arm = fn_body.find("SweepVerdict::Merge").expect("the merge arm");
         let dry = fn_body[merge_arm..].find("if dry_run").expect("must honour dry_run");
         let ready = fn_body[merge_arm..]
-            .find(r#""pr", "ready""#)
+            .find("enqueue::enqueue(")
             .expect("the first state change");
         assert!(dry < ready, "check dry_run before the first state change");
 
@@ -20448,11 +20621,18 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
             assert_eq!(t.n, 2, "the infra failure was not counted");
             assert!(t.exhausted());
             assert_eq!(t.reason(), format!("stuck:gate-red:{fp}"));
+            // Never give up: a stuck verdict escalates once (comment, no
+            // label) and the issue stays in the pool for slow repair.
             label_gave_up(&repo, 71002, t.reason(), false, None, GaveUpNote::Reason).await.unwrap();
             let log = calls();
-            assert!(log.contains("--add-label"), "{log}");
+            assert!(!log.contains("--add-label"), "a stuck verdict labelled the issue out: {log}");
             let comments = std::fs::read_to_string(root.join("comments-71002.json")).unwrap();
-            assert!(comments.contains(&format!("reason=stuck:gate-red:{fp}")), "{comments}");
+            assert!(comments.contains(&format!("<!-- autoship-stuck-escalation reason=stuck:gate-red:{fp} -->")), "{comments}");
+            // The next stuck verdict in the same episode does not escalate again.
+            label_gave_up(&repo, 71002, "attempts:gate-red", false, None, GaveUpNote::Reason).await.unwrap();
+            let comments = std::fs::read_to_string(root.join("comments-71002.json")).unwrap();
+            assert_eq!(comments.matches("<!-- autoship-stuck-escalation").count(), 1, "{comments}");
+            assert!(!calls().contains("--add-label"), "{}", calls());
         });
     }
 
@@ -21132,6 +21312,28 @@ with (pathlib.Path(os.environ['AUTOSHIP_COMPLETE_INVENTORY_CHILD'])/'calls').ope
         assert!(body.contains("result = self.run_builds(shutdown, tick) =>"));
         assert!(body.contains("result = &mut reconciliation => result"));
         assert!(!body.contains("timeout(max_tick"));
+    }
+
+    /// #3493 (D5): `resource watch` writes the intake marker while a governed
+    /// volume is critical. No new run starts; nothing is billed.
+    #[test]
+    fn a_critical_disk_holds_intake_without_billing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(intake_hold(dir.path()).is_none());
+        std::fs::write(dir.path().join(crate::resource_watch::INTAKE_MARKER), "2026-12-13T00:00:00Z").unwrap();
+        let held = intake_hold(dir.path()).expect("held while the marker exists");
+        assert!(held.held && !held.billed, "held, never billed");
+        assert!(held.message.contains("disk"), "{}", held.message);
+    }
+
+    #[test]
+    fn the_intake_hold_is_checked_before_any_work() {
+        let src = include_str!("self_improve.rs");
+        let start = src.find("async fn run_once_with_dispatch<F>").expect("run_once_with_dispatch");
+        let body = &src[start..start + 600];
+        let hold = body.find("intake_hold(").expect("intake hold in run_once_with_dispatch");
+        let store = body.find("WorkflowStore::open_read_only").expect("first real work");
+        assert!(hold < store, "the hold comes first");
     }
 
     // Structural (codex on #859): a revision-round failure is recorded with
@@ -23451,5 +23653,18 @@ mod sweep_ci_verdict_tests {
         assert_eq!(sweep_ci_verdict("passed", ""), Some(true));
         assert_eq!(sweep_ci_verdict("pending", ""), Some(false));
         assert_eq!(sweep_ci_verdict("failed", stale), Some(false));
+    }
+
+    /// PR #3564: the sweep's read keeps the stale-policy reason next to the
+    /// verdict, so the sweep can update the head from main.
+    #[test]
+    fn the_sweep_read_marks_only_a_stale_policy_unknown() {
+        use super::{gh_budget::SweepCi, sweep_ci_read};
+        let stale = "CI policy changed; reviewed controller rollout required";
+        assert_eq!(sweep_ci_read("unknown", stale), SweepCi { verdict: Some(false), stale_policy: true });
+        assert_eq!(sweep_ci_read("unknown", "PR changed paths incomplete"), SweepCi { verdict: None, stale_policy: false });
+        assert_eq!(sweep_ci_read("pending", ""), SweepCi { verdict: Some(true), stale_policy: false });
+        assert_eq!(sweep_ci_read("failed", stale), SweepCi { verdict: Some(false), stale_policy: false });
+        assert_eq!(sweep_ci_read("passed", ""), SweepCi { verdict: Some(true), stale_policy: false });
     }
 }

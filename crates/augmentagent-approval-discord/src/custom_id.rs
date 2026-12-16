@@ -67,6 +67,16 @@ pub enum Verb {
     /// (ephemeral) with the latest messages of the thread the draft answers.
     /// Read-only; never changes the action.
     ShowConversation,
+    /// Mark a heartbeat item done. The action id is its displayed short ref.
+    HeartbeatDone,
+    /// Snooze a heartbeat item for three days.
+    HeartbeatSnooze3d,
+    /// Snooze a heartbeat item for one week.
+    HeartbeatSnooze1w,
+    /// #3491 (spec D6) — "Rework in full mode" on a pending card: opens (or
+    /// links to) a Discord thread where the owner reworks the draft in a
+    /// full-mode turn. Owner-only; never changes the action itself.
+    Rework,
 }
 
 impl Verb {
@@ -89,6 +99,10 @@ impl Verb {
             Self::LoopDismiss => "loop_dismiss",
             Self::CalendarDecline => "cal_decline",
             Self::ShowConversation => "show_conv",
+            Self::HeartbeatDone => "heartbeat_done",
+            Self::HeartbeatSnooze3d => "heartbeat_snooze_3d",
+            Self::HeartbeatSnooze1w => "heartbeat_snooze_1w",
+            Self::Rework => "rework",
         }
     }
 
@@ -111,6 +125,10 @@ impl Verb {
             "loop_dismiss" => Self::LoopDismiss,
             "cal_decline" => Self::CalendarDecline,
             "show_conv" => Self::ShowConversation,
+            "heartbeat_done" => Self::HeartbeatDone,
+            "heartbeat_snooze_3d" => Self::HeartbeatSnooze3d,
+            "heartbeat_snooze_1w" => Self::HeartbeatSnooze1w,
+            "rework" => Self::Rework,
             _ => return None,
         })
     }
@@ -141,6 +159,9 @@ impl CustomId {
             return None;
         }
         let action_id = parts.next()?.to_string();
+        if action_id.is_empty() || action_id.len() > 80 || action_id.contains(':') {
+            return None;
+        }
         let verb = Verb::parse(parts.next()?)?;
         let revision=parts.next().map(str::to_string);
         if parts.next().is_some() || revision.as_ref().is_some_and(|r|r.len()!=16 || !r.bytes().all(|b|b.is_ascii_hexdigit())) { return None; }
@@ -180,6 +201,9 @@ mod tests {
             Verb::LoopDismiss,
             Verb::CalendarDecline,
             Verb::ShowConversation,
+            Verb::HeartbeatDone,
+            Verb::HeartbeatSnooze3d,
+            Verb::HeartbeatSnooze1w,
         ] {
             let cid = CustomId::new("550e8400-e29b-41d4-a716-446655440000", v);
             let s = cid.to_string();
@@ -202,5 +226,12 @@ mod tests {
     fn fits_under_discord_limit() {
         let cid = CustomId::new("550e8400-e29b-41d4-a716-446655440000", Verb::ReviseModal);
         assert!(cid.to_string().len() < 100);
+    }
+
+    #[test]
+    fn rework_round_trips() {
+        let id = CustomId::new("act-9", Verb::Rework).to_string();
+        assert_eq!(id, "aa:act-9:rework");
+        assert_eq!(CustomId::parse(&id).map(|c| c.verb), Some(Verb::Rework));
     }
 }

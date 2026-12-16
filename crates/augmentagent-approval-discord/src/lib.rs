@@ -42,6 +42,7 @@ mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
 pub mod register;
+pub mod rework;
 pub mod relay;
 mod status_bus;
 mod surface;
@@ -55,6 +56,7 @@ pub mod sync;
 // this crate, so the shared implementation must live on this side.
 pub mod timeparse;
 
+pub use attachments::{prepare_answer_delivery, prepare_answer_files, PreparedFile};
 pub use broker::{DiscordApprovalBroker, DiscordConfig};
 pub use conversation_card::{dashboard_public_base, ConversationReader, ConversationSnapshot};
 // #501 — `append_envelope_markers` is shared with the CLI's Back-to-queue
@@ -72,14 +74,19 @@ pub use layout::{
 };
 // #785: the drafter emits the assumed-facts marker; the channel splits it off
 // the Gmail body and the card renders it as the "⚠ Assumes" field.
-pub use layout::{append_assumes_marker, split_assumes, strip_assumes_for_send, unwrap_code_fence, unwrap_fenced_draft};
+pub use layout::{
+    append_assumes_marker, append_sources_marker, split_assumes, split_sources, strip_assumes_for_send,
+    unwrap_code_fence, unwrap_fenced_draft,
+};
 // #2014: the DM compose paths attach the register warning via
 // `register::attach_dm_register_warning`; the card renders it as "⚠️ Register".
-pub use layout::{append_register_warning, split_register};
+pub use layout::{append_register_warning, split_register, append_time_warning, split_time_warning};
 // #501 — scheduled-notice layout, for brokers/tests outside this crate.
 pub use layout::{scheduled_notice_message, schedule_modal, SCHEDULE_CUSTOM_VALUE};
 pub use layout::reminder_buttons;
 pub use layout::auto_rsvp_notice_message;
+/// Build the safe Discord layout for owner link delivery.
+pub use layout::owner_dm_link_message;
 pub use loops::{
     handle_loop_command_with_model, handle_loop_command, match_loop_prefix, max_active_per_user, min_interval_secs,
     next_cron_firing_ms, normalize_and_validate_cron, parse_interval, pause_after_failures,
@@ -214,6 +221,34 @@ pub enum ApprovalError {
     Unsupported(String),
 }
 
+/// An item rendered on a heartbeat notice. `item_ref` is deliberately the
+/// short operator-facing reference, resolved only when clicked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartbeatNoticeItem {
+    pub item_ref: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatAction {
+    Done,
+    SnoozeDays(u8),
+}
+
+/// CLI-provided bridge to heartbeat storage. Keeping this seam here avoids a
+/// dependency from the Discord crate back to heartbeat.
+#[async_trait]
+pub trait HeartbeatActionHandler: Send + Sync {
+    async fn act(&self, item_ref: &str, action: HeartbeatAction) -> bool;
+}
+
+/// A private message delivered to the configured owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerDm {
+    /// Deliver a link as a Discord link button rather than in message content.
+    Link { url: String },
+}
+
 /// Post a fresh approval card to Discord. Non-blocking: returns once the
 /// Discord API round-trip finishes, not when the user clicks a button.
 #[async_trait]
@@ -228,6 +263,17 @@ pub trait ApprovalBroker: Send + Sync {
     async fn post_owner_alert(&self, _notice: &augmentagent_store::alert_schedule::AlertNotice)
         -> Result<String,ApprovalError> {
         Err(ApprovalError::Discord("owner alerts are not supported by this broker".into()))
+    }
+    /// Deliver a typed private message to the configured owner.
+    async fn post_owner_dm(&self, _message: OwnerDm) -> Result<(), ApprovalError> {
+        Err(ApprovalError::Unsupported("owner DMs".into()))
+    }
+    /// #2873 — redraw the owner alert card at `message_url` (returned by
+    /// [`Self::post_owner_alert`]) after a decision taken on another surface.
+    /// The default has no card to redraw.
+    async fn refresh_owner_alert(&self, _message_url: &str, _alert: &augmentagent_store::owner_alerts::OwnerAlert)
+        -> Result<(),ApprovalError> {
+        Ok(())
     }
     async fn post_approval(
         &self,
@@ -250,6 +296,17 @@ pub trait ApprovalBroker: Send + Sync {
         email: &Email,
         reason: &str,
     ) -> Result<(), ApprovalError>;
+
+    /// Post a heartbeat card with owner controls. Brokers that do not expose
+    /// Discord controls retain the plain notice fallback.
+    async fn post_heartbeat_notice(
+        &self,
+        items: &[HeartbeatNoticeItem],
+    ) -> Result<(), ApprovalError> {
+        let body = items.iter().map(|item| format!("• {} ({})", item.note, item.item_ref)).collect::<Vec<_>>().join("\n");
+        let email = Email { attachments: Vec::new(), to: String::new(), cc: String::new(), message_id: "heartbeat".into(), thread_id: None, from: "heartbeat".into(), subject: "Heartbeat: slipped through the cracks".into(), body: body.clone(), date: String::new(), account_entity_id: None, platform: "heartbeat".into(), kind: "heartbeat_notice".into() };
+        self.post_flag_notice(&email, &body).await
+    }
 
     /// Post a daily digest summary to the approvals channel. `title` describes
     /// the source (e.g. "#general in Code & Coffee"), `body` is the
@@ -400,6 +457,20 @@ impl ApprovalBroker for NoopBroker {
     }
 }
 
+#[cfg(test)]
+mod approval_broker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn post_owner_dm_default_is_unsupported() {
+        let error = NoopBroker
+            .post_owner_dm(OwnerDm::Link { url: "https://portal.example/link".into() })
+            .await
+            .expect_err("default owner-DM delivery must not send");
+        assert!(matches!(error, ApprovalError::Unsupported(_)));
+    }
+}
+
 /// Bridge into the ShadowNote journaling flow (#428):
 /// this crate owns the `!journal` grammar + dispatch, the
 /// cli implements the encrypt/AppSync/wiki-ingest plumbing, no circular
@@ -504,6 +575,16 @@ pub trait ApprovalActionHandler: Send + Sync {
 
     /// #1224 — "Decline" on a calendar auto-accept notice: replace the
     /// automatic answer with a decline. Default: unsupported.
+    /// #3491 (spec D6) — replace a pending card's draft with exactly `text`
+    /// and post the card again. Used by `augmentagent approvals set-text`
+    /// from a rework thread; not the Revise button's model redraft.
+    async fn set_text(&self, action_id: &str, text: &str) -> ApprovalActionOutcome {
+        let _ = (action_id, text);
+        ApprovalActionOutcome::Failed {
+            message: "set-text is not supported by this handler".into(),
+        }
+    }
+
     async fn calendar_decline(&self, action_id: &str) -> ApprovalActionOutcome {
         let _ = action_id;
         ApprovalActionOutcome::Failed {
@@ -650,6 +731,9 @@ pub trait QueryHandler: Send + Sync {
 
     /// Model selected for a new scheduled loop in this conversation.
     async fn selected_model(&self, _channel_id: u64) -> Result<Option<String>, String> { Ok(None) }
+    /// #3491 — the daemon's state directory, from the shared resolver (this
+    /// crate cannot link it). `None` disables features that store files there.
+    fn state_dir(&self) -> Option<std::path::PathBuf> { None }
 }
 
 /// Per-request audit context handed to [`QueryHandler::answer`].

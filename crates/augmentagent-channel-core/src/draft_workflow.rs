@@ -291,7 +291,21 @@ async fn prepare_at(
     .await?;
     // Every messaging drafter passes through here, so this is the one place
     // that reads links for all channels.
-    context.linked_pages = crate::link_context::prompt_block(&email.body).await;
+    // Inbound trust D13/G2: Jarvis opens links only from senders ranked
+    // bulk or above on the classified platforms, and (#2761) only from a
+    // sender that is a KnownContact in the address book.
+    let may_fetch = !augmentagent_trust::classified(&email.platform)
+        || augmentagent_trust::gate::level_of(store, &email.platform, &email.message_id)
+            >= augmentagent_trust::Level::Bulk;
+    if let Some((channel, sender)) = email.channel_sender().filter(|_| may_fetch) {
+        if let crate::known_contact::ContactStatus::Known(contact) =
+            crate::known_contact::known_contact(channel, &sender, store)
+        {
+            context.linked_pages = crate::link_context::read(&contact, &email.body, &email.message_id)
+                .await
+                .excerpt_block;
+        }
+    }
     if context.enabled {
         context.receipt_id = store.save_draft_context_receipt(
             &email.message_id,
@@ -847,6 +861,59 @@ async fn revise_inner(
     }
 }
 
+fn append_revision_sources(draft: String, facts: &[crate::draft_evidence::GroundedFact]) -> String {
+    let sources: Vec<String> = facts
+        .iter()
+        .filter_map(|fact| {
+            let ids: Vec<_> = fact
+                .source_ids
+                .iter()
+                .map(|id| id.replace(['\n', '\r'], " ").trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            let text = fact.text.replace(['\n', '\r'], " ").trim().to_string();
+            (!ids.is_empty() && !text.is_empty()).then(|| {
+                format!("{} — {}", ids.join(", "), text.chars().take(240).collect::<String>())
+            })
+        })
+        .take(5)
+        .collect();
+    if sources.is_empty() {
+        return draft;
+    }
+    let (plain, needs) = augmentagent_approval_discord::split_needs_input(&draft);
+    // A revision prompt can include the prior draft, including its card-only
+    // source marker. Replace that marker with the evidence for this revision
+    // so the card cannot render stale sources as part of the reply.
+    let (plain, _) = augmentagent_approval_discord::split_sources(&plain);
+    let marked = augmentagent_approval_discord::append_sources_marker(&plain, &sources);
+    let asks: Vec<_> = needs.into_iter().map(|need| (need.kind, need.text)).collect();
+    augmentagent_approval_discord::append_needs_input_marker(&marked, &asks)
+}
+
+#[cfg(test)]
+mod revision_sources_tests {
+    use super::*;
+    use crate::draft_evidence::GroundedFact;
+
+    #[test]
+    fn revision_sources_replace_prior_card_metadata_and_are_not_sent() {
+        let previous = "Hello.\n\n<!--aa:sources\ncalendar:old — old meeting time\n-->";
+        let draft = append_revision_sources(
+            previous.to_string(),
+            &[GroundedFact {
+                text: "join URL for Tue 10:00 sync".to_string(),
+                source_ids: vec!["calendar:abc123".to_string()],
+            }],
+        );
+
+        let (reply, sources) = augmentagent_approval_discord::split_sources(&draft);
+        assert_eq!(reply, "Hello.");
+        assert_eq!(sources, ["calendar:abc123 — join URL for Tue 10:00 sync"]);
+        assert_eq!(augmentagent_approval_discord::strip_assumes_for_send(&draft), "Hello.");
+    }
+}
+
 fn merge(record: &mut Value, extra: Value) {
     if let (Some(target), Some(source)) = (record.as_object_mut(), extra.as_object()) {
         for (key, value) in source {
@@ -902,9 +969,16 @@ async fn needs_context_redraft(
         "{base}{reused_block}\n\nThe owner's instruction needed this information: {need}\n\n{}",
         context.prompt()
     );
-    let opts = crate::reasoner::draft_opts(system_prompt.into(), wiki_root.map(Path::to_path_buf));
+    // #3491 (spec D5) — research tools through the bridge, else the classic draft.
     let redraft_at = std::time::Instant::now();
-    let raw = reasoner.call(&opts, &prompt).await?;
+    let raw = crate::draft_research::research_draft(
+        reasoner,
+        system_prompt.into(),
+        wiki_root.map(Path::to_path_buf),
+        &email.message_id,
+        &prompt,
+    )
+    .await?;
     let redraft_ms = ms(redraft_at);
     anyhow::ensure!(!raw.trim().is_empty(), "Revised draft is empty");
     if context.enabled {
@@ -917,15 +991,18 @@ async fn needs_context_redraft(
         "Could not attach revision evidence receipt"
     );
     Ok((
-        guard_unsourced_revision(
-            context.guard_draft(raw.trim()),
-            &revision_source_texts(
-                previous,
-                email,
-                &context.seed,
-                &context.evidence,
-                reused_sources,
+        append_revision_sources(
+            guard_unsourced_revision(
+                context.guard_draft(raw.trim()),
+                &revision_source_texts(
+                    previous,
+                    email,
+                    &context.seed,
+                    &context.evidence,
+                    reused_sources,
+                ),
             ),
+            &context.evidence.facts,
         ),
         evidence_ms,
         redraft_ms,
@@ -961,9 +1038,16 @@ async fn full_redraft(
         reused_block.unwrap_or(""),
         context.prompt()
     );
-    let opts = crate::reasoner::draft_opts(system_prompt.into(), wiki_root.map(Path::to_path_buf));
+    // #3491 (spec D5) — research tools through the bridge, else the classic draft.
     let redraft_at = std::time::Instant::now();
-    let raw = reasoner.call(&opts, &prompt).await?;
+    let raw = crate::draft_research::research_draft(
+        reasoner,
+        system_prompt.into(),
+        wiki_root.map(Path::to_path_buf),
+        &email.message_id,
+        &prompt,
+    )
+    .await?;
     let redraft_ms = ms(redraft_at);
     anyhow::ensure!(!raw.trim().is_empty(), "Revised draft is empty");
     if context.enabled {
@@ -978,15 +1062,18 @@ async fn full_redraft(
         "Could not attach revision evidence receipt"
     );
     Ok((
-        guard_unsourced_revision(
-            context.guard_draft(raw.trim()),
-            &revision_source_texts(
-                previous,
-                email,
-                &context.seed,
-                &context.evidence,
-                reused_sources,
+        append_revision_sources(
+            guard_unsourced_revision(
+                context.guard_draft(raw.trim()),
+                &revision_source_texts(
+                    previous,
+                    email,
+                    &context.seed,
+                    &context.evidence,
+                    reused_sources,
+                ),
             ),
+            &context.evidence.facts,
         ),
         evidence_ms,
         redraft_ms,

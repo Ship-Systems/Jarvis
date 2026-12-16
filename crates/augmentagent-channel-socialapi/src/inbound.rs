@@ -958,19 +958,30 @@ impl<R: Reasoner + 'static> SocialApiDmChannel<R> {
         // #858: let the drafter SEE a shared image. Best-effort — a failed fetch
         // leaves the #573 URL note as the fallback; the guard drops the tempfile.
         let image = match dm.attachment_url.as_deref() {
-            Some(url) => crate::media::fetch_image_to_tmp(url).await,
+            Some(url) => crate::media::fetch_image(url).await,
             None => None,
         };
         if let Some(img) = &image {
             draft_prompt.push('\n');
             draft_prompt.push_str(&augmentagent_channel_core::image_marker_line(img.path()));
         }
-        let draft = self
-            .reasoner
-            .call(&draft_opts, &draft_prompt)
+        // #3491 (spec D5) — research tools through the bridge, unless the
+        // read-only SocialAPI MCP is on (the bridge admits no other server) or
+        // the DM carries an image (outside the bridge's read roots).
+        let draft = if image.is_none() && !augmentagent_channel_core::reasoner::socialapi_mcp_readonly_enabled() {
+            augmentagent_channel_core::draft_research::research_draft(
+                self.reasoner.as_ref(),
+                std::fs::read_to_string(self.config.skill_dir.join("SKILL.md")).unwrap_or_default(),
+                self.config.wiki_root.clone(),
+                &email.message_id,
+                &draft_prompt,
+            )
             .await?
-            .trim()
-            .to_string();
+        } else {
+            self.reasoner.call(&draft_opts, &draft_prompt).await?
+        }
+        .trim()
+        .to_string();
         drop(image);
         let draft = shared_draft_context.guard_draft(&draft);
 
