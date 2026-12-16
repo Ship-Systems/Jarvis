@@ -1,48 +1,72 @@
 # Autoship current-state registry
 
-This registry is the checked-in contract for static current-state descriptions. It
-uses the controller's snake-case `Stage` variants and the machine-readable
-`NextAction.reason` and `NextAction.action` values. It documents the
-registry only; it does not change controller behavior.
+This document is the checked-in registry of autoship current states. It is a
+static contract: it records what a parked or waiting workflow means and who may
+resolve it. It does not change controller behavior, and nothing reads it at
+runtime. `crates/augmentagent-channel-core/tests/autoship_registry_contract.rs`
+parses the tables below offline and fails the build when they drift.
 
-## Registry terminology and format
+The registry borrows the controller's vocabulary verbatim. Stage names are the
+serialized snake-case `Stage` variants, and `reason` / `action` are the
+machine-readable `NextAction` fields, never prose from a model transcript.
 
-Each registry row has these required fields:
+## Terminology
 
-- **stage**: the controller `Stage` at which the state is recorded.
-- **reason** and **action**: the machine-readable `NextAction` pair.
-- **sole owner**: the one component responsible for resolving that reason.
-- **automatic exit**: `yes` if the state exits without human intervention,
-  otherwise `no`.
-- **backoff**: `none` or an unsigned integer followed by `s`, `m`,
-  `h`, or `d` (for example, `15m`).
-- **spend limit**: `none`, `0`, or an unsigned integer followed by
-  ` calls` or ` tokens` (for example, `10 calls`).
+- **stage** — the `Stage` the checkpoint sits at while the state is current.
+- **reason** — the `NextAction.reason` the controller emitted.
+- **action** — the `NextAction.action` paired with that reason.
+- **sole owner** — the single responsibility that may resolve the reason. One
+  reason has exactly one owner across the whole registry; a reason two parties
+  could clear is a reason nobody clears.
+- **automatic exit** — `yes` when the state leaves on its own once the backoff
+  elapses, `no` when it stays until the sole owner supplies new input.
+- **backoff** — how long the controller waits before re-examining the state.
+- **spend limit** — the budget a single resolution attempt may consume.
 
-A `reason/action` pair is unique. A reason has one sole owner across all
-rows.
+## Required fields
 
-| stage | reason | action | sole owner | automatic exit | backoff | spend limit |
-| --- | --- | --- | --- | --- | --- | --- |
-| scope | acceptance_contract_invalid | await_acceptance_input_change | acceptance-controller | yes | 1h | 0 |
+Every registry row supplies all seven fields; a blank cell is a malformed row.
+
+| field | accepted values |
+| --- | --- |
+| stage | a snake-case `Stage` variant listed under *Legal stage transitions* |
+| reason | a `NextAction.reason`, lowercase snake_case |
+| action | a `NextAction.action`, lowercase snake_case |
+| sole owner | a single owner name, lowercase snake_case |
+| automatic exit | `yes` or `no` |
+| backoff | `none`, or an unsigned count with the unit `s`, `m` or `h` (`30s`, `15m`, `1h`) |
+| spend limit | `none`, or an unsigned budget in a `Snapshot` spend unit (`4 model_calls`, `20000 tokens`) |
+
+A `reason` / `action` pair appears at most once. Two stages that park for the
+same cause share one row; if they genuinely differ, the reasons differ too.
 
 ## Legal stage transitions
 
-The following table records the legal next stages for every controller
-`Stage` variant. Each stage appears exactly once; comma-separated values are
-legal alternatives.
+Every `Stage` variant has exactly one entry. `none` marks a terminal stage that
+no transition leaves.
 
 | stage | legal next stages |
 | --- | --- |
-| intake | scope, retired |
+| intake | scope, held, retired |
 | scope | build, held, retired |
-| build | verify, held, retired |
-| verify | review, reconcile, held, retired |
-| review | reconcile, held, retired |
-| reconcile | publish, verify, held, retired |
-| publish | await_checks, held, retired |
+| build | verify, reconcile, held, retired |
+| verify | review, build, held, retired |
+| review | reconcile, verify, held, retired |
+| reconcile | publish, verify, scope, held, retired |
+| publish | await_checks, reconcile, scope, held, retired |
 | await_checks | merge, reconcile, held, retired |
 | merge | merged, held, retired |
-| held | scope, build, verify, review, reconcile, publish, await_checks, merge, retired |
-| retired | retired |
-| merged | merged |
+| held | intake, scope, build, verify, review, reconcile, publish, await_checks, merge, retired |
+| retired | none |
+| merged | none |
+
+## Registry
+
+| stage | reason | action | sole owner | automatic exit | backoff | spend limit |
+| --- | --- | --- | --- | --- | --- | --- |
+| scope | acceptance_contract_invalid | await_acceptance_input_change | acceptance_input_author | no | none | none |
+
+`acceptance_contract_invalid` is a scope-stage park: the issue's acceptance
+inputs do not describe a contract the verifier can check. No amount of retrying
+changes that, so the state has no backoff and no spend limit, and it exits only
+when the acceptance inputs themselves change.
