@@ -1,7 +1,9 @@
 //! #3458 — `docs/autoship/current-state-registry.md` is the checked-in contract
 //! for autoship current-state descriptions. The parser below is deliberately
 //! dependency-free and offline so the registry stays plain readable Markdown and
-//! this test never reaches the network, the environment or production data.
+//! this test never reaches the network, the environment or production data. It
+//! reads checked-in text only and runs no controller code, so it constrains the
+//! document rather than the binaries built from those sources.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,24 +24,6 @@ const REQUIRED_COLUMNS: [&str; 7] = [
     "Automatic exit",
     "Backoff",
     "Spend limit",
-];
-
-/// The controller `Stage` vocabulary in its serialized snake-case form, as
-/// declared by `augmentagent-cli`'s `autoship_workflow::Stage`. Every variant
-/// needs a legal-next-stage row.
-const STAGES: [&str; 12] = [
-    "intake",
-    "scope",
-    "build",
-    "verify",
-    "review",
-    "reconcile",
-    "publish",
-    "await_checks",
-    "merge",
-    "held",
-    "retired",
-    "merged",
 ];
 
 fn registered_stages(document: &str) -> Result<BTreeSet<String>, String> {
@@ -75,11 +59,51 @@ fn registered_stages(document: &str) -> Result<BTreeSet<String>, String> {
     Ok(stages)
 }
 
+/// The controller `Stage` vocabulary in its serialized snake-case form, read
+/// out of `autoship_workflow::Stage` rather than copied here: a hand-kept list
+/// would let a new variant land with no registry row and still pass.
+fn stage_vocabulary(source: &str) -> Result<BTreeSet<String>, String> {
+    let start = source
+        .find("pub enum Stage {")
+        .ok_or("missing Stage declaration")?;
+    let body = &source[start..];
+    let open = body.find('{').expect("the matched declaration opens a body");
+    let end = body.find('}').ok_or("unterminated Stage declaration")?;
+    let stages = body[open + 1..end]
+        .split(',')
+        .map(str::trim)
+        .filter(|variant| !variant.is_empty())
+        .map(|variant| {
+            if !variant.chars().all(|character| character.is_ascii_alphanumeric()) {
+                return Err(format!("unexpected Stage variant: {variant}"));
+            }
+            Ok(snake_case(variant))
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if stages.is_empty() {
+        return Err("Stage declares no variants".into());
+    }
+    Ok(stages)
+}
+
+fn snake_case(variant: &str) -> String {
+    let mut name = String::new();
+    for (index, character) in variant.char_indices() {
+        if character.is_ascii_uppercase() && index > 0 {
+            name.push('_');
+        }
+        name.push(character.to_ascii_lowercase());
+    }
+    name
+}
+
 /// Every `Stage` variant needs its own legal-next-stage row; an undocumented
 /// stage is a state no reader can place.
-fn require_stage_vocabulary(stages: &BTreeSet<String>) -> Result<(), String> {
-    let vocabulary: BTreeSet<String> = STAGES.iter().map(|stage| (*stage).to_owned()).collect();
-    if *stages != vocabulary {
+fn require_stage_vocabulary(
+    stages: &BTreeSet<String>,
+    vocabulary: &BTreeSet<String>,
+) -> Result<(), String> {
+    if stages != vocabulary {
         return Err(format!("stage table does not match the controller stages: {stages:?}"));
     }
     Ok(())
@@ -233,14 +257,17 @@ fn emitted_pairs(source: &str, declaration: &str) -> Result<BTreeSet<(String, St
     Ok(pairs)
 }
 
-fn source_emitted_pairs() -> Result<BTreeSet<(String, String)>, String> {
-    let source = fs::read_to_string(
+fn controller_source() -> String {
+    fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../augmentagent-cli/src/autoship_workflow.rs"),
     )
-    .map_err(|error| error.to_string())?;
-    let mut pairs = emitted_pairs(&source, "const TERMINAL_PARK_RECOVERY_REASONS")?;
-    pairs.extend(emitted_pairs(&source, "const INITIAL_INPUT_WAITS")?);
+    .expect("controller source is readable")
+}
+
+fn source_emitted_pairs(source: &str) -> Result<BTreeSet<(String, String)>, String> {
+    let mut pairs = emitted_pairs(source, "const TERMINAL_PARK_RECOVERY_REASONS")?;
+    pairs.extend(emitted_pairs(source, "const INITIAL_INPUT_WAITS")?);
     Ok(pairs)
 }
 
@@ -278,11 +305,13 @@ fn fixture_stages() -> BTreeSet<String> {
 #[test]
 fn registry_is_complete_and_historical_documents_link_to_it() {
     let registry = registry();
+    let source = controller_source();
     let stages = registered_stages(&registry).expect("stage registry parses");
-    require_stage_vocabulary(&stages).expect("every controller stage is documented");
+    let vocabulary = stage_vocabulary(&source).expect("controller stages parse");
+    require_stage_vocabulary(&stages, &vocabulary).expect("every controller stage is documented");
     let entries = table_rows(&registry).expect("registry parses");
     validate(&entries, &stages).expect("registry is internally consistent");
-    require_coverage(&entries, &source_emitted_pairs().expect("autoship sources parse"))
+    require_coverage(&entries, &source_emitted_pairs(&source).expect("autoship sources parse"))
         .expect("every emitted pair is registered");
 
     for path in fs::read_dir(docs_root()).unwrap().map(Result::unwrap) {
@@ -322,7 +351,29 @@ fn registry_rejects_unregistered_pair_duplicate_owner_and_malformed_rows() {
     assert!(registered_stages(original_stage_table).is_ok());
     assert!(registered_stages(&original_stage_table.replace("scope, held, retired", "scope, unregistered")).is_err());
     assert!(registered_stages(&format!("{original_stage_table}\n| scope | held |")).is_err());
-    assert!(require_stage_vocabulary(&registered_stages(original_stage_table).unwrap()).is_err());
+}
+
+#[test]
+fn the_stage_table_must_cover_every_controller_variant() {
+    let declaration = "pub enum Stage {\n    Intake,\n    Scope,\n    AwaitChecks,\n}";
+    let vocabulary = stage_vocabulary(declaration).unwrap();
+    assert_eq!(
+        vocabulary,
+        BTreeSet::from([
+            String::from("intake"),
+            String::from("scope"),
+            String::from("await_checks"),
+        ])
+    );
+
+    let short_table = "| From | Legal next stages |\n| --- | --- |\n| intake | scope |\n| scope | intake |";
+    assert!(require_stage_vocabulary(&registered_stages(short_table).unwrap(), &vocabulary).is_err());
+    let full_table = format!("{short_table}\n| await_checks | scope |");
+    assert!(require_stage_vocabulary(&registered_stages(&full_table).unwrap(), &vocabulary).is_ok());
+
+    assert!(stage_vocabulary("pub enum Other {\n    Intake,\n}").is_err());
+    assert!(stage_vocabulary("pub enum Stage {\n}").is_err());
+    assert!(stage_vocabulary("pub enum Stage {\n    Intake(String),\n}").is_err());
 }
 
 #[test]
