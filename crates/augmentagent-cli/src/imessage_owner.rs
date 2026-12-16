@@ -277,11 +277,11 @@ struct Batch {
 }
 
 pub fn run(store: &Store, op: &Op) -> Result<()> {
+    use augmentagent_approval_discord::imessage_owner::{surface_control, SurfaceControl};
     match op {
-        Op::DiscardInput { guid } => println!(
-            "Retired {} input(s). Outbound deliveries are unchanged.",
-            store.discard_imessage_owner_input(guid)?
-        ),
+        Op::DiscardInput { guid } => {
+            println!("{}", surface_control(store, SurfaceControl::Discard(guid))?)
+        }
         Op::History {
             guid,
             offset,
@@ -305,10 +305,7 @@ pub fn run(store: &Store, op: &Op) -> Result<()> {
                 store.bind_imessage_owner(chat_guid, owner_handle, *self_chat, *current_rowid)?;
             println!("{}", serde_json::json!({"version":1,"binding":b}));
         }
-        Op::Disable => {
-            store.disable_imessage_owner()?;
-            println!("Owner iMessage surface disabled. Previously claimed sends may still arrive.");
-        }
+        Op::Disable => println!("{}", surface_control(store, SurfaceControl::Disable)?),
         Op::CaptureError { message } => {
             store.report_imessage_owner_capture_error(message)?;
             println!("capture diagnostic recorded");

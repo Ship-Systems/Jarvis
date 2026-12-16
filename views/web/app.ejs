@@ -88,6 +88,7 @@
       <div class="j-scroll">
         <div id="approval-outcomes" class="j-outcomes"></div>
         <%- include('alerts', locals) %>
+        <%- include('imessage', locals) %>
         <%- include('approvals', { ...locals, oob: false, outcome: null }) %>
       </div>
     </aside>

@@ -56,6 +56,9 @@ export interface ActionResult { outcome: ApprovalOutcome }
 export type LoopVerb = "ack" | "dismiss";
 export type AlertVerb = "ack" | "snooze" | "resolve";
 export interface AlertResult { alert_id: string; state: string; message: string }
+/** #3238 — the owner iMessage surface's own controls. */
+export type ImessageVerb = "disable" | "discard";
+export interface ImessageResult { verb: ImessageVerb; enabled: boolean; message: string }
 export interface LoopResult { turn_id: string; outcome: "acknowledged" | "dismissed" | "already_handled" }
 
 /** Test and tuning hooks; production callers pass nothing. */
@@ -262,6 +265,15 @@ export async function conversationRead(
 ): Promise<ConversationPage> {
   const res = await request("conversation.read", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
   return res.conversation as ConversationPage;
+}
+
+/** #3238 — the owner iMessage link's Turn off / Discard controls. */
+export async function imessageControl(
+  args: { verb: ImessageVerb; guid?: string },
+  opts?: RequestOptions,
+): Promise<ImessageResult> {
+  const res = await request("imessage.control", args, RESPONSE_TIMEOUT_MS, opts);
+  return { verb: res.verb as ImessageVerb, enabled: res.enabled as boolean, message: res.message as string };
 }
 
 /** #3233 — an owner alert's Mark as seen / Snooze / Mark done. */

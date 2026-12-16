@@ -6,6 +6,7 @@
 import { INBOX_THREAD_ID } from "./inboxPush";
 import Database from "better-sqlite3";
 import type { OwnerAlertRow } from "./alerts.logic";
+import type { ImessageInputRow, ImessageLinkRow } from "./imessage.logic";
 import type { TurnStatus, WebThread } from "./daemonClient";
 import type { IndexRow } from "./people.logic";
 
@@ -62,7 +63,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|owner_alerts)/.test(err.message);
+  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|owner_alerts|imessage_)/.test(err.message);
 }
 
 export class ReadDb {
@@ -186,6 +187,40 @@ export class ReadDb {
         )
         .all(now) as OwnerAlertRow[],
     );
+  }
+
+  /**
+   * #3238: the owner's iMessage link, its delivery health and the inputs the
+   * dispatcher is holding; null until the daemon has enrolled a conversation.
+   */
+  imessageOwnerLink(): ImessageLinkRow | null {
+    return this.read(null, () => {
+      const row = this.db
+        .prepare(
+          `SELECT b.revision, b.owner_handle, b.enabled, h.capture_at_ms, h.capture_error,
+                  h.mirror_error, h.dispatch_error
+           FROM imessage_owner_binding b
+           LEFT JOIN imessage_owner_health h ON h.revision = b.revision
+           WHERE b.singleton = 1`,
+        )
+        .get() as Omit<ImessageLinkRow, "failed_deliveries" | "inputs"> | undefined;
+      if (!row) return null;
+      const inputs = this.db
+        .prepare(
+          `SELECT guid, kind, state, rowid_native AS rowid FROM imessage_owner_events
+           WHERE revision = ? AND state IN ('quarantined','uncertain')
+           ORDER BY rowid_native DESC LIMIT 20`,
+        )
+        .all(row.revision) as ImessageInputRow[];
+      const failed = this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM imessage_owner_deliveries d
+           JOIN imessage_outbox o ON o.id = d.outbox_id
+           WHERE d.revision = ? AND o.status IN ('unknown','failed')`,
+        )
+        .get(row.revision) as { n: number };
+      return { ...row, failed_deliveries: failed.n, inputs };
+    });
   }
 
   /** Watcher query: every web_turns row updated at or after `cursor`. */

@@ -72,6 +72,32 @@ pub fn health_message(id: i64, status: &str) -> serenity::all::CreateMessage {
 
 pub const HELP:&str="Reply to a draft with approve, 👍, skip, or revise: your changes. Or use approve <ref>, skip <ref>, revise <ref>: changes. A native 👍 reaction approves only that exact pending draft. Revised drafts need fresh approval. Other card controls: fill <ref>: missing values; refine <ref>: preset-id; schedule <ref>: time; reschedule <ref>: time; send-now <ref>; cancel-schedule <ref>; back-to-queue <ref>; recompose <ref>; decline <ref> (calendar auto-RSVP). Send presets to list refinements. Conversation controls: status; cancel, or cancel all to drop what is queued behind it; reset; help. For ordinary questions, just text me.";
 
+/// The owner's controls over the surface itself, as opposed to the approval
+/// controls it carries. Shared by the CLI and the app (#3238) so both report
+/// the same outcome; neither confers approval authority.
+pub enum SurfaceControl<'a> {
+    /// Stop new owner deliveries and input dispatch.
+    Disable,
+    /// Retire one held input without replay or delivery recovery.
+    Discard(&'a str),
+}
+
+pub fn surface_control(
+    store: &Store,
+    control: SurfaceControl<'_>,
+) -> augmentagent_store::StoreResult<String> {
+    Ok(match control {
+        SurfaceControl::Disable => {
+            store.disable_imessage_owner()?;
+            "Owner iMessage surface disabled. Previously claimed sends may still arrive.".into()
+        }
+        SurfaceControl::Discard(guid) => format!(
+            "Retired {} input(s). Outbound deliveries are unchanged.",
+            store.discard_imessage_owner_input(guid)?
+        ),
+    })
+}
+
 /// Only owner-visible fields; transport metadata and component IDs stay private.
 pub fn visible_discord_message(value: &serde_json::Value) -> String {
     let mut lines = Vec::new();

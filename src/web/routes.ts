@@ -158,6 +158,21 @@ export function controlAlert(alertId: string, body: unknown): Promise<daemon.Ale
   return daemon.alertControl({ alert_id: alertId, verb });
 }
 
+const IMESSAGE_VERBS: daemon.ImessageVerb[] = ["disable", "discard"];
+
+/** #3238 — run an owner iMessage surface control through the daemon. */
+export function controlImessage(body: unknown): Promise<daemon.ImessageResult> {
+  const b = asBody(body);
+  const verb = b.verb as daemon.ImessageVerb;
+  if (!IMESSAGE_VERBS.includes(verb)) throw badRequest("verb must be disable or discard");
+  if (verb === "discard") {
+    const guid = optionalString(b, "guid")?.trim();
+    if (!guid) throw badRequest("discard needs an input id");
+    return daemon.imessageControl({ verb, guid });
+  }
+  return daemon.imessageControl({ verb });
+}
+
 // #3234 — how far back the rail lists calendar auto-answers to Decline.
 const AUTO_RSVP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -285,6 +300,7 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
   router.post("/api/web/approvals/:id/fill", json(200, (req) => fillApproval(id(req), req.body)));
   router.get("/api/web/approvals", json(200, () => listApprovals()));
   router.post("/api/web/approvals/:id", json(200, (req) => resolveApproval(id(req), req.body)));
+  router.post("/api/web/imessage", json(200, (req) => controlImessage(req.body)));
   router.get("/api/web/brain/graph", json(200, () => brain().get()));
   router.get("/api/web/events", (req, res) => {
     try {

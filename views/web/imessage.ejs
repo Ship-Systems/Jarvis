@@ -1,0 +1,29 @@
+<div id="imessage" class="j-imessage" hx-get="/web/imessage" hx-trigger="every 30s, jarvis:refresh" hx-swap="outerHTML">
+<% if (imessageNotice) { %><p class="j-alert-notice" role="status"><%= imessageNotice %></p><% } %>
+<% if (imessageLink) { const problems = imessageProblems(imessageLink); %>
+  <h2 class="j-section">iMessage</h2>
+  <form class="j-card j-alert<%= problems.length ? ' is-critical' : '' %>" data-imessage-revision="<%= imessageLink.revision %>"
+        hx-post="/web/imessage" hx-target="#imessage" hx-swap="outerHTML" hx-disabled-elt="find button">
+    <p class="j-alert-status"><%= imessageHeading(imessageLink, imessageNow) %></p>
+    <dl class="j-alert-facts">
+      <div><dt>Handle</dt><dd><%= imessageLink.owner_handle %></dd></div>
+      <div><dt>Held</dt><dd><%= imessageLink.inputs.length %></dd></div>
+    </dl>
+    <% problems.forEach((problem) => { %><p class="j-alert-notice"><%= problem %></p><% }) %>
+    <div class="j-card-actions">
+      <button type="submit" name="verb" value="disable" class="j-btn-text"<% if (!imessageLink.enabled) { %> disabled<% } %>
+              data-busy-label="Turning off…">Turn off</button>
+    </div>
+  </form>
+  <% imessageLink.inputs.forEach((held) => { %>
+  <form class="j-card" data-imessage-input="<%= held.guid %>" hx-post="/web/imessage" hx-target="#imessage" hx-swap="outerHTML" hx-disabled-elt="find button">
+    <p class="j-card-subject">Held <%= held.kind %> input</p>
+    <dl class="j-alert-facts"><div><dt>State</dt><dd><%= held.state %></dd></div></dl>
+    <input type="hidden" name="guid" value="<%= held.guid %>">
+    <div class="j-card-actions">
+      <button type="submit" name="verb" value="discard" class="j-btn-text j-btn-solid" data-busy-label="Discarding…">Discard</button>
+    </div>
+  </form>
+  <% }) %>
+<% } %>
+</div>

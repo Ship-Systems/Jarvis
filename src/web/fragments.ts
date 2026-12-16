@@ -17,10 +17,12 @@ import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
 import { REFINE_PRESETS } from "./refinePresets";
 import { alertDue, alertHeading, alertSourceHref } from "./alerts.logic";
+import { imessageHeading, imessageProblems } from "./imessage.logic";
 import { formatSendTime, ownerZone, sendsIn, WEB_SCHEDULE_PRESETS, zoneAbbreviation } from "./sendTime.logic";
 import {
   cancelTurn,
   controlAlert,
+  controlImessage,
   createThread,
   readConversation,
   listApprovals,
@@ -68,6 +70,7 @@ const HUMAN_ERRORS: Readonly<Record<string, string>> = {
   text_too_large: "Message is over 32 KiB.",
   file_too_large: "That file is over 20 MB.",
   upload_not_found: "That file is no longer available.",
+  imessage_not_enrolled: "No iMessage conversation is linked.",
   thread_busy: "Jarvis is still working on this thread. Try again in a moment.",
   jarvis_offline: "Jarvis is offline right now.",
   web_disabled: "Jarvis web chat is not enabled on this server.",
@@ -176,6 +179,16 @@ function alertsLocals(db: ReadDb, notice: string | null = null) {
   return { alerts: db.openOwnerAlerts(now), alertNow: now, alertHeading, alertDue, alertSourceHref, alertNotice: notice };
 }
 
+function imessageLocals(db: ReadDb, notice: string | null = null) {
+  return {
+    imessageLink: db.imessageOwnerLink(),
+    imessageNow: Date.now(),
+    imessageHeading,
+    imessageProblems,
+    imessageNotice: notice,
+  };
+}
+
 function logLocals(db: ReadDb, threadId: string) {
   const thread = db.getThread(threadId);
   const log = threadLog(db, threadId, {});
@@ -223,6 +236,7 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
       ...(thread ? logLocals(db(), thread.id) : { rows: [], clockTime }),
       ...approvalsLocals(),
       ...alertsLocals(db()),
+      ...imessageLocals(db()),
       thread,
       missing: Boolean(requested && !thread),
       pane,
@@ -279,6 +293,15 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   router.post("/web/alerts/:id", handle(async (req, res) => {
     const { message } = await controlAlert(String(req.params.id), req.body);
     res.render("web/alerts", alertsLocals(db(), message));
+  }));
+
+  router.get("/web/imessage", handle((_req, res) => {
+    res.render("web/imessage", imessageLocals(db()));
+  }));
+
+  router.post("/web/imessage", handle(async (req, res) => {
+    const { message } = await controlImessage(req.body);
+    res.render("web/imessage", imessageLocals(db(), message));
   }));
 
   router.post("/web/turns/:id/loop", handle(async (req, res) => {

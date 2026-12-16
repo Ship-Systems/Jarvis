@@ -8,6 +8,7 @@ const HTTP_STATUS: Readonly<Record<string, number>> = {
   turn_not_found: 404,
   alert_not_found: 404,
   upload_not_found: 404,
+  imessage_not_enrolled: 404,
   thread_archived: 409,
   turn_conflict: 409,
   already_resolved: 409,

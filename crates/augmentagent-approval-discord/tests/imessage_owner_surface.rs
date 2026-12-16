@@ -559,3 +559,35 @@ fn imessage_turn_echoed_to_discord_is_not_mirrored_back() {
     surface.mirror_discord(&m, None, None).unwrap();
     assert!(s.list_imessage_outbox(100).unwrap().is_empty(), "the owner already has this on iMessage");
 }
+
+/// #3238 — the owner's controls over the surface itself, shared by the CLI
+/// and the app: a held input is retired once and never replayed, and turning
+/// the link off stops dispatch.
+#[test]
+fn surface_controls_retire_one_held_input_and_turn_the_link_off() {
+    use augmentagent_approval_discord::imessage_owner::{surface_control, SurfaceControl};
+    let (s, surface, _, _, _) = fixture();
+    let held = input(&s, 1, "text", "research this", None);
+    for ready in s.ready_imessage_owner_events().unwrap() {
+        s.classify_imessage_owner_event(&ready, false).unwrap();
+    }
+    assert!(s.claim_imessage_owner_event(2).unwrap().is_some());
+    s.interrupt_imessage_owner_events(3).unwrap();
+
+    assert_eq!(
+        surface_control(&s, SurfaceControl::Discard(&held.guid)).unwrap(),
+        "Retired 1 input(s). Outbound deliveries are unchanged."
+    );
+    assert_eq!(
+        surface_control(&s, SurfaceControl::Discard(&held.guid)).unwrap(),
+        "Retired 0 input(s). Outbound deliveries are unchanged.",
+        "a retired input is never replayed"
+    );
+
+    assert_eq!(
+        surface_control(&s, SurfaceControl::Disable).unwrap(),
+        "Owner iMessage surface disabled. Previously claimed sends may still arrive."
+    );
+    assert!(!s.imessage_owner_binding().unwrap().unwrap().enabled);
+    assert!(!surface.active(), "a disabled link dispatches nothing");
+}

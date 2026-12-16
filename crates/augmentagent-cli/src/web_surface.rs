@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use augmentagent_approval_discord::imessage_owner::{surface_control, SurfaceControl};
 use augmentagent_approval_discord::{timeparse, ApprovalActionHandler, ApprovalActionOutcome};
 use augmentagent_channel_core::conversation_view::{
     ConversationSources, ConversationViewer, ViewError,
@@ -80,6 +81,10 @@ enum Op {
     /// Mark done (`resolve`), exactly as the Discord buttons.
     #[serde(rename = "alert.control")]
     AlertControl { alert_id: String, verb: String },
+    /// #3238 — the owner iMessage surface's own controls: turn the link off
+    /// (`disable`) or retire one held input (`discard`, with its `guid`).
+    #[serde(rename = "imessage.control")]
+    ImessageControl { verb: String, guid: Option<String> },
 }
 
 /// The thread object the dashboard client expects (`WebThread` in
@@ -168,7 +173,10 @@ impl WebSurface {
                 json!({"turn_id": turn_id, "status": status.as_str()})
             }
             Op::LoopResolve { turn_id, verb } => resolve_loop(&self.store, &turn_id, &verb)?,
-            Op::ActionResolve { .. } | Op::ConversationRead { .. } | Op::AlertControl { .. } => {
+            Op::ActionResolve { .. }
+            | Op::ConversationRead { .. }
+            | Op::AlertControl { .. }
+            | Op::ImessageControl { .. } => {
                 unreachable!("dispatched async")
             }
         })
@@ -193,6 +201,9 @@ impl WebOps for WebSurface {
         }
         if let Op::AlertControl { alert_id, verb } = op {
             return control_alert(&self.store, &alert_id, &verb);
+        }
+        if let Op::ImessageControl { verb, guid } = op {
+            return control_imessage(&self.store, &verb, guid.as_deref());
         }
         if let Op::ActionResolve {
             action_id,
@@ -288,6 +299,44 @@ fn control_alert(store: &Store, alert_id: &str, verb: &str) -> Result<Value, OpE
         "alert_id": alert_id,
         "state": alert.state.as_str(),
         "snoozed_until_ms": alert.snoozed_until_ms,
+        "message": message,
+    }))
+}
+
+/// `imessage.control` (#3238): the owner iMessage surface controls, which
+/// until now needed a shell on the daemon host. `disable` stops new owner
+/// deliveries and input dispatch; `discard` retires one held input without
+/// replay. Both report the link's state so the app can redraw it.
+fn control_imessage(store: &Store, verb: &str, guid: Option<&str>) -> Result<Value, OpError> {
+    let internal = |error: &dyn std::fmt::Display| {
+        tracing::error!(verb, error = %error, "web iMessage owner control failed");
+        OpError::new("internal", "Jarvis could not update the iMessage link")
+    };
+    let binding = store
+        .imessage_owner_binding()
+        .map_err(|error| internal(&error))?
+        .ok_or_else(|| {
+            OpError::new(
+                "imessage_not_enrolled",
+                "the owner iMessage link is not enrolled",
+            )
+        })?;
+    let guid = guid.map(str::trim).unwrap_or_default();
+    let control = match verb {
+        "disable" => SurfaceControl::Disable,
+        "discard" if !guid.is_empty() => SurfaceControl::Discard(guid),
+        "discard" => return Err(OpError::new("bad_request", "discard needs an input id")),
+        _ => return Err(OpError::new("bad_request", "verb must be disable or discard")),
+    };
+    let message = surface_control(store, control).map_err(|error| internal(&error))?;
+    let enabled = store
+        .imessage_owner_binding()
+        .map_err(|error| internal(&error))?
+        .is_some_and(|current| current.enabled);
+    Ok(json!({
+        "verb": verb,
+        "revision": binding.revision,
+        "enabled": enabled,
         "message": message,
     }))
 }
