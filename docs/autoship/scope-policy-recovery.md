@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Recovering legacy scope policy holds
 
 The normal worker sweep reconsiders old scope/readiness policy holds without

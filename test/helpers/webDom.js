@@ -83,8 +83,8 @@ function loadWebJs(opts = {}) {
   };
   const htmx = { config: {}, trigger: opts.trigger || (() => {}) };
   const context = {
-    window, document, htmx, location: { reload() {}, assign() {} },
-    localStorage: { getItem: () => null, setItem() {} },
+    window, document, htmx, location: opts.location || { reload() {}, assign() {} },
+    localStorage: opts.localStorage || { getItem: () => null, setItem() {}, removeItem() {} },
     navigator: opts.navigator || {}, crypto: require("node:crypto").webcrypto, getComputedStyle: () => ({ display: "block" }),
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {},
     setInterval: (fn, ms) => { timers.push({ fn, ms, every: true }); return timers.length; }, clearInterval() {},

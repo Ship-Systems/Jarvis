@@ -50,6 +50,22 @@ pub fn web_audit_ctx(thread_id: &str, turn_id: &str) -> AuditCtx {
     }
 }
 
+fn web_yolo_audit_ctx(thread_id: &str, turn_id: &str) -> AuditCtx {
+    let mut ctx = web_audit_ctx(thread_id, turn_id);
+    let id = thread_id.bytes().fold(14695981039346656037_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(1099511628211)
+    });
+    ctx.channel_id = Some(serenity::model::id::ChannelId::new(id.max(1)));
+    ctx
+}
+
+fn is_yolo_thread(store: &Store, thread_id: &str) -> bool {
+    store
+        .web_thread(thread_id)
+        .ok()
+        .is_some_and(|thread| thread.title == "Yolo")
+}
+
 tokio::task_local! {
     /// The web thread whose turn is running (#2777). Set only by the runner.
     static WEB_THREAD: String;
@@ -83,6 +99,12 @@ pub fn web_thread_scope() -> Option<String> {
 pub trait WebCommand: Send + Sync {
     /// The reply to `text` in thread `thread_id`, or `None` for the model.
     async fn reply(&self, thread_id: &str, text: &str) -> Option<String>;
+    /// `reply` for a turn whose login is (`verified_owner`) or is not the
+    /// verified owner — a Cloudflare Access login (#3491). Commands that do
+    /// not depend on identity keep the default.
+    async fn reply_as(&self, thread_id: &str, text: &str, _verified_owner: bool) -> Option<String> {
+        self.reply(thread_id, text).await
+    }
 }
 
 /// End the turn's TabAgent session once the turn is over, so its browser
@@ -163,16 +185,15 @@ impl WebTurnRunner {
         self.submit_with(thread_id, turn_id, text, &[])
     }
 
-    /// [`Self::submit`] with staged composer uploads. The owner message
-    /// records the attached and skipped files; the files reach the model
-    /// only when the turn runs. A replay of a turn with attachments returns
-    /// the stored status, since its uploads were consumed by the first run.
-    pub fn submit_with(
+    /// #3491 — [`Self::submit_with`] for a turn Node marked as an owner
+    /// full-mode turn (an Access login, spec D3).
+    pub fn submit_full(
         self: &Arc<Self>,
         thread_id: &str,
         turn_id: &str,
         text: &str,
         attachment_ids: &[String],
+        full_mode: bool,
     ) -> WebChatResult<WebSubmitted> {
         if !attachment_ids.is_empty() {
             if let Ok(turn) = self.store.web_turn(turn_id) {
@@ -193,11 +214,25 @@ impl WebTurnRunner {
                 (thread_id.to_string(), turn_id.to_string(), text.to_string());
             tokio::spawn(async move {
                 runner
-                    .run(&thread_id, &turn_id, &text, attachments, token)
+                    .run(&thread_id, &turn_id, &text, attachments, token, full_mode)
                     .await
             });
         }
         Ok(submitted)
+    }
+
+    /// [`Self::submit`] with staged composer uploads. The owner message
+    /// records the attached and skipped files; the files reach the model
+    /// only when the turn runs. A replay of a turn with attachments returns
+    /// the stored status, since its uploads were consumed by the first run.
+    pub fn submit_with(
+        self: &Arc<Self>,
+        thread_id: &str,
+        turn_id: &str,
+        text: &str,
+        attachment_ids: &[String],
+    ) -> WebChatResult<WebSubmitted> {
+        self.submit_full(thread_id, turn_id, text, attachment_ids, false)
     }
 
     /// `turn.cancel`: fire the token if one is registered, and cancel a
@@ -218,13 +253,24 @@ impl WebTurnRunner {
         self.cancels.lock().expect("web cancel registry poisoned")
     }
 
-    async fn command_reply(&self, thread_id: &str, text: &str) -> Option<String> {
+    async fn command_reply(&self, thread_id: &str, text: &str, verified_owner: bool) -> Option<String> {
         for command in &self.commands {
-            if let Some(reply) = command.reply(thread_id, text).await {
+            if let Some(reply) = command.reply_as(thread_id, text, verified_owner).await {
                 return Some(reply);
             }
         }
         None
+    }
+
+    /// Commands do not consume attachments as model input. Consume staged
+    /// uploads anyway, so a command turn cannot leave them behind.
+    async fn discard_command_attachments(&self, attachments: &[web_attachments::WebAttachment]) {
+        if let (Some(dir), false) = (&self.uploads, attachments.is_empty()) {
+            for attachment in attachments {
+                let _ = tokio::fs::remove_file(dir.join(&attachment.id)).await;
+                let _ = tokio::fs::remove_file(dir.join(format!("{}.json", attachment.id))).await;
+            }
+        }
     }
 
     async fn run(
@@ -234,6 +280,7 @@ impl WebTurnRunner {
         text: &str,
         attachments: Vec<web_attachments::WebAttachment>,
         token: CancellationToken,
+        full_mode: bool,
     ) {
         // App phone controls are opt-in until the external phone backend is
         // qualified for this surface. Recognized commands must never reach a
@@ -246,15 +293,13 @@ impl WebTurnRunner {
         }
         // #2874 — an owner command is answered without a model call, after
         // the same claim, so a cancelled turn runs no command.
-        if attachments.is_empty() && self.handler.is_web_owner_command(text) {
-            return self.run_command(thread_id, turn_id, text).await;
+        if let Some(reply) = self.command_reply(thread_id, text, full_mode).await {
+            self.discard_command_attachments(&attachments).await;
+            return self.answer_command(turn_id, &reply);
         }
-        // #2817 — a registered command (`loop …`, "remind me …") is answered
-        // without a model call too.
-        if attachments.is_empty() {
-            if let Some(reply) = self.command_reply(thread_id, text).await {
-                return self.answer_command(turn_id, &reply);
-            }
+        if self.handler.is_web_owner_command(text) {
+            self.discard_command_attachments(&attachments).await;
+            return self.run_command(thread_id, turn_id, text).await;
         }
         // The turn's attachment files, deleted once the model call returns.
         let prepared = match (&self.uploads, attachments.is_empty()) {
@@ -280,11 +325,16 @@ impl WebTurnRunner {
             cwd: &self.cwd,
         };
         let store = &self.store;
+        // #3406 — a web turn runs as a chat turn so its calls are timed.
+        let chat_turn = augmentagent_channel_core::chat_turn::begin_text_turn(
+            current,
+            Some(Arc::clone(&self.store)),
+        );
         let failed_flag = AtomicBool::new(false);
         let answer_failed = &failed_flag;
         let started_flag = AtomicBool::new(false);
         let started = &started_flag;
-        let result = run_surface_turn_with_fallback(
+        let result = augmentagent_channel_core::chat_turn::within(chat_turn, run_surface_turn_with_fallback(
             store,
             request,
             || {
@@ -303,20 +353,39 @@ impl WebTurnRunner {
                 if !started.swap(true, Ordering::SeqCst) && !store.web_start_turn(turn_id)? {
                     anyhow::bail!("web turn was cancelled before it started");
                 }
-                let ctx = web_audit_ctx(thread_id, turn_id);
-                let answer = in_web_turn(
-                    thread_id,
-                    augmentagent_approval_discord::interaction::owner_history(
-                        true,
-                        self.handler.answer(&ctx, &prompt),
-                    ),
-                )
+                let yolo = is_yolo_thread(store, thread_id);
+                let ctx = if yolo {
+                    web_yolo_audit_ctx(thread_id, turn_id)
+                } else {
+                    web_audit_ctx(thread_id, turn_id)
+                };
+                let answer = in_web_turn(thread_id, async {
+                    if yolo {
+                        // A yolo thread stays isolated: never owner history,
+                        // never owner full mode.
+                        augmentagent_approval_discord::interaction::yolo_turn(
+                            true,
+                            self.handler.answer(&ctx, &prompt),
+                        )
+                        .await
+                    } else {
+                        // #3491 — an Access login's turn runs in owner full mode.
+                        augmentagent_approval_discord::interaction::full_mode_turn(
+                            full_mode,
+                            augmentagent_approval_discord::interaction::owner_history(
+                                true,
+                                self.handler.answer(&ctx, &prompt),
+                            ),
+                        )
+                        .await
+                    }
+                })
                 .await;
                 answer_failed.store(answer.is_err(), Ordering::SeqCst);
                 answer
             },
             || async { Ok(store.web_fallback_history(thread_id, turn_id)?) },
-        )
+        ))
         .await;
         // The model is done with the turn's attachment files; delete them
         // before the terminal write, so a finished turn leaves none behind.

@@ -4,7 +4,7 @@
 //! linked-device noise session, the QR pairing flow, and the persisted store.
 //! The Rust crate speaks JSON-RPC to it over a Unix socket
 //! (`${XDG_RUNTIME_DIR}/augmentagent/wa.sock`), mirroring the NDJSON/UDS
-//! shape of `sidecars/browser/sidecar.py`.
+//! shape of the retired browser sidecar (#75 §6).
 //!
 //! Two consumers share the *single* [`api::WaClient`]:
 //!
@@ -17,16 +17,21 @@
 //!
 //! See issues #12, #74, #102.
 
+pub mod answer_outbox;
 pub mod api;
 pub mod auth;
 pub mod channel;
 pub mod contact;
 pub mod control;
+pub mod conversation_view;
+pub mod harness;
+pub mod loop_delivery;
 mod phone;
 pub mod phone_delivery;
 pub mod notify_outbox;
 pub mod parity;
 pub mod owner;
+pub mod surface;
 pub mod types;
 
 pub use api::{default_socket_path, WaClient, WaError};
@@ -40,10 +45,18 @@ pub use control::{
     chunk_for_whatsapp, parse_control_command, ControlCommand, WhatsappControlConfig,
     WhatsappControlSurface,
 };
+pub use harness::{
+    ProviderSelection, TurnReply, WhatsappConversationHarness, WhatsappTurn,
+    FINISHED_BEFORE_RESTART_REPLY, INTERRUPTED_REPLY, SESSION_UNCERTAIN_REPLY,
+};
+pub use loop_delivery::{
+    parse_whatsapp_loop_ref, whatsapp_loop_ref, WhatsappAwareLoopPoster, WhatsappAwareRunner,
+    WhatsappLoopPoster, WHATSAPP_LOOP_OWNER_PREFIX, WHATSAPP_LOOP_REF_PREFIX,
+};
 pub use owner::{admit, admit_and_record, Admission, RejectReason};
 pub use types::{
     extract_device_phone, extract_sender_jid, is_whatsapp_email, Jid, WaContact, WaEvent,
-    WaMessage, ACCOUNT_PREFIX,
+    WaMessage, WaMessageMetadata, ACCOUNT_PREFIX,
 };
 
 /// Platform discriminator used in `Email::platform` and

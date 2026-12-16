@@ -20,14 +20,16 @@
 
 pub mod auth;
 pub mod client;
+pub mod conversation;
 pub mod history;
 pub mod inbound;
-mod media;
 pub mod own_posts;
+mod media;
 pub mod types;
 pub mod window;
 
 pub use auth::{SocialApiAuth, AuthError, CONFIG_KEY, ENV_VAR, KEYCHAIN_PLATFORM};
+pub use conversation::SocialApiConversationSource;
 pub use client::{SocialApiClient, ClientError, Page, DEFAULT_BASE_URL};
 pub use inbound::{
     platform_label, SocialApiDmChannel, SocialApiDmConfig, SocialApiDmPayload, SocialApiDmSource,

@@ -70,6 +70,10 @@ class Readiness(Denied):
                                'free space on that volume or wait for other build sessions to finish.',
         'build_cache_full': 'VM build cache ran out of space at {path} ({detail}); the build did not complete. '
                             'Free space on that volume, or narrow the build, before retrying.',
+        'build_fd_limit': 'The build sandbox open-file limit is too low ({detail}); a gVisor build shares the daemon '
+                          'or worker process limit and fails with EMFILE below it. Set AUGMENTAGENT_UNIT_NOFILE=65536 '
+                          '(LimitNOFILE in the systemd unit), re-run scripts/ensure-autopr-worker.sh or '
+                          'scripts/install-autostart.sh, and restart the service (see docs/BUILD-VM.md).',
         'build_scratch_limits': 'VM build scratch admission limits are out of range or malformed ({detail}); set '
                                 'AUGMENTAGENT_BUILD_SCRATCH_HEADROOM_GIB, AUGMENTAGENT_BUILD_SCRATCH_IMAGE_CAP_GIB and '
                                 'AUGMENTAGENT_BUILD_SCRATCH_BUDGET_GIB in the daemon environment within the documented '
@@ -1158,6 +1162,109 @@ def literal_command_argv(command):
     return argv
 
 
+# Autoship test recipes: the repository's own non-cargo test entry points.
+# Each grant admits one recipe shape, checked token by token (never as a
+# string prefix), and the command runs only in the build VM, the same
+# isolation as cargo: no host fallback, even under the host build opt-out.
+TEST_RECIPE_GRANTS = {
+    'Bash(python3 scripts/tests/*)': 'python-tests',
+    'Bash(python3 scripts/test-*)': 'python-test-script',
+    'Bash(python3 -m unittest *)': 'unittest',
+    'Bash(python3 -m pytest *)': 'pytest',
+    'Bash(bash scripts/tests/*)': 'bash-tests',
+}
+_RECIPE_FILE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*\Z')
+_RECIPE_IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
+_RECIPE_PATTERN = re.compile(r'[A-Za-z0-9_*?.\[\]-]+\Z')
+_RECIPE_FLAGS = {'unittest': {'-v', '-q', '-f', '-b', '--verbose', '--quiet', '--failfast', '--buffer', '--locals'},
+                 'pytest': {'-v', '-vv', '-q', '-x', '-s', '--verbose', '--quiet', '--exitfirst'}}
+
+
+def recipe_path(value, cwd):
+    """A literal workspace path as its parts, or None. No `.`/`..` or empty parts."""
+    root = str(cwd) + '/'
+    value = value[len(root):] if value.startswith(root) else value.removeprefix('./')
+    parts = value.split('/')
+    if all(part not in ('', '.', '..') and _RECIPE_FILE.match(part) for part in parts):
+        return parts
+    return None
+
+
+def recipe_script(value, cwd):
+    """Which python recipe a script path is: a direct child of scripts/tests, or scripts/test-*.py."""
+    parts = recipe_path(value, cwd)
+    if not parts or not parts[-1].endswith('.py'):
+        return None
+    if len(parts) == 3 and parts[:2] == ['scripts', 'tests']:
+        return 'python-tests'
+    if len(parts) == 2 and parts[0] == 'scripts' and parts[1].startswith('test-'):
+        return 'python-test-script'
+    return None
+
+
+def recipe_runner_args(module, args, cwd):
+    """`-m unittest` / `-m pytest` arguments that select only scripts/tests suites."""
+    flags = _RECIPE_FLAGS[module]
+    if module == 'unittest' and args[:1] == ['discover']:
+        start = False
+        index = 1
+        while index < len(args):
+            arg = args[index]
+            value = args[index + 1] if index + 1 < len(args) else None
+            if arg in flags:
+                index += 1
+            elif arg in ('-s', '--start-directory') and value is not None \
+                    and recipe_path(value, cwd) == ['scripts', 'tests']:
+                start = True
+                index += 2
+            elif arg in ('-p', '--pattern', '-k') and value is not None and (
+                    arg == '-k' or _RECIPE_PATTERN.match(value)):
+                index += 2
+            else:
+                return False
+        return start
+    selected = 0
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in flags:
+            index += 1
+            continue
+        if arg == '-k' and index + 1 < len(args):
+            index += 2
+            continue
+        names = arg.split('.')
+        if module == 'unittest' and len(names) >= 3 and names[:2] == ['scripts', 'tests'] \
+                and all(_RECIPE_IDENTIFIER.match(name) for name in names):
+            selected += 1
+        elif recipe_script(arg.split('::', 1)[0] if module == 'pytest' else arg, cwd) == 'python-tests':
+            selected += 1
+        else:
+            return False
+        index += 1
+    return selected > 0
+
+
+def test_recipe(argv, grants, cwd):
+    """Whether argv is a granted repository test recipe (see TEST_RECIPE_GRANTS)."""
+    if not grants or len(argv) < 2:
+        return False
+    if argv[0] == 'bash':
+        parts = recipe_path(argv[1], cwd)
+        return ('bash-tests' in grants and parts is not None and len(parts) == 3
+                and parts[:2] == ['scripts', 'tests'] and parts[2].endswith('.test.sh'))
+    if argv[0] != 'python3':
+        return False
+    rest = argv[2:] if argv[1] == '-B' else argv[1:]
+    if not rest:
+        return False
+    if rest[0] != '-m':
+        return recipe_script(rest[0], cwd) in grants
+    if len(rest) < 2 or rest[1] not in ('unittest', 'pytest') or rest[1] not in grants:
+        return False
+    return recipe_runner_args(rest[1], rest[2:], cwd)
+
+
 TABAGENT_READS = frozenset('mcp__tabagent__' + leaf for leaf in (
     'page_snapshot', 'page_markdown', 'page_text', 'page_find', 'extract_table', 'extract_links'))
 TABAGENT_REPEATABLE = frozenset('mcp__tabagent__' + leaf for leaf in (
@@ -1166,6 +1273,51 @@ TABAGENT_REPEATABLE = frozenset('mcp__tabagent__' + leaf for leaf in (
     # nolanmak/tabagent#61: a second solve after CAPTCHA_UNSOLVED, or a new
     # handoff after the owner cancelled one, is a new, intended action.
     'captcha_solve', 'auth_handoff'))
+# A wedged Chrome tab makes every TabAgent call run to its deadline (140-180 s
+# each). After this many such timeouts in a row in one request, the primary
+# hooks refuse further TabAgent calls for that request, so the model tells the
+# owner instead of retrying for many minutes. Any successful TabAgent call
+# resets the count; other errors leave it unchanged.
+BROWSER_STUCK_LIMIT = 2
+# TabAgent's own deadline ("TIMEOUT: act.type did not finish in 140s") and the
+# jarvis-tabagent proxy's ("TabAgent did not answer within 90 s"). A nav_wait
+# whose condition never appeared ("TIMEOUT: Timed out after 15000ms waiting
+# for ...") answered on time, so it is not a stuck tab; nor is PROMPT_TIMEOUT.
+BROWSER_STUCK_RESULT = re.compile(
+    r'(?:Error: )?(?:TIMEOUT: \S+ did not finish in \d+\s*m?s\b|TabAgent did not answer within \d+\s*s\b)')
+BROWSER_STUCK_MESSAGE = (
+    'TabAgent is stopped for the rest of this turn: two browser calls in a row timed out. '
+    'Do not call any TabAgent tool again in this turn. Stop and tell the owner: '
+    '"The browser tab stopped responding (two calls timed out). It may be waiting on a popup '
+    "or an approval in TabAgent's side panel on Legion.\"")
+# How long a count update waits for the journal lock before it is dropped.
+BROWSER_COUNT_WAIT = 2.0
+
+
+def browser_outcome(event):
+    """'stuck', 'ok' or None (no evidence either way) for a TabAgent result."""
+    name = event.get('tool_name')
+    if not isinstance(name, str) or not name.startswith('mcp__tabagent__') or event.get('is_interrupt'):
+        return None
+    phase = event.get('hook_event_name')
+    if phase == 'PostToolUseFailure':
+        text = event.get('error')
+    elif phase == 'PostToolUse':
+        response = event.get('tool_response')
+        if not (isinstance(response, dict) and response.get('isError')):
+            return 'ok'
+        content = response.get('content')
+        text = '\n'.join(block.get('text', '') for block in content if isinstance(block, dict)) \
+            if isinstance(content, list) else None
+    else:
+        return None
+    return 'stuck' if isinstance(text, str) and BROWSER_STUCK_RESULT.match(text) else None
+
+
+class BrowserStuck(Denied):
+    pass
+
+
 # A server's `toolTimeouts` may give named tools a longer wait than the 120 s
 # default cap (TabAgent's auth_handoff waits for a person). Codex's own
 # tool_timeout_sec for this bridge is raised to match (codex_tools.rs).
@@ -1470,6 +1622,44 @@ class HandoffJournal:
 
     def observe_hook(self, event):
         name = event.get('tool_name')
+        if (event.get('hook_event_name') == 'PreToolUse' and isinstance(name, str)
+                and name.startswith('mcp__tabagent__') and self.browser_stuck()):
+            # Refused before any receipt is recorded: the call never runs.
+            raise BrowserStuck(BROWSER_STUCK_MESSAGE)
+        self._observe_operation(event)
+        self.count_browser_timeout(event)
+
+    def browser_stuck(self):
+        # Without the lock: save() replaces the file atomically, and parallel
+        # browser reads must not contend for it.
+        count = self.load().get('browser_timeouts', 0)
+        return isinstance(count, int) and count >= BROWSER_STUCK_LIMIT
+
+    def count_browser_timeout(self, event):
+        """Best effort: never blocks a tool or a receipt. If the lock stays
+        busy, the update is dropped and the count may run one short."""
+        outcome = browser_outcome(event)
+        if outcome is None or (outcome == 'ok' and not self.load().get('browser_timeouts')):
+            return  # nothing to reset: parallel successful reads take no lock
+        deadline = time.monotonic() + BROWSER_COUNT_WAIT
+        while True:
+            try:
+                with self.locked():
+                    state = self.load()
+                    count = state.get('browser_timeouts', 0)
+                    count = count if isinstance(count, int) and count >= 0 else 0
+                    updated = count + 1 if outcome == 'stuck' else 0
+                    if updated != count:
+                        state['browser_timeouts'] = updated
+                        self.save(state)
+                return
+            except (Denied, OSError):
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.02)
+
+    def _observe_operation(self, event):
+        name = event.get('tool_name')
         arguments = event.get('tool_input')
         identifier = event.get('tool_use_id')
         phase = event.get('hook_event_name')
@@ -1664,7 +1854,12 @@ class Policy:
             self.handoff = HandoffJournal(path)
         self.tools = frozenset(config.get('allowed_tools', []))
         self.command_patterns = []
+        self.test_recipes = set()
         for tool in self.tools:
+            if tool in TEST_RECIPE_GRANTS:
+                # Not a prefix pattern: test_recipe() checks every token.
+                self.test_recipes.add(TEST_RECIPE_GRANTS[tool])
+                continue
             if tool in KNOWN_TOOLS:
                 # Web tools are native Codex capabilities. Every other local
                 # contract must have an executable bridge schema, not merely
@@ -1787,7 +1982,7 @@ class Policy:
                 raise Denied('enforcement hook failed closed') from exc
 
     def require(self, tool):
-        if tool in self.tools or (tool == 'Bash' and self.command_patterns):
+        if tool in self.tools or (tool == 'Bash' and (self.command_patterns or self.test_recipes)):
             return
         if tool.startswith('mcp__'):
             server, separator, name = tool[5:].partition('__')
@@ -2234,6 +2429,15 @@ class Policy:
             if argv[2] not in {'search', 'list-attachments', 'get-attachment', 'accounts',
                                'compose', 'update-draft'}:
                 raise Denied('this Gmail operation is not available through the approval-gated agent')
+        if name == 'augmentagent' and len(argv) > 1 and argv[1] == 'wiki':
+            # #2940: `attach <image> <page-key>` is the only wiki operation a
+            # turn may run, and it copies a file, so its image is held to the
+            # same scope as a Read — inside the workspace, or one allowed
+            # attachment of this turn.
+            if len(argv) < 4 or argv[2] != 'attach':
+                raise Denied('this wiki operation is not available through the approval-gated agent')
+            if not self._read_allowance(os.path.abspath(os.path.join(str(self.cwd), argv[3]))):
+                self._relative(argv[3])
         inputs = {'--body-file', '--reply-to-body-file', '--attach', '--attachment',
                   '--input', '-F', '--body-file'}
         outputs = {'--out', '--output'}
@@ -2266,7 +2470,7 @@ class Policy:
     def preflight_builds(self):
         builds = any(tokens and (Path(tokens[0]).name in ('cargo', 'npm', 'npx')
                      or tokens[0] in ('scripts/cargo-managed.sh', './scripts/cargo-managed.sh'))
-                     for tokens, _ in self.command_patterns)
+                     for tokens, _ in self.command_patterns) or bool(self.test_recipes)
         if not builds:
             return {'ready': True, 'builds_required': False}
         if self.build_runner is None:
@@ -2294,12 +2498,15 @@ class Policy:
         # failure mid-build). Refusals before that carry no runner.
         self._command_started = False
         argv = self.command_argv(command)
+        recipe = test_recipe(argv, self.test_recipes, self.cwd)
         build = Path(argv[0]).name in ('cargo', 'npm', 'npx')
-        if build and self.build_runner is None:
+        if (build or recipe) and self.build_runner is None:
             raise Readiness('build_vm_unavailable')
-        runner = self.build_runner if build else 'host'
+        if recipe and self.build_runner != 'vm':
+            raise Denied('repository test recipes run only in the build VM')
+        runner = 'vm' if recipe else self.build_runner if build else 'host'
         if timeout is None:
-            timeout = self.build_timeout if build else COMMAND_TIMEOUT_DEFAULT
+            timeout = self.build_timeout if build or recipe else COMMAND_TIMEOUT_DEFAULT
         try:
             if runner == 'vm':self._scratch.check_cleanup()
             if runner == 'vm' and self.command_storage is not None:
@@ -2641,6 +2848,10 @@ class Policy:
             # Guest error prose and arbitrary runtime failures stay sanitized.
             raise CommandTimeout() from exc
         except vm.Unavailable as exc:
+            # A controller type, raised before the sandbox starts; guest text cannot forge it.
+            if isinstance(exc, getattr(vm, 'FdLimitTooLow', ())):
+                raise Readiness('build_fd_limit', detail=f'limit {int(exc.limit)}, '
+                                f'need at least {int(exc.minimum)}') from exc
             if str(exc) == 'VM build cache is full':
                 raise Readiness('build_cache_full', scratch.cache, 'the session build cache image is full') from exc
             if scratch.volume_full():
@@ -2791,6 +3002,8 @@ class Policy:
                 if argv[0] in ('scripts/cargo-managed.sh', './scripts/cargo-managed.sh'):
                     return ['cargo', *argv[1:]]
                 return argv
+        if test_recipe(argv, self.test_recipes, self.cwd):
+            return argv
         raise Denied('command is not permitted by this profile')
 
 
@@ -3508,6 +3721,71 @@ def serve(config_path):
             os.close(parent_fd)
 
 
+def observe_composed_pre_hook(journal_path, guards_path, event):
+    """Run retained Claude PreToolUse guards before recording the operation."""
+    try:
+        groups = json.loads(Path(guards_path).read_text())
+        if not isinstance(groups, list):
+            raise Denied('invalid preserved hooks')
+        tool = event.get('tool_name')
+        if not isinstance(tool, str):
+            raise Denied('invalid hook event')
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get('hooks'), list):
+                raise Denied('invalid preserved hooks')
+            matcher = re.compile(group.get('matcher', '.*'))
+            if not matcher.fullmatch(tool):
+                continue
+            for hook in group['hooks']:
+                if (not isinstance(hook, dict) or hook.get('type') != 'command'
+                        or hook.get('async', False) or not isinstance(hook.get('command'), str)):
+                    raise Denied('unsupported enforcement hook')
+                command = shlex.split(hook['command'])
+                if not command:
+                    raise Denied('empty enforcement hook')
+                try:
+                    outcome = subprocess.run(command, input=json.dumps(event), text=True,
+                                             capture_output=True, timeout=10)
+                except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                    raise Denied('enforcement hook failed closed') from exc
+                if outcome.returncode:
+                    if outcome.stderr:
+                        print(outcome.stderr, end='', file=sys.stderr)
+                    raise Denied('enforcement hook failed')
+                if outcome.stdout.strip():
+                    decision = json.loads(outcome.stdout)
+                    if (not isinstance(decision, dict)
+                            or not isinstance(decision.get('hookSpecificOutput', {}), dict)):
+                        raise Denied('invalid enforcement decision')
+                    if (decision.get('decision') == 'block'
+                            or decision.get('hookSpecificOutput', {}).get('permissionDecision') == 'deny'):
+                        if outcome.stderr:
+                            print(outcome.stderr, end='', file=sys.stderr)
+                        raise Denied('enforcement hook denied the operation')
+    except Denied:
+        # A retained guard refused (its own stderr was relayed) or was malformed.
+        return 2
+    except Exception:
+        # Malformed retained hooks may not leave a call running unrecorded.
+        print('Handoff checkpoint unavailable or uncertain; reconciliation required.', file=sys.stderr)
+        return 2
+    try:
+        HandoffJournal(journal_path).observe_hook(event)
+    except BrowserStuck:
+        print(BROWSER_STUCK_MESSAGE, file=sys.stderr)
+        return 2
+    except CompletedOperation:
+        print('External operation already completed for this request; use its prior result instead of repeating it.',
+              file=sys.stderr)
+        return 2
+    except Exception:
+        # Same as the standalone checkpoint: an unavailable or uncertain
+        # journal denies the call and says reconciliation is required.
+        print('Handoff checkpoint unavailable or uncertain; reconciliation required.', file=sys.stderr)
+        return 2
+    return 0
+
+
 if __name__ == '__main__':
     import sys
     if len(sys.argv) == 3 and sys.argv[1] == '--inspect-build-readiness':
@@ -3544,9 +3822,14 @@ if __name__ == '__main__':
         except Exception:
             print('Handoff recovery refused: invalid/stale decision, untrusted state, or unverified request cleanup.', file=sys.stderr)
             sys.exit(2)
+    elif len(sys.argv) == 4 and sys.argv[1] == '--handoff-pre-hook':
+        sys.exit(observe_composed_pre_hook(sys.argv[2], sys.argv[3], json.load(sys.stdin)))
     elif len(sys.argv) == 3 and sys.argv[1] == '--handoff-hook':
         try:
             HandoffJournal(sys.argv[2]).observe_hook(json.load(sys.stdin))
+        except BrowserStuck:
+            print(BROWSER_STUCK_MESSAGE, file=sys.stderr)
+            sys.exit(2)
         except CompletedOperation:
             print('External operation already completed for this request; use its prior result instead of repeating it.', file=sys.stderr)
             sys.exit(2)

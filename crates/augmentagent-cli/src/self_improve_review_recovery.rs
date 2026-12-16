@@ -44,28 +44,21 @@ pub(super) fn observe(
     // amendment retry kept in the PR checkout) is bound past the PR head. The
     // head its own latest confirmed Push published is equally its custody,
     // whether or not the workflow is due to run right now (#2475).
+    // A head the controller never bound (an owner push, GitHub's update
+    // branch) is not review-recovery custody. #1537 (explicit adoption) has
+    // shipped, so decline it here and leave the PR to the adoption lane:
+    // Some(false) dropped it on every sweep with nothing ever releasing it.
     if record.head != head && !controller_bound_head(path, repository, pr, branch, head)? {
-        info!(
-            pr,
-            outcome = "dependency_wait",
-            reason = "dependency-adoption-provenance",
-            "review recovery requires exact-head provenance from #1537"
-        );
-        return Ok(Some(false));
+        info!(pr, "review recovery declines an unbound head; leaving the PR to adoption");
+        return Ok(None);
     }
     if recorded_approval(Some(record), pr, Some(head)).reviewed || record.verdict.is_some() {
         return Ok(None);
     }
     let mut store = WorkflowStore::open(path)?;
     if store.resolve_pr(repository, pr)?.is_none() {
-        info!(
-            issue,
-            pr,
-            outcome = "dependency_wait",
-            reason = "dependency-adoption-provenance",
-            "review recovery requires protected workflow custody from #1537"
-        );
-        return Ok(Some(false));
+        info!(issue, pr, "review recovery has no workflow custody; leaving the PR to adoption");
+        return Ok(None);
     }
     // Other checkpoints (verification, integration, resource recovery, owner
     // controls and retained revisions) keep their existing admission path.
