@@ -1,7 +1,7 @@
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -64,13 +64,22 @@ impl LoopRunner for FailingRunner {
     }
 }
 
+/// Serializes the tests that read or write AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED;
+/// they run in parallel threads of one process and share its environment.
+static ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+/// Restores AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED on drop, also after a panic.
 struct Env(Option<String>);
 
 impl Env {
+    fn preserve() -> Self {
+        Self(std::env::var("AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED").ok())
+    }
+
     fn control_enabled() -> Self {
-        let previous = std::env::var("AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED").ok();
+        let env = Self::preserve();
         std::env::set_var("AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED", "1");
-        Self(previous)
+        env
     }
 }
 
@@ -90,6 +99,7 @@ fn conversation() -> SurfaceConversationRef {
 
 #[tokio::test]
 async fn whatsapp_ref_round_trips_and_poster_sends_to_that_chat() {
+    let _lock = ENV_LOCK.get_or_init(Default::default).lock().await;
     let _env = Env::control_enabled();
     let conversation = conversation();
     let reference = whatsapp_loop_ref(&conversation);
@@ -135,7 +145,8 @@ async fn whatsapp_ref_round_trips_and_poster_sends_to_that_chat() {
 
 #[tokio::test]
 async fn whatsapp_poster_rejects_disabled_or_unallowlisted_destinations() {
-    let previous = std::env::var("AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED").ok();
+    let _lock = ENV_LOCK.get_or_init(Default::default).lock().await;
+    let _env = Env::preserve();
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
     let conversation = conversation();
@@ -173,10 +184,6 @@ async fn whatsapp_poster_rejects_disabled_or_unallowlisted_destinations() {
         .await
         .is_err());
     drop(listener);
-    match previous {
-        Some(value) => std::env::set_var("AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED", value),
-        None => std::env::remove_var("AUGMENTAGENT_WHATSAPP_CONTROL_ENABLED"),
-    }
 }
 
 #[tokio::test]
