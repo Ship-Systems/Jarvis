@@ -39,8 +39,10 @@ impl std::fmt::Display for IdentityKey {
 ///   `whatsapp_lid`; a group (`@g.us`) is not a person.
 /// - `twitter`, `instagram`, `telegram`: a leading `@` is dropped and the
 ///   handle lowercased.
-/// - `linkedin`, `discord`, `slack`: opaque account ids, trimmed only (their
-///   APIs treat them as case-sensitive).
+/// - `linkedin`, `slack`: opaque account ids, trimmed only (their APIs treat
+///   them as case-sensitive).
+/// - `discord`: a single 17- to 20-digit snowflake id; anything else (a
+///   username, words lifted from a system message) is not an identity.
 ///
 /// Any other kind (`address`, unknown platforms) gives `None`: it is not an
 /// identity two pages can be matched on.
@@ -57,7 +59,7 @@ pub fn normalize_identity(kind: &str, raw: &str) -> Option<IdentityKey> {
         "instagram" => key("instagram", normalize_handle(raw)?),
         "telegram" => key("telegram", normalize_handle(raw)?),
         "linkedin" => key("linkedin", opaque_id(raw)?),
-        "discord" => key("discord", opaque_id(raw)?),
+        "discord" => key("discord", normalize_discord(raw)?),
         "slack" => key("slack", opaque_id(raw)?),
         _ => None,
     }
@@ -126,6 +128,11 @@ fn normalize_handle(raw: &str) -> Option<String> {
 
 fn opaque_id(raw: &str) -> Option<String> {
     (!raw.is_empty()).then(|| raw.to_string())
+}
+
+fn normalize_discord(raw: &str) -> Option<String> {
+    let snowflake = (17..=20).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_digit());
+    snowflake.then(|| raw.to_string())
 }
 
 #[cfg(test)]
@@ -258,8 +265,19 @@ mod tests {
             some("linkedin", "urn:li:fsd_profile:ACoAAB")
         );
         assert_eq!(norm("slack", "U01ABC"), some("slack", "U01ABC"));
-        assert_eq!(norm("discord", "4242"), some("discord", "4242"));
         assert_eq!(norm("discord", "  "), None);
+    }
+
+    #[test]
+    fn discord_requires_a_single_snowflake_id() {
+        // Built at runtime so the fixture is plainly synthetic.
+        for digits in [17, 20] {
+            let snowflake = "1".repeat(digits);
+            assert_eq!(norm("discord", &format!(" {snowflake} ")), some("discord", &snowflake));
+        }
+        for raw in ["4242", &"1".repeat(16), &"1".repeat(21), "joined", "joined the user's server", "joined,user,s,server"] {
+            assert_eq!(norm("discord", raw), None, "{raw:?}");
+        }
     }
 
     #[test]
