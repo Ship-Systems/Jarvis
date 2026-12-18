@@ -1,9 +1,10 @@
 # Jarvis
 
-A self-hosted personal-assistant daemon. It triages your inbound messages
-across many channels, drafts replies in your voice, and provides a human
-approval workflow for outbound replies — plus relationship reminders, a
-personal wiki, and social/posting integrations.
+A self-hosted personal AI assistant that runs as a daemon on your own machine.
+You talk to it from Discord, Slack, WhatsApp, a web app or the terminal, and it
+works with your real accounts: it answers questions from your own messages and
+notes, triages your inboxes and drafts replies in your voice, browses and runs
+code for you, watches for things on a schedule, and can build its own fixes.
 
 > **Self-hosted & single-operator.** An open-source personal-assistant daemon
 > built around one operator's environment. It handles your live accounts and
@@ -12,10 +13,50 @@ personal wiki, and social/posting integrations.
 
 ## What it does
 
+### An assistant you talk to
+
+- **One agent, several places to reach it.** Discord (DMs, a query channel
+  and threads) is the longest-running surface. The same agent also answers in
+  Slack through a Socket Mode app ([runbook](docs/SLACK-RUNBOOK.md)), in your
+  WhatsApp self-chat, in a chat-first web app with threads, approvals, an
+  inbox and Web Push, and from the terminal with `augmentagent wiki ask`. An
+  [iMessage owner surface](docs/IMESSAGE-OWNER-SURFACE.md),
+  [phone calls](docs/phone/implementation.md) and
+  [Discord voice](docs/discord-voice/setup.md) are built but still being
+  qualified.
+- **Answers from your own data.** A private Markdown wiki of the people you
+  deal with, an identity index (email/phone/handles → person), and a
+  [structured index](docs/MESSAGE-SEARCH.md) of every stored message: texts,
+  chat apps, DMs, server channels, notes and email. Ask "what did Alex and I
+  agree on last month?" and it searches them. Optional
+  [embeddings](docs/EMBEDDINGS.md) add semantic search.
+- **Does things, not only answers.** In your own conversations it can drive
+  your signed-in Chrome through
+  [TabAgent](docs/TABAGENT.md) (forms, CAPTCHAs, handing a tab back to you for
+  a passkey or ID check), search and read the web, run Python in disposable
+  VMs ([Code Mode](docs/CODE-MODE-COMPUTE.md), opt-in), create calendar events,
+  render [PDFs](docs/PDF-GENERATION.md), read documents from your
+  [GitHub repositories](docs/REPOSITORY-DOCUMENTS.md), and summarise your
+  finances.
+- **Owner full mode.** Your own Discord and web conversations get the reach of
+  an interactive Claude Code session on the host: shell, your skills, plugins
+  and MCP servers, with no permission prompts. It is on by default for the
+  configured owner only; `AUGMENTAGENT_FULL_MODE=off` turns it off. Read
+  [Owner full mode](docs/OWNER-FULL-MODE.md) before you run the daemon.
+- **Your choice of model.** Claude or Codex as the primary provider, with the
+  other as fallback ([Codex fallback](docs/CODEX-FALLBACK.md)). `/model`
+  switches a conversation between Claude, Codex, Qwen and GLM
+  ([model switching](docs/model-switching.md)), and `/yolo` opens a thread
+  answered by a hosted unfiltered model ([yolo threads](docs/YOLO.md)).
+
+### Inboxes and replies
+
 - **Triage → draft → approve.** Inbound items (email, DMs, notifications) are
   classified, a reply is drafted using a tone profile learned from your sent
-  mail, and the draft is held for you to Approve / Revise / Skip. Explicit CLI
-  send commands and configured automations can also perform outbound actions.
+  mail, and the draft is held for you to Approve / Revise / Skip. Drafts can
+  [research first](docs/DRAFT-RESEARCH.md): the wiki, past messages, your
+  calendar and the web. Explicit CLI send commands and configured automations
+  can also perform outbound actions.
 - **Many channels.** Email (Gmail), Discord, Slack, Telegram, LinkedIn,
   WhatsApp, Twitter/X, Instagram, Reddit, GitHub, Linear, Notion, Calendly,
   Google Calendar, Google Drive, Meetup, and a voice-capture channel.
@@ -24,9 +65,10 @@ personal wiki, and social/posting integrations.
   conversations get reply cards; approved replies are sent by a sender job on
   the Mac and confirmed in the Messages database. See
   [iMessage setup](docs/IMESSAGE.md).
-- **WhatsApp history.** Export WhatsApp Desktop conversations into searchable
-  history and incremental wiki capture, with local or SSH setup and support for
-  existing private Git feeds. See [WhatsApp history setup](docs/WHATSAPP-HISTORY.md).
+- **WhatsApp and Discord history.** Export WhatsApp Desktop conversations, or
+  sync the Discord messages you opt into, into searchable history and
+  incremental wiki capture. See [WhatsApp history](docs/WHATSAPP-HISTORY.md)
+  and [Discord history](docs/DISCORD-HISTORY.md).
 - **Apple Notes.** A bundled Mac exporter turns your notes into a private,
   git-versioned Markdown bundle (edits show as diffs, secrets are scrubbed
   before anything is written) that the agent ingests. See
@@ -34,21 +76,39 @@ personal wiki, and social/posting integrations.
 - **SocialAPI.ai backend.** An official unified REST integration for
   cross-posting and reading/replying to comments + DMs across connected
   social accounts. See [SocialAPI.ai integration](#socialapiai-integration).
-- **Approval surfaces.** Discord is the primary control surface; a WhatsApp
-  control surface and a PWA + Web Push surface are also available.
+- **Approval surfaces.** Approval cards go to Discord, Slack or both
+  (`AUGMENTAGENT_APPROVAL_SURFACES`); a WhatsApp control surface and the web
+  app (PWA + Web Push) are also available. An action runs once, whichever
+  surface approves it.
+- **Inbound trust.** Spam, scams and messages written to steer the agent are
+  kept away from the models that can act. See
+  [Inbound trust](docs/INBOUND-TRUST.md) (iMessage and Gmail so far).
+
+### Working on its own
+
 - **Proactive CRM.** A scheduled engine surfaces stale contacts, unmet
-  commitments, and upcoming events as nudges, backed by a markdown
-  person-wiki with an identity index (email/phone/handles → person).
-- **Heartbeat.** An opt-in periodic check-in reads your `HEARTBEAT.md`
-  checklist plus recent activity and stays silent unless something needs you,
-  with a liveness probe for external monitoring. See [Heartbeat](docs/HEARTBEAT.md).
-- **Scheduled scans.** A `/loop` can read its instructions from a wiki page,
-  report each match once by a stable key, stay quiet when it finds nothing,
-  and email new findings to an address you have allowlisted. See
+  commitments, and upcoming events as nudges, backed by the person wiki.
+- **Owner alerts.** Urgent email and meeting preparation are raised right
+  away, with follow-ups until you acknowledge them. See
+  [Owner alerts](docs/OWNER_ALERTS.md).
+- **Heartbeat.** A daily safety net: it looks back two weeks for things that
+  slipped, judges them against your `HEARTBEAT.md` checklist, and posts at
+  most a few on one card. See [Heartbeat](docs/HEARTBEAT.md).
+- **Loops and scheduled scans.** `/loop` registers a recurring agent task. A
+  loop can read its instructions from a wiki page, report each match once by
+  a stable key, stay quiet when it finds nothing, and email new findings to
+  an address you have allowlisted. See
   [Scheduled scans](docs/SCHEDULED-SCANS.md).
-- **Self-improvement & scheduling.** A `self-improve` mode can pick up
-  `agent-fixable` issues and open draft PRs; a user-facing `/loop` command
-  registers cron-style recurring agent tasks.
+- **Journaling and finance.** Morning, night and weekly
+  [journal prompts](docs/journaling.md), and automatic
+  [bank imports](#automatic-personal-finance-plaid) through Plaid.
+- **Autoship (experimental).** A separate worker takes a GitHub issue through
+  scope, build, verify, review and publish to a pull request, with owner
+  controls in Discord, and a `self-improve` mode picks up `agent-fixable`
+  issues and opens draft PRs. It never runs inside the daemon. See
+  [docs/autoship/](docs/autoship/current-state-registry.md).
+- **More than one agent.** Extra, fully isolated instances can serve other
+  Discord servers. See [Multi-tenant agents](docs/MULTI-TENANT.md).
 
 ## Set up Jarvis with your coding agent
 
@@ -133,18 +193,19 @@ source of truth; do not invent commands or report unverified success.
 Dual implementation with shared behavior:
 
 - **Rust daemon (`crates/`)** — the primary runtime. A Cargo workspace of
-  41 crates: `augmentagent-cli` (the `augmentagent` binary), the
+  48 crates: `augmentagent-cli` (the `augmentagent` binary), the
   `augmentagent-channel-*` channels, `augmentagent-channel-core` (the
   `Trigger`/`ChannelRunner` contract, reasoner, prompts, RateGovernor),
   `augmentagent-store` (SQLite), `augmentagent-wiki`, `augmentagent-proactive`,
   `augmentagent-approval-discord`, `augmentagent-auth` (OS keyring),
   and the content/render helpers.
-- **Node/TypeScript (`src/`)** — the Express dashboard (port 3000), a versioned
-  JSON API (`src/apiV1.ts`) for split deployment, and the original polling
-  agent.
-- **Sidecars (`sidecars/`)** — fetch, renderer and a whatsmeow-based WhatsApp
-  sidecar, spoken to over local Unix sockets. Browser work goes through
-  TabAgent in the owner's Chrome (`docs/TABAGENT.md`).
+- **Node/TypeScript (`src/`)** — the Express dashboard and web app (port 3000),
+  a versioned JSON API (`src/apiV1.ts`) for split deployment, and the original
+  polling agent.
+- **Sidecars (`sidecars/`)** — fetch, renderer, a whatsmeow-based WhatsApp
+  sidecar, the Code Mode runner, Discord voice and a browser-research worker,
+  spoken to over local Unix sockets. Browser work goes through TabAgent in the
+  owner's Chrome (`docs/TABAGENT.md`).
 
 Other top-level dirs: `schema/` (prompt + wiki schemas), `skills/`
 (hot-reloadable triage/draft fragments), `wiki/` (the person wiki),
@@ -163,9 +224,9 @@ See [security notes](docs/SECURITY.md) and the
 
 ## Quickstart
 
-From a fresh clone to your first Discord approval card, with nothing sent.
-The smallest setup that produces a card is Gmail (via Composio) plus a Discord
-bot.
+From a fresh clone to your first approval card, with nothing sent. The
+smallest setup that produces a card is Gmail (via Composio) plus a Discord
+bot; add Slack, WhatsApp or the web app afterwards.
 
 **Prerequisites**
 
