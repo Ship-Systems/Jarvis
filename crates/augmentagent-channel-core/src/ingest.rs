@@ -769,16 +769,15 @@ mod tests {
         assert!(msg.contains(&format!("MessageId: {lookalike}\nThreadId: {lookalike}\n")), "{msg}");
     }
 
-    /// Known limits of the shared store rules, pinned rather than forked here:
-    /// an unlabelled or `password: value` secret passes, and a link slug that
-    /// contains `sk-` plus 16 slug characters is over-masked.
+    /// Known limit of the shared store rules, pinned rather than forked here:
+    /// an unlabelled or `password: value` secret passes.
     #[test]
     fn masking_limits_are_those_of_the_store_rules() {
         let mut e = email("m-1");
         e.body = "password: synthetic123\nhttps://example.com/risk-management-overview".into();
         let msg = ingest_user_message(&e, DecisionKind::Skip, None, None, &IngestTrigger::Triaged);
         assert!(msg.contains("password: synthetic123"), "{msg}");
-        assert!(msg.contains("https://example.com/ri[REDACTED]"), "{msg}");
+        assert!(msg.contains("https://example.com/risk-management-overview"), "{msg}");
     }
 
     #[test]
