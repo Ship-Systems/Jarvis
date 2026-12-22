@@ -14,9 +14,9 @@
 //!
 //! - **Bounded.** `workers` jobs run at once; up to `queue_capacity` more
 //!   wait. Beyond that a job is *dropped* — counted, logged (throttled) —
-//!   never parked and never blocking the caller. Ingest is best-effort; a
-//!   dropped journal entry returns when its `_version` bumps or via the
-//!   explicit backfill, and email triage must never stall on wiki writes.
+//!   never parked and never blocking the caller: email triage must never
+//!   stall on wiki writes. With a journal set (the CLI and daemon do), the
+//!   job is already stored and runs later instead; see [`durable`].
 //! - **Deduplicated.** A `message_id` already queued or running is dropped
 //!   silently (counted), which makes a replayed batch idempotent in-process.
 //! - **Coalesced index rebuild.** Completions set a per-root dirty flag; one
@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use augmentagent_store::{redact::mask, Email};
+use augmentagent_store::{redact::mask, Email, Store};
 use augmentagent_wiki::{with_page_lock, IdentityIndex, WikiLayout};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
@@ -37,6 +37,9 @@ use tracing::{debug, info, warn};
 use crate::decision::DecisionKind;
 use crate::prompt::sanitize_untrusted;
 use crate::reasoner::{ingest_opts, Reasoner, ReasonerError};
+
+mod durable;
+pub use durable::{replay_ingest_jobs, spawn_ingest_with_sources, spawn_ingest_with_sources_on};
 
 /// What the ingest call should know about the outcome of the surrounding flow.
 /// Drives the log.md entry and any commitment tracking.
@@ -69,6 +72,27 @@ pub enum IngestTrigger {
 }
 
 impl IngestTrigger {
+    pub const ALL: [IngestTrigger; 13] = [
+        Self::Triaged,
+        Self::Drafted,
+        Self::DryRunDrafted,
+        Self::Sent,
+        Self::GmailBulk,
+        Self::GmailOwnerReplied,
+        Self::Rejected,
+        Self::VoiceMemo,
+        Self::Meeting,
+        Self::Journal,
+        Self::ImessageHistory,
+        Self::WhatsappHistory,
+        Self::AppleNotes,
+    ];
+
+    /// The trigger a stored [`label`](Self::label) names.
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.label() == label)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Triaged => "triaged",
@@ -290,6 +314,8 @@ pub struct IngestStats {
     pub in_flight: usize,
     /// Refused because the pool was full (lifetime).
     pub dropped: usize,
+    /// Pool full, but the job is stored and will run later (lifetime).
+    pub deferred: usize,
     /// Refused because the same `message_id` was already queued/running.
     pub deduped: usize,
     /// Finished (ok or failed) — lifetime.
@@ -310,6 +336,7 @@ pub struct IngestPool {
     queued: AtomicUsize,
     in_flight: AtomicUsize,
     dropped: AtomicUsize,
+    deferred: AtomicUsize,
     deduped: AtomicUsize,
     completed: AtomicUsize,
     failed: AtomicUsize,
@@ -320,6 +347,10 @@ pub struct IngestPool {
     /// Wiki roots with a debounced rebuild already scheduled.
     rebuild_scheduled: Mutex<HashSet<PathBuf>>,
     last_drop_warn_ms: AtomicU64,
+    /// Where jobs are persisted; unset, ingest is in-memory only.
+    journal: OnceLock<Arc<Store>>,
+    /// Pause after a provider-side failure (stored jobs only).
+    hold: Mutex<durable::Hold>,
 }
 
 enum Admission {
@@ -340,6 +371,7 @@ impl IngestPool {
             queued: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
+            deferred: AtomicUsize::new(0),
             deduped: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
             failed: AtomicUsize::new(0),
@@ -348,6 +380,8 @@ impl IngestPool {
             active_ids: Mutex::new(HashSet::new()),
             rebuild_scheduled: Mutex::new(HashSet::new()),
             last_drop_warn_ms: AtomicU64::new(0),
+            journal: OnceLock::new(),
+            hold: Mutex::default(),
         }
     }
 
@@ -375,6 +409,7 @@ impl IngestPool {
             queued: self.queued.load(Ordering::SeqCst),
             in_flight: self.in_flight.load(Ordering::SeqCst),
             dropped: self.dropped.load(Ordering::SeqCst),
+            deferred: self.deferred.load(Ordering::SeqCst),
             deduped: self.deduped.load(Ordering::SeqCst),
             completed: self.completed.load(Ordering::SeqCst),
             failed: self.failed.load(Ordering::SeqCst),
@@ -413,7 +448,6 @@ impl IngestPool {
         let unfinished =
             self.queued.load(Ordering::SeqCst) + self.in_flight.load(Ordering::SeqCst);
         if unfinished >= self.config.queue_capacity + self.config.workers {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
             return Admission::Full;
         }
         ids.insert(message_id.to_string());
@@ -427,15 +461,21 @@ impl IngestPool {
     }
 
     fn finished(&self, message_id: &str) {
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        self.release(message_id);
+    }
+
+    /// Give the slot back without counting a completed ingest.
+    fn release(&self, message_id: &str) {
         self.active_ids
             .lock()
             .expect("ingest pool ids mutex poisoned")
             .remove(message_id);
-        self.completed.fetch_add(1, Ordering::SeqCst);
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn warn_dropped(&self, message_id: &str, trigger: &IngestTrigger) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
         let now = now_ms();
         let last = self.last_drop_warn_ms.load(Ordering::Relaxed);
         if now.saturating_sub(last) >= DROP_WARN_EVERY.as_millis() as u64
@@ -549,6 +589,35 @@ pub fn spawn_ingest_on<R>(
 ) where
     R: Reasoner + 'static,
 {
+    spawn_ingest_with_sources_on(
+        pool,
+        reasoner,
+        wiki_root,
+        schema,
+        email,
+        decision,
+        reason,
+        draft,
+        trigger,
+        Vec::new(),
+    );
+}
+
+/// The path without a journal: a job lives only as long as this process.
+#[allow(clippy::too_many_arguments)]
+fn spawn_in_memory<R>(
+    pool: Arc<IngestPool>,
+    reasoner: Arc<R>,
+    wiki_root: PathBuf,
+    schema: String,
+    email: Email,
+    decision: DecisionKind,
+    reason: Option<String>,
+    draft: Option<String>,
+    trigger: IngestTrigger,
+) where
+    R: Reasoner + 'static,
+{
     match pool.admit(&email.message_id) {
         Admission::Admitted => {}
         Admission::Duplicate => {
@@ -570,74 +639,105 @@ pub fn spawn_ingest_on<R>(
             .await
             .expect("ingest pool semaphore is never closed");
         pool.started();
-        let mut opts = ingest_opts(schema, wiki_root.clone());
-        if matches!(trigger, IngestTrigger::GmailBulk) {
-            opts.env.push(("AUGMENTAGENT_INGEST_BULK_MAIL".into(), "1".into()));
-        }
-        let mut user_msg = ingest_user_message(
-            &email,
+        let message_id = email.message_id.clone();
+        let run = Run {
+            wiki_root: wiki_root.clone(),
+            schema,
+            email,
             decision,
-            reason.as_deref(),
-            draft.as_deref(),
-            &trigger,
-        );
-        let (root, platform, from) =
-            (wiki_root.clone(), email.platform.clone(), email.from.clone());
-        let note = tokio::task::spawn_blocking(move || {
-            let index = IdentityIndex::build(&WikiLayout::new(root)).ok()?;
-            known_person_note(&index, &platform, &from).or_else(|| automated_sender_note(&platform, &from))
-        })
-        .await
-        .ok()
-        .flatten();
-        user_msg.push_str(note.as_deref().unwrap_or(""));
-        let started = SystemTime::now();
-        match reasoner.call(&opts, &user_msg).await {
-            Ok(reply) => {
-                if let Some(sink) = TOUCH_SINK.get().cloned() {
-                    let root = wiki_root.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        report_ingest_writes(&root, started, &*sink)
-                    })
-                    .await;
-                }
-                let first_line = reply.lines().next().unwrap_or("").trim();
-                debug!(
-                    message_id = %email.message_id,
-                    trigger = trigger.label(),
-                    reply = first_line,
-                    "wiki ingest ok"
-                );
-            }
-            Err(e) => {
-                pool.failed.fetch_add(1, Ordering::SeqCst);
-                if let Some(reasoner_error) = ReasonerError::find_in(&e)
-                    .filter(|reasoner_error| reasoner_error.is_provider_side())
-                {
-                    pool.provider_failed.fetch_add(1, Ordering::SeqCst);
-                    let kind = match reasoner_error {
-                        ReasonerError::RateLimited { .. } => "rate_limited",
-                        ReasonerError::Timeout { .. } => "timeout",
-                        ReasonerError::Unavailable { .. } => "unavailable",
-                        _ => unreachable!("provider-side reasoner error must have a typed kind"),
-                    };
-                    warn!(
-                        message_id = %email.message_id,
-                        trigger = trigger.label(),
-                        "wiki ingest lost: provider unavailable ({kind}); message not re-ingested"
-                    );
-                } else {
-                    warn!(
-                        message_id = %email.message_id,
-                        trigger = trigger.label(),
-                        "wiki ingest failed: {e:#}"
-                    );
-                }
-            }
-        }
-        pool.finished(&email.message_id);
+            reason,
+            draft,
+            trigger,
+            session_id: None,
+            note: None,
+        };
+        // Logged and counted inside; there is nothing to retry from here.
+        let _ = run_ingest(&pool, reasoner.as_ref(), run).await;
+        pool.finished(&message_id);
         pool.schedule_index_rebuild(wiki_root);
     });
+}
+
+/// One ingest call and what it needs.
+struct Run {
+    wiki_root: PathBuf,
+    schema: String,
+    email: Email,
+    decision: DecisionKind,
+    reason: Option<String>,
+    draft: Option<String>,
+    trigger: IngestTrigger,
+    /// Stable turn id of a stored job, so a retry finds its receipts.
+    session_id: Option<String>,
+    /// Extra guidance appended to the prompt.
+    note: Option<String>,
+}
+
+/// Call the model once, counting and logging a failure.
+async fn run_ingest<R: Reasoner>(pool: &IngestPool, reasoner: &R, run: Run) -> anyhow::Result<()> {
+    let Run { wiki_root, schema, email, decision, reason, draft, trigger, session_id, note: extra } = run;
+    let mut opts = ingest_opts(schema, wiki_root.clone());
+    opts.session_id = session_id;
+    if matches!(trigger, IngestTrigger::GmailBulk) {
+        opts.env.push(("AUGMENTAGENT_INGEST_BULK_MAIL".into(), "1".into()));
+    }
+    let mut user_msg =
+        ingest_user_message(&email, decision, reason.as_deref(), draft.as_deref(), &trigger);
+    let (root, platform, from) = (wiki_root.clone(), email.platform.clone(), email.from.clone());
+    let note = tokio::task::spawn_blocking(move || {
+        let index = IdentityIndex::build(&WikiLayout::new(root)).ok()?;
+        known_person_note(&index, &platform, &from).or_else(|| automated_sender_note(&platform, &from))
+    })
+    .await
+    .ok()
+    .flatten();
+    user_msg.push_str(note.as_deref().unwrap_or(""));
+    user_msg.push_str(extra.as_deref().unwrap_or(""));
+    let started = SystemTime::now();
+    match reasoner.call(&opts, &user_msg).await {
+        Ok(reply) => {
+            if let Some(sink) = TOUCH_SINK.get().cloned() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    report_ingest_writes(&wiki_root, started, &*sink)
+                })
+                .await;
+            }
+            let first_line = reply.lines().next().unwrap_or("").trim();
+            debug!(
+                message_id = %email.message_id,
+                trigger = trigger.label(),
+                reply = first_line,
+                "wiki ingest ok"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            pool.failed.fetch_add(1, Ordering::SeqCst);
+            if let Some(reasoner_error) =
+                ReasonerError::find_in(&e).filter(|reasoner_error| reasoner_error.is_provider_side())
+            {
+                pool.provider_failed.fetch_add(1, Ordering::SeqCst);
+                let kind = match reasoner_error {
+                    ReasonerError::RateLimited { .. } => "rate_limited",
+                    ReasonerError::Timeout { .. } => "timeout",
+                    ReasonerError::Unavailable { .. } => "unavailable",
+                    _ => unreachable!("provider-side reasoner error must have a typed kind"),
+                };
+                warn!(
+                    message_id = %email.message_id,
+                    trigger = trigger.label(),
+                    "wiki ingest failed: provider unavailable ({kind})"
+                );
+            } else {
+                warn!(
+                    message_id = %email.message_id,
+                    trigger = trigger.label(),
+                    "wiki ingest failed: {e:#}"
+                );
+            }
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -656,6 +656,16 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
     }
 }
 
+/// The stored message ids behind a [`batched_delta_email`], each with its own
+/// trust verdict.
+pub fn delta_message_ids(delta: &PollDelta) -> Vec<String> {
+    delta
+        .new_entries
+        .iter()
+        .map(|(idx, entry)| synthetic_imessage_email(&delta.conversation, *idx, entry).message_id)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1429,6 +1439,10 @@ mod tests {
         };
         let email = batched_delta_email(&delta);
         assert_eq!(email.message_id, "imessage:+14155550123:batch:6");
+        assert_eq!(
+            delta_message_ids(&delta),
+            ["imessage:+14155550123:5", "imessage:+14155550123:6"]
+        );
         assert!(email.body.contains("first") && email.body.contains("second"));
         assert_eq!(email.date, "2026-08-26T11:06:00-04:00");
         assert_eq!(email.platform, "imessage");
