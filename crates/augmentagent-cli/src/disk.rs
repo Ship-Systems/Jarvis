@@ -517,6 +517,9 @@ fn scan_build_procs() -> Option<ProcScan> {
                 .unwrap_or_default()
         };
         if std::fs::read(dir.join("environ")).is_err() || std::fs::read(dir.join("cmdline")).is_err() {
+            if process_exited(&dir) {
+                continue;
+            }
             match std::fs::read_to_string(dir.join("status")) {
                 Ok(status) => opaque.push(parse_opaque_status(&status)),
                 Err(_) if dir.exists() => return None,
@@ -540,6 +543,30 @@ fn scan_build_procs() -> Option<ProcScan> {
         });
     }
     Some(ProcScan { procs: out, opaque })
+}
+
+/// Has every thread of this process given up its address space? Such a process
+/// never runs user code again, so it cannot write build output, even though it
+/// stays listed until its parent reaps it. The kernel answers ESRCH for its
+/// `environ` from Linux 6.16 on; older kernels return an empty file instead.
+fn process_exited(proc_dir: &Path) -> bool {
+    exited_from(
+        &|| std::fs::read_dir(proc_dir.join("task"))?.map(|e| Ok(e?.file_name())).collect(),
+        &|tid| std::fs::read(proc_dir.join("task").join(tid).join("environ")).map(drop),
+    )
+}
+
+fn exited_from(
+    tasks: &dyn Fn() -> std::io::Result<Vec<std::ffi::OsString>>,
+    environ: &dyn Fn(&std::ffi::OsStr) -> std::io::Result<()>,
+) -> bool {
+    let Ok(checked) = tasks() else { return false };
+    let gone = |tid: &std::ffi::OsString| environ(tid).is_err_and(|e| {
+        e.raw_os_error() == Some(libc::ESRCH) || e.kind() == std::io::ErrorKind::NotFound
+    });
+    // Listing again catches a thread started by one that exited before its turn.
+    !checked.is_empty() && checked.iter().all(gone)
+        && tasks().is_ok_and(|now| now.iter().all(|tid| checked.contains(tid)))
 }
 
 /// A running cargo/rustc whose environment or command line this uid cannot
@@ -1808,6 +1835,53 @@ mod tests {
         // Every admitted path must be private, not just one.
         let mixed = tree(&[live_pin(), vec![("/srv", 0, 0o777)]].concat());
         assert!(!opaque_procs_ignorable(&[foreign_builder()], ME, &[PathBuf::from(PIN), PathBuf::from("/srv")], &mixed));
+    }
+
+    /// Since Linux 6.16 an exited process that is not reaped yet still has a
+    /// readable `comm` and `status` but refuses `environ` with ESRCH. Taking
+    /// that for an unreadable live build made any cargo/rustc caught exiting
+    /// fail admission with "cannot prove build target is idle".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exited_unreaped_build_does_not_block_the_idle_proof() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A symlink keeps the fixture's `comm` "cargo" without writing an executable.
+        let cargo = dir.path().join("cargo");
+        std::os::unix::fs::symlink("/bin/sh", &cargo).unwrap();
+        let mut child = std::process::Command::new(&cargo).args(["-c", "exit 0"]).spawn().unwrap();
+        let status = PathBuf::from(format!("/proc/{}/status", child.id()));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&status).unwrap().contains("State:\tZ") {
+            assert!(std::time::Instant::now() < until, "fixture never exited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(status.with_file_name("comm")).unwrap().trim(), "cargo");
+        let procs = build_procs_for(&[dir.path().join("target")]);
+        child.wait().unwrap();
+        assert!(procs.is_some(), "a dead process cannot be building");
+    }
+
+    #[test]
+    fn a_process_counts_as_exited_only_when_every_thread_has_no_address_space() {
+        use std::ffi::{OsStr, OsString};
+        use std::io::{Error, ErrorKind};
+        let gone = || Err(Error::from_raw_os_error(libc::ESRCH));
+        let tids = |ids: &[&str]| Ok(ids.iter().map(OsString::from).collect::<Vec<_>>());
+        assert!(exited_from(&|| tids(&["7"]), &|_| gone()));
+        assert!(exited_from(&|| tids(&["7", "8"]), &|t| if t == "8" { Err(ErrorKind::NotFound.into()) } else { gone() }),
+            "a thread reaped during the check is gone too");
+        // A leader that exited while another thread still runs can write.
+        assert!(!exited_from(&|| tids(&["7", "8"]), &|t| if t == "8" { Ok(()) } else { gone() }));
+        assert!(!exited_from(&|| tids(&["7"]), &|_| Err(ErrorKind::PermissionDenied.into())),
+            "an unreadable live build keeps the refusal");
+        assert!(!exited_from(&|| tids(&["7"]), &|_| Ok(())));
+        assert!(!exited_from(&|| Err(ErrorKind::PermissionDenied.into()), &|_: &OsStr| gone()));
+        assert!(!exited_from(&|| tids(&[]), &|_| gone()), "no thread seen proves nothing");
+        // A thread started while the others were being checked was never checked.
+        let calls = std::cell::Cell::new(0);
+        assert!(!exited_from(&|| { calls.set(calls.get() + 1); if calls.get() == 1 { tids(&["7"]) } else { tids(&["7", "9"]) } }, &|_| gone()));
     }
 
     #[test]
