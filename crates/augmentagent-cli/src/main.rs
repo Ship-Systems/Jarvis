@@ -3605,9 +3605,9 @@ const _: () = assert!(augmentagent_phone::runtime::SHUTDOWN_BUDGET.as_secs() < D
 /// Join the daemon's tasks, bounding only the stop (#1071). Until `shutdown` fires the join is
 /// unbounded — the runners are the daemon's lifetime, and only a dead critical runner ends it
 /// (see [`track_critical`]). Once it fires, letting a cancelled runner return drops its
-/// `ProcessGroup`, which retires that call's marker; a runner wedged in a call that never returns must not hold the stop open, so
-/// the budget expires and the next start's orphan pass clears what was left. One budget covers
-/// the whole drain deliberately: it bounds the stop, which is what `TimeoutStopSec` measures —
+/// `ProcessGroup`, which retires that call's marker; a runner wedged in a call that never
+/// returns must not hold the stop open, so the budget expires and the next start's orphan pass
+/// clears what was left. One budget covers the whole drain deliberately: it bounds the stop, which is what `TimeoutStopSec` measures —
 /// per-task budgets would multiply into a wait systemd would SIGKILL.
 async fn drain_daemon_tasks<T: Into<Tracked>>(
     tasks: Vec<T>,
@@ -3629,13 +3629,19 @@ async fn drain_daemon_tasks<T: Into<Tracked>>(
 struct Tracked {
     at: &'static std::panic::Location<'static>,
     handle: tokio::task::JoinHandle<Result<()>>,
-    critical: bool,
+    critical: Option<Critical>,
+}
+
+/// What to tell the owner, and where, when a critical task is gone and stays gone.
+struct Critical {
+    what: &'static str,
+    notices: Arc<dyn ApprovalBroker>,
 }
 
 impl From<tokio::task::JoinHandle<Result<()>>> for Tracked {
     #[track_caller]
     fn from(handle: tokio::task::JoinHandle<Result<()>>) -> Self {
-        Self { at: std::panic::Location::caller(), handle, critical: false }
+        Self { at: std::panic::Location::caller(), handle, critical: None }
     }
 }
 
@@ -3643,19 +3649,42 @@ impl From<tokio::task::JoinHandle<Result<()>>> for Tracked {
 /// as an error and the daemon keeps serving everything else.
 #[track_caller]
 fn track(tasks: &mut Vec<Tracked>, handle: tokio::task::JoinHandle<Result<()>>) {
-    tasks.push(Tracked { at: std::panic::Location::caller(), handle, critical: false });
+    tasks.push(Tracked { at: std::panic::Location::caller(), handle, critical: None });
 }
 
 /// Keep a task the daemon must not run without: the owner relies on it and nothing else would
 /// show that it is gone. Its error or panic stops the daemon so the service manager restarts it.
 #[track_caller]
-fn track_critical(tasks: &mut Vec<Tracked>, handle: tokio::task::JoinHandle<Result<()>>) {
-    tasks.push(Tracked { at: std::panic::Location::caller(), handle, critical: true });
+fn track_critical(
+    tasks: &mut Vec<Tracked>,
+    what: &'static str,
+    notices: &Arc<dyn ApprovalBroker>,
+    handle: tokio::task::JoinHandle<Result<()>>,
+) {
+    tasks.push(Tracked { at: std::panic::Location::caller(), handle, critical: Some(Critical { what, notices: Arc::clone(notices) }) });
 }
 
-/// A critical task that dies sooner than this is only logged: a restart would meet the same
-/// failure, and `Restart=on-failure` would bounce every channel every few seconds for good.
+/// A critical task that dies sooner than this is only logged and reported: a restart would meet
+/// the same failure, and `Restart=on-failure` would bounce every channel every few seconds for good.
 const CRITICAL_MIN_UPTIME: Duration = Duration::from_secs(10 * 60);
+
+/// Tell the owner a critical task is gone until the next restart. Posts straight to the approvals
+/// channel, not through the owner-alert queue, whose own loop may be the task that died. One
+/// attempt, off to the side so a slow Discord cannot delay supervision. The error text stays in
+/// the log because it can quote private data.
+fn report_stopped(Critical { what, notices }: Critical) {
+    let post = tokio::spawn(async move {
+        let body = "It failed soon after the daemon started, so it was not restarted automatically. \
+                    It stays off until the daemon restarts. The daemon log has the error.";
+        tokio::time::timeout(Duration::from_secs(30), notices.post_digest(&format!("{what} stopped"), body)).await
+    });
+    tokio::spawn(async move {
+        match post.await {
+            Ok(Ok(Ok(()))) => {}
+            failed => error!("could not tell the owner that {what:?} stopped: {failed:?}"),
+        }
+    });
+}
 
 /// The drain itself: `Ok` with the spawn sites (`file:line`) of tasks still
 /// running when the budget expired, empty when everything stopped in time.
@@ -3684,14 +3713,17 @@ async fn drain_and_name(tasks: Vec<Tracked>, shutdown: CancellationToken, budget
             _ = shutdown.cancelled() => break,
         };
         let Err(error) = result else { continue };
-        let fatal = critical && started.elapsed() >= CRITICAL_MIN_UPTIME;
-        error!(task = %name(at), critical, stopping_daemon = fatal, "daemon task died: {error:#}");
+        let fatal = critical.is_some() && started.elapsed() >= CRITICAL_MIN_UPTIME;
+        error!(task = %name(at), critical = critical.is_some(), stopping_daemon = fatal, "daemon task died: {error:#}");
         let error = error.context(format!("daemon task {} died", name(at)));
         if fatal {
             failure = Some(error);
             shutdown.cancel();
         } else {
             survived.get_or_insert(error);
+            if let Some(critical) = critical {
+                report_stopped(critical);
+            }
         }
     }
     let drain = async {
@@ -5013,7 +5045,7 @@ async fn main() -> Result<()> {
                             as Arc<dyn augmentagent_channel_email::ScheduledPlatformSender>);
                     }
                     let sd = shutdown.clone();
-                    track_critical(&mut tasks, tokio::spawn(async move { engine.run(sd).await }));
+                    track_critical(&mut tasks, "Scheduled email sends", &broker, tokio::spawn(async move { engine.run(sd).await }));
                 }
                 None => warn!(
                     "COMPOSIO_API_KEY not set and no approver; scheduled sends will not fire"
@@ -5028,7 +5060,7 @@ async fn main() -> Result<()> {
             if let Some(gmail_ch) = gmail_ch {
                 let sd = shutdown.clone();
                 let gmail_arc = Arc::new(gmail_ch);
-                track(&mut tasks, tokio::spawn(async move { gmail_arc.run_arc(sd).await }));
+                track_critical(&mut tasks, "Gmail polling", &broker, tokio::spawn(async move { gmail_arc.run_arc(sd).await }));
             }
             if let Some(li) = linkedin_ch {
                 let sd = shutdown.clone();
@@ -5364,7 +5396,7 @@ async fn main() -> Result<()> {
                 let alert_store=Arc::clone(&store);
                 let alert_broker=Arc::clone(&broker);
                 let alert_shutdown=shutdown.clone();
-                track_critical(&mut tasks, tokio::spawn(async move {
+                track_critical(&mut tasks, "Owner alerts", &broker, tokio::spawn(async move {
                     augmentagent_approval_discord::owner_alerts::run(alert_store,alert_broker,alert_shutdown).await;
                     Ok(())
                 }));
@@ -5380,7 +5412,7 @@ async fn main() -> Result<()> {
                 }
                 let sd = shutdown.clone();
                 let nudge_for_task = Arc::clone(&nudge);
-                track_critical(&mut tasks, tokio::spawn(async move { nudge_for_task.run(sd).await }));
+                track_critical(&mut tasks, "Approval reminders", &broker, tokio::spawn(async move { nudge_for_task.run(sd).await }));
 
                 // #104 — /loop scheduled-task scheduler. Runs each due loop's
                 // stored prompt through the wiki-ask reasoner and posts the
@@ -5469,7 +5501,7 @@ async fn main() -> Result<()> {
                                 })),
                         );
                         let sd = shutdown.clone();
-                        track_critical(&mut tasks, tokio::spawn(async move { loops.run(sd).await }));
+                        track_critical(&mut tasks, "The /loop scheduler", &broker, tokio::spawn(async move { loops.run(sd).await }));
                     }
                     _ => {
                         info!(
@@ -26771,6 +26803,25 @@ async fn a_wedged_runner_cannot_hold_the_stop_open_past_the_budget() {
     assert!(drain_daemon_tasks(failed, CancellationToken::new(), DRAIN_BUDGET).await.is_err());
 }
 
+/// Records the notices the supervisor posts itself.
+#[cfg(test)]
+#[derive(Default)]
+struct NoticeRecorder(std::sync::Mutex<Vec<String>>);
+#[cfg(test)]
+#[async_trait::async_trait]
+impl ApprovalBroker for NoticeRecorder {
+    async fn post_approval(&self, _: &str, _: &augmentagent_store::Email, _: &str) -> Result<(), augmentagent_approval_discord::ApprovalError> {
+        Ok(())
+    }
+    async fn post_flag_notice(&self, _: &augmentagent_store::Email, _: &str) -> Result<(), augmentagent_approval_discord::ApprovalError> {
+        Ok(())
+    }
+    async fn post_digest(&self, title: &str, body: &str) -> Result<(), augmentagent_approval_discord::ApprovalError> {
+        self.0.lock().unwrap().push(format!("{title}\n{body}"));
+        Ok(())
+    }
+}
+
 /// The join used to await tasks in spawn order, so the first one that runs until shutdown hid
 /// every later error and panic: the daemon stayed "active" with, say, no owner alerts.
 #[cfg(test)]
@@ -26788,8 +26839,10 @@ async fn a_critical_task_that_dies_behind_a_running_one_stops_the_daemon_by_name
             flag.store(true, Ordering::SeqCst);
             Ok(())
         }));
+        let recorder = Arc::new(NoticeRecorder::default());
+        let notices: Arc<dyn ApprovalBroker> = recorder.clone();
         let failed_line = line!() + 1;
-        track_critical(&mut tasks, tokio::spawn(async move {
+        track_critical(&mut tasks, "Synthetic work", &notices, tokio::spawn(async move {
             tokio::time::sleep(CRITICAL_MIN_UPTIME).await;
             if panics { panic!("synthetic panic") }
             Err(anyhow::anyhow!("synthetic error"))
@@ -26801,6 +26854,7 @@ async fn a_critical_task_that_dies_behind_a_running_one_stops_the_daemon_by_name
         assert!(error.contains(if panics { "synthetic panic" } else { "synthetic error" }), "{error}");
         assert!(shutdown.is_cancelled(), "the other runners must be told to stop");
         assert!(unwound.load(Ordering::SeqCst), "and must get the drain budget to unwind");
+        assert!(recorder.0.lock().unwrap().is_empty(), "the restart brings it back: nothing to report");
     }
 }
 
@@ -26810,6 +26864,8 @@ async fn a_critical_task_that_dies_behind_a_running_one_stops_the_daemon_by_name
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn optional_or_early_failures_and_finished_one_shots_leave_the_daemon_running() {
     let shutdown = CancellationToken::new();
+    let recorder = Arc::new(NoticeRecorder::default());
+    let notices: Arc<dyn ApprovalBroker> = recorder.clone();
     let mut tasks = Vec::new();
     track(&mut tasks, tokio::spawn(async { Ok(()) }));
     track(&mut tasks, tokio::spawn(async { Err(anyhow::anyhow!("optional error")) }));
@@ -26817,7 +26873,7 @@ async fn optional_or_early_failures_and_finished_one_shots_leave_the_daemon_runn
         tokio::time::sleep(CRITICAL_MIN_UPTIME * 2).await;
         panic!("optional panic")
     }));
-    track_critical(&mut tasks, tokio::spawn(async {
+    track_critical(&mut tasks, "Synthetic work", &notices, tokio::spawn(async {
         tokio::time::sleep(CRITICAL_MIN_UPTIME - Duration::from_secs(1)).await;
         Err(anyhow::anyhow!("critical, but failing at every start"))
     }));
@@ -26826,6 +26882,10 @@ async fn optional_or_early_failures_and_finished_one_shots_leave_the_daemon_runn
     let drain = tokio::spawn(drain_daemon_tasks(tasks, shutdown.clone(), DRAIN_BUDGET));
     tokio::time::sleep(CRITICAL_MIN_UPTIME * 3).await;
     assert!(!drain.is_finished() && !shutdown.is_cancelled());
+    let posted = recorder.0.lock().unwrap().clone();
+    assert_eq!(posted.len(), 1, "one notice for the critical task, none for optional ones: {posted:?}");
+    assert!(posted[0].contains("Synthetic work"), "{posted:?}");
+    assert!(!posted[0].contains("failing at every start"), "raw error text stays in the log: {posted:?}");
     shutdown.cancel();
     drain.await.unwrap().expect("a requested stop is clean; the failures were already logged");
 }
