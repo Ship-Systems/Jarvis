@@ -58,10 +58,9 @@ pub fn suggest_merges_report(
         let merge = crate::execute_person_merge(Some(wiki_root), store, &stub_slug, &candidate_slug, false)?;
         let (inbound, payload, draft) = crate::build_identity_merge_card(&merge);
         crate::record_identity_merge_proposal(store, &inbound, &payload, &draft)?;
-        let (signal, evidence) = if merge.text_match.is_empty() {
-            ("shared_identity", json!(merge.shared_identities))
-        } else {
-            ("body_text", json!(merge.text_match))
+        let (signal, evidence) = match merge.shown.match_evidence {
+            Some(crate::MatchEvidence::Body) => ("body_text", json!(merge.shown.matched)),
+            _ => ("shared_identity", json!(merge.shared_identities)),
         };
         suggestions.push(json!({
             "handle": stub_slug,
@@ -69,7 +68,7 @@ pub fn suggest_merges_report(
             "candidate_slug": merge.into,
             "signal": signal,
             "evidence": evidence,
-            "would_lose": merge.would_lose,
+            "left_behind": merge.shown.left_behind,
         }));
     }
 

@@ -539,21 +539,20 @@ pub struct StubMergeResult {
     pub changed: bool,
     /// Platforms / sections the merge actually filled on the target.
     pub moved: Vec<String>,
-    /// What the stub holds that `content` does not, by field or section name
+    /// What the stub holds that `content` does not (#3656), by field or section name
     /// only: this reaches approval cards, so it never quotes the page. The
     /// caller must not delete the stub unless this is empty.
-    pub would_lose: Vec<String>,
+    pub left_behind: Vec<String>,
 }
 
 /// Fold an auto-created contact stub (`<name>_at_contact.md`, produced by the
 /// contacts / iMessage backfills) into a canonical person page, as one pure
-/// string transform. Moves everything those writers put on a stub — list-valued
-/// identities (`MULTI_VALUED`), the address, `## Profile` rows and `## Source`
-/// provenance lines — via the same fill-blanks `merge_person_page` path, and
-/// appends a `Merged from …` provenance line. An owner's `do_not_contact: true`
+/// string transform. Moves every identity, the `## Profile` rows and the
+/// `## Source` provenance lines via the same fill-blanks `merge_person_page`
+/// path, and appends a `Merged from …` provenance line. An owner's `do_not_contact: true`
 /// moves too, and is never cleared on the target.
 ///
-/// Whatever else the stub holds is named in `would_lose`, and the caller must
+/// Whatever else the stub holds is named in `left_behind`, and the caller must
 /// then refuse. Deleting the stub file and repointing `identity_phone` are the
 /// caller's IO (`person merge` in the CLI) — this module never touches disk.
 ///
@@ -565,6 +564,16 @@ pub fn merge_stub_into(target_src: &str, stub_src: &str, stub_slug: &str) -> Stu
             for v in extract_list_values(fm_inner, plat) {
                 patch = patch.identity(*plat, v);
             }
+        }
+    }
+    let front = front_matter_map(stub_src).unwrap_or_default();
+    for (plat, value) in front.get("identities").and_then(Value::as_mapping).into_iter().flatten() {
+        let Some(plat) = plat.as_str().filter(|p| !MULTI_VALUED.contains(p) && *p != "address") else {
+            continue;
+        };
+        let ids = value.as_sequence().map_or(std::slice::from_ref(value), Vec::as_slice);
+        for id in ids.iter().filter_map(scalar) {
+            patch = patch.identity(plat, id);
         }
     }
     for (section, line) in body_lines(stub_src) {
@@ -586,7 +595,7 @@ pub fn merge_stub_into(target_src: &str, stub_src: &str, stub_slug: &str) -> Stu
     }
     StubMergeResult {
         changed: content != target_src,
-        would_lose: lost_by_merge(stub_src, &content),
+        left_behind: lost_by_merge(stub_src, &content),
         content,
         moved,
     }
@@ -594,11 +603,13 @@ pub fn merge_stub_into(target_src: &str, stub_src: &str, stub_slug: &str) -> Stu
 
 const DO_NOT_CONTACT: &str = "do_not_contact";
 
-/// Top-level keys a deleted stub may take with it: page bookkeeping, and
+/// Top-level keys that never hold up a merge (#3656): page bookkeeping, and
 /// values the nightly jobs recompute for the surviving page. `updated` is
-/// carried forward by the caller.
-const REBUILT_KEYS: &[&str] =
-    &["key", "created", "updated", "migrated", "tags_computed", "strength"];
+/// carried forward by the caller. The owner's own `tags_user` is not here.
+const BOOKKEEPING_KEYS: &[&str] = &[
+    "kind", "type", "key", "name", "created", "updated", "migrated", "strength", "tags",
+    "tag_evidence", "tags_computed",
+];
 
 fn front_matter_map(page: &str) -> Option<Mapping> {
     match split_frontmatter(page) {
@@ -640,11 +651,9 @@ fn lost_by_merge(stub: &str, merged: &str) -> Vec<String> {
     let mut lost: Vec<String> = Vec::new();
     for (key, value) in &from {
         let name = key.as_str().unwrap_or("a non-text key");
-        let droppable = REBUILT_KEYS.contains(&name)
+        let droppable = BOOKKEEPING_KEYS.contains(&name)
             || is_blank(value)
-            || (name == DO_NOT_CONTACT && value.as_bool() == Some(false))
-            || (matches!(name, "kind" | "type")
-                && value.as_str().is_some_and(|v| v.eq_ignore_ascii_case("person")));
+            || (name == DO_NOT_CONTACT && value.as_bool() == Some(false));
         if droppable || into.get(key) == Some(value) {
             continue;
         }
@@ -661,7 +670,7 @@ fn lost_by_merge(stub: &str, merged: &str) -> Vec<String> {
             "## Source" => kept.iter().any(|(_, l)| *l == line),
             _ => kept.contains(&(section, line)),
         };
-        if carried || matches!(line, "## Profile" | "## Source") {
+        if carried {
             continue;
         }
         let what = match parse_row(line) {
@@ -730,8 +739,8 @@ fn is_blank(v: &Value) -> bool {
     }
 }
 
-/// Every non-blank body line, trimmed, with the `## ` heading it sits under
-/// (a heading sits under itself). The page's own `# Title` is left out.
+/// Every non-blank body line, trimmed, with the `## ` heading it sits under.
+/// The headings themselves and the page's own `# Title` are left out.
 fn body_lines(page: &str) -> Vec<(&str, &str)> {
     let body = split_frontmatter(page).map_or(page, |(_, off)| &page[off + "---".len()..]);
     let (mut section, mut titled) = ("", false);
@@ -743,6 +752,7 @@ fn body_lines(page: &str) -> Vec<(&str, &str)> {
         }
         if line.starts_with("## ") {
             section = line;
+            continue;
         }
         out.push((section, line));
     }
@@ -1389,7 +1399,7 @@ mod tests {
     }
 
     #[test]
-    fn stub_merge_carries_do_not_contact_and_never_clears_it() {
+    fn merge_keeps_do_not_contact_from_either_page() {
         let no = "do_not_contact: true\n";
         let set = |page: &str, line: &str| page.replacen("---\n\n#", &format!("{line}---\n\n#"), 1);
         for target in [
@@ -1401,23 +1411,22 @@ mod tests {
             let r = merge_stub_into(&target, &stub_with(no, ""), "jane_at_contact");
             assert!(flagged(&r.content), "{}", r.content);
             assert_eq!(r.content.matches("do_not_contact").count(), 1, "{}", r.content);
-            assert!(r.would_lose.is_empty(), "{:?}", r.would_lose);
+            assert!(r.left_behind.is_empty(), "{:?}", r.left_behind);
         }
         // Neither an unflagged stub nor an explicit `false` clears the target.
         for front in ["", "do_not_contact: false\n"] {
             let r = merge_stub_into(&set(CANON, no), &stub_with(front, ""), "jane_at_contact");
             assert!(flagged(&r.content), "{}", r.content);
-            assert!(r.would_lose.is_empty(), "{:?}", r.would_lose);
+            assert!(r.left_behind.is_empty(), "{:?}", r.left_behind);
         }
         assert!(!flagged(&merge_stub_into(CANON, &stub_with("", ""), "j_at_contact").content));
     }
 
     #[test]
-    fn stub_merge_names_everything_it_would_lose_without_quoting_it() {
+    fn stub_merge_names_everything_it_left_behind_without_quoting_it() {
         let cases = [
             ("aliases: [Janey]\n", "", "aliases"),
             ("household: [sam-doe]\n", "", "household"),
-            ("tags: [friend]\n", "", "tags"),
             ("tags_user: [romantic]\n", "", "tags_user"),
             ("cadence: weekly\n", "", "cadence"),
             ("close: true\n", "", "close"),
@@ -1429,19 +1438,14 @@ mod tests {
         ];
         for (front, body, want) in cases {
             let r = merge_stub_into(CANON, &stub_with(front, body), "jane_at_contact");
-            assert_eq!(r.would_lose, vec![want.to_string()], "{front}{body}");
-        }
-        for (platform, id) in [("linkedin", "jane-doe"), ("telegram", "['55501']"), ("imessage2", "x")] {
-            let stub = stub_with("", "").replace("  phone:", &format!("  {platform}: {id}\n  phone:"));
-            let r = merge_stub_into(CANON, &stub, "jane_at_contact");
-            assert_eq!(r.would_lose, vec![format!("{platform} identity")]);
+            assert_eq!(r.left_behind, vec![want.to_string()], "{front}{body}");
         }
         // A short code is not stored as an identity (#3183), so it is a loss.
         let short = stub_with("", "").replacen("- \"+15550000001\"", "- \"29694\"", 1);
-        assert_eq!(merge_stub_into(CANON, &short, "j_at_contact").would_lose, ["imessage identity"]);
+        assert_eq!(merge_stub_into(CANON, &short, "j_at_contact").left_behind, ["imessage identity"]);
         let above = stub_with("", "").replace("# Jane\n", "# Jane\n\nMet at a secret place.\n");
         assert_eq!(
-            merge_stub_into(CANON, &above, "j_at_contact").would_lose,
+            merge_stub_into(CANON, &above, "j_at_contact").left_behind,
             ["body text above the first section"]
         );
     }
@@ -1450,28 +1454,54 @@ mod tests {
     fn stub_merge_does_not_call_a_fact_the_target_already_has_lost() {
         let target = CANON.replace("---\n\n#", "tags_user: [friend]\n---\n\n#").replace("  phone:", "  linkedin: jane-doe\n  phone:");
         let stub = stub_with("tags_user: [friend]\ntags: []\n", "").replace("  phone:", "  linkedin: jane-doe\n  phone:");
-        assert!(merge_stub_into(&target, &stub, "j_at_contact").would_lose.is_empty());
-        // Derived or bookkeeping fields are rebuilt for the surviving page.
-        let derived = "key: jane_at_contact\ntype: Person\ncreated: 2026-01-01\nupdated: 2026-08-25\nmigrated: 2026-06-01\ntags_computed: 2026-08-01\nstrength:\n  score: 12\n  computed: 2026-08-01\n";
-        assert!(merge_stub_into(CANON, &stub_with(derived, ""), "j_at_contact").would_lose.is_empty());
+        assert!(merge_stub_into(&target, &stub, "j_at_contact").left_behind.is_empty());
+    }
+
+    #[test]
+    fn bookkeeping_differences_do_not_block_a_merge() {
+        let front = "key: jane_at_contact\ntype: Person\nname: Janet D\ncreated: 2026-01-01\nupdated: 2026-08-25\nmigrated: 2026-06-01\ntags: [friend]\ntag_evidence:\n  friend: [\"m-1\"]\ntags_computed: 2026-08-01\nstrength:\n  score: 12\n  computed: 2026-08-01\n";
+        let r = merge_stub_into(CANON, &stub_with(front, "\n## Tone\n\n## Commitments\n"), "j_at_contact");
+        assert!(r.left_behind.is_empty(), "{:?}", r.left_behind);
+        assert!(!r.content.contains("friend"), "classifier tags are recomputed, not copied");
+    }
+
+    #[test]
+    fn stub_merge_carries_every_other_identity_filling_blanks_only() {
+        let ids = "  linkedin: jane-doe\n  discord: \"123456789012345678\"\n  telegram: [\"55501\"]\n  slack: U0001\n  phone:";
+        let stub = stub_with("", "").replace("  phone:", ids);
+        let r = merge_stub_into(CANON, &stub, "jane_at_contact");
+        assert!(r.left_behind.is_empty(), "{:?}\n{}", r.left_behind, r.content);
+        let keys = crate::identity::identity_keys(&r.content);
+        for key in crate::identity::identity_keys(&stub) {
+            assert!(keys.contains(&key), "{key} missing:\n{}", r.content);
+        }
+        assert!(!merge_stub_into(&r.content, &stub, "jane_at_contact").changed, "idempotent");
+        // The target holds another account, or the stub two for a field that
+        // is written as one: the value that did not fit is named.
+        let own = CANON.replace("  phone:", "  linkedin: j-doe\n  phone:");
+        let r = merge_stub_into(&own, &stub, "jane_at_contact");
+        assert!(r.content.contains("  linkedin: j-doe\n"), "{}", r.content);
+        assert_eq!(r.left_behind, ["linkedin identity"]);
+        let two = stub.replace("[\"55501\"]", "[\"55501\", \"55502\"]");
+        assert_eq!(merge_stub_into(CANON, &two, "j_at_contact").left_behind, ["telegram identity"]);
     }
 
     #[test]
     fn stub_merge_refuses_front_matter_it_cannot_read() {
         let broken = stub_with("aliases: [one,\n", "");
         assert_eq!(
-            merge_stub_into(CANON, &broken, "j_at_contact").would_lose,
+            merge_stub_into(CANON, &broken, "j_at_contact").left_behind,
             ["front matter that does not parse"]
         );
         let bad_target = CANON.replace("kind: person\n", "kind: person\naliases: [one,\n");
         assert_eq!(
-            merge_stub_into(&bad_target, &stub_with("", ""), "j_at_contact").would_lose,
+            merge_stub_into(&bad_target, &stub_with("", ""), "j_at_contact").left_behind,
             ["everything: the merged page's front matter would not parse"]
         );
     }
 
     #[test]
-    fn stub_merge_carries_profile_rows_and_address_fill_blanks_only() {
+    fn merge_carries_profile_rows_without_overwriting() {
         let stub = merge_person_page(
             None,
             &PersonPatch::new()
@@ -1485,7 +1515,7 @@ mod tests {
         )
         .content;
         let r = merge_stub_into(CANON, &stub, "jane_at_contact");
-        assert!(r.would_lose.is_empty(), "{:?}", r.would_lose);
+        assert!(r.left_behind.is_empty(), "{:?}", r.left_behind);
         assert!(r.content.contains("- **Company:** Acme"), "{}", r.content);
         assert!(r.content.contains("  address: 1 Main St, Anytown"), "{}", r.content);
         // The target's own rows win. A differing Phone row is not a loss (the
@@ -1493,7 +1523,7 @@ mod tests {
         let own = CANON.replace("## Source", "## Profile\n\n- **Phone:** +15550000001\n- **Company:** Initech\n\n## Source");
         let r = merge_stub_into(&own, &stub, "jane_at_contact");
         assert!(r.content.contains("- **Company:** Initech") && !r.content.contains("** Acme"));
-        assert_eq!(r.would_lose, ["Profile row `Company`"]);
+        assert_eq!(r.left_behind, ["Profile row `Company`"]);
     }
 
     /// `updated:` after `identities:` is what `bump_updated` leaves behind.

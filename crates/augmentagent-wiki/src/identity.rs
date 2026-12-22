@@ -407,11 +407,20 @@ fn page_slug(raw: &str) -> String {
 fn parse_front_matter(path: &Path) -> anyhow::Result<(FrontMatter, Option<String>)> {
     let raw = fs::read_to_string(path)?;
     let fm = front_matter(path, &raw)?;
-    let name = match &fm.name {
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        _ => first_heading(&raw),
-    };
+    let name = display_name(&fm, &raw);
     Ok((fm, name))
+}
+
+fn display_name(fm: &FrontMatter, page: &str) -> Option<String> {
+    match &fm.name {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => first_heading(page),
+    }
+}
+
+/// A page's display name as [`PersonPage::name`] reads it.
+pub fn page_name(page: &str) -> Option<String> {
+    display_name(&front_matter(Path::new("(page text)"), page).unwrap_or_default(), page)
 }
 
 /// The normalized identities in a page's `identities:` front matter, and

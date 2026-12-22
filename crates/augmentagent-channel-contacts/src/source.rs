@@ -348,7 +348,7 @@ mod tests {
         let stub = std::fs::read_to_string(l.people_dir().join("jane_doe_at_contact.md")).unwrap();
         let target = "---\nkind: person\nidentities:\n  phone: [\"+14155552671\"]\n---\n\n# Jane\n";
         let merged = augmentagent_wiki::crm::merge_stub_into(target, &stub, "jane_doe_at_contact");
-        assert!(merged.would_lose.is_empty(), "{:?}\n{stub}", merged.would_lose);
+        assert!(merged.left_behind.is_empty(), "{:?}\n{stub}", merged.left_behind);
         assert!(merged.content.contains("- **Birthday:** 1990-01-02"), "{}", merged.content);
     }
 

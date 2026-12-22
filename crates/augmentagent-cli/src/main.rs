@@ -2012,7 +2012,7 @@ enum PersonOp {
     /// (fill-blanks via `merge_person_page`) and `do_not_contact`, delete the
     /// stub, and repoint `identity_phone` rows so future syncs resolve to the
     /// surviving page. Dry-run JSON report by default; `--apply` writes, and
-    /// refuses when `would_lose` names anything the stub holds beyond that.
+    /// refuses when `left_behind` names anything the stub holds beyond that.
     Merge {
         /// Slug of the stub to fold in (must end in `_at_contact`).
         from: String,
@@ -17375,6 +17375,9 @@ impl ReplyApprover {
         action_id: &str,
         action: augmentagent_store::ActionWithEmail,
     ) -> ApprovalActionOutcome {
+        if let Some(outcome) = Self::recheck_identity_merge(store, wiki_root, action_id, &action) {
+            return outcome;
+        }
         // CAS `pending → sending` before ANY write — the wiki's or this row's:
         // a double-click must not run the merge twice (the second would fail on
         // the deleted stub), nor a racing Skip reject one that ran.
@@ -17419,6 +17422,47 @@ impl ReplyApprover {
                 ApprovalActionOutcome::Failed { message: msg }
             }
         }
+    }
+
+    /// #3656 — the answer on the card is for the pages it described. If they
+    /// now say something else the card is retired (`superseded` is not
+    /// "settled", so the next scan raises a fresh one). If they still hold
+    /// something the merge would lose, the card stays up for when they don't.
+    /// `None`: go ahead, or leave the failure to the merge itself to report.
+    fn recheck_identity_merge(
+        store: &Store,
+        wiki_root: Option<&Path>,
+        action_id: &str,
+        action: &augmentagent_store::ActionWithEmail,
+    ) -> Option<ApprovalActionOutcome> {
+        let raw = action.action.original_body.as_deref()?;
+        let card: IdentityMergePayload = serde_json::from_str(raw).ok()?;
+        let (from, into) = (&card.stub_slug, &card.candidate_slug);
+        let now = execute_person_merge(wiki_root, store, from, into, false).ok()?.shown;
+        if card.shown.as_ref() != Some(&now) {
+            let reason = "superseded: these pages changed after the card was posted, so nothing \
+                          was merged. The next scan raises a new card if they still match.";
+            return Some(
+                match store.try_resolve_action(
+                    action_id,
+                    ActionStatus::Superseded,
+                    decision_source(),
+                    Some(reason),
+                ) {
+                    Ok(_) => Self::resolved_outcome(store, action_id),
+                    Err(e) => ApprovalActionOutcome::Failed {
+                        message: format!("identity merge: retiring an outdated card failed: {e}"),
+                    },
+                },
+            );
+        }
+        (!now.left_behind.is_empty()).then(|| ApprovalActionOutcome::Failed {
+            message: format!(
+                "identity merge: nothing was changed. Deleting {from}.md would lose {}. Move that \
+                 to {into}.md or remove it from the stub, or Skip.",
+                now.left_behind.join(", "),
+            ),
+        })
     }
 
     /// #927 — Skip: no draft to delete and no platform to tell, so all it owes
@@ -19628,11 +19672,11 @@ fn execute_person_merge(
     let mut repointed = 0usize;
     if apply {
         anyhow::ensure!(
-            merged.would_lose.is_empty(),
+            merged.left_behind.is_empty(),
             "refusing to merge '{from}' into '{into}': deleting the stub would lose {}. Move \
              that to people/{into}.md or remove it from the stub, then merge again. Nothing was \
              changed.",
-            merged.would_lose.join(", "),
+            merged.left_behind.join(", "),
         );
         if merged.changed || bumped {
             replace_page(&into_path, &content)
@@ -19645,18 +19689,18 @@ fn execute_person_merge(
     type Keys = std::collections::BTreeSet<augmentagent_wiki::IdentityKey>;
     let as_text = |keys: Keys| keys.iter().map(ToString::to_string).collect::<Vec<_>>();
     let keys = |src: &str| augmentagent_wiki::identity_keys(src).into_iter().collect::<Keys>();
-    let front_matter_match = as_text(&keys(&stub_src) & &keys(&target_src));
-    let text_match = if front_matter_match.is_empty() {
-        as_text(&page_merge_signals(from, &stub_src) & &page_merge_signals(into, &target_src))
-    } else {
-        Vec::new()
+    // A page named after a phone number names that person's number.
+    let own = |slug: &str, src: &str| {
+        &keys(src) | &augmentagent_wiki::normalize_identity("phone", slug).into_iter().collect()
     };
+    let mut match_evidence = Some(MatchEvidence::FrontMatter);
+    let mut matched = as_text(&own(from, &stub_src) & &own(into, &target_src));
+    if matched.is_empty() {
+        matched = as_text(&page_merge_signals(from, &stub_src) & &page_merge_signals(into, &target_src));
+        match_evidence = (!matched.is_empty()).then_some(MatchEvidence::Body);
+    }
     let display_name = |src: &str, slug: &str| {
-        src.lines()
-            .find_map(|l| l.strip_prefix("# ").map(str::trim))
-            .filter(|t| !t.is_empty())
-            .unwrap_or(slug)
-            .to_string()
+        augmentagent_wiki::page_name(src).unwrap_or_else(|| slug.to_string())
     };
     let stub_identities = augmentagent_wiki::crm::identity_summary(&stub_src);
     let target_identities = augmentagent_wiki::crm::identity_summary(&target_src);
@@ -19676,9 +19720,12 @@ fn execute_person_merge(
         shared_identities: shared_identities(&stub_identities, &target_identities),
         stub_identities,
         target_identities,
-        front_matter_match,
-        text_match,
-        would_lose: merged.would_lose,
+        shown: MergeShown {
+            match_evidence,
+            matched,
+            stub_keys: as_text(keys(&stub_src)),
+            left_behind: merged.left_behind,
+        },
     })
 }
 
@@ -19752,14 +19799,32 @@ struct PersonMergeReport {
     stub_identities: Vec<(String, String)>,
     target_identities: Vec<(String, String)>,
     shared_identities: Vec<(String, String)>,
-    /// Normalized identities both pages list in front matter: the only match
-    /// auto mode acts on.
-    front_matter_match: Vec<String>,
-    /// With no front-matter match, what pairs them: an identity found in one
-    /// page's text or name. It may be someone else's, so a human decides.
-    text_match: Vec<String>,
-    /// What deleting the stub would lose; `--apply` refuses unless empty.
-    would_lose: Vec<String>,
+    #[serde(flatten)]
+    shown: MergeShown,
+}
+
+/// #3657 — where the identity that pairs two pages was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MatchEvidence {
+    /// Both pages list it, or are named after it: the only match auto mode
+    /// acts on.
+    FrontMatter,
+    /// At least one page only mentions it, so it may be someone else's.
+    Body,
+}
+
+/// #3656 — the facts a merge card asks the owner about. The card stores them
+/// and Approve merges only if they still hold. Message counts, dates and
+/// scores are left out on purpose: they move daily and change no answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct MergeShown {
+    /// `None` when nothing pairs the pages (a merge the owner typed).
+    match_evidence: Option<MatchEvidence>,
+    matched: Vec<String>,
+    stub_keys: Vec<String>,
+    /// What deleting the stub would lose; a merge refuses unless empty.
+    left_behind: Vec<String>,
 }
 
 fn run_person_merge(cli: &Cli, store: Arc<Store>, from: &str, into: &str, apply: bool) -> Result<()> {
@@ -19777,6 +19842,9 @@ const IDENTITY_MERGE_KIND: &str = "identity_merge";
 struct IdentityMergePayload {
     stub_slug: String,
     candidate_slug: String,
+    /// Absent on cards raised before #3656, which then count as outdated.
+    #[serde(default)]
+    shown: Option<MergeShown>,
 }
 
 /// #927 — decided? A card is up (`pending`), it ran (`sent`), or Skip armed the
@@ -19807,6 +19875,7 @@ fn build_identity_merge_card(
     let payload = serde_json::to_string(&IdentityMergePayload {
         stub_slug: report.from.clone(),
         candidate_slug: report.into.clone(),
+        shown: Some(report.shown.clone()),
     })
     .expect("IdentityMergePayload serializes");
     // How much history is at stake, off the `iMessage history: N messages
@@ -19868,13 +19937,17 @@ fn build_identity_merge_card(
             "Match: both pages carry {}\n",
             identity_list(&report.shared_identities),
         ));
-    } else if !report.text_match.is_empty() {
+    } else if !report.shown.matched.is_empty() {
         let shown: Vec<String> =
-            report.text_match.iter().take(MAX_CARD_IDENTITIES).map(|k| clip(k)).collect();
-        evidence.push_str(&format!(
-            "Match: body text only ({}), not both pages' identities. It may be someone else's.\n",
-            shown.join(", "),
-        ));
+            report.shown.matched.iter().take(MAX_CARD_IDENTITIES).map(|k| clip(k)).collect();
+        let shown = shown.join(", ");
+        evidence.push_str(&match report.shown.match_evidence {
+            Some(MatchEvidence::Body) => format!(
+                "Match: found only in page text ({shown}), not in both pages' identities. It may \
+                 be someone else's.\n",
+            ),
+            _ => format!("Match: both pages carry {shown}\n"),
+        });
     }
     let moved = report.moved.join(", ");
     let fills = if moved.is_empty() { "(nothing new — provenance only)" } else { &moved };
@@ -19884,12 +19957,14 @@ fn build_identity_merge_card(
          and repoints its phone rows.\nfills: {fills}",
         report.into,
     );
-    if !report.would_lose.is_empty() {
+    if !report.shown.left_behind.is_empty() {
         draft = format!(
             "Approve will refuse this merge for now: deleting the stub would lose {}. Move that \
-             to {}.md or remove it from the stub first, or Skip to keep both pages.",
-            truncate(&report.would_lose.join(", "), 8 * MAX_CARD_VALUE),
-            report.into,
+             to {into}.md or remove it from the stub first, or Skip to keep both pages.\n\
+             Full list: augmentagent person merge {} {into}",
+            truncate(&report.shown.left_behind.join(", "), 8 * MAX_CARD_VALUE),
+            report.from,
+            into = report.into,
         );
     }
     let email = augmentagent_store::Email {
@@ -20041,7 +20116,10 @@ async fn run_merge_scan(
     for (stub, canonical) in high_confidence_merge_candidates(wiki_dir)? {
         let certain = || {
             execute_person_merge(Some(wiki_dir), store, &stub, &canonical, false)
-                .is_ok_and(|r| !r.front_matter_match.is_empty() && r.would_lose.is_empty())
+                .is_ok_and(|r| {
+                    r.shown.match_evidence == Some(MatchEvidence::FrontMatter)
+                        && r.shown.left_behind.is_empty()
+                })
         };
         if auto && auto_merge_eligible(&canonical) && certain() {
             match auto_apply_identity_merge(wiki_dir, store, &stub, &canonical) {
@@ -26696,7 +26774,7 @@ mod identity_merge_tests {
     /// A stub holding more than the merge carries: the CLI and an Approve click
     /// refuse and touch nothing, and auto mode asks instead of merging.
     #[tokio::test]
-    async fn a_lossy_merge_is_refused_on_every_path_and_writes_nothing() {
+    async fn merge_with_uncarried_notes_changes_nothing() {
         let (store, _t, wiki) = seeded_env();
         store
             .upsert_phone_identity(&PhoneIdentity {
@@ -26720,7 +26798,7 @@ mod identity_merge_tests {
         };
 
         assert_eq!(
-            dry_run(&store, &wiki).would_lose,
+            dry_run(&store, &wiki).shown.left_behind,
             ["tags_user", "body text under `## Commitments`"]
         );
         let err = execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap_err().to_string();
@@ -26743,8 +26821,93 @@ mod identity_merge_tests {
         let row = store.get_action_with_email(&id).unwrap().unwrap();
         let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
         assert!(matches!(out, ApprovalActionOutcome::Failed { message } if message.contains("tags_user")));
-        assert_eq!(status_of(&store, &id), "error");
+        assert_eq!(status_of(&store, &id), "pending", "nothing decided: no new card each scan");
         untouched();
+    }
+
+    /// Leftovers cards share the scan's card limit; they are not extra.
+    #[tokio::test]
+    async fn auto_merge_with_leftovers_raises_a_card() {
+        let (store, _t, wiki) = seeded_env();
+        std::fs::remove_file(page_path(&wiki, STUB)).unwrap();
+        std::fs::remove_file(page_path(&wiki, TARGET)).unwrap();
+        for i in 0..MAX_MERGE_CARDS_PER_SCAN + 2 {
+            let ids = format!("identities:\n  phone: [\"+1555000010{i}\"]\n---\n\n# P{i}\n");
+            let write = |slug: String, front: &str| {
+                std::fs::write(page_path(&wiki, &slug), format!("---\nkind: person\n{front}{ids}")).unwrap();
+            };
+            write(format!("p{i}_at_contact"), "aliases: [Pat]\n");
+            write(format!("person-{i}"), "");
+        }
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (MAX_MERGE_CARDS_PER_SCAN, 0));
+        assert_eq!(discord.posts.lock().unwrap().len(), MAX_MERGE_CARDS_PER_SCAN);
+        let next = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!(next.raised, 2, "pending cards are left alone, the rest get theirs");
+    }
+
+    /// Approve answers the card the owner read. If the stub now holds other
+    /// leftovers, another identity or no longer matches, that card is retired
+    /// unmerged and the next scan asks again. Jobs that only refresh counts,
+    /// dates and scores must not retire it.
+    #[tokio::test]
+    async fn approve_refuses_when_the_stub_changed_after_the_card() {
+        type Edit = fn(String) -> String;
+        let edits: [(&str, Edit, bool); 6] = [
+            ("notes added", |p| format!("{p}\n## Notes\n\nMoved.\n"), true),
+            ("identity added", |p| p.replacen("  phone:", "  email: [l@example.com]\n  phone:", 1), true),
+            ("number corrected", |p| p.replace(PHONE, "+15550000009"), true),
+            ("card from before this check", |p| p, true),
+            ("another message", |p| format!("{p}- iMessage history: 413 messages through 2026-08-27 (SMS)\n"), false),
+            ("nightly score", |p| p.replacen("\n---\n", "\nstrength:\n  score: 9\n---\n", 1), false),
+        ];
+        for (what, edit, outdated) in edits {
+            let (store, _t, wiki) = seeded_env();
+            let discord = RecordingBroker::default();
+            run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+            let (id, _) = discord.posts.lock().unwrap().remove(0);
+            let stub = edit(std::fs::read_to_string(page_path(&wiki, STUB)).unwrap());
+            std::fs::write(page_path(&wiki, STUB), &stub).unwrap();
+            let target = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+            let mut row = store.get_action_with_email(&id).unwrap().unwrap();
+            if what.starts_with("card from before") {
+                row.action.original_body =
+                    Some(format!(r#"{{"stub_slug":"{STUB}","candidate_slug":"{TARGET}"}}"#));
+            }
+            let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+            if !outdated {
+                assert!(matches!(out, ApprovalActionOutcome::Approved), "{what}");
+                continue;
+            }
+            assert!(
+                matches!(&out, ApprovalActionOutcome::AlreadyResolved { status, detail: Some(d) }
+                    if status == "superseded" && d.contains("changed")),
+                "{what}: {out:?}"
+            );
+            assert_eq!(status_of(&store, &id), "superseded", "{what}");
+            assert_eq!(std::fs::read_to_string(page_path(&wiki, STUB)).unwrap(), stub, "{what}");
+            assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target, "{what}");
+            if what != "number corrected" {
+                let again = run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+                assert_eq!(again.raised, 1, "{what}: the next scan asks again");
+            }
+        }
+    }
+
+    /// A page named after a phone number names that person's number, so it
+    /// counts like front matter. A stub's own `name:` is what the card shows.
+    #[test]
+    fn a_phone_number_slug_counts_as_front_matter_evidence() {
+        let (store, _t, wiki) = seeded_env();
+        std::fs::write(page_path(&wiki, "15550000001"), "---\nkind: person\n---\n\n# Old page\n").unwrap();
+        add_front(&wiki, STUB, "name: Pat Landlord");
+        let report = execute_person_merge(Some(&wiki), &store, STUB, "15550000001", false).unwrap();
+        let (email, payload, _) = build_identity_merge_card(&report);
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["shown"]["match_evidence"], "front_matter");
+        assert!(email.body.contains(&format!("Match: both pages carry phone:{PHONE}")), "{}", email.body);
+        assert!(email.subject.contains("Pat Landlord"), "{}", email.subject);
     }
 
     /// The stub as it looks weeks later: contact-card fields, then the nightly
@@ -26778,7 +26941,7 @@ mod identity_merge_tests {
     /// A number in a page's prose may be someone else's (an assistant's, a
     /// sibling's), so auto mode asks, and the card says where the match is.
     #[tokio::test]
-    async fn a_body_text_match_is_never_auto_merged_and_the_card_says_so() {
+    async fn body_only_match_is_not_auto_merged() {
         let (store, _t, wiki) = seeded_env();
         let target = format!("---\nkind: person\n---\n\n# Centra Associates\n\nAssistant: {PHONE}\n");
         std::fs::write(page_path(&wiki, TARGET), &target).unwrap();
@@ -26788,8 +26951,13 @@ mod identity_merge_tests {
         assert!(page_path(&wiki, STUB).exists());
         assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target);
         let (id, card) = discord.posts.lock().unwrap().remove(0);
-        assert!(card.contains(&format!("Match: body text only (phone:{PHONE})")), "{card}");
+        assert!(card.contains(&format!("Match: found only in page text (phone:{PHONE})")), "{card}");
         assert!(!card.contains("both pages carry"), "{card}");
+        let stored = |id: &str| -> serde_json::Value {
+            let row = store.get_action_with_email(id).unwrap().unwrap();
+            serde_json::from_str(row.action.original_body.as_deref().unwrap()).unwrap()
+        };
+        assert_eq!(stored(&id)["shown"]["match_evidence"], "body");
         // The owner can still say yes.
         let row = store.get_action_with_email(&id).unwrap().unwrap();
         let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
@@ -26797,8 +26965,8 @@ mod identity_merge_tests {
         // A front-matter match, by contrast, never claims to be body text.
         let (store, _t, wiki) = seeded_env();
         let report = dry_run(&store, &wiki);
-        assert_eq!(report.front_matter_match, [format!("phone:{PHONE}")]);
-        assert!(report.text_match.is_empty());
+        assert_eq!(report.shown.match_evidence, Some(MatchEvidence::FrontMatter));
+        assert_eq!(report.shown.matched, [format!("phone:{PHONE}")]);
     }
 
     /// The stub is deleted last, after the target is safely replaced: a merge

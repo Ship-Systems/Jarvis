@@ -721,7 +721,7 @@ mod tests {
             std::fs::read_to_string(layout.people_dir().join("john_smith_at_contact.md")).unwrap();
         let target = "---\nkind: person\nidentities:\n  phone: [\"+14155550123\"]\n---\n\n# J\n";
         let merged = augmentagent_wiki::crm::merge_stub_into(target, &stub, "john_smith_at_contact");
-        assert!(merged.would_lose.is_empty(), "{:?}\n{stub}", merged.would_lose);
+        assert!(merged.left_behind.is_empty(), "{:?}\n{stub}", merged.left_behind);
     }
 
     #[test]
