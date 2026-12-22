@@ -35,7 +35,7 @@ pub mod touch;
 
 pub use crm::{merge_person_page, MergeResult, PersonPatch};
 pub use duplicates::{find_duplicates, DuplicateGroup, Evidence};
-pub use identity::{Identities, IdentityIndex, PersonPage};
+pub use identity::{identity_keys, Identities, IdentityIndex, PersonPage};
 pub use graph::{build_graph, WikiGraph};
 pub use index::{rebuild_index, IndexStats};
 pub use layout::WikiLayout;

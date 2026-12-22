@@ -28,6 +28,8 @@
 
 use std::collections::BTreeMap;
 
+use serde_yaml_ng::{Mapping, Value};
+
 use crate::normalize::normalize_identity;
 
 /// One fill-blanks-only patch against a single person page.
@@ -353,21 +355,39 @@ fn merge_frontmatter_identities(
         return (src.to_string(), Vec::new());
     }
 
-    let mut insert = String::new();
-    if !has_identities_key && !new_lines.is_empty() {
-        insert.push_str("identities:\n");
-    }
     if !new_lines.is_empty() {
-        insert.push_str(&new_lines.join("\n"));
-        insert.push('\n');
+        let mut block = new_lines.join("\n");
+        block.push('\n');
+        if has_identities_key {
+            // Inside the block, not before the closing `---`: a top-level key
+            // may follow it (`bump_updated` appends `updated:`), and an
+            // indented line after that key is not valid YAML.
+            fm_new.insert_str(identities_block_end(&fm_new), &block);
+        } else {
+            fm_new.push_str("identities:\n");
+            fm_new.push_str(&block);
+        }
     }
 
-    let mut out = String::with_capacity(src.len() + insert.len() + 16);
+    let mut out = String::with_capacity(src.len() + fm_new.len());
     out.push_str("---\n");
     out.push_str(&fm_new);
-    out.push_str(&insert);
     out.push_str(&src[close_off..]);
     (out, added)
+}
+
+/// Byte offset just past the last indented line of the `identities:` block.
+fn identities_block_end(fm_inner: &str) -> usize {
+    let mut offset = 0;
+    let mut inside = false;
+    for line in fm_inner.split_inclusive('\n') {
+        if inside && !line.starts_with([' ', '\t']) {
+            break;
+        }
+        inside |= line.starts_with("identities:");
+        offset += line.len();
+    }
+    offset
 }
 
 /// `[a, b]` with each value YAML-quoted only when needed.
@@ -519,24 +539,38 @@ pub struct StubMergeResult {
     pub changed: bool,
     /// Platforms / sections the merge actually filled on the target.
     pub moved: Vec<String>,
+    /// What the stub holds that `content` does not, by field or section name
+    /// only: this reaches approval cards, so it never quotes the page. The
+    /// caller must not delete the stub unless this is empty.
+    pub would_lose: Vec<String>,
 }
 
 /// Fold an auto-created contact stub (`<name>_at_contact.md`, produced by the
 /// contacts / iMessage backfills) into a canonical person page, as one pure
-/// string transform. Moves the stub's list-valued identities (the only kind a
-/// stub ever carries — see `MULTI_VALUED`) and its `## Source` provenance
-/// lines into the target via the same fill-blanks `merge_person_page` path,
-/// and appends a `Merged from …` provenance line. Deleting the stub file and
-/// repointing `identity_phone` are the caller's IO (`person merge` in the
-/// CLI) — this module never touches disk.
+/// string transform. Moves everything those writers put on a stub — list-valued
+/// identities (`MULTI_VALUED`), the address, `## Profile` rows and `## Source`
+/// provenance lines — via the same fill-blanks `merge_person_page` path, and
+/// appends a `Merged from …` provenance line. An owner's `do_not_contact: true`
+/// moves too, and is never cleared on the target.
+///
+/// Whatever else the stub holds is named in `would_lose`, and the caller must
+/// then refuse. Deleting the stub file and repointing `identity_phone` are the
+/// caller's IO (`person merge` in the CLI) — this module never touches disk.
 ///
 /// Idempotent: applying twice reports `changed == false` the second time.
 pub fn merge_stub_into(target_src: &str, stub_src: &str, stub_slug: &str) -> StubMergeResult {
     let mut patch = PersonPatch::new();
     if let Some((fm_inner, _)) = split_frontmatter(stub_src) {
-        for plat in MULTI_VALUED {
+        for plat in MULTI_VALUED.iter().chain(&["address"]) {
             for v in extract_list_values(fm_inner, plat) {
                 patch = patch.identity(*plat, v);
+            }
+        }
+    }
+    for (section, line) in body_lines(stub_src) {
+        if section == "## Profile" {
+            if let Some((key, value)) = parse_row(line) {
+                patch = patch.profile_row(key, value);
             }
         }
     }
@@ -545,11 +579,180 @@ pub fn merge_stub_into(target_src: &str, stub_src: &str, stub_slug: &str) -> Stu
     }
     patch = patch.source(format!("Merged from {stub_slug}.md (owner-approved)"));
     let r = merge_person_page(Some(target_src), &patch);
-    StubMergeResult {
-        content: r.content,
-        changed: r.changed,
-        moved: r.filled,
+    let (mut content, mut moved) = (r.content, r.filled);
+    if says_do_not_contact(stub_src) && !says_do_not_contact(&content) {
+        content = set_do_not_contact(&content);
+        moved.push(DO_NOT_CONTACT.to_string());
     }
+    StubMergeResult {
+        changed: content != target_src,
+        would_lose: lost_by_merge(stub_src, &content),
+        content,
+        moved,
+    }
+}
+
+const DO_NOT_CONTACT: &str = "do_not_contact";
+
+/// Top-level keys a deleted stub may take with it: page bookkeeping, and
+/// values the nightly jobs recompute for the surviving page. `updated` is
+/// carried forward by the caller.
+const REBUILT_KEYS: &[&str] =
+    &["key", "created", "updated", "migrated", "tags_computed", "strength"];
+
+fn front_matter_map(page: &str) -> Option<Mapping> {
+    match split_frontmatter(page) {
+        Some((fm, _)) if !fm.trim().is_empty() => serde_yaml_ng::from_str(fm).ok(),
+        _ => Some(Mapping::new()),
+    }
+}
+
+/// Read as the send guard reads it: a YAML `true`, nothing looser.
+fn says_do_not_contact(page: &str) -> bool {
+    front_matter_map(page)
+        .is_some_and(|fm| fm.get(DO_NOT_CONTACT).and_then(Value::as_bool) == Some(true))
+}
+
+fn set_do_not_contact(page: &str) -> String {
+    let flag = format!("{DO_NOT_CONTACT}: true\n");
+    let Some((fm, close_off)) = split_frontmatter(page) else {
+        return format!("---\nkind: person\n{flag}---\n{page}");
+    };
+    let mut front: String = fm
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("do_not_contact:"))
+        .collect();
+    front.push_str(&flag);
+    format!("---\n{front}{}", &page[close_off..])
+}
+
+/// What `stub` says that `merged` does not. Checked against the merged text
+/// rather than a list of what the merge copies, so a value the merge dropped
+/// or garbled on the way counts too. Names only, never values: tags and body
+/// text are private and this ends up on cards and in logs.
+fn lost_by_merge(stub: &str, merged: &str) -> Vec<String> {
+    let Some(from) = front_matter_map(stub) else {
+        return vec!["front matter that does not parse".into()];
+    };
+    let Some(into) = front_matter_map(merged) else {
+        return vec!["everything: the merged page's front matter would not parse".into()];
+    };
+    let mut lost: Vec<String> = Vec::new();
+    for (key, value) in &from {
+        let name = key.as_str().unwrap_or("a non-text key");
+        let droppable = REBUILT_KEYS.contains(&name)
+            || is_blank(value)
+            || (name == DO_NOT_CONTACT && value.as_bool() == Some(false))
+            || (matches!(name, "kind" | "type")
+                && value.as_str().is_some_and(|v| v.eq_ignore_ascii_case("person")));
+        if droppable || into.get(key) == Some(value) {
+            continue;
+        }
+        match value.as_mapping() {
+            Some(ids) if name == "identities" => lost.extend(lost_identities(ids, &into)),
+            _ => lost.push(name.to_string()),
+        }
+    }
+
+    let kept = body_lines(merged);
+    for (section, line) in body_lines(stub) {
+        let carried = match section {
+            // An already-present Source line is deduped wherever it sits.
+            "## Source" => kept.iter().any(|(_, l)| *l == line),
+            _ => kept.contains(&(section, line)),
+        };
+        if carried || matches!(line, "## Profile" | "## Source") {
+            continue;
+        }
+        let what = match parse_row(line) {
+            // The number itself is an identity; the row is a display copy.
+            Some(("Phone", number)) if section == "## Profile" && holds(&into, "phone", number) => {
+                continue
+            }
+            Some((key, _)) if section == "## Profile" => format!("Profile row `{key}`"),
+            _ if section.is_empty() => "body text above the first section".into(),
+            _ => format!("body text under `{section}`"),
+        };
+        if !lost.contains(&what) {
+            lost.push(what);
+        }
+    }
+    lost
+}
+
+fn lost_identities(ids: &Mapping, into: &Mapping) -> Vec<String> {
+    ids.iter()
+        .filter_map(|(platform, value)| {
+            let platform = platform.as_str().unwrap_or("unnamed");
+            let kept = match value {
+                Value::Sequence(items) => {
+                    items.iter().all(|v| scalar(v).is_some_and(|v| holds(into, platform, &v)))
+                }
+                v if is_blank(v) => true,
+                v => scalar(v).is_some_and(|v| holds(into, platform, &v)),
+            };
+            (!kept).then(|| format!("{platform} identity"))
+        })
+        .collect()
+}
+
+/// True when `page`'s `identities:` lists `id` under `platform`, in any
+/// spelling that normalizes the same.
+fn holds(page: &Mapping, platform: &str, id: &str) -> bool {
+    let same = |v: &Value| {
+        scalar(v).is_some_and(|v| {
+            let key = normalize_identity(platform, id);
+            v == id.trim() || (key.is_some() && key == normalize_identity(platform, &v))
+        })
+    };
+    match page.get("identities").and_then(|ids| ids.get(platform)) {
+        Some(Value::Sequence(items)) => items.iter().any(same),
+        Some(v) => same(v),
+        None => false,
+    }
+}
+
+fn scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn is_blank(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Sequence(s) => s.is_empty(),
+        Value::Mapping(m) => m.is_empty(),
+        _ => false,
+    }
+}
+
+/// Every non-blank body line, trimmed, with the `## ` heading it sits under
+/// (a heading sits under itself). The page's own `# Title` is left out.
+fn body_lines(page: &str) -> Vec<(&str, &str)> {
+    let body = split_frontmatter(page).map_or(page, |(_, off)| &page[off + "---".len()..]);
+    let (mut section, mut titled) = ("", false);
+    let mut out = Vec::new();
+    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !titled && section.is_empty() && line.starts_with("# ") {
+            titled = true;
+            continue;
+        }
+        if line.starts_with("## ") {
+            section = line;
+        }
+        out.push((section, line));
+    }
+    out
+}
+
+/// `- **Key:** value` as `(key, value)`.
+fn parse_row(line: &str) -> Option<(&str, &str)> {
+    let key = parse_row_key(line)?;
+    Some((key, line.split_once(":**")?.1.trim()))
 }
 
 /// The `- …` items of a page's `## Source` section, without the bullet. Public
@@ -1164,6 +1367,146 @@ mod tests {
         let stub = "---\nkind: person\nidentities:\n  phone: [\"+15550002\"]\n---\n\n# Q\n\n## Source\n";
         let r = merge_stub_into(target, stub, "q_at_contact");
         assert!(r.content.contains("  phone: [\"+15550001\", \"+15550002\"]"), "{}", r.content);
+    }
+
+    const CANON: &str = "---\nkind: person\nidentities:\n  phone: [\"+15550000001\"]\n---\n\n# Jane Doe\n\n## Source\n\n- email thread\n";
+
+    /// A stub as the iMessage sync writes it, plus `extra` front matter / body.
+    fn stub_with(front: &str, body: &str) -> String {
+        format!(
+            "---\nkind: person\nidentities:\n  imessage:\n    - \"+15550000001\"\n  phone:\n    - \"+15550000001\"\n{front}---\n\n# Jane\n\n## Profile\n\n\n## Source\n\n- iMessage history: 3 messages through 2026-08-25 (SMS)\n{body}"
+        )
+    }
+
+    fn flagged(page: &str) -> bool {
+        let dir = tempfile::TempDir::new().unwrap();
+        let layout = WikiLayout::new(dir.path().to_path_buf());
+        std::fs::create_dir_all(layout.people_dir()).unwrap();
+        std::fs::write(layout.people_dir().join("p.md"), page).unwrap();
+        let index = IdentityIndex::build(&layout).unwrap();
+        assert_eq!(index.pages().len(), 1, "the merged page must still parse:\n{page}");
+        index.pages()[0].do_not_contact
+    }
+
+    #[test]
+    fn stub_merge_carries_do_not_contact_and_never_clears_it() {
+        let no = "do_not_contact: true\n";
+        let set = |page: &str, line: &str| page.replacen("---\n\n#", &format!("{line}---\n\n#"), 1);
+        for target in [
+            CANON.to_string(),
+            set(CANON, "do_not_contact: false\n"),
+            set(CANON, no),
+            "# Jane Doe\n\nNo front matter.\n".to_string(),
+        ] {
+            let r = merge_stub_into(&target, &stub_with(no, ""), "jane_at_contact");
+            assert!(flagged(&r.content), "{}", r.content);
+            assert_eq!(r.content.matches("do_not_contact").count(), 1, "{}", r.content);
+            assert!(r.would_lose.is_empty(), "{:?}", r.would_lose);
+        }
+        // Neither an unflagged stub nor an explicit `false` clears the target.
+        for front in ["", "do_not_contact: false\n"] {
+            let r = merge_stub_into(&set(CANON, no), &stub_with(front, ""), "jane_at_contact");
+            assert!(flagged(&r.content), "{}", r.content);
+            assert!(r.would_lose.is_empty(), "{:?}", r.would_lose);
+        }
+        assert!(!flagged(&merge_stub_into(CANON, &stub_with("", ""), "j_at_contact").content));
+    }
+
+    #[test]
+    fn stub_merge_names_everything_it_would_lose_without_quoting_it() {
+        let cases = [
+            ("aliases: [Janey]\n", "", "aliases"),
+            ("household: [sam-doe]\n", "", "household"),
+            ("tags: [friend]\n", "", "tags"),
+            ("tags_user: [romantic]\n", "", "tags_user"),
+            ("cadence: weekly\n", "", "cadence"),
+            ("close: true\n", "", "close"),
+            ("sources: [m-1]\n", "", "sources"),
+            // Not a YAML boolean, so no reader honours it; still not droppable.
+            ("do_not_contact: \"yes\"\n", "", "do_not_contact"),
+            ("", "\n## Commitments\n\n- owes a secret\n", "body text under `## Commitments`"),
+            ("", "\nA loose secret.\n", "body text under `## Source`"),
+        ];
+        for (front, body, want) in cases {
+            let r = merge_stub_into(CANON, &stub_with(front, body), "jane_at_contact");
+            assert_eq!(r.would_lose, vec![want.to_string()], "{front}{body}");
+        }
+        for (platform, id) in [("linkedin", "jane-doe"), ("telegram", "['55501']"), ("imessage2", "x")] {
+            let stub = stub_with("", "").replace("  phone:", &format!("  {platform}: {id}\n  phone:"));
+            let r = merge_stub_into(CANON, &stub, "jane_at_contact");
+            assert_eq!(r.would_lose, vec![format!("{platform} identity")]);
+        }
+        // A short code is not stored as an identity (#3183), so it is a loss.
+        let short = stub_with("", "").replacen("- \"+15550000001\"", "- \"29694\"", 1);
+        assert_eq!(merge_stub_into(CANON, &short, "j_at_contact").would_lose, ["imessage identity"]);
+        let above = stub_with("", "").replace("# Jane\n", "# Jane\n\nMet at a secret place.\n");
+        assert_eq!(
+            merge_stub_into(CANON, &above, "j_at_contact").would_lose,
+            ["body text above the first section"]
+        );
+    }
+
+    #[test]
+    fn stub_merge_does_not_call_a_fact_the_target_already_has_lost() {
+        let target = CANON.replace("---\n\n#", "tags_user: [friend]\n---\n\n#").replace("  phone:", "  linkedin: jane-doe\n  phone:");
+        let stub = stub_with("tags_user: [friend]\ntags: []\n", "").replace("  phone:", "  linkedin: jane-doe\n  phone:");
+        assert!(merge_stub_into(&target, &stub, "j_at_contact").would_lose.is_empty());
+        // Derived or bookkeeping fields are rebuilt for the surviving page.
+        let derived = "key: jane_at_contact\ntype: Person\ncreated: 2026-01-01\nupdated: 2026-08-25\nmigrated: 2026-06-01\ntags_computed: 2026-08-01\nstrength:\n  score: 12\n  computed: 2026-08-01\n";
+        assert!(merge_stub_into(CANON, &stub_with(derived, ""), "j_at_contact").would_lose.is_empty());
+    }
+
+    #[test]
+    fn stub_merge_refuses_front_matter_it_cannot_read() {
+        let broken = stub_with("aliases: [one,\n", "");
+        assert_eq!(
+            merge_stub_into(CANON, &broken, "j_at_contact").would_lose,
+            ["front matter that does not parse"]
+        );
+        let bad_target = CANON.replace("kind: person\n", "kind: person\naliases: [one,\n");
+        assert_eq!(
+            merge_stub_into(&bad_target, &stub_with("", ""), "j_at_contact").would_lose,
+            ["everything: the merged page's front matter would not parse"]
+        );
+    }
+
+    #[test]
+    fn stub_merge_carries_profile_rows_and_address_fill_blanks_only() {
+        let stub = merge_person_page(
+            None,
+            &PersonPatch::new()
+                .with_display_name("Jane")
+                .identity("phone", "+15550000002")
+                .identity("address", "1 Main St, Anytown")
+                .profile_row("Address", "1 Main St, Anytown")
+                .profile_row("Company", "Acme")
+                .profile_row("Phone", "+15550000002")
+                .source("Imported from contacts on 2026-08-25"),
+        )
+        .content;
+        let r = merge_stub_into(CANON, &stub, "jane_at_contact");
+        assert!(r.would_lose.is_empty(), "{:?}", r.would_lose);
+        assert!(r.content.contains("- **Company:** Acme"), "{}", r.content);
+        assert!(r.content.contains("  address: 1 Main St, Anytown"), "{}", r.content);
+        // The target's own rows win. A differing Phone row is not a loss (the
+        // number is in `identities:`), a differing Company is.
+        let own = CANON.replace("## Source", "## Profile\n\n- **Phone:** +15550000001\n- **Company:** Initech\n\n## Source");
+        let r = merge_stub_into(&own, &stub, "jane_at_contact");
+        assert!(r.content.contains("- **Company:** Initech") && !r.content.contains("** Acme"));
+        assert_eq!(r.would_lose, ["Profile row `Company`"]);
+    }
+
+    /// `updated:` after `identities:` is what `bump_updated` leaves behind.
+    #[test]
+    fn new_identities_land_inside_a_block_that_is_not_last() {
+        let page = "---\nkind: person\nidentities:\n  email: [a@example.com]\nupdated: 2026-08-26\n---\n\n# Jane\n";
+        let r = merge_person_page(Some(page), &PersonPatch::new().identity("phone", "+15550000001"));
+        assert!(
+            r.content.contains("  email: [a@example.com]\n  phone: [\"+15550000001\"]\nupdated: 2026-08-26\n---"),
+            "{}",
+            r.content
+        );
+        assert!(!flagged(&r.content));
     }
 
     #[test]

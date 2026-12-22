@@ -414,6 +414,12 @@ fn parse_front_matter(path: &Path) -> anyhow::Result<(FrontMatter, Option<String
     Ok((fm, name))
 }
 
+/// The normalized identities in a page's `identities:` front matter, and
+/// nothing from its body. Empty when the front matter does not parse.
+pub fn identity_keys(page: &str) -> Vec<IdentityKey> {
+    front_matter(Path::new("(page text)"), page).map(|fm| fm.identities.keys()).unwrap_or_default()
+}
+
 /// The first `# ` heading of a page, trimmed.
 fn first_heading(raw: &str) -> Option<String> {
     raw.lines()

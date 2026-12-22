@@ -2008,10 +2008,11 @@ enum CrmOp {
 #[derive(Subcommand)]
 enum PersonOp {
     /// Fold an auto-created contact stub (`*_at_contact.md`) into a canonical
-    /// person page: move its identities + `## Source` lines (fill-blanks via
-    /// `merge_person_page`), delete the stub, and repoint `identity_phone`
-    /// rows so future syncs resolve to the surviving page. Dry-run JSON
-    /// report by default; `--apply` writes.
+    /// person page: move its identities, `## Profile` rows, `## Source` lines
+    /// (fill-blanks via `merge_person_page`) and `do_not_contact`, delete the
+    /// stub, and repoint `identity_phone` rows so future syncs resolve to the
+    /// surviving page. Dry-run JSON report by default; `--apply` writes, and
+    /// refuses when `would_lose` names anything the stub holds beyond that.
     Merge {
         /// Slug of the stub to fold in (must end in `_at_contact`).
         from: String,
@@ -19578,6 +19579,9 @@ async fn run_linkedin_connections_sync(
 /// the guards, file IO, `updated:` carry-forward, and the `identity_phone`
 /// repoint that keeps future syncs from resurrecting the deleted stub. Every
 /// guard lives HERE, so Approve re-runs them all on an hours-old payload (#927).
+///
+/// The stub is deleted last, once the target is on disk: a run that dies
+/// part-way leaves a stub that merges again, never a fact that is gone.
 fn execute_person_merge(
     wiki_dir: Option<&Path>,
     store: &Store,
@@ -19623,13 +19627,30 @@ fn execute_person_merge(
 
     let mut repointed = 0usize;
     if apply {
+        anyhow::ensure!(
+            merged.would_lose.is_empty(),
+            "refusing to merge '{from}' into '{into}': deleting the stub would lose {}. Move \
+             that to people/{into}.md or remove it from the stub, then merge again. Nothing was \
+             changed.",
+            merged.would_lose.join(", "),
+        );
         if merged.changed || bumped {
-            std::fs::write(&into_path, &content)?;
+            replace_page(&into_path, &content)
+                .with_context(|| format!("writing {}", into_path.display()))?;
         }
+        repointed = store.repoint_phone_identity(from, into)?;
         std::fs::remove_file(&from_path)
             .with_context(|| format!("removing stub {}", from_path.display()))?;
-        repointed = store.repoint_phone_identity(from, into)?;
     }
+    type Keys = std::collections::BTreeSet<augmentagent_wiki::IdentityKey>;
+    let as_text = |keys: Keys| keys.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let keys = |src: &str| augmentagent_wiki::identity_keys(src).into_iter().collect::<Keys>();
+    let front_matter_match = as_text(&keys(&stub_src) & &keys(&target_src));
+    let text_match = if front_matter_match.is_empty() {
+        as_text(&page_merge_signals(from, &stub_src) & &page_merge_signals(into, &target_src))
+    } else {
+        Vec::new()
+    };
     let display_name = |src: &str, slug: &str| {
         src.lines()
             .find_map(|l| l.strip_prefix("# ").map(str::trim))
@@ -19655,7 +19676,28 @@ fn execute_person_merge(
         shared_identities: shared_identities(&stub_identities, &target_identities),
         stub_identities,
         target_identities,
+        front_matter_match,
+        text_match,
+        would_lose: merged.would_lose,
     })
+}
+
+/// Replace a page so a crash leaves the old text or the new, never part of
+/// one, and the new text is on disk before the caller deletes its source.
+fn replace_page(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("md.merge-{}.tmp", std::process::id()));
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written?;
+    match path.parent() {
+        Some(dir) => std::fs::File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
 }
 
 /// #968 — why the pair matched: the identity values both pages carry, labelled
@@ -19710,6 +19752,14 @@ struct PersonMergeReport {
     stub_identities: Vec<(String, String)>,
     target_identities: Vec<(String, String)>,
     shared_identities: Vec<(String, String)>,
+    /// Normalized identities both pages list in front matter: the only match
+    /// auto mode acts on.
+    front_matter_match: Vec<String>,
+    /// With no front-matter match, what pairs them: an identity found in one
+    /// page's text or name. It may be someone else's, so a human decides.
+    text_match: Vec<String>,
+    /// What deleting the stub would lose; `--apply` refuses unless empty.
+    would_lose: Vec<String>,
 }
 
 fn run_person_merge(cli: &Cli, store: Arc<Store>, from: &str, into: &str, apply: bool) -> Result<()> {
@@ -19818,15 +19868,30 @@ fn build_identity_merge_card(
             "Match: both pages carry {}\n",
             identity_list(&report.shared_identities),
         ));
+    } else if !report.text_match.is_empty() {
+        let shown: Vec<String> =
+            report.text_match.iter().take(MAX_CARD_IDENTITIES).map(|k| clip(k)).collect();
+        evidence.push_str(&format!(
+            "Match: body text only ({}), not both pages' identities. It may be someone else's.\n",
+            shown.join(", "),
+        ));
     }
     let moved = report.moved.join(", ");
     let fills = if moved.is_empty() { "(nothing new — provenance only)" } else { &moved };
-    let draft = format!(
-        "Approve folds this stub into {} — moves its identities and Source \
-         lines onto the target (fill-blanks only), deletes the stub, and \
-         repoints its phone rows.\nfills: {fills}",
+    let mut draft = format!(
+        "Approve folds this stub into {} — moves its identities, Profile rows \
+         and Source lines onto the target (fill-blanks only), deletes the stub, \
+         and repoints its phone rows.\nfills: {fills}",
         report.into,
     );
+    if !report.would_lose.is_empty() {
+        draft = format!(
+            "Approve will refuse this merge for now: deleting the stub would lose {}. Move that \
+             to {}.md or remove it from the stub first, or Skip to keep both pages.",
+            truncate(&report.would_lose.join(", "), 8 * MAX_CARD_VALUE),
+            report.into,
+        );
+    }
     let email = augmentagent_store::Email {
         attachments: Vec::new(),
         to: String::new(),
@@ -19866,7 +19931,11 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
     let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
     let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
     let is_stub = |p: &&augmentagent_wiki::PersonPage| p.slug.ends_with("_at_contact");
-    let signals: Vec<_> = index.pages().iter().map(page_merge_signals).collect();
+    let signals: Vec<_> = index
+        .pages()
+        .iter()
+        .map(|page| page_merge_signals(&page.slug, &std::fs::read_to_string(&page.path).unwrap_or_default()))
+        .collect();
     let mut pairs: Vec<(String, String)> = index
         .pages()
         .iter()
@@ -19887,15 +19956,14 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
 }
 
 /// Body emails, `Intro:` lines, and phone-like page slugs remain useful merge
-/// signals until a later edit moves them into front matter.
-fn page_merge_signals(page: &augmentagent_wiki::PersonPage) -> std::collections::BTreeSet<augmentagent_wiki::IdentityKey> {
-    let mut signals: std::collections::BTreeSet<_> = page.keys.iter().cloned().collect();
-    if let Some(phone) = augmentagent_wiki::normalize_identity("phone", &page.slug) {
+/// signals until a later edit moves them into front matter. They suggest a
+/// pair; only a front-matter match is merged without asking.
+fn page_merge_signals(slug: &str, body: &str) -> std::collections::BTreeSet<augmentagent_wiki::IdentityKey> {
+    let mut signals: std::collections::BTreeSet<_> =
+        augmentagent_wiki::identity_keys(body).into_iter().collect();
+    if let Some(phone) = augmentagent_wiki::normalize_identity("phone", slug) {
         signals.insert(phone);
     }
-    let Ok(body) = std::fs::read_to_string(&page.path) else {
-        return signals;
-    };
     for token in body.split(|c: char| c.is_whitespace() || "<>()[]{}.,;:!?'\"".contains(c)) {
         if let Some(email) = augmentagent_wiki::normalize_identity("email", token) {
             signals.insert(email);
@@ -19961,7 +20029,8 @@ const MAX_AUTO_MERGE_DIGEST_LINES: usize = 25;
 /// #927 — the unattended path, run after every iMessage poll (and by `person
 /// propose-merges`): suggest, then raise a card each. One bad pair must not
 /// swallow the scan. With `auto`, eligible pairs are merged on the spot and
-/// summarised in ONE digest instead of a card each.
+/// summarised in ONE digest instead of a card each. A pair matched only by body
+/// text, or whose stub holds something the merge would lose, gets a card.
 async fn run_merge_scan(
     wiki_dir: &Path,
     store: &Store,
@@ -19970,7 +20039,11 @@ async fn run_merge_scan(
 ) -> Result<MergeScan> {
     let mut scan = MergeScan::default();
     for (stub, canonical) in high_confidence_merge_candidates(wiki_dir)? {
-        if auto && auto_merge_eligible(&canonical) {
+        let certain = || {
+            execute_person_merge(Some(wiki_dir), store, &stub, &canonical, false)
+                .is_ok_and(|r| !r.front_matter_match.is_empty() && r.would_lose.is_empty())
+        };
+        if auto && auto_merge_eligible(&canonical) && certain() {
             match auto_apply_identity_merge(wiki_dir, store, &stub, &canonical) {
                 Ok(Some(r)) => scan.merged.push(format!("{} → {}", r.stub_title, r.target_title)),
                 Ok(None) => {}
@@ -26568,6 +26641,192 @@ mod identity_merge_tests {
         assert!(auto_merge_eligible("centra-associates"));
         assert!(!auto_merge_eligible("15555550100"));
         assert!(!auto_merge_eligible("1-555-555-0100"));
+    }
+
+    fn page_path(wiki: &Path, slug: &str) -> PathBuf {
+        wiki.join("people").join(format!("{slug}.md"))
+    }
+
+    /// Insert `line` at the end of a page's front matter.
+    fn add_front(wiki: &Path, slug: &str, line: &str) {
+        let page = std::fs::read_to_string(page_path(wiki, slug)).unwrap();
+        let page = page.replacen("\n---\n", &format!("\n{line}\n---\n"), 1);
+        std::fs::write(page_path(wiki, slug), page).unwrap();
+    }
+
+    /// Whichever way a merge is started, the owner's no-contact flag outlives
+    /// the stub it was set on.
+    #[tokio::test]
+    async fn do_not_contact_survives_the_cli_card_and_auto_merge() {
+        use clap::Parser;
+        for path in ["cli", "card", "auto"] {
+            let (store, _t, wiki) = seeded_env();
+            add_front(&wiki, STUB, "do_not_contact: true");
+            let (mut text, ..) = build_identity_merge_card(&dry_run(&store, &wiki));
+            (text.from, text.platform) = (PHONE.into(), "imessage".into());
+            let discord = RecordingBroker::default();
+            let store = Arc::new(store);
+            match path {
+                "cli" => {
+                    let dir = wiki.to_str().unwrap();
+                    let args =
+                        ["augmentagent", "--wiki-dir", dir, "person", "merge", STUB, TARGET, "--apply"];
+                    let cli = Cli::try_parse_from(args).unwrap();
+                    run_person_merge(&cli, Arc::clone(&store), STUB, TARGET, true).unwrap();
+                }
+                "card" => {
+                    run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+                    let (id, card) = discord.posts.lock().unwrap().remove(0);
+                    assert!(card.contains("do_not_contact"), "the card says the flag moves: {card}");
+                    let row = store.get_action_with_email(&id).unwrap().unwrap();
+                    let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+                    assert!(matches!(out, ApprovalActionOutcome::Approved));
+                }
+                _ => {
+                    let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+                    assert_eq!(scan.merged.len(), 1);
+                }
+            }
+            assert!(!page_path(&wiki, STUB).exists(), "{path}: the merge ran");
+            let refused = do_not_contact_refusal(Some(&wiki), &text);
+            assert!(refused.is_some_and(|m| m.contains(TARGET)), "{path}: the flag was lost");
+        }
+    }
+
+    /// A stub holding more than the merge carries: the CLI and an Approve click
+    /// refuse and touch nothing, and auto mode asks instead of merging.
+    #[tokio::test]
+    async fn a_lossy_merge_is_refused_on_every_path_and_writes_nothing() {
+        let (store, _t, wiki) = seeded_env();
+        store
+            .upsert_phone_identity(&PhoneIdentity {
+                phone: PHONE.into(),
+                person_slug: STUB.into(),
+                display_name: None,
+                source: "carddav".into(),
+            })
+            .unwrap();
+        add_front(&wiki, STUB, "tags_user: [romantic]");
+        let mut page = std::fs::read_to_string(page_path(&wiki, STUB)).unwrap();
+        page.push_str("\n## Commitments\n\n- owes the deposit back\n");
+        std::fs::write(page_path(&wiki, STUB), page).unwrap();
+        let read = || {
+            [STUB, TARGET].map(|slug| std::fs::read_to_string(page_path(&wiki, slug)).unwrap())
+        };
+        let before = read();
+        let untouched = || {
+            assert_eq!(read(), before);
+            assert_eq!(store.lookup_person_by_phone(PHONE).unwrap().unwrap().person_slug, STUB);
+        };
+
+        assert_eq!(
+            dry_run(&store, &wiki).would_lose,
+            ["tags_user", "body text under `## Commitments`"]
+        );
+        let err = execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap_err().to_string();
+        assert!(err.contains("tags_user, body text under `## Commitments`"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        untouched();
+
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (1, 0), "auto mode asks");
+        assert!(discord.digests.lock().unwrap().is_empty());
+        let (id, card) = discord.posts.lock().unwrap().remove(0);
+        assert!(card.contains("Approve will refuse"), "{card}");
+        assert!(card.contains("tags_user, body text under `## Commitments`"), "{card}");
+        assert!(!card.contains("romantic") && !card.contains("deposit"), "names only: {card}");
+        untouched();
+        let again = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((again.raised, again.merged.len()), (0, 0), "one card, not one per poll");
+
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+        assert!(matches!(out, ApprovalActionOutcome::Failed { message } if message.contains("tags_user")));
+        assert_eq!(status_of(&store, &id), "error");
+        untouched();
+    }
+
+    /// The stub as it looks weeks later: contact-card fields, then the nightly
+    /// strength and tag jobs. If this stopped merging the feature would be dead.
+    #[tokio::test]
+    async fn an_ordinary_stub_the_nightly_jobs_touched_still_auto_merges() {
+        use augmentagent_channel_contacts::source::contact_patch;
+        use augmentagent_channel_contacts::vcard::VCard;
+        use augmentagent_wiki::{crm_contacts::Strength, merge_person_page, strength, tags};
+        let (store, _t, wiki) = seeded_env();
+        let card = VCard {
+            full_name: "Landlord Philly".into(),
+            organization: Some("Centra".into()),
+            address: Some("1 Main St, Anytown".into()),
+            ..Default::default()
+        };
+        let page = std::fs::read_to_string(page_path(&wiki, STUB)).unwrap();
+        let page =
+            merge_person_page(Some(&page), &contact_patch(&card, &[PHONE.into()], "2026-08-27")).content;
+        let score = Strength { score: 12.0, computed: Some("2026-08-28".into()), ..Default::default() };
+        let page = strength::apply(&page, &score).unwrap();
+        let page = tags::apply_findings(&page, &[], "2026-08-28").unwrap();
+        std::fs::write(page_path(&wiki, STUB), &page).unwrap();
+        let scan = run_merge_scan(&wiki, &store, &RecordingBroker::default(), true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (0, 1), "{page}");
+        let merged = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        assert!(merged.contains("- **Company:** Centra"), "{merged}");
+        assert!(merged.contains("address: 1 Main St, Anytown"), "{merged}");
+    }
+
+    /// A number in a page's prose may be someone else's (an assistant's, a
+    /// sibling's), so auto mode asks, and the card says where the match is.
+    #[tokio::test]
+    async fn a_body_text_match_is_never_auto_merged_and_the_card_says_so() {
+        let (store, _t, wiki) = seeded_env();
+        let target = format!("---\nkind: person\n---\n\n# Centra Associates\n\nAssistant: {PHONE}\n");
+        std::fs::write(page_path(&wiki, TARGET), &target).unwrap();
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (1, 0));
+        assert!(page_path(&wiki, STUB).exists());
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target);
+        let (id, card) = discord.posts.lock().unwrap().remove(0);
+        assert!(card.contains(&format!("Match: body text only (phone:{PHONE})")), "{card}");
+        assert!(!card.contains("both pages carry"), "{card}");
+        // The owner can still say yes.
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+        assert!(matches!(out, ApprovalActionOutcome::Approved));
+        // A front-matter match, by contrast, never claims to be body text.
+        let (store, _t, wiki) = seeded_env();
+        let report = dry_run(&store, &wiki);
+        assert_eq!(report.front_matter_match, [format!("phone:{PHONE}")]);
+        assert!(report.text_match.is_empty());
+    }
+
+    /// The stub is deleted last, after the target is safely replaced: a merge
+    /// that dies part-way leaves the stub, and a re-run finishes the job.
+    #[test]
+    fn a_merge_that_dies_part_way_keeps_the_stub_and_the_flag() {
+        let (store, tmp, wiki) = seeded_env();
+        add_front(&wiki, STUB, "do_not_contact: true");
+        let before = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        // A second link to the old target sees any in-place (torn) write.
+        let old = tmp.path().join("old-target");
+        std::fs::hard_link(page_path(&wiki, TARGET), &old).unwrap();
+        let rename = |from: &str, to: &str| {
+            store
+                .with_conn(|c| c.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}")))
+                .unwrap();
+        };
+        rename("identity_phone", "identity_phone_gone");
+        execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap_err();
+        assert!(page_path(&wiki, STUB).exists(), "deleted before the merge finished");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), before, "target written in place");
+        let target = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        assert!(target.contains("do_not_contact: true"), "{target}");
+        rename("identity_phone_gone", "identity_phone");
+        execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap();
+        assert!(!page_path(&wiki, STUB).exists());
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target, "idempotent");
+        assert_eq!(std::fs::read_dir(wiki.join("people")).unwrap().count(), 1, "no temp file left");
     }
 
     /// #968 — Discord hands `email.body` half of the embed's ~3.8K description,
