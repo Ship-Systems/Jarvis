@@ -102,7 +102,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use augmentagent_approval_discord::{
     approval_message, ApprovalActionHandler, ApprovalActionOutcome,
@@ -3603,9 +3603,9 @@ const DRAIN_BUDGET: Duration = Duration::from_secs(20);
 const _: () = assert!(augmentagent_phone::runtime::SHUTDOWN_BUDGET.as_secs() < DRAIN_BUDGET.as_secs());
 
 /// Join the daemon's tasks, bounding only the stop (#1071). Until `shutdown` fires the join is
-/// unbounded — the runners are the daemon's lifetime, and a runner error still ends it. Once
-/// it fires, letting a cancelled runner return drops its `ProcessGroup`, which retires that
-/// call's marker; a runner wedged in a call that never returns must not hold the stop open, so
+/// unbounded — the runners are the daemon's lifetime, and only a dead critical runner ends it
+/// (see [`track_critical`]). Once it fires, letting a cancelled runner return drops its
+/// `ProcessGroup`, which retires that call's marker; a runner wedged in a call that never returns must not hold the stop open, so
 /// the budget expires and the next start's orphan pass clears what was left. One budget covers
 /// the whole drain deliberately: it bounds the stop, which is what `TimeoutStopSec` measures —
 /// per-task budgets would multiply into a wait systemd would SIGKILL.
@@ -3629,42 +3629,87 @@ async fn drain_daemon_tasks<T: Into<Tracked>>(
 struct Tracked {
     at: &'static std::panic::Location<'static>,
     handle: tokio::task::JoinHandle<Result<()>>,
+    critical: bool,
 }
 
 impl From<tokio::task::JoinHandle<Result<()>>> for Tracked {
     #[track_caller]
     fn from(handle: tokio::task::JoinHandle<Result<()>>) -> Self {
-        Self { at: std::panic::Location::caller(), handle }
+        Self { at: std::panic::Location::caller(), handle, critical: false }
     }
 }
 
-/// Keep a daemon task, remembering the line that spawned it.
+/// Keep an optional daemon task, remembering the line that spawned it. Its death is logged
+/// as an error and the daemon keeps serving everything else.
 #[track_caller]
 fn track(tasks: &mut Vec<Tracked>, handle: tokio::task::JoinHandle<Result<()>>) {
-    tasks.push(Tracked { at: std::panic::Location::caller(), handle });
+    tasks.push(Tracked { at: std::panic::Location::caller(), handle, critical: false });
 }
+
+/// Keep a task the daemon must not run without: the owner relies on it and nothing else would
+/// show that it is gone. Its error or panic stops the daemon so the service manager restarts it.
+#[track_caller]
+fn track_critical(tasks: &mut Vec<Tracked>, handle: tokio::task::JoinHandle<Result<()>>) {
+    tasks.push(Tracked { at: std::panic::Location::caller(), handle, critical: true });
+}
+
+/// A critical task that dies sooner than this is only logged: a restart would meet the same
+/// failure, and `Restart=on-failure` would bounce every channel every few seconds for good.
+const CRITICAL_MIN_UPTIME: Duration = Duration::from_secs(10 * 60);
 
 /// The drain itself: `Ok` with the spawn sites (`file:line`) of tasks still
 /// running when the budget expired, empty when everything stopped in time.
+/// All tasks are watched at once, so one that runs until shutdown cannot hide
+/// another's failure. A failure that ends the daemon, or happens while it
+/// stops, is returned after the rest have drained.
 async fn drain_and_name(tasks: Vec<Tracked>, shutdown: CancellationToken, budget: Duration) -> Result<Vec<String>> {
+    use futures::StreamExt;
+    let started = tokio::time::Instant::now();
+    let name = |at: &std::panic::Location<'_>| format!("{}:{}", at.file(), at.line());
     let sites: Vec<_> = tasks.iter().map(|t| (t.at, t.handle.abort_handle())).collect();
-    let mut join = std::pin::pin!(async move {
-        for task in tasks {
-            task.handle.await??;
+    let mut running: futures::stream::FuturesUnordered<_> = tasks
+        .into_iter()
+        .map(|t| async move { (t.at, t.critical, t.handle.await.map_err(anyhow::Error::from).and_then(|r| r)) })
+        .collect();
+    // Only a failure that ends the daemon or happens during the stop is the
+    // outcome; earlier ones were logged, and a requested stop is still clean.
+    let (mut failure, mut survived) = (None, None);
+    while !shutdown.is_cancelled() {
+        let (at, critical, result) = tokio::select! {
+            ended = running.next() => match ended {
+                Some(ended) => ended,
+                // Nothing is left to run, so whatever failed is the outcome.
+                None => return survived.map_or(Ok(Vec::new()), Err),
+            },
+            _ = shutdown.cancelled() => break,
+        };
+        let Err(error) = result else { continue };
+        let fatal = critical && started.elapsed() >= CRITICAL_MIN_UPTIME;
+        error!(task = %name(at), critical, stopping_daemon = fatal, "daemon task died: {error:#}");
+        let error = error.context(format!("daemon task {} died", name(at)));
+        if fatal {
+            failure = Some(error);
+            shutdown.cancel();
+        } else {
+            survived.get_or_insert(error);
         }
-        Ok(())
-    });
-    tokio::select! {
-        result = &mut join => return result.map(|()| Vec::new()),
-        _ = shutdown.cancelled() => {}
     }
-    match tokio::time::timeout(budget, join).await {
-        Ok(result) => result.map(|()| Vec::new()),
-        Err(_) => Ok(sites
-            .iter()
-            .filter(|(_, handle)| !handle.is_finished())
-            .map(|(at, _)| format!("{}:{}", at.file(), at.line()))
-            .collect()),
+    let drain = async {
+        while let Some((at, _, result)) = running.next().await {
+            if let Err(error) = result {
+                error!(task = %name(at), "daemon task failed while stopping: {error:#}");
+                failure.get_or_insert(error.context(format!("daemon task {} failed while stopping", name(at))));
+            }
+        }
+    };
+    let held = match tokio::time::timeout(budget, drain).await {
+        Ok(()) => Vec::new(),
+        Err(_) => sites.iter().filter(|(_, handle)| !handle.is_finished()).map(|(at, _)| name(at)).collect(),
+    };
+    match failure {
+        Some(error) if held.is_empty() => Err(error),
+        Some(error) => Err(error.context(format!("shutdown drain timed out; still running: {}", held.join(", ")))),
+        None => Ok(held),
     }
 }
 
@@ -4968,7 +5013,7 @@ async fn main() -> Result<()> {
                             as Arc<dyn augmentagent_channel_email::ScheduledPlatformSender>);
                     }
                     let sd = shutdown.clone();
-                    track(&mut tasks, tokio::spawn(async move { engine.run(sd).await }));
+                    track_critical(&mut tasks, tokio::spawn(async move { engine.run(sd).await }));
                 }
                 None => warn!(
                     "COMPOSIO_API_KEY not set and no approver; scheduled sends will not fire"
@@ -5319,7 +5364,7 @@ async fn main() -> Result<()> {
                 let alert_store=Arc::clone(&store);
                 let alert_broker=Arc::clone(&broker);
                 let alert_shutdown=shutdown.clone();
-                track(&mut tasks, tokio::spawn(async move {
+                track_critical(&mut tasks, tokio::spawn(async move {
                     augmentagent_approval_discord::owner_alerts::run(alert_store,alert_broker,alert_shutdown).await;
                     Ok(())
                 }));
@@ -5335,7 +5380,7 @@ async fn main() -> Result<()> {
                 }
                 let sd = shutdown.clone();
                 let nudge_for_task = Arc::clone(&nudge);
-                track(&mut tasks, tokio::spawn(async move { nudge_for_task.run(sd).await }));
+                track_critical(&mut tasks, tokio::spawn(async move { nudge_for_task.run(sd).await }));
 
                 // #104 — /loop scheduled-task scheduler. Runs each due loop's
                 // stored prompt through the wiki-ask reasoner and posts the
@@ -5424,7 +5469,7 @@ async fn main() -> Result<()> {
                                 })),
                         );
                         let sd = shutdown.clone();
-                        track(&mut tasks, tokio::spawn(async move { loops.run(sd).await }));
+                        track_critical(&mut tasks, tokio::spawn(async move { loops.run(sd).await }));
                     }
                     _ => {
                         info!(
@@ -26724,6 +26769,84 @@ async fn a_wedged_runner_cannot_hold_the_stop_open_past_the_budget() {
     // A failing runner still surfaces its error, as it did before the bound.
     let failed = vec![tokio::spawn(async { Err(anyhow::anyhow!("synthetic runner failure")) })];
     assert!(drain_daemon_tasks(failed, CancellationToken::new(), DRAIN_BUDGET).await.is_err());
+}
+
+/// The join used to await tasks in spawn order, so the first one that runs until shutdown hid
+/// every later error and panic: the daemon stayed "active" with, say, no owner alerts.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_critical_task_that_dies_behind_a_running_one_stops_the_daemon_by_name() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for panics in [false, true] {
+        let shutdown = CancellationToken::new();
+        let unwound = Arc::new(AtomicBool::new(false));
+        let mut tasks = Vec::new();
+        let (sd, flag) = (shutdown.clone(), Arc::clone(&unwound));
+        track(&mut tasks, tokio::spawn(async move {
+            sd.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+        let failed_line = line!() + 1;
+        track_critical(&mut tasks, tokio::spawn(async move {
+            tokio::time::sleep(CRITICAL_MIN_UPTIME).await;
+            if panics { panic!("synthetic panic") }
+            Err(anyhow::anyhow!("synthetic error"))
+        }));
+        let ended = tokio::time::timeout(
+            CRITICAL_MIN_UPTIME * 2, drain_daemon_tasks(tasks, shutdown.clone(), DRAIN_BUDGET)).await;
+        let error = format!("{:#}", ended.expect("a dead critical task must end the daemon").unwrap_err());
+        assert!(error.contains(&format!("{}:{failed_line}", file!())), "{error}");
+        assert!(error.contains(if panics { "synthetic panic" } else { "synthetic error" }), "{error}");
+        assert!(shutdown.is_cancelled(), "the other runners must be told to stop");
+        assert!(unwound.load(Ordering::SeqCst), "and must get the drain budget to unwind");
+    }
+}
+
+/// A restart cannot fix a task that dies right after every start, and `Restart=on-failure`
+/// would then bounce every other channel forever. Optional tasks never end the daemon at all.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn optional_or_early_failures_and_finished_one_shots_leave_the_daemon_running() {
+    let shutdown = CancellationToken::new();
+    let mut tasks = Vec::new();
+    track(&mut tasks, tokio::spawn(async { Ok(()) }));
+    track(&mut tasks, tokio::spawn(async { Err(anyhow::anyhow!("optional error")) }));
+    track(&mut tasks, tokio::spawn(async {
+        tokio::time::sleep(CRITICAL_MIN_UPTIME * 2).await;
+        panic!("optional panic")
+    }));
+    track_critical(&mut tasks, tokio::spawn(async {
+        tokio::time::sleep(CRITICAL_MIN_UPTIME - Duration::from_secs(1)).await;
+        Err(anyhow::anyhow!("critical, but failing at every start"))
+    }));
+    let sd = shutdown.clone();
+    track(&mut tasks, tokio::spawn(async move { sd.cancelled().await; Ok(()) }));
+    let drain = tokio::spawn(drain_daemon_tasks(tasks, shutdown.clone(), DRAIN_BUDGET));
+    tokio::time::sleep(CRITICAL_MIN_UPTIME * 3).await;
+    assert!(!drain.is_finished() && !shutdown.is_cancelled());
+    shutdown.cancel();
+    drain.await.unwrap().expect("a requested stop is clean; the failures were already logged");
+}
+
+/// An error while stopping is still returned, but only after the rest have drained.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_error_during_the_stop_does_not_cut_the_drain_short() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (unwound, shutdown) = (Arc::new(AtomicBool::new(false)), CancellationToken::new());
+    let flag = Arc::clone(&unwound);
+    shutdown.cancel();
+    let result = drain_daemon_tasks(vec![
+        tokio::spawn(async { Err(anyhow::anyhow!("synthetic stop failure")) }),
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })], shutdown, DRAIN_BUDGET).await;
+    assert!(format!("{:#}", result.unwrap_err()).contains("synthetic stop failure"));
+    assert!(unwound.load(Ordering::SeqCst));
 }
 
 /// Twilio gives a webhook 15s. Stopping the phone listener at SIGTERM left calls queued in the
