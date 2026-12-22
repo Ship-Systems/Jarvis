@@ -26929,11 +26929,17 @@ mod identity_merge_tests {
             merge_person_page(Some(&page), &contact_patch(&card, &[PHONE.into()], "2026-08-27")).content;
         let score = Strength { score: 12.0, computed: Some("2026-08-28".into()), ..Default::default() };
         let page = strength::apply(&page, &score).unwrap();
-        let page = tags::apply_findings(&page, &[], "2026-08-28").unwrap();
+        let found = tags::TagFinding { tag: "romantic".into(), evidence: vec!["m-1".into()] };
+        let page = tags::apply_findings(&page, &[found], "2026-08-28").unwrap();
         std::fs::write(page_path(&wiki, STUB), &page).unwrap();
-        let scan = run_merge_scan(&wiki, &store, &RecordingBroker::default(), true).await.unwrap();
+        let (card, ..) = build_identity_merge_card(&dry_run(&store, &wiki));
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
         assert_eq!((scan.raised, scan.merged.len()), (0, 1), "{page}");
         let merged = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        assert_eq!(augmentagent_wiki::PageTags::from_page(&merged).tags, ["romantic"]);
+        let said = format!("{}{}{:?}", card.subject, card.body, discord.digests.lock().unwrap());
+        assert!(!said.contains("romantic"), "tags are private: {said}");
         assert!(merged.contains("- **Company:** Centra"), "{merged}");
         assert!(merged.contains("address: 1 Main St, Anytown"), "{merged}");
     }

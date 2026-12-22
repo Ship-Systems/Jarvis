@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use serde_yaml_ng::{Mapping, Value};
 
 use crate::normalize::normalize_identity;
+use crate::tags::carry_classifier_tags;
 
 /// One fill-blanks-only patch against a single person page.
 ///
@@ -589,6 +590,10 @@ pub fn merge_stub_into(target_src: &str, stub_src: &str, stub_slug: &str) -> Stu
     patch = patch.source(format!("Merged from {stub_slug}.md (owner-approved)"));
     let r = merge_person_page(Some(target_src), &patch);
     let (mut content, mut moved) = (r.content, r.filled);
+    if let Some(tagged) = carry_classifier_tags(&content, stub_src) {
+        content = tagged;
+        moved.push("tags".to_string());
+    }
     if says_do_not_contact(stub_src) && !says_do_not_contact(&content) {
         content = set_do_not_contact(&content);
         moved.push(DO_NOT_CONTACT.to_string());
@@ -605,9 +610,10 @@ const DO_NOT_CONTACT: &str = "do_not_contact";
 
 /// Top-level keys that never hold up a merge (#3656): page bookkeeping, and
 /// values the nightly jobs recompute for the surviving page. `updated` is
-/// carried forward by the caller. The owner's own `tags_user` is not here.
+/// carried forward by the caller, and `tag_evidence` with its tags (capped per
+/// tag). `tags` and the owner's `tags_user` are not here: they are checked.
 const BOOKKEEPING_KEYS: &[&str] = &[
-    "kind", "type", "key", "name", "created", "updated", "migrated", "strength", "tags",
+    "kind", "type", "key", "name", "created", "updated", "migrated", "strength",
     "tag_evidence", "tags_computed",
 ];
 
@@ -653,7 +659,8 @@ fn lost_by_merge(stub: &str, merged: &str) -> Vec<String> {
         let name = key.as_str().unwrap_or("a non-text key");
         let droppable = BOOKKEEPING_KEYS.contains(&name)
             || is_blank(value)
-            || (name == DO_NOT_CONTACT && value.as_bool() == Some(false));
+            || (name == DO_NOT_CONTACT && value.as_bool() == Some(false))
+            || (name == "tags" && has_every_tag(into.get("tags"), value));
         if droppable || into.get(key) == Some(value) {
             continue;
         }
@@ -687,6 +694,12 @@ fn lost_by_merge(stub: &str, merged: &str) -> Vec<String> {
         }
     }
     lost
+}
+
+fn has_every_tag(have: Option<&Value>, want: &Value) -> bool {
+    let have = have.and_then(Value::as_sequence);
+    want.as_sequence()
+        .is_some_and(|want| want.iter().all(|tag| have.is_some_and(|have| have.contains(tag))))
 }
 
 fn lost_identities(ids: &Mapping, into: &Mapping) -> Vec<String> {
@@ -1462,7 +1475,32 @@ mod tests {
         let front = "key: jane_at_contact\ntype: Person\nname: Janet D\ncreated: 2026-01-01\nupdated: 2026-08-25\nmigrated: 2026-06-01\ntags: [friend]\ntag_evidence:\n  friend: [\"m-1\"]\ntags_computed: 2026-08-01\nstrength:\n  score: 12\n  computed: 2026-08-01\n";
         let r = merge_stub_into(CANON, &stub_with(front, "\n## Tone\n\n## Commitments\n"), "j_at_contact");
         assert!(r.left_behind.is_empty(), "{:?}", r.left_behind);
-        assert!(!r.content.contains("friend"), "classifier tags are recomputed, not copied");
+    }
+
+    /// The nightly job reads only recent messages, so a tag resting on older
+    /// ones would not come back on its own: it moves with its evidence.
+    #[test]
+    fn stub_merge_carries_classifier_tags_and_their_evidence() {
+        use crate::tags::PageTags;
+        let front = "tags: [friend, romantic]\ntag_evidence:\n  friend: [\"m-1\"]\n  romantic: [\"m-2\", \"m-3\"]\ntags_computed: 2026-08-01\n";
+        let own = "tags: [coworker, friend]\ntags_user: [family]\ntag_evidence:\n  coworker: [\"m-8\"]\n  friend: [\"m-9\"]\ntags_computed: 2026-08-20\n";
+        let target = CANON.replace("---\n\n#", &format!("{own}---\n\n#"));
+        let r = merge_stub_into(&target, &stub_with(front, ""), "jane_at_contact");
+        assert!(r.left_behind.is_empty(), "{:?}", r.left_behind);
+        let got = PageTags::from_page(&r.content);
+        assert_eq!(got.tags, ["friend", "coworker", "romantic"]);
+        assert_eq!(got.tag_evidence["friend"], ["m-9", "m-1"]);
+        assert_eq!(got.tag_evidence["romantic"], ["m-2", "m-3"]);
+        assert_eq!(got.tags_user, Some(vec!["family".to_string()]), "the owner's tags stand");
+        assert_eq!(got.tags_computed.as_deref(), Some("2026-08-20"), "the target's own review");
+        assert!(!merge_stub_into(&r.content, &stub_with(front, ""), "jane_at_contact").changed);
+        // An untagged target stays unreviewed, so the job looks at it next.
+        let r = merge_stub_into(CANON, &stub_with(front, ""), "jane_at_contact");
+        assert_eq!(PageTags::from_page(&r.content).tags, ["friend", "romantic"]);
+        assert_eq!(PageTags::from_page(&r.content).tags_computed, None);
+        // Not in the classifier's vocabulary: someone else wrote it.
+        let r = merge_stub_into(CANON, &stub_with("tags: [climber]\n", ""), "jane_at_contact");
+        assert_eq!(r.left_behind, ["tags"]);
     }
 
     #[test]
