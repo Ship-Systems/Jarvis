@@ -17,7 +17,7 @@ fn job<'a>(id: &'a str, trigger: &'a str, payload: &'a str) -> NewIngestJob<'a> 
         platform: "gmail",
         trigger,
         payload,
-        schema: "schema",
+        schema_id: "wiki",
         wiki_root: "/wiki",
     }
 }
@@ -247,4 +247,105 @@ fn stored_errors_are_masked_and_bounded() {
         !error.contains(&token) && error.chars().count() <= 500,
         "{error}"
     );
+}
+
+#[test]
+fn a_claim_voids_the_log_baseline_of_other_jobs_for_the_message() {
+    let (_dir, store) = store();
+    let a = store
+        .enqueue_ingest_job(&job("m1", "drafted", "{}"), 0)
+        .unwrap();
+    let b = store
+        .enqueue_ingest_job(&job("m1", "sent", "{}"), 0)
+        .unwrap();
+    let c = store
+        .enqueue_ingest_job(&job("m2", "sent", "{}"), 0)
+        .unwrap();
+    for id in [&a, &c] {
+        store
+            .claim_ingest_job(id, "t", 0, LEASE, MAX)
+            .unwrap()
+            .unwrap();
+        store.set_ingest_log_mentions(id, "t", 4).unwrap();
+        store.retry_ingest_job(id, "t", 0, 0, MAX, "x").unwrap();
+    }
+    store
+        .claim_ingest_job(&b, "t", 0, LEASE, MAX)
+        .unwrap()
+        .unwrap();
+    store.finish_ingest_job(&b, "t").unwrap();
+    let baseline = |id: &str| {
+        store
+            .claim_ingest_job(id, "t", 1, LEASE, MAX)
+            .unwrap()
+            .unwrap()
+            .log_mentions
+    };
+    assert_eq!((baseline(&a), baseline(&c)), (None, Some(4)));
+}
+
+#[test]
+fn an_expired_holder_cannot_settle_once_another_job_for_the_message_ran() {
+    let (_dir, store) = store();
+    let a = store
+        .enqueue_ingest_job(&job("m1", "drafted", "{}"), 0)
+        .unwrap();
+    let b = store
+        .enqueue_ingest_job(&job("m1", "sent", "{}"), 0)
+        .unwrap();
+    store
+        .claim_ingest_job(&a, "old", 0, LEASE, MAX)
+        .unwrap()
+        .unwrap();
+    let late = LEASE + 1;
+    store
+        .claim_ingest_job(&b, "new", late, LEASE, MAX)
+        .unwrap()
+        .unwrap();
+    assert!(!store.renew_ingest_lease(&a, "old", late + LEASE).unwrap());
+    assert!(!store.finish_ingest_job(&a, "old").unwrap());
+    store.finish_ingest_job(&b, "new").unwrap();
+    assert!(store
+        .claim_ingest_job(&a, "next", late, LEASE, MAX)
+        .unwrap()
+        .is_some());
+}
+
+/// The table is purely additive: an older build or the Node side, which know
+/// nothing of it, see the same schema for everything else.
+#[test]
+fn the_table_changes_nothing_else_in_the_database() {
+    let (dir, store) = store();
+    let objects = |store: &Store| -> Vec<(String, String)> {
+        store
+            .with_conn(|c| {
+                c.prepare("SELECT name, coalesce(sql, '') FROM sqlite_master ORDER BY name")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .unwrap()
+    };
+    let with = objects(&store);
+    let ours = |name: &str| name.contains("ingest_jobs");
+    assert!(!with
+        .iter()
+        .any(|(n, sql)| !ours(n) && sql.contains("ingest_jobs")));
+    store
+        .enqueue_ingest_job(&job("m1", "sent", "{}"), 0)
+        .unwrap();
+    store
+        .with_conn(|c| c.execute_batch("DROP TABLE ingest_jobs"))
+        .unwrap();
+    let without = objects(&store);
+    assert_eq!(
+        with.iter()
+            .filter(|(n, _)| !ours(n))
+            .cloned()
+            .collect::<Vec<_>>(),
+        without
+    );
+    drop(store);
+    // A database last opened by an older build gains the table on open.
+    let store = Store::open(dir.path().join("d.db")).unwrap();
+    assert_eq!(objects(&store), with);
 }

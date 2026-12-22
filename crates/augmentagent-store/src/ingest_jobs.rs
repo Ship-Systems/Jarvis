@@ -52,7 +52,8 @@ pub struct NewIngestJob<'a> {
     pub platform: &'a str,
     pub trigger: &'a str,
     pub payload: &'a str,
-    pub schema: &'a str,
+    /// Which schema to load when the job runs; never the text.
+    pub schema_id: &'a str,
     pub wiki_root: &'a str,
 }
 
@@ -63,11 +64,12 @@ pub struct IngestJob {
     pub message_id: String,
     pub platform: String,
     pub payload: String,
-    pub schema: String,
+    pub schema_id: String,
     pub wiki_root: String,
     /// Attempts including this one.
     pub attempts: i64,
     /// Mentions of the message in the wiki log before the first attempt.
+    /// `None` when not counted yet, or another job for the message ran since.
     pub log_mentions: Option<i64>,
     pub created_at_ms: i64,
 }
@@ -93,7 +95,7 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             platform TEXT NOT NULL,
             trigger_label TEXT NOT NULL,
             payload TEXT NOT NULL,
-            schema_text TEXT NOT NULL,
+            schema_id TEXT NOT NULL,
             wiki_root TEXT NOT NULL,
             state TEXT NOT NULL DEFAULT 'pending'
                 CHECK(state IN ('pending','running','failed','withheld')),
@@ -132,7 +134,7 @@ impl Store {
         self.with_conn(|c| {
             c.execute(
                 "INSERT INTO ingest_jobs (job_id, message_id, platform, trigger_label, payload,
-                     schema_text, wiki_root, next_attempt_at_ms, created_at_ms, updated_at_ms)
+                     schema_id, wiki_root, next_attempt_at_ms, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)
                  ON CONFLICT(job_id) DO UPDATE SET state = 'pending', attempts = 0,
                      next_attempt_at_ms = excluded.next_attempt_at_ms,
@@ -144,7 +146,7 @@ impl Store {
                     job.platform,
                     job.trigger,
                     job.payload,
-                    job.schema,
+                    job.schema_id,
                     job.wiki_root,
                     now_ms
                 ],
@@ -203,8 +205,17 @@ impl Store {
         let job = if changed == 0 {
             None
         } else {
+            // This job may log the message too, so a count another job took
+            // before now no longer tells whether that one finished. A holder
+            // whose lease ran out may still be alive: it must not settle on it.
+            tx.execute(
+                "UPDATE ingest_jobs SET log_mentions = NULL, lease_token = NULL
+                 WHERE message_id = (SELECT message_id FROM ingest_jobs WHERE job_id = ?1)
+                   AND job_id <> ?1",
+                [job_id],
+            )?;
             tx.query_row(
-                "SELECT job_id, message_id, platform, payload, schema_text, wiki_root, attempts,
+                "SELECT job_id, message_id, platform, payload, schema_id, wiki_root, attempts,
                      log_mentions, created_at_ms FROM ingest_jobs WHERE job_id = ?1",
                 [job_id],
                 |r| {
@@ -213,7 +224,7 @@ impl Store {
                         message_id: r.get(1)?,
                         platform: r.get(2)?,
                         payload: r.get(3)?,
-                        schema: r.get(4)?,
+                        schema_id: r.get(4)?,
                         wiki_root: r.get(5)?,
                         attempts: r.get(6)?,
                         log_mentions: r.get(7)?,

@@ -1,5 +1,9 @@
 //! `augmentagent wiki jobs` and the doctor line for stored wiki-ingest jobs.
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use anyhow::Result;
+use augmentagent_channel_core::ingest::{IngestSchema, SchemaLoader};
 use augmentagent_store::ingest_jobs::{IngestJobRow, IngestJobState};
 use augmentagent_store::Store;
 
@@ -13,6 +17,26 @@ pub(crate) fn run(store: &Store, retry: bool, limit: usize) -> Result<()> {
         render(&store.ingest_jobs(limit)?, &store.ingest_job_counts()?)
     );
     Ok(())
+}
+
+/// The wiki schema plus the rule that a personal recording leaves no trace.
+pub(crate) fn meeting_schema(schema: &str) -> String {
+    format!(
+        "{schema}\n{}",
+        augmentagent_channel_fotw::distill::RELEVANCE_GATE
+    )
+}
+
+/// Reads the schema file each time a stored job runs, so a retry after an
+/// update follows the current rules.
+pub(crate) fn schema_loader(path: PathBuf) -> SchemaLoader {
+    Arc::new(move |schema| {
+        let wiki = std::fs::read_to_string(&path).ok()?;
+        Some(match schema {
+            IngestSchema::Wiki => wiki,
+            IngestSchema::Meeting => meeting_schema(&wiki),
+        })
+    })
 }
 
 fn summary(counts: &[(IngestJobState, i64)]) -> String {
@@ -68,7 +92,7 @@ mod tests {
             platform: "gmail",
             trigger: "sent",
             payload: "private message text",
-            schema: "s",
+            schema_id: "wiki",
             wiki_root: "/w",
         };
         let id = store.enqueue_ingest_job(&job, 0).unwrap();
@@ -100,6 +124,21 @@ mod tests {
             store.ingest_job_counts().unwrap(),
             [(IngestJobState::Pending, 1)]
         );
+    }
+
+    #[test]
+    fn the_schema_is_read_when_a_job_runs_and_meetings_add_their_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.md");
+        let load = schema_loader(path.clone());
+        assert_eq!(load(IngestSchema::Wiki), None);
+        for rules in ["old rules", "new rules"] {
+            std::fs::write(&path, rules).unwrap();
+            assert_eq!(load(IngestSchema::Wiki).unwrap(), rules);
+            let meeting = load(IngestSchema::Meeting).unwrap();
+            assert!(meeting.starts_with(rules), "{meeting}");
+            assert!(meeting.ends_with(augmentagent_channel_fotw::distill::RELEVANCE_GATE));
+        }
     }
 
     #[test]

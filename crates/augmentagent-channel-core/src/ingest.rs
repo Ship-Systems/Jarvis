@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use augmentagent_store::{redact::mask, Email, Store};
+use augmentagent_store::{redact::mask, Email};
 use augmentagent_wiki::{with_page_lock, IdentityIndex, WikiLayout};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
@@ -39,7 +39,10 @@ use crate::prompt::sanitize_untrusted;
 use crate::reasoner::{ingest_opts, Reasoner, ReasonerError};
 
 mod durable;
-pub use durable::{replay_ingest_jobs, spawn_ingest_with_sources, spawn_ingest_with_sources_on};
+pub use durable::{
+    replay_ingest_jobs, spawn_ingest_from, spawn_ingest_from_on, IngestOrigin, IngestSchema,
+    SchemaLoader,
+};
 
 /// What the ingest call should know about the outcome of the surrounding flow.
 /// Drives the log.md entry and any commitment tracking.
@@ -348,7 +351,7 @@ pub struct IngestPool {
     rebuild_scheduled: Mutex<HashSet<PathBuf>>,
     last_drop_warn_ms: AtomicU64,
     /// Where jobs are persisted; unset, ingest is in-memory only.
-    journal: OnceLock<Arc<Store>>,
+    journal: OnceLock<durable::Journal>,
     /// Pause after a provider-side failure (stored jobs only).
     hold: Mutex<durable::Hold>,
 }
@@ -589,7 +592,7 @@ pub fn spawn_ingest_on<R>(
 ) where
     R: Reasoner + 'static,
 {
-    spawn_ingest_with_sources_on(
+    spawn_ingest_from_on(
         pool,
         reasoner,
         wiki_root,
@@ -599,7 +602,7 @@ pub fn spawn_ingest_on<R>(
         reason,
         draft,
         trigger,
-        Vec::new(),
+        IngestOrigin::default(),
     );
 }
 

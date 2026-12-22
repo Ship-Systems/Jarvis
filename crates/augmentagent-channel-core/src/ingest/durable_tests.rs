@@ -14,6 +14,7 @@ struct Scripted {
     delay: Duration,
     prompts: Mutex<Vec<String>>,
     sessions: Mutex<Vec<Option<String>>>,
+    systems: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -22,6 +23,10 @@ impl Reasoner for Scripted {
         let n = {
             let mut prompts = self.prompts.lock().unwrap();
             prompts.push(msg.to_string());
+            self.systems
+                .lock()
+                .unwrap()
+                .push(opts.system_prompt.clone());
             self.sessions.lock().unwrap().push(opts.session_id.clone());
             prompts.len()
         };
@@ -40,6 +45,7 @@ impl Scripted {
             delay: Duration::from_millis(delay_ms),
             prompts: Mutex::default(),
             sessions: Mutex::default(),
+            systems: Mutex::default(),
         })
     }
 
@@ -63,6 +69,8 @@ fn outage() -> anyhow::Error {
 struct Fixture {
     dir: tempfile::TempDir,
     store: Arc<Store>,
+    /// What the schema file holds right now.
+    schema: Arc<Mutex<String>>,
 }
 
 impl Fixture {
@@ -71,7 +79,11 @@ impl Fixture {
         std::fs::create_dir_all(dir.path().join("wiki/people")).unwrap();
         std::fs::write(dir.path().join("wiki/log.md"), "").unwrap();
         let store = Arc::new(Store::open(dir.path().join("d.db")).unwrap());
-        Self { dir, store }
+        Self {
+            dir,
+            store,
+            schema: Arc::new(Mutex::new("schema-v1".into())),
+        }
     }
 
     /// A pool as a freshly started process would build it.
@@ -81,7 +93,11 @@ impl Fixture {
             workers,
             index_rebuild_debounce: Duration::from_millis(1),
         }));
-        pool.set_journal(Arc::clone(&self.store));
+        let schema = Arc::clone(&self.schema);
+        pool.set_journal(
+            Arc::clone(&self.store),
+            Arc::new(move |id| Some(format!("{} for {}", schema.lock().unwrap(), id.as_str()))),
+        );
         pool
     }
 
@@ -94,19 +110,34 @@ impl Fixture {
         pool: &Arc<IngestPool>,
         r: &Arc<Scripted>,
         email: Email,
-        ids: Vec<String>,
+        sources: Vec<String>,
     ) {
-        spawn_ingest_with_sources_on(
+        let origin = IngestOrigin {
+            sources,
+            ..Default::default()
+        };
+        self.submit_as(pool, r, email, IngestTrigger::Triaged, origin);
+    }
+
+    fn submit_as(
+        &self,
+        pool: &Arc<IngestPool>,
+        r: &Arc<Scripted>,
+        email: Email,
+        trigger: IngestTrigger,
+        origin: IngestOrigin,
+    ) {
+        spawn_ingest_from_on(
             Arc::clone(pool),
             Arc::clone(r),
             self.dir.path().join("wiki"),
-            "schema".into(),
+            "schema passed by the caller".into(),
             email,
             DecisionKind::Skip,
             Some("why".into()),
             None,
-            IngestTrigger::Triaged,
-            ids,
+            trigger,
+            origin,
         );
     }
 
@@ -310,7 +341,7 @@ async fn only_masked_text_is_stored() {
     e.subject = format!("s {token}");
     e.body = format!("b {token}");
     let pool = f.pool(8, 1);
-    spawn_ingest_with_sources_on(
+    spawn_ingest_from_on(
         Arc::clone(&pool),
         Scripted::new(100, |_, _| Err(anyhow::anyhow!("x"))),
         f.dir.path().join("wiki"),
@@ -320,7 +351,7 @@ async fn only_masked_text_is_stored() {
         Some(format!("r {token}")),
         Some(format!("d {token}")),
         IngestTrigger::Drafted,
-        Vec::new(),
+        IngestOrigin::default(),
     );
     let stored: String = f
         .store
@@ -364,28 +395,130 @@ async fn a_sender_quarantined_meanwhile_is_not_ingested() {
     assert_eq!(f.states().len(), 2);
 }
 
+/// Add the workflow's closing log entry for `id`, as the model does.
+fn log_entry(wiki: &Path, id: &str) {
+    let log = wiki.join("log.md");
+    let old = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, format!("- **Ingest** source: {id}\n{old}")).unwrap();
+}
+
 #[tokio::test]
 async fn a_finished_ingest_is_not_run_again_after_a_crash() {
     let f = Fixture::new();
     // An earlier job for the same message already left one log entry.
-    std::fs::write(
-        f.dir.path().join("wiki/log.md"),
-        "- **Ingest** source: m1\n",
-    )
-    .unwrap();
+    log_entry(&f.dir.path().join("wiki"), "m1");
+    let hung = Scripted::new(60_000, |_, _| Ok("never".into()));
+    f.submit(&f.pool(8, 1), &hung, email("m1"));
+    while hung.calls() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    log_entry(&f.dir.path().join("wiki"), "m1");
+    f.elapse();
+    let (new, r) = (f.pool(8, 1), Scripted::ok());
+    replay_once(&new, &r).unwrap();
+    idle(&new).await;
+    assert_eq!((r.calls(), f.states().len()), (0, 0));
+}
+
+#[tokio::test]
+async fn an_error_after_the_log_entry_counts_as_done() {
+    let f = Fixture::new();
     let r = Scripted::new(0, |_, wiki| {
-        let log = wiki.join("log.md");
-        let old = std::fs::read_to_string(&log)?;
-        std::fs::write(&log, format!("- **Ingest** source: m1\n{old}"))?;
-        Err(anyhow::anyhow!("killed after the last step"))
+        log_entry(wiki, "m1");
+        Err(anyhow::anyhow!("died after the last step"))
     });
     let pool = f.pool(8, 1);
     f.submit(&pool, &r, email("m1"));
     idle(&pool).await;
+    assert_eq!((r.calls(), f.states().len()), (1, 0));
+}
+
+/// Another job for the same message writes its own log entry between two
+/// attempts of this one. That entry says nothing about this job.
+#[tokio::test]
+async fn another_jobs_log_entry_never_completes_an_unfinished_job() {
+    // The other job succeeds, or logs and is then killed without settling.
+    for other_is_killed in [false, true] {
+        let f = Fixture::new();
+        let (pool, fails) = (
+            f.pool(8, 1),
+            Scripted::new(0, |_, _| Err(anyhow::anyhow!("cut off"))),
+        );
+        f.submit(&pool, &fails, email("m1"));
+        idle(&pool).await;
+
+        let delay = if other_is_killed { 60_000 } else { 0 };
+        let other = Scripted::new(delay, |_, wiki| {
+            log_entry(wiki, "m1");
+            Ok("ingested".into())
+        });
+        let second = f.pool(8, 1);
+        f.submit_as(
+            &second,
+            &other,
+            email("m1"),
+            IngestTrigger::Sent,
+            IngestOrigin::default(),
+        );
+        while other.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if other_is_killed {
+            log_entry(&f.dir.path().join("wiki"), "m1");
+        } else {
+            idle(&second).await;
+        }
+
+        f.elapse();
+        let (new, r) = (f.pool(8, 1), Scripted::ok());
+        for _ in 0..3 {
+            replay_once(&new, &r).unwrap();
+            idle(&new).await;
+        }
+        let triggers = r
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.contains("trigger: triaged"))
+            .count();
+        assert_eq!(
+            triggers, 1,
+            "the unfinished job must run (other killed: {other_is_killed})"
+        );
+        assert!(f.states().is_empty(), "{:?}", f.states());
+    }
+}
+
+#[tokio::test]
+async fn a_retry_uses_the_current_schema_and_keeps_its_variant() {
+    let f = Fixture::new();
+    let r = Scripted::new(0, |_, _| Err(anyhow::anyhow!("x")));
+    let pool = f.pool(8, 1);
+    let origin = IngestOrigin {
+        schema: IngestSchema::Meeting,
+        ..Default::default()
+    };
+    f.submit_as(&pool, &r, email("m1"), IngestTrigger::Meeting, origin);
+    idle(&pool).await;
+    *f.schema.lock().unwrap() = "schema-v2".into();
     f.elapse();
     replay_once(&pool, &r).unwrap();
     idle(&pool).await;
-    assert_eq!((r.calls(), f.states().len()), (1, 0));
+    let systems = r.systems.lock().unwrap();
+    assert!(
+        systems[0].starts_with("schema-v1 for meeting"),
+        "{}",
+        systems[0]
+    );
+    assert!(
+        systems[1].starts_with("schema-v2 for meeting"),
+        "{}",
+        systems[1]
+    );
+    assert_eq!(IngestSchema::parse("meeting"), Some(IngestSchema::Meeting));
+    assert_eq!(IngestSchema::parse("wiki"), Some(IngestSchema::Wiki));
+    assert_eq!(IngestSchema::parse("from a newer build"), None);
 }
 
 #[tokio::test]

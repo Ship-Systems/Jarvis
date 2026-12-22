@@ -12,13 +12,17 @@
 //! - **No burst.** Replay fills free workers only. A provider-side failure
 //!   holds every stored job; afterwards one job probes before the rest run.
 //! - **No repeated edits.** A retry reuses its turn id, so the operation
-//!   journal supplies receipts; a run that reached its log entry is done; any
-//!   other retry is told which pages already cite the message.
-//! - **Trust.** The verdict is read again on every attempt.
+//!   journal supplies receipts; a run that reached its log entry is done,
+//!   unless another job for the message ran in between; any other retry is
+//!   told which pages already cite the message.
+//! - **Current rules.** The trust verdict and the schema are read again on
+//!   every attempt; the row holds only the schema's name.
 
 use std::path::Path;
 
+use anyhow::Context as _;
 use augmentagent_store::ingest_jobs::{IngestJob, IngestJobState, NewIngestJob};
+use augmentagent_store::Store;
 use augmentagent_trust::{gate, Purpose};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -81,6 +85,50 @@ impl Hold {
     }
 }
 
+/// Which system prompt a job runs with. Stored by name and loaded when the
+/// job runs, so a retry after an update follows the current rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IngestSchema {
+    /// The wiki schema as it is.
+    #[default]
+    Wiki,
+    /// The wiki schema plus the relevance gate for recorded meetings.
+    Meeting,
+}
+
+impl IngestSchema {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wiki => "wiki",
+            Self::Meeting => "meeting",
+        }
+    }
+
+    fn parse(id: &str) -> Option<Self> {
+        [Self::Wiki, Self::Meeting]
+            .into_iter()
+            .find(|s| s.as_str() == id)
+    }
+}
+
+/// Reads the current text of a schema; `None` when it is not available.
+pub type SchemaLoader = Arc<dyn Fn(IngestSchema) -> Option<String> + Send + Sync>;
+
+/// Where jobs are stored and how their schema is read back.
+pub(super) struct Journal {
+    store: Arc<Store>,
+    load_schema: SchemaLoader,
+}
+
+/// What a stored job must remember about where its text came from.
+#[derive(Debug, Clone, Default)]
+pub struct IngestOrigin {
+    /// Message ids behind text built from several messages, so every attempt
+    /// can check each one's trust verdict. Empty: the email's own id.
+    pub sources: Vec<String>,
+    pub schema: IngestSchema,
+}
+
 /// What a stored job needs besides its schema and wiki root. Text is masked
 /// before it gets here; the callers have already applied the trust gate.
 #[derive(Serialize, Deserialize)]
@@ -99,9 +147,19 @@ fn now() -> i64 {
 }
 
 impl IngestPool {
-    /// Store jobs in `store` from now on. First call wins.
-    pub fn set_journal(&self, store: Arc<Store>) {
-        let _ = self.journal.set(store);
+    /// Store jobs in `store` from now on, and read their schema with
+    /// `load_schema` at every attempt. First call wins.
+    pub fn set_journal(&self, store: Arc<Store>, load_schema: SchemaLoader) {
+        let _ = self.journal.set(Journal { store, load_schema });
+    }
+
+    /// The current text of a stored job's schema.
+    fn load_schema(&self, id: &str) -> anyhow::Result<String> {
+        let schema = IngestSchema::parse(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown ingest schema `{id}`"))?;
+        let journal = self.journal.get().context("ingest pool has no journal")?;
+        (journal.load_schema)(schema)
+            .with_context(|| format!("ingest schema `{id}` is not readable"))
     }
 
     fn hold(&self) -> std::sync::MutexGuard<'_, Hold> {
@@ -157,10 +215,10 @@ impl IngestPool {
     }
 }
 
-/// Fire-and-forget ingest of text built from several messages. `sources` are
-/// their ids, so a retry can check each one's trust verdict.
+/// Fire-and-forget ingest of text that is not a single message under the
+/// plain wiki schema; `origin` says what it is.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_ingest_with_sources<R: Reasoner + 'static>(
+pub fn spawn_ingest_from<R: Reasoner + 'static>(
     reasoner: Arc<R>,
     wiki_root: PathBuf,
     schema: String,
@@ -169,9 +227,9 @@ pub fn spawn_ingest_with_sources<R: Reasoner + 'static>(
     reason: Option<String>,
     draft: Option<String>,
     trigger: IngestTrigger,
-    sources: Vec<String>,
+    origin: IngestOrigin,
 ) {
-    spawn_ingest_with_sources_on(
+    spawn_ingest_from_on(
         IngestPool::global(),
         reasoner,
         wiki_root,
@@ -181,13 +239,13 @@ pub fn spawn_ingest_with_sources<R: Reasoner + 'static>(
         reason,
         draft,
         trigger,
-        sources,
+        origin,
     );
 }
 
-/// [`spawn_ingest_with_sources`] on a specific pool.
+/// [`spawn_ingest_from`] on a specific pool.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_ingest_with_sources_on<R: Reasoner + 'static>(
+pub fn spawn_ingest_from_on<R: Reasoner + 'static>(
     pool: Arc<IngestPool>,
     reasoner: Arc<R>,
     wiki_root: PathBuf,
@@ -197,9 +255,9 @@ pub fn spawn_ingest_with_sources_on<R: Reasoner + 'static>(
     reason: Option<String>,
     draft: Option<String>,
     trigger: IngestTrigger,
-    sources: Vec<String>,
+    origin: IngestOrigin,
 ) {
-    let Some(store) = pool.journal.get().cloned() else {
+    let Some(store) = pool.journal.get().map(|j| Arc::clone(&j.store)) else {
         spawn_in_memory(
             pool, reasoner, wiki_root, schema, email, decision, reason, draft, trigger,
         );
@@ -214,9 +272,9 @@ pub fn spawn_ingest_with_sources_on<R: Reasoner + 'static>(
         reason: reason.as_deref().map(|r| mask(r).into_owned()),
         draft: draft.as_deref().map(|d| mask(d).into_owned()),
         trigger: trigger.label().to_string(),
-        sources,
+        sources: origin.sources,
     };
-    match persist(&store, &payload, &schema, &wiki_root) {
+    match persist(&store, &payload, origin.schema, &wiki_root) {
         Ok(job_id) => {
             pool.offer(&store, &reasoner, job_id, email.message_id);
         }
@@ -233,7 +291,7 @@ pub fn spawn_ingest_with_sources_on<R: Reasoner + 'static>(
 fn persist(
     store: &Store,
     payload: &Payload,
-    schema: &str,
+    schema: IngestSchema,
     wiki_root: &Path,
 ) -> anyhow::Result<String> {
     // Another process, with another cwd, may be the one that runs it.
@@ -244,7 +302,7 @@ fn persist(
             platform: &payload.email.platform,
             trigger: &payload.trigger,
             payload: &serde_json::to_string(payload)?,
-            schema,
+            schema_id: schema.as_str(),
             wiki_root: &root.to_string_lossy(),
         },
         now(),
@@ -271,7 +329,7 @@ pub async fn replay_ingest_jobs<R: Reasoner + 'static>(
             match pool
                 .journal
                 .get()
-                .map(|store| store.purge_ingest_jobs(now()))
+                .map(|journal| journal.store.purge_ingest_jobs(now()))
             {
                 Some(Ok(n)) if n > 0 => info!(purged = n, "old failed wiki ingest jobs removed"),
                 Some(Err(e)) => warn!("wiki ingest job purge failed: {e:#}"),
@@ -287,7 +345,7 @@ fn replay_once<R: Reasoner + 'static>(
     pool: &Arc<IngestPool>,
     reasoner: &Arc<R>,
 ) -> anyhow::Result<()> {
-    let Some(store) = pool.journal.get() else {
+    let Some(store) = pool.journal.get().map(|j| &j.store) else {
         return Ok(());
     };
     let stats = pool.stats();
@@ -403,15 +461,15 @@ async fn attempt<R: Reasoner + 'static>(
     let mut payload: Payload = serde_json::from_str(&job.payload)?;
     let trigger = IngestTrigger::from_label(&payload.trigger)
         .ok_or_else(|| anyhow::anyhow!("unknown ingest trigger `{}`", payload.trigger))?;
-    if !apply_trust(store, &mut payload) {
+    if !recheck(store, &mut payload) {
         return Ok(Attempt::Withheld);
     }
+    let schema = pool.load_schema(&job.schema_id)?;
     let (root, id) = (PathBuf::from(&job.wiki_root), job.message_id.clone());
     let is_retry = job.attempts > 1;
-    let (mentions, cited) = tokio::task::spawn_blocking(move || {
-        let log = std::fs::read_to_string(root.join("log.md")).unwrap_or_default();
+    let (logged, cited) = tokio::task::spawn_blocking(move || {
         (
-            mentions(&log, &id),
+            log_mentions(&root, &id),
             if is_retry {
                 pages_citing(&root, &id)
             } else {
@@ -420,14 +478,19 @@ async fn attempt<R: Reasoner + 'static>(
         )
     })
     .await?;
-    match job.log_mentions {
-        // The log entry is the workflow's last step.
-        Some(before) if mentions > before => return Ok(Attempt::AlreadyDone),
-        Some(_) => {}
+    // The log entry is the workflow's last step. The count only speaks for
+    // this job because no other job for the message can run while this one
+    // holds its lease, and a claim by one clears the stored count.
+    let before = match job.log_mentions {
+        Some(before) if logged > before => return Ok(Attempt::AlreadyDone),
+        Some(before) => before,
         None => {
-            store.set_ingest_log_mentions(&job.job_id, token, mentions)?;
+            if !store.set_ingest_log_mentions(&job.job_id, token, logged)? {
+                anyhow::bail!("the lease was lost before the ingest started");
+            }
+            logged
         }
-    }
+    };
     let note = (!cited.is_empty()).then(|| {
         format!(
             "\n<earlier_attempt>\nAn earlier attempt at this ingest was cut off. These pages already cite this message: {}. Read them first, do not add a fact or citation that is already there, and complete only what is missing.\n</earlier_attempt>\n",
@@ -436,7 +499,7 @@ async fn attempt<R: Reasoner + 'static>(
     });
     let run = Run {
         wiki_root: PathBuf::from(&job.wiki_root),
-        schema: job.schema.clone(),
+        schema,
         email: payload.email,
         decision: payload.decision,
         reason: payload.reason,
@@ -455,14 +518,27 @@ async fn attempt<R: Reasoner + 'static>(
         {
             Ok(Attempt::Done)
         }
+        // Decided now, under the lease: later the entry could be another job's.
+        Err(e) => {
+            let (root, id) = (PathBuf::from(&job.wiki_root), job.message_id.clone());
+            let logged = tokio::task::spawn_blocking(move || log_mentions(&root, &id)).await?;
+            if logged > before {
+                Ok(Attempt::AlreadyDone)
+            } else {
+                Err(e)
+            }
+        }
         result => result.map(|()| Attempt::Done),
     }
 }
 
-/// Re-apply the wiki gate with the verdicts as they are now. False when a
-/// source is quarantined. A batch's text is already joined, so one
+/// Everything decided anew before each attempt, because it may have changed
+/// since the job was stored. False: the job must not run.
+///
+/// Today that is the wiki gate, with the verdicts as they are now: false when
+/// a source is quarantined. A batch's text is already joined, so one
 /// quarantined member withholds all of it.
-fn apply_trust(store: &Store, payload: &mut Payload) -> bool {
+fn recheck(store: &Store, payload: &mut Payload) -> bool {
     let platform = payload.email.platform.clone();
     if !gate::classified(&platform) {
         return true;
@@ -500,6 +576,11 @@ async fn lose_lease(store: &Store, job_id: &str, token: &str) {
             return;
         }
     }
+}
+
+fn log_mentions(wiki_root: &Path, id: &str) -> i64 {
+    let log = std::fs::read_to_string(wiki_root.join("log.md")).unwrap_or_default();
+    mentions(&log, id)
 }
 
 /// Whole-id occurrences of `id`: `m1` is not in `m12`.

@@ -4174,7 +4174,10 @@ async fn main() -> Result<()> {
     }
     // Wiki ingest jobs are stored before they are queued, in every process
     // that can start one; the daemon's replay loop finishes what is left.
-    augmentagent_channel_core::ingest::IngestPool::global().set_journal(Arc::clone(&store));
+    augmentagent_channel_core::ingest::IngestPool::global().set_journal(
+        Arc::clone(&store),
+        ingest_jobs_cmd::schema_loader(wiki_schema_path(&cli)),
+    );
     // Brain view (#3094): ingest passes report the pages they wrote.
     {
         let store = Arc::clone(&store);
@@ -12237,21 +12240,22 @@ async fn run_transcripts_sync(
         .context("wiki schema not found; transcripts ingest needs schema/wiki-skill.md")?;
     for email in emails {
         let id = email.message_id.clone();
-        augmentagent_channel_core::ingest::spawn_ingest(
+        augmentagent_channel_core::ingest::spawn_ingest_from(
             Arc::clone(&reasoner),
             wiki_root.clone(),
             // The relevance gate rides on the schema for this platform only: a
             // recorded meeting is not a message addressed to anyone, and a
             // personal capture should leave no trace.
-            format!(
-                "{schema}\n{}",
-                augmentagent_channel_fotw::distill::RELEVANCE_GATE
-            ),
+            ingest_jobs_cmd::meeting_schema(&schema),
             email,
             augmentagent_channel_core::decision::DecisionKind::Meeting,
             Some("meeting transcript".to_string()),
             None,
             augmentagent_channel_core::ingest::IngestTrigger::Meeting,
+            augmentagent_channel_core::ingest::IngestOrigin {
+                schema: augmentagent_channel_core::ingest::IngestSchema::Meeting,
+                ..Default::default()
+            },
         );
         println!("[transcripts] ingesting {id}");
     }
@@ -20434,7 +20438,7 @@ async fn imessage_poll_loop(
             // Inbound trust D14: each entry gated for the wiki by its own verdict.
             .filter_map(|d| augmentagent_channel_imessage::gated_delta(&store, d))
         {
-            augmentagent_channel_core::ingest::spawn_ingest_with_sources(
+            augmentagent_channel_core::ingest::spawn_ingest_from(
                 Arc::clone(&reasoner),
                 root.clone(),
                 schema.clone(),
@@ -20443,7 +20447,10 @@ async fn imessage_poll_loop(
                 Some("imessage history sync".to_string()),
                 None,
                 augmentagent_channel_core::ingest::IngestTrigger::ImessageHistory,
-                augmentagent_channel_imessage::delta_message_ids(&delta),
+                augmentagent_channel_core::ingest::IngestOrigin {
+                    sources: augmentagent_channel_imessage::delta_message_ids(&delta),
+                    ..Default::default()
+                },
             );
         }
     }
@@ -24492,11 +24499,13 @@ fn build_voice_listener(
 /// Resolve the wiki maintenance schema text the same way the gcal/email
 /// channels do: explicit `--wiki-schema`, else `<repo>/schema/wiki-skill.md`.
 fn resolve_wiki_schema(cli: &Cli) -> Option<String> {
-    let path = cli
-        .wiki_schema
+    std::fs::read_to_string(wiki_schema_path(cli)).ok()
+}
+
+fn wiki_schema_path(cli: &Cli) -> PathBuf {
+    cli.wiki_schema
         .clone()
-        .or_else(|| Some(PathBuf::from("schema/wiki-skill.md")))?;
-    std::fs::read_to_string(path).ok()
+        .unwrap_or_else(|| PathBuf::from("schema/wiki-skill.md"))
 }
 
 async fn run_voice_poll_once(
