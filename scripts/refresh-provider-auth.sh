@@ -16,23 +16,38 @@
 #     1. read the access-token expiry the way native_readiness.rs does
 #        (claude: claudeAiOauth.expiresAt ms; codex: JWT exp of
 #        tokens.access_token; an OPENAI_API_KEY login has nothing to refresh);
-#     2. if it expires within the window (default 3 h), run the CLI's minimal
-#        prompt once, under a timeout, from an empty temp dir (no repo), which
-#        refreshes the file in place while the refresh token is valid;
-#     3. re-read it. Still expired or expiring within 30 min, unreadable, or
+#     2. look for a login the provider rejected before that expiry: an auth
+#        refusal Jarvis recorded in reasoner-cooldowns.json. The latch lasts
+#        10 min and this job runs every 2 h, so a lapsed entry counts; it
+#        stays in the file until a call succeeds or fails differently;
+#     3. if the token expires within the window (default 3 h) or was rejected,
+#        run the CLI's minimal prompt once, under a timeout, from an empty
+#        temp dir (no repo), which refreshes the file in place while the
+#        refresh token is valid;
+#     4. re-read it. Still expired or expiring within 30 min, unreadable, or
 #        a failed/timed-out CLI is a finding: one owner alert through
 #        scripts/lib/notify-owner.sh (DISCORD_WEBHOOK_URL), deduped by a
 #        marker in the state dir until the credential is healthy again.
 #
-# The CLIs' output is discarded and only expiry times are logged: no token
-# ever reaches the log or the alert. Exit 0: healthy or nothing to do;
-# exit 1: at least one finding (the unit treats that as success).
+# A rejection is settled only by the CLI exiting 0, and is then not probed
+# again until Jarvis records a newer one. Until then it is retried every run,
+# even if the cooldown entry is gone. A CLI that failed on quota, the network
+# or an unsupported model is no login failure (a CLI's default model can be
+# unsupported for an account whose login is fine): no alert for that alone,
+# retried next run.
+#
+# The CLIs' output is read once from a private temp file, to classify a
+# failure, and removed. Only expiry times and fixed words are logged: no token,
+# CLI output or recorded reason reaches the log or the alert. Exit 0: healthy,
+# nothing to do, or inconclusive; exit 1: at least one finding (the unit
+# treats that as success).
 #
 # Settings: AUGMENTAGENT_PROVIDER_REFRESH_WINDOW_SECS (10800),
 # AUGMENTAGENT_PROVIDER_REFRESH_MIN_SECS (1800),
 # AUGMENTAGENT_PROVIDER_REFRESH_TIMEOUT_SECS (180). Credential paths follow
 # the CLIs: ${CLAUDE_CONFIG_DIR:-~/.claude}/.credentials.json and
-# ${CODEX_HOME:-~/.codex}/auth.json.
+# ${CODEX_HOME:-~/.codex}/auth.json. AUGMENTAGENT_COOLDOWN_FILE overrides the
+# cooldown file, as in cooldown.rs.
 set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -44,6 +59,9 @@ for value in "$WINDOW_SECS" "$MIN_SECS" "$TIMEOUT_SECS"; do
 done
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/augmentagent"
 mkdir -p "$STATE_DIR"
+COOLDOWN_FILE="${AUGMENTAGENT_COOLDOWN_FILE:-$STATE_DIR/reasoner-cooldowns.json}"
+WORK=""
+trap '[ -z "$WORK" ] || rm -rf "$WORK"' EXIT
 
 export NOTIFY_OWNER_PREFIX="🔑"
 if [ -f "$REPO_ROOT/scripts/lib/notify-owner.sh" ]; then
@@ -101,6 +119,119 @@ print(ms if ms is not None else 'unknown')
 PY
 }
 
+# failure_text rejection PROVIDER FILE -> prints the id (its `until`) of the auth
+#   refusal recorded for PROVIDER in the cooldown file, or nothing.
+# failure_text cli FILE -> prints why the CLI failed: login | quota | network |
+#   model | unknown.
+# Prints nothing else from either file. QUOTA, AUTH and TRANSPORT are the rows
+# of turn_failure.rs, in its order; the test fails if they drift.
+failure_text() {
+  python3 -I - "$@" <<'PY' 2>/dev/null
+import json, os, re, sys
+QUOTA = [
+    "usage limit",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "insufficient_quota",
+    "resource_exhausted",
+    "payment required",
+    "quota exceeded",
+    "quota exhausted",
+    "exceeded your current quota",
+    "check your plan and billing",
+    "usage not included",
+    "usage_not_included",
+    "upgrade to plus",
+    "out of credits",
+    "spend cap",
+]
+AUTH = [
+    "unauthorized",
+    "forbidden",
+    "not logged in",
+    "failed to authenticate",
+    "could not be refreshed",
+    "run /login",
+    "oauth",
+    "invalid api key",
+    "incorrect api key",
+    "invalid_api_key",
+    "access token",
+    "refresh token",
+    "authentication token",
+    "authentication session",
+    "token expired",
+    "token has expired",
+    "token is expired",
+    "token_expired",
+    "token data",
+    "auth is missing",
+    "auth is not configured",
+    "sign in again",
+    "signing in again",
+    "log in again",
+    "deactivated",
+]
+TRANSPORT = [
+    "stream disconnected",
+    "connection failed",
+    "connection refused",
+    "connection reset",
+    "connection closed",
+    "error sending request",
+    "error while reading the server response",
+    "exceeded retry limit",
+    "timed out",
+    "dns error",
+    "failed to lookup address",
+    "network is unreachable",
+    "no route to host",
+    "upstream connect error",
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "temporarily unavailable",
+    "overloaded",
+    "at capacity",
+    "high demand",
+    "access blocked by cloudflare",
+]
+# The provider answered about the model, so it accepted the login.
+MODEL = [
+    "model is not supported",
+    "model_not_found",
+    "issue with the selected model",
+    "does not exist or you do not have access",
+]
+def has(needles, text):
+    return any(n in text for n in needles)
+def rejected(text):
+    return re.search(r'unexpected status 401\b', text) or has(AUTH, text)
+LIMIT = 1024 * 1024
+if sys.argv[1] == 'rejection':
+    provider, path = sys.argv[2:]
+    with open(path, 'rb') as f:
+        data = f.read(LIMIT + 1)
+    entry = json.loads(data).get(provider) if len(data) <= LIMIT else None
+    until, reason = entry['until'], entry['reason'].lower()
+    # ReasonerError::Unavailable; a quota refusal reads "<provider> rate limit:".
+    if (reason.startswith(provider + ' unavailable: ') and not has(QUOTA, reason)
+            and rejected(reason) and re.fullmatch(r'[0-9TZ:.+-]{1,64}', until)):
+        print(until)
+else:
+    with open(sys.argv[2], 'rb') as f:
+        f.seek(max(0, os.fstat(f.fileno()).st_size - LIMIT))
+        text = f.read(LIMIT).decode('utf-8', 'replace').lower()
+    if has(MODEL, text): print('model')
+    elif has(QUOTA, text): print('quota')
+    elif rejected(text): print('login')
+    elif has(TRANSPORT, text) or re.search(r'(unexpected|last) status:? 5\d\d\b', text): print('network')
+    else: print('unknown')
+PY
+}
+
 # Run "$@" with a timeout. GNU timeout on Linux; perl's alarm elsewhere
 # (macOS has no timeout(1)). Prints nothing; returns the command's status,
 # 124 on timeout.
@@ -124,11 +255,19 @@ findings=0
 refresh() {
   local provider="$1" cli="$2" file="$3"; shift 3
   local marker="$STATE_DIR/provider-auth-refresh-alerted-$provider"
-  local before after now cli_status=0 problem="" work
+  # An unsettled rejection, and the last recorded refusal a working CLI settled.
+  local pending="$STATE_DIR/provider-auth-refresh-rejected-$provider"
+  local settled="$STATE_DIR/provider-auth-refresh-settled-$provider"
+  local before after now cli_status=0 problem="" cause="" refusal rejected=0
 
   before=$(expiry "$provider" "$file")
   now=$(now_ms)
-  case "$before" in
+  refusal=$(failure_text rejection "$provider" "$COOLDOWN_FILE")
+  if [ -n "$refusal" ] && [ "$refusal" != "$(cat "$settled" 2>/dev/null)" ]; then : > "$pending"; fi
+  if [ -e "$pending" ]; then
+    rejected=1
+    log "$provider: the provider rejected this login; running the CLI whatever its expiry"
+  else case "$before" in
     apikey) log "$provider: API-key login, nothing to refresh"; rm -f "$marker"; return 0 ;;
     *[!0-9]*) log "$provider: credential $before; running the CLI" ;;
     *)
@@ -136,16 +275,25 @@ refresh() {
         log "$provider: fresh until $(iso "$before")"; rm -f "$marker"; return 0
       fi
       log "$provider: expires $(iso "$before"), within $(( WINDOW_SECS / 60 )) min; running the CLI" ;;
-  esac
+  esac; fi
 
-  work=$(mktemp -d "${TMPDIR:-/tmp}/provider-auth-refresh.XXXXXX") || { log "$provider: no temp dir"; return 1; }
-  (cd "$work" && with_timeout "$TIMEOUT_SECS" "$cli" "$@" </dev/null >/dev/null 2>&1)
+  if ! { WORK=$(mktemp -d "${TMPDIR:-/tmp}/provider-auth-refresh.XXXXXX") && mkdir "$WORK/cwd"; }; then
+    log "$provider: no temp dir"; return 1
+  fi
+  (cd "$WORK/cwd" && with_timeout "$TIMEOUT_SECS" "$cli" "$@" </dev/null >"$WORK/output" 2>&1)
   cli_status=$?
-  rm -rf "$work"
+  [ "$cli_status" -eq 0 ] || cause=$(failure_text cli "$WORK/output")
+  rm -rf "$WORK"; WORK=""
 
   after=$(expiry "$provider" "$file")
   now=$(now_ms)
-  if [ "$cli_status" -eq 124 ]; then
+  case "$cause" in
+    quota|network|model) log "$provider: the CLI failed (exit $cli_status) on $cause, not on the login" ;;
+    *) cause="" ;;
+  esac
+  if [ -n "$cause" ]; then
+    : # says nothing against the login; the expiry below still can
+  elif [ "$cli_status" -eq 124 ]; then
     problem="the $provider CLI timed out after ${TIMEOUT_SECS}s"
   elif [ "$cli_status" -ne 0 ]; then
     problem="the $provider CLI failed (exit $cli_status)"
@@ -161,7 +309,14 @@ refresh() {
       fi ;;
   esac
 
+  if [ -z "$problem" ] && [ -n "$cause" ]; then
+    # Not proof either: a rejection stays pending and an alert stays sent.
+    log "$provider: inconclusive; checking again next run"
+    return 0
+  fi
   if [ -z "$problem" ]; then
+    [ -z "$refusal" ] || printf '%s\n' "$refusal" > "$settled"
+    rm -f "$pending"
     case "$after" in *[!0-9]*) log "$provider: ok ($after)" ;; *) log "$provider: ok, expires $(iso "$after")" ;; esac
     rm -f "$marker"
     return 0
@@ -175,7 +330,12 @@ refresh() {
   fi
   local host; host=$(hostname 2>/dev/null || echo worker-host)
   local fix="claude, then /login"; [ "$provider" = codex ] && fix="codex login"
-  notify_owner "Autoship worker host $host ($(id -un 2>/dev/null)): $provider login could not be refreshed — $problem. Autoship native runs fail readiness (native-provider:$provider:credential-expired) until it is. Fix: as that user, run \`$fix\`."
+  local effect="Autoship native runs fail readiness (native-provider:$provider:credential-expired) until it is."
+  if [ "$rejected" = 1 ]; then
+    problem="the provider rejected it, and $problem"
+    effect="Autoship calls to $provider keep failing until it is, even if its expiry date looks fine."
+  fi
+  notify_owner "Autoship worker host $host ($(id -un 2>/dev/null)): $provider login could not be refreshed — $problem. $effect Fix: as that user, run \`$fix\`."
   case $? in
     0) log "$provider: owner alerted"; stamp > "$marker" ;;
     2) log "$provider: no owner notify route configured (DISCORD_WEBHOOK_URL); not retrying"; stamp > "$marker" ;;
