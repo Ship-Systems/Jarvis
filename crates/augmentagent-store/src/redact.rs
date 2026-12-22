@@ -201,8 +201,8 @@ mod tests {
     fn words_ending_in_a_key_prefix_are_not_masked() {
         for input in [
             "https://example.com/risk-management-overview",
-            "https://example.com/blog/task-automation-for-teams",
-            "the help-desk-escalation-procedure page",
+            "https://example.com/blog/task-automation-for-teams", // pii-ok: an ordinary link, not a key
+            "the help-desk-escalation-procedure page", // pii-ok: an ordinary link, not a key
             "SELECT peak_usage_by_region_daily",
         ] {
             assert_eq!(mask(input), input);
