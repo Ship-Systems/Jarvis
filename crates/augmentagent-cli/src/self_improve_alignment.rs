@@ -314,7 +314,7 @@ pub(super) fn promote(
     std::fs::File::open(&control)?.sync_all()?;
     Ok(())
 }
-fn policy(control: &Path) -> Result<(Vec<Constraint>, String)> {
+pub(super) fn policy(control: &Path) -> Result<(Vec<Constraint>, String)> {
     let path = control.join("promoted-constraints.json");
     if !path.try_exists()? {
         return Ok((vec![], hash(b"no-promoted-constraints-v1")));
