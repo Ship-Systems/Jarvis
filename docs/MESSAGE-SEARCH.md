@@ -10,7 +10,7 @@ stats are database operations.
 
 ## Tools the agent has
 
-- `search_messages(query, limit?, offset?)` — operator search (below).
+- `search_messages(query, limit?, offset?, relaxed?)` — operator search (below).
 - `conversation_stats(group_by, …)` — counts, rankings, first/last contact.
   Returns counts and timestamps only, never message text.
 
@@ -37,6 +37,14 @@ augmentagent messages stats --group-by person --kind dm --limit 10
 | `sort:relevance\|newest\|oldest` | default: relevance with text, else newest |
 | `-<operator>:<value>`, `-word` | exclude |
 | bare words, `"exact phrase"`, `prefix*` | full-text, stemmed and ranked |
+
+When no message contains every bare word, the search is retried once with any
+of them, under the same filters. The response then says `"relaxed": true` and
+holds at most 10 hits per page, best match first unless `sort:` says otherwise.
+Common words ("the", "what") are ignored in the retry. Quoted phrases,
+`prefix*`, exclusions, operators and `is:latest` are never loosened. To page a
+relaxed search pass `relaxed: true` (CLI: `--relaxed`) with the offset. Draft
+evidence lookups do not use the retry.
 
 A person reference that matches several people returns no rows and an
 `ambiguous` list — the tool never picks for you. A reference no person page
@@ -89,6 +97,11 @@ augmentagent messages eval --questions ~/private/eval-questions.json --k 10
 augmentagent --wiki-dir ./wiki messages eval --questions ~/private/eval-questions.json --agent
 ```
 
+- **Relaxed hits are reported apart.** `relaxed_questions` counts questions
+  answered by the any-word retry and `relaxed_questions_with_hit` how many of
+  those found a labelled message; each question carries its own `relaxed`
+  (null with `--agent`, whose tool calls are not visible). Add `--strict` to
+  score the same set without the retry and compare the two reports.
 - **Question sets are private.** They hold your message ids, so the file must
   live outside this repo; the command refuses a path inside it. Only the
   schema and the scoring ship here.

@@ -27,7 +27,7 @@ It must say:
   - `finding`: one line. It becomes the email subject, so start it with a fixed label ("Pricing question: <name>").
   - `evidence`: the message ids relied on.
   - `body`: the text to deliver, in a fixed layout. Default layout: who they are, best contact and platform, what they said (quoted briefly), where and when, confidence (high, medium, low), suggested next step.
-- **What to do when nothing matches:** return no findings.
+- **What to do when nothing matches:** return no findings. A search response marked `relaxed: true` means nothing matched every word, so its hits are not matches.
 - **That the run must not send email or messages itself.** Delivery is done by the daemon.
 
 ## 3. Preview before scheduling
