@@ -8,6 +8,8 @@
 //! * `wiki_claim_reviews` has one row per claim found for a deleted source. A
 //!   row holds where the claim is and a hash of it, never its text: the claim
 //!   may quote what was deleted.
+//! * `wiki_claim_review_posts` has one row per card or summary the owner got,
+//!   so the daily budget survives a restart.
 //!
 //! The scan runs later and may repeat. An event is scanned once right away
 //! and once more after [`RESCAN_AFTER_MS`], because a wiki ingest that was
@@ -60,7 +62,14 @@ pub(crate) fn migrate(conn: &Connection) -> StoreResult<()> {
             UNIQUE(source_id, page, claim_hash)
         );
         CREATE INDEX IF NOT EXISTS idx_wiki_claim_reviews_status
-        ON wiki_claim_reviews(status, page);",
+        ON wiki_claim_reviews(status, page);
+        CREATE TABLE IF NOT EXISTS wiki_claim_review_posts (
+            id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL CHECK(kind IN ('card', 'summary')),
+            posted_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_wiki_claim_review_posts_kind
+        ON wiki_claim_review_posts(kind, posted_at_ms);",
     )?;
     Ok(())
 }
@@ -263,6 +272,30 @@ fn queue(
     Ok(new)
 }
 
+/// What the owner was sent about pending reviews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewPost {
+    Card,
+    Summary,
+}
+
+impl ReviewPost {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Card => "card",
+            Self::Summary => "summary",
+        }
+    }
+}
+
+fn record_post(conn: &Connection, kind: ReviewPost, now_ms: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO wiki_claim_review_posts (kind, posted_at_ms) VALUES (?1, ?2)",
+        params![kind.as_str(), now_ms],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Events whose next scan is due at `now_ms`, oldest first.
     pub fn due_source_deletions(
@@ -381,14 +414,37 @@ impl Store {
         })
     }
 
+    /// One card with these reviews reached the owner. The card counts toward
+    /// the owner's budget ([`Self::claim_review_posts_since`]).
     pub fn mark_claim_reviews_notified(&self, ids: &[i64], now_ms: i64) -> StoreResult<()> {
         self.with_conn(|c| {
-            let mut stmt =
-                c.prepare("UPDATE wiki_claim_reviews SET notified_at_ms = ?2 WHERE id = ?1")?;
+            let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
             for id in ids {
-                stmt.execute(params![id, now_ms])?;
+                tx.execute(
+                    "UPDATE wiki_claim_reviews SET notified_at_ms = ?2 WHERE id = ?1",
+                    params![id, now_ms],
+                )?;
             }
-            Ok(())
+            record_post(&tx, ReviewPost::Card, now_ms)?;
+            tx.commit()
+        })
+    }
+
+    /// The summary of claims still waiting for a card reached the owner.
+    pub fn record_claim_review_summary(&self, now_ms: i64) -> StoreResult<()> {
+        self.with_conn(|c| record_post(c, ReviewPost::Summary, now_ms))
+    }
+
+    /// How many posts of this kind the owner got after `since_ms`.
+    pub fn claim_review_posts_since(&self, kind: ReviewPost, since_ms: i64) -> StoreResult<usize> {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM wiki_claim_review_posts
+                  WHERE kind = ?1 AND posted_at_ms > ?2",
+                params![kind.as_str(), since_ms],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as usize)
         })
     }
 

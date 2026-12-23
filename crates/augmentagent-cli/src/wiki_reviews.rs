@@ -12,13 +12,18 @@ use augmentagent_approval_discord::source_review::{
     describe, handle_control, Control, SourceReviewNotice, MAX_CLAIMS,
 };
 use augmentagent_approval_discord::ApprovalBroker;
-use augmentagent_store::source_deletions::ClaimReview;
+use augmentagent_store::source_deletions::{ClaimReview, ReviewPost};
 use augmentagent_store::Store;
 use tokio_util::sync::CancellationToken;
 
 const TICK: Duration = Duration::from_secs(60);
 /// Wait after a card could not be posted.
 const RETRY: Duration = Duration::from_secs(30 * 60);
+/// Clearing out many notes at once must not bury the owner: a few cards per
+/// scan and per day, then one summary a day while more are waiting.
+const MAX_CARDS_PER_SCAN: usize = 3;
+const MAX_CARDS_PER_DAY: usize = 6;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const LIST_CAP: usize = 20;
 
 #[derive(Clone, clap::Subcommand)]
@@ -55,7 +60,9 @@ pub fn report_line(pages: &BTreeMap<String, usize>) -> String {
 }
 
 /// Post the reviews the owner has not been told about, one card per deleted
-/// source and up to [`MAX_CLAIMS`] claims a card. Returns how many claims
+/// source and up to [`MAX_CLAIMS`] claims a card, oldest deletion first and
+/// within the budget. The rest stay pending: listed by `wiki reviews`, marked
+/// on their pages, and posted as the budget allows. Returns how many claims
 /// were posted.
 pub async fn announce(store: &Store, broker: &dyn ApprovalBroker, now_ms: i64) -> Result<usize> {
     let mut by_source: BTreeMap<(i64, String), Vec<ClaimReview>> = BTreeMap::new();
@@ -69,8 +76,20 @@ pub async fn announce(store: &Store, broker: &dyn ApprovalBroker, now_ms: i64) -
             .or_default()
             .push(review);
     }
+    let waiting: usize = by_source.values().map(Vec::len).sum();
+    if waiting == 0 {
+        return Ok(0);
+    }
+    let since = now_ms - DAY_MS;
+    let today = store.claim_review_posts_since(ReviewPost::Card, since)?;
+    let left_today = MAX_CARDS_PER_DAY.saturating_sub(today);
     let mut posted = 0;
-    for reviews in by_source.values().flat_map(|all| all.chunks(MAX_CLAIMS)) {
+    let mut cards = 0;
+    for reviews in by_source
+        .values()
+        .flat_map(|all| all.chunks(MAX_CLAIMS))
+        .take(left_today.min(MAX_CARDS_PER_SCAN))
+    {
         let notice = SourceReviewNotice {
             reviews: reviews.to_vec(),
         };
@@ -81,6 +100,28 @@ pub async fn announce(store: &Store, broker: &dyn ApprovalBroker, now_ms: i64) -
         let ids: Vec<i64> = reviews.iter().map(|r| r.id).collect();
         store.mark_claim_reviews_notified(&ids, now_ms)?;
         posted += ids.len();
+        cards += 1;
+    }
+    let more = waiting - posted;
+    if more > 0
+        && cards == left_today
+        && store.claim_review_posts_since(ReviewPost::Summary, since)? == 0
+    {
+        let claims = if more == 1 {
+            "claim cites"
+        } else {
+            "claims cite"
+        };
+        let body = format!(
+            "{more} more wiki {claims} a deleted source and had no card yet. Cards for them \
+             follow over the next days, at most {MAX_CARDS_PER_DAY} a day. To see and decide them \
+             all now: `augmentagent wiki reviews`."
+        );
+        broker
+            .post_digest("More wiki claims to review", &body)
+            .await
+            .context("posting the wiki source review summary")?;
+        store.record_claim_review_summary(now_ms)?;
     }
     Ok(posted)
 }
