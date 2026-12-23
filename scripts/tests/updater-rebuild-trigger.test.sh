@@ -29,6 +29,7 @@ TEST_ONLY_EMBEDS=(
   eval/autopr-cases.json
   eval/last-run.json
   eval/wiki-ask-multihop.json
+  eval/wiki-ingest-cases.json
   scripts/tests/fixtures/scoped-document.pdf
   scripts/tests/fixtures/grep_timeout_observer.py
   scripts/tests/fixtures/code-mode-compute/numbers.xlsx
@@ -188,6 +189,7 @@ expect_no_rebuild docs/BUILD-VM.md
 expect_no_rebuild scripts/check-no-personal-data.sh
 expect_no_rebuild eval/last-run.json
 expect_no_rebuild eval/wiki-ask-multihop.json
+expect_no_rebuild eval/wiki-ingest-cases.json
 expect_no_rebuild scripts/tests/fixtures/code-mode-compute/numbers.xlsx
 expect_no_rebuild scripts/tests/fixtures/code-mode-compute/sum-xlsx.ts
 expect_no_rebuild scripts/tests/fixtures/grep_timeout_observer.py

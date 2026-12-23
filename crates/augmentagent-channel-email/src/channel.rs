@@ -2105,17 +2105,20 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailChannel<G, R> {
             Duration::from_secs(3600)
         };
 
-        let runner_sd = shutdown.clone();
+        // Stops both halves without stopping the rest of the daemon.
+        let stop = shutdown.child_token();
+        let runner_sd = stop.clone();
         let poll = tokio::spawn(async move { runner.run(runner_sd).await });
 
         let retry_self = Arc::clone(&self);
+        let retry_sd = stop.clone();
         let retry = tokio::spawn(async move {
             let mut retry_ticker = tokio::time::interval(retry_interval);
             loop {
                 tokio::select! {
-                    _ = shutdown.cancelled() => {
+                    _ = retry_sd.cancelled() => {
                         info!("gmail channel: retry loop shutdown signal received");
-                        return;
+                        return Ok(());
                     }
                     _ = retry_ticker.tick(), if retry_enabled || compose_sweep_enabled => {
                         if retry_enabled {
@@ -2135,10 +2138,50 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailChannel<G, R> {
             }
         });
 
-        let _ = poll.await;
-        let _ = retry.await;
-        Ok(())
+        join_halves(stop, poll, retry).await
     }
+}
+
+/// How long the surviving half of the channel gets to finish its current pass
+/// after the other half died, before it is aborted.
+const SIBLING_STOP_BUDGET: Duration = Duration::from_secs(20);
+
+/// Join both halves of the channel. If either errors or panics, stop the other
+/// and return the failure by name: half a Gmail channel must not pass for a
+/// working one. `stop` must cancel only these two tasks.
+async fn join_halves(
+    stop: CancellationToken,
+    poll: tokio::task::JoinHandle<anyhow::Result<()>>,
+    retry: tokio::task::JoinHandle<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    use futures::StreamExt;
+    let aborts = [poll.abort_handle(), retry.abort_handle()];
+    let mut halves: futures::stream::FuturesUnordered<_> = [("poll", poll), ("retry", retry)]
+        .into_iter()
+        .map(|(name, half)| async move { (name, half.await.map_err(anyhow::Error::from).and_then(|r| r)) })
+        .collect();
+    let mut failure = None;
+    loop {
+        let ended = if failure.is_none() {
+            halves.next().await
+        } else if let Ok(ended) = tokio::time::timeout(SIBLING_STOP_BUDGET, halves.next()).await {
+            ended
+        } else {
+            warn!("gmail channel: the other task did not stop in time; aborting it");
+            aborts.iter().for_each(|half| half.abort());
+            while halves.next().await.is_some() {}
+            None
+        };
+        let Some((name, result)) = ended else { break };
+        if let Err(e) = result {
+            let e = e.context(format!("gmail {name} task died"));
+            // Logged now: the caller only hears once the other half has stopped.
+            error!("{e:#}");
+            failure.get_or_insert(e);
+            stop.cancel();
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// `WorkItemHandler` for the #25 `ChannelRunner` cutover.
@@ -2421,6 +2464,108 @@ mod tests {
             Ok(q.pop_front()
                 .unwrap_or_else(|| "{\"decision\":\"skip\",\"reason\":\"stub\"}".into()))
         }
+    }
+
+    /// Mailbox client whose fetch panics, killing the poll half of `run_arc`.
+    struct PanickingGmail;
+    #[async_trait]
+    impl GmailApi for PanickingGmail {
+        async fn fetch_unread(&self, _: &str, _: u32) -> Result<Vec<Email>, crate::gmail::GmailError> {
+            panic!("synthetic poll panic")
+        }
+        async fn fetch_with_query(&self, _: &str, _: &str, _: u32) -> Result<Vec<Email>, crate::gmail::GmailError> {
+            Ok(Vec::new())
+        }
+        async fn create_draft(&self, _: &str, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<String, crate::gmail::GmailError> {
+            Ok("draft".into())
+        }
+        async fn send_draft(&self, _: &str, _: &str) -> Result<Option<String>, crate::gmail::GmailError> {
+            Ok(None)
+        }
+        async fn delete_draft(&self, _: &str, _: &str) -> Result<(), crate::gmail::GmailError> {
+            Ok(())
+        }
+    }
+
+    /// Panics where only the retry pass asks, killing the retry half.
+    struct PanickingRetryReasoner;
+    #[async_trait]
+    impl Reasoner for PanickingRetryReasoner {
+        fn chain_latched_until(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+            panic!("synthetic retry panic")
+        }
+        async fn call(&self, _: &ReasonerOpts, _: &str) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    async fn run_arc_must_fail<G: GmailApi + 'static, R: Reasoner + 'static>(gmail: G, reasoner: R) -> String {
+        let (store, _f) = tmp_store();
+        let channel = Arc::new(GmailChannel::new(
+            store, Arc::new(gmail), Arc::new(reasoner), Arc::new(RecordingBroker::default()),
+            GmailChannelConfig { retry_interval: Duration::from_secs(3600), ..Default::default() },
+        ));
+        let shutdown = CancellationToken::new();
+        let ended = tokio::time::timeout(Duration::from_secs(10), Arc::clone(&channel).run_arc(shutdown.clone())).await;
+        let error = ended.expect("a dead half must end run_arc").expect_err("and must be reported");
+        assert!(!shutdown.is_cancelled(), "only the daemon decides to stop everything else");
+        assert_eq!(Arc::strong_count(&channel), 1, "the other half must be stopped, not detached");
+        format!("{error:#}")
+    }
+
+    #[tokio::test]
+    async fn run_arc_names_a_panicked_half_and_stops_the_other() {
+        let error = run_arc_must_fail(PanickingGmail, ScriptedReasoner::new([])).await;
+        assert!(error.contains("gmail poll task died") && error.contains("synthetic poll panic"), "{error}");
+        let error = run_arc_must_fail(StubGmail { emails: Vec::new() }, PanickingRetryReasoner).await;
+        assert!(error.contains("gmail retry task died") && error.contains("synthetic retry panic"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_errored_half_lets_the_other_finish_its_pass() {
+        for poll_fails in [true, false] {
+            let stop = CancellationToken::new();
+            let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let failing = tokio::spawn(async { Err(anyhow::anyhow!("synthetic error")) });
+            let (sd, flag) = (stop.clone(), Arc::clone(&finished));
+            let other = tokio::spawn(async move {
+                sd.cancelled().await;
+                tokio::time::sleep(SIBLING_STOP_BUDGET / 2).await;
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+            let (poll, retry) = if poll_fails { (failing, other) } else { (other, failing) };
+            let ended = tokio::time::timeout(SIBLING_STOP_BUDGET * 3, join_halves(stop, poll, retry)).await;
+            let error = format!("{:#}", ended.expect("must end").unwrap_err());
+            let name = if poll_fails { "gmail poll task died" } else { "gmail retry task died" };
+            assert!(error.contains(name) && error.contains("synthetic error"), "{error}");
+            assert!(finished.load(std::sync::atomic::Ordering::SeqCst), "the pass in progress must complete");
+        }
+    }
+
+    /// A half stuck in a call that never returns must not hide the other's death.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_half_is_aborted_and_does_not_hide_the_failure() {
+        let held = Arc::new(());
+        let in_task = Arc::clone(&held);
+        let wedged = tokio::spawn(async move { let _held = in_task; std::future::pending().await });
+        let failing = tokio::spawn(async { Err(anyhow::anyhow!("synthetic error")) });
+        let ended = tokio::time::timeout(
+            SIBLING_STOP_BUDGET * 3, join_halves(CancellationToken::new(), failing, wedged)).await;
+        assert!(ended.expect("must end").is_err());
+        assert_eq!(Arc::strong_count(&held), 1, "aborted, not detached");
+    }
+
+    #[tokio::test]
+    async fn a_half_that_ends_cleanly_leaves_the_other_running() {
+        let stop = CancellationToken::new();
+        let sd = stop.clone();
+        let halves = tokio::spawn(join_halves(stop.clone(), tokio::spawn(async { Ok(()) }),
+            tokio::spawn(async move { sd.cancelled().await; Ok(()) })));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!halves.is_finished() && !stop.is_cancelled());
+        stop.cancel();
+        halves.await.unwrap().expect("a requested stop is clean");
     }
 
     fn tmp_store() -> (Arc<Store>, tempfile::NamedTempFile) {

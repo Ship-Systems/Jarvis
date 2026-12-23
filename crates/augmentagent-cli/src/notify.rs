@@ -341,6 +341,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("imessage_outbox_failures", "crates/augmentagent-cli/src/imessage_send.rs", ".post_flag_notice(", 1, BROKER, "iMessage send failures"),
     p("owner_text_health", "crates/augmentagent-cli/src/imessage_send.rs", ".post_digest(", 2, BROKER, "owner text sender health and failed escalation notices"),
     p("cli_broker_digests", CLI, ".post_digest(", 4, BROKER, "contacts sync, signature backfill, pending-review and contact auto-merge digests"),
+    act(p("critical_task_stopped", CLI, ".post_digest(", 1, BROKER, "a critical daemon task died soon after start")),
     p("cli_broker_notices", CLI, ".post_flag_notice(", 2, BROKER, "compose fan-out / family cards"),
     p("reasoner_latch_notice", CLI, ".post_flag_notice(", 1, BROKER, "reasoner latch engaged/cleared transitions from the daemon"),
     act(p("pr_awaiting_approval", "crates/augmentagent-cli/src/self_improve.rs", ".post_flag_notice(", 1, BROKER, "agent-coding PR awaiting approval")),
