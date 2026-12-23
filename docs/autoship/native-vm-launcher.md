@@ -259,13 +259,27 @@ still expired or expires within 30 min afterwards, or the CLI fails or times
 out, the owner gets one Discord alert (`DISCORD_WEBHOOK_URL`, as the other host
 scripts use). A marker in `~/.local/state/augmentagent` dedupes it until the
 login is healthy again. The fix the alert names is an interactive re-login
-as that user. The log (`provider-auth-refresh.log`) carries expiry times
-only, never tokens. Window, floor and timeout:
+as that user. The log (`provider-auth-refresh.log`) carries expiry times and
+fixed words only, never tokens or CLI output. Window, floor and timeout:
 `AUGMENTAGENT_PROVIDER_REFRESH_{WINDOW,MIN,TIMEOUT}_SECS`.
 
-Limits: the CLI decides when to refresh. A token near expiry that the CLI
-does not yet renew is retried on the next tick, so a session can still be
-seeded with a token that lapses mid-run. This is the host-side stopgap until
+A provider can reject a token days before its local expiry. The job therefore
+also reads `reasoner-cooldowns.json`: an auth refusal recorded there, lapsed or
+not, runs the same CLI prompt whatever the expiry says. Only the CLI exiting 0
+settles it; that refusal is then not probed again, so a healthy login costs no
+model call. Otherwise the owner gets the same single alert, and the job
+retries every run until the CLI works. A CLI that fails on quota, the network
+or an unsupported model is not a login failure: alone it sends no alert and
+settles nothing. In particular, a CLI's default model can be unsupported for
+an account whose login is fine.
+
+Limits: a rejection is seen only after Jarvis has made a direct call that
+failed on it; calls through the model gateway record no provider cooldown, and
+another failure can overwrite the entry before the job reads it. While the
+CLI's own failure stays quota, network or model, a rejection stays unproven
+and unalerted (the log says `inconclusive`). The CLI decides when to refresh.
+A token near expiry that the CLI does not yet renew is retried on the next
+tick, so a session can still be seeded with a token that lapses mid-run. This is the host-side stopgap until
 the `--allow-auth-refresh` grant above is rollout-proven. The worker updater
 does not rerun the installer, so after this lands the owner reruns
 `scripts/install-autoship-worker-host.sh` once on the host, adding

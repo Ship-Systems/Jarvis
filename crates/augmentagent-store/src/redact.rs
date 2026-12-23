@@ -65,10 +65,11 @@ static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
             rewrite: format!("$1{PLACEHOLDER}$2"),
         },
         // --- Raw token shapes ------------------------------------------
-        // OpenAI-style sk- keys.
+        // OpenAI-style sk- keys. Not after a letter: `risk-management-…` and
+        // `task-…` are words. The character before is captured and kept.
         Rule {
-            re: Regex::new(r"sk-[A-Za-z0-9_\-]{16,}").unwrap(),
-            rewrite: PLACEHOLDER.to_string(),
+            re: Regex::new(r"(^|[^A-Za-z])sk-[A-Za-z0-9_\-]{16,}").unwrap(),
+            rewrite: format!("$1{PLACEHOLDER}"),
         },
         // Slack bot tokens.
         Rule {
@@ -85,10 +86,10 @@ static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
             re: Regex::new(r"AIza[A-Za-z0-9_\-]{20,}").unwrap(),
             rewrite: PLACEHOLDER.to_string(),
         },
-        // Generic `ak_` API keys (Augmenta-style).
+        // Generic `ak_` API keys (Augmenta-style). Same rule: `peak_…` is a word.
         Rule {
-            re: Regex::new(r"ak_[A-Za-z0-9_\-]{16,}").unwrap(),
-            rewrite: PLACEHOLDER.to_string(),
+            re: Regex::new(r"(^|[^A-Za-z])ak_[A-Za-z0-9_\-]{16,}").unwrap(),
+            rewrite: format!("$1{PLACEHOLDER}"),
         },
     ]
 });
@@ -192,6 +193,43 @@ mod tests {
         let out = mask(input);
         assert!(out.contains("[REDACTED]"));
         assert!(!out.contains("ghp_FAKE"));
+    }
+
+    /// Words that merely end in `sk` / `ak` are not key prefixes: masking them
+    /// would corrupt ordinary links and identifiers.
+    #[test]
+    fn words_ending_in_a_key_prefix_are_not_masked() {
+        for input in [
+            "https://example.com/risk-management-overview",
+            "https://example.com/blog/task-automation-for-teams", // pii-ok: an ordinary link, not a key
+            "the help-desk-escalation-procedure page", // pii-ok: an ordinary link, not a key
+            "SELECT peak_usage_by_region_daily",
+        ] {
+            assert_eq!(mask(input), input);
+        }
+    }
+
+    #[test]
+    fn key_prefixes_after_any_separator_are_still_masked() {
+        for prefix in ["sk-", "ak_"] {
+            let key = format!("{prefix}Fake0123456789Fake0123");
+            for before in [
+                "", " ", "\n", "=", ":", "\"", "'", "(", "/", "_", "-", "7", "é",
+            ] {
+                assert_eq!(
+                    mask(&format!("{before}{key} end")),
+                    format!("{before}[REDACTED] end")
+                );
+            }
+            assert_eq!(mask(&format!("{key}\n{key}")), "[REDACTED]\n[REDACTED]");
+        }
+    }
+
+    /// Known limit: a key glued straight onto a letter looks like a word.
+    #[test]
+    fn a_key_glued_to_a_letter_is_not_recognised() {
+        let input = format!("keysk-{}", "Fake0123456789Fake0123");
+        assert_eq!(mask(&input), input);
     }
 
     #[test]
