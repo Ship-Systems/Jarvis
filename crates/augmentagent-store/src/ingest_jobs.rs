@@ -68,9 +68,8 @@ pub struct IngestJob {
     pub wiki_root: String,
     /// Attempts including this one.
     pub attempts: i64,
-    /// Mentions of the message in the wiki log before the first attempt.
-    /// `None` when not counted yet, or another job for the message ran since.
-    pub log_mentions: Option<i64>,
+    /// An earlier attempt started, even if the attempts were reset since.
+    pub retried: bool,
     pub created_at_ms: i64,
 }
 
@@ -103,7 +102,6 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             next_attempt_at_ms INTEGER NOT NULL,
             lease_token TEXT NULL,
             lease_until_ms INTEGER NOT NULL DEFAULT 0,
-            log_mentions INTEGER NULL,
             last_error TEXT NOT NULL DEFAULT '',
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL);
@@ -205,18 +203,18 @@ impl Store {
         let job = if changed == 0 {
             None
         } else {
-            // This job may log the message too, so a count another job took
-            // before now no longer tells whether that one finished. A holder
-            // whose lease ran out may still be alive: it must not settle on it.
+            // A holder whose lease ran out may still be alive. Taking its token
+            // makes its next renewal stop it, so two runs for one message do
+            // not go on side by side.
             tx.execute(
-                "UPDATE ingest_jobs SET log_mentions = NULL, lease_token = NULL
+                "UPDATE ingest_jobs SET lease_token = NULL
                  WHERE message_id = (SELECT message_id FROM ingest_jobs WHERE job_id = ?1)
-                   AND job_id <> ?1",
+                   AND job_id <> ?1 AND lease_token IS NOT NULL",
                 [job_id],
             )?;
             tx.query_row(
                 "SELECT job_id, message_id, platform, payload, schema_id, wiki_root, attempts,
-                     log_mentions, created_at_ms FROM ingest_jobs WHERE job_id = ?1",
+                     attempts > 1 OR last_error <> '', created_at_ms FROM ingest_jobs WHERE job_id = ?1",
                 [job_id],
                 |r| {
                     Ok(IngestJob {
@@ -227,7 +225,7 @@ impl Store {
                         schema_id: r.get(4)?,
                         wiki_root: r.get(5)?,
                         attempts: r.get(6)?,
-                        log_mentions: r.get(7)?,
+                        retried: r.get(7)?,
                         created_at_ms: r.get(8)?,
                     })
                 },
@@ -249,19 +247,6 @@ impl Store {
             "UPDATE ingest_jobs SET lease_until_ms = ?3
              WHERE job_id = ?1 AND lease_token = ?2 AND state = 'running'",
             params![job_id, token, until_ms],
-        )
-    }
-
-    pub fn set_ingest_log_mentions(
-        &self,
-        job_id: &str,
-        token: &str,
-        count: i64,
-    ) -> StoreResult<bool> {
-        self.update_held_ingest_job(
-            "UPDATE ingest_jobs SET log_mentions = ?3
-             WHERE job_id = ?1 AND lease_token = ?2 AND state = 'running'",
-            params![job_id, token, count],
         )
     }
 
@@ -358,6 +343,21 @@ impl Store {
                 })
             })?
             .collect()
+        })
+    }
+
+    /// How many jobs are waiting and when the oldest was stored; `None` when
+    /// none is.
+    pub fn ingest_backlog(&self) -> StoreResult<Option<(i64, i64)>> {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*), MIN(created_at_ms) FROM ingest_jobs WHERE state = 'pending'",
+                [],
+                |r| {
+                    let (count, oldest): (i64, Option<i64>) = (r.get(0)?, r.get(1)?);
+                    Ok(oldest.map(|at| (count, at)))
+                },
+            )
         })
     }
 

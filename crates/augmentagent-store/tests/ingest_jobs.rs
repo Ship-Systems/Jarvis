@@ -250,38 +250,30 @@ fn stored_errors_are_masked_and_bounded() {
 }
 
 #[test]
-fn a_claim_voids_the_log_baseline_of_other_jobs_for_the_message() {
+fn the_backlog_counts_waiting_jobs_and_their_oldest_age() {
     let (_dir, store) = store();
-    let a = store
-        .enqueue_ingest_job(&job("m1", "drafted", "{}"), 0)
-        .unwrap();
-    let b = store
-        .enqueue_ingest_job(&job("m1", "sent", "{}"), 0)
-        .unwrap();
-    let c = store
-        .enqueue_ingest_job(&job("m2", "sent", "{}"), 0)
-        .unwrap();
-    for id in [&a, &c] {
-        store
-            .claim_ingest_job(id, "t", 0, LEASE, MAX)
-            .unwrap()
-            .unwrap();
-        store.set_ingest_log_mentions(id, "t", 4).unwrap();
-        store.retry_ingest_job(id, "t", 0, 0, MAX, "x").unwrap();
-    }
+    assert_eq!(store.ingest_backlog().unwrap(), None);
+    let ids: Vec<_> = (0..4)
+        .map(|i| {
+            let id = format!("m{i}");
+            store
+                .enqueue_ingest_job(&job(&id, "sent", "{}"), 10 + i)
+                .unwrap()
+        })
+        .collect();
+    // m0 has failed for good and m1 is running: neither is waiting.
     store
-        .claim_ingest_job(&b, "t", 0, LEASE, MAX)
+        .claim_ingest_job(&ids[0], "t", 20, LEASE, 1)
         .unwrap()
         .unwrap();
-    store.finish_ingest_job(&b, "t").unwrap();
-    let baseline = |id: &str| {
-        store
-            .claim_ingest_job(id, "t", 1, LEASE, MAX)
-            .unwrap()
-            .unwrap()
-            .log_mentions
-    };
-    assert_eq!((baseline(&a), baseline(&c)), (None, Some(4)));
+    store
+        .retry_ingest_job(&ids[0], "t", 20, 21, 1, "x")
+        .unwrap();
+    store
+        .claim_ingest_job(&ids[1], "t", 20, LEASE, MAX)
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.ingest_backlog().unwrap(), Some((2, 12)));
 }
 
 #[test]

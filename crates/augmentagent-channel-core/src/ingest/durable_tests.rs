@@ -402,35 +402,156 @@ fn log_entry(wiki: &Path, id: &str) {
     std::fs::write(&log, format!("- **Ingest** source: {id}\n{old}")).unwrap();
 }
 
+/// The log names messages, not jobs, and an in-memory run or another command
+/// can add an entry for the same message at any time.
 #[tokio::test]
-async fn a_finished_ingest_is_not_run_again_after_a_crash() {
-    let f = Fixture::new();
-    // An earlier job for the same message already left one log entry.
-    log_entry(&f.dir.path().join("wiki"), "m1");
-    let hung = Scripted::new(60_000, |_, _| Ok("never".into()));
-    f.submit(&f.pool(8, 1), &hung, email("m1"));
-    while hung.calls() == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+async fn a_log_entry_from_outside_a_job_never_completes_it() {
+    for killed in [false, true] {
+        let f = Fixture::new();
+        let first = Scripted::new(if killed { 60_000 } else { 0 }, |_, _| {
+            Err(anyhow::anyhow!("cut off"))
+        });
+        let pool = f.pool(8, 1);
+        f.submit(&pool, &first, email("m1"));
+        while first.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if !killed {
+            idle(&pool).await;
+        }
+
+        // No journal: this run has no row.
+        let memory = Arc::new(IngestPool::new(IngestPoolConfig::default()));
+        let logs = Scripted::new(0, |_, wiki| {
+            log_entry(wiki, "m1");
+            Ok("ingested".into())
+        });
+        f.submit(&memory, &logs, email("m1"));
+        idle(&memory).await;
+        assert_eq!(logs.calls(), 1);
+
+        f.elapse();
+        let (new, r) = (f.pool(8, 1), Scripted::ok());
+        replay_once(&new, &r).unwrap();
+        idle(&new).await;
+        assert_eq!((r.calls(), f.states().len()), (1, 0), "killed: {killed}");
+        let prompts = r.prompts.lock().unwrap();
+        let note = prompts[0].split("<earlier_attempt>").nth(1);
+        assert!(note.is_some_and(|n| n.contains("log.md")), "{}", prompts[0]);
     }
-    log_entry(&f.dir.path().join("wiki"), "m1");
-    f.elapse();
-    let (new, r) = (f.pool(8, 1), Scripted::ok());
-    replay_once(&new, &r).unwrap();
-    idle(&new).await;
-    assert_eq!((r.calls(), f.states().len()), (0, 0));
 }
 
+/// Known cost of the rule above: an attempt that fails after its own log
+/// entry is repeated, with the note, unless the operation journal proves it.
 #[tokio::test]
-async fn an_error_after_the_log_entry_counts_as_done() {
+async fn an_error_after_the_log_entry_is_retried_with_the_note() {
     let f = Fixture::new();
-    let r = Scripted::new(0, |_, wiki| {
+    let r = Scripted::new(0, |n, wiki| {
+        if n > 1 {
+            return Ok("ingested".into());
+        }
         log_entry(wiki, "m1");
         Err(anyhow::anyhow!("died after the last step"))
     });
     let pool = f.pool(8, 1);
     f.submit(&pool, &r, email("m1"));
     idle(&pool).await;
-    assert_eq!((r.calls(), f.states().len()), (1, 0));
+    f.elapse();
+    replay_once(&pool, &r).unwrap();
+    idle(&pool).await;
+    assert_eq!((r.calls(), f.states().len()), (2, 0));
+    let prompts = r.prompts.lock().unwrap();
+    assert!(!prompts[0].contains("<earlier_attempt>"));
+    assert!(prompts[1].contains("<earlier_attempt>") && prompts[1].contains("log.md"));
+}
+
+/// `wiki jobs --retry` resets the attempts, not the wiki.
+#[tokio::test]
+async fn a_failed_job_the_owner_retries_still_gets_the_note() {
+    let f = Fixture::new();
+    let r = Scripted::new(0, |n, wiki| {
+        if n > 1 {
+            return Ok("ingested".into());
+        }
+        std::fs::write(wiki.join("people/p.md"), "a fact (m: m1)")?;
+        Err(anyhow::anyhow!("cut off"))
+    });
+    let pool = f.pool(8, 1);
+    f.submit(&pool, &r, email("m1"));
+    idle(&pool).await;
+    f.store
+        .with_conn(|c| c.execute("UPDATE ingest_jobs SET state = 'failed'", []))
+        .unwrap();
+    f.store.retry_failed_ingest_jobs(0).unwrap();
+    replay_once(&pool, &r).unwrap();
+    idle(&pool).await;
+    assert_eq!((r.calls(), f.states().len()), (2, 0));
+    assert!(r.prompts.lock().unwrap()[1].contains("people/p.md"));
+}
+
+#[tokio::test]
+async fn a_job_waits_while_its_schema_is_missing_or_empty() {
+    for text in [None, Some(""), Some(" \n")] {
+        let f = Fixture::new();
+        let pool = Arc::new(IngestPool::new(IngestPoolConfig::default()));
+        pool.set_journal(
+            Arc::clone(&f.store),
+            Arc::new(move |_| text.map(str::to_string)),
+        );
+        let r = Scripted::ok();
+        f.submit(&pool, &r, email("m1"));
+        idle(&pool).await;
+        assert_eq!(r.calls(), 0, "never run without rules: {text:?}");
+        assert_eq!(f.states(), [("m1".into(), IngestJobState::Pending, 1)]);
+        f.elapse();
+        let new = f.pool(8, 1);
+        replay_once(&new, &r).unwrap();
+        idle(&new).await;
+        assert_eq!((r.calls(), f.states().len()), (1, 0));
+    }
+}
+
+#[tokio::test]
+async fn the_replay_loop_runs_what_a_dead_process_left_and_stops_on_shutdown() {
+    let f = Fixture::new();
+    let fails = Scripted::new(0, |_, _| Err(anyhow::anyhow!("x")));
+    let old = f.pool(8, 1);
+    f.submit(&old, &fails, email("m1"));
+    idle(&old).await;
+    f.elapse();
+    let (new, r, stop) = (f.pool(8, 1), Scripted::ok(), CancellationToken::new());
+    let daemon = tokio::spawn(replay_ingest_jobs(
+        Arc::clone(&new),
+        Arc::clone(&r),
+        stop.clone(),
+    ));
+    let done = async {
+        while !f.states().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), done)
+        .await
+        .expect("the loop runs the stored job");
+    assert_eq!(r.calls(), 1);
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .expect("the loop stops")
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn a_large_backlog_is_reported_with_its_oldest_age() {
+    let hour = 60 * MINUTE_MS;
+    assert_eq!(backlog_warning(None, 5 * hour), None);
+    assert_eq!(backlog_warning(Some((BACKLOG_WARN - 1, 0)), 5 * hour), None);
+    let line = backlog_warning(Some((BACKLOG_WARN, hour)), 5 * hour + 1).unwrap();
+    assert!(
+        line.contains(&BACKLOG_WARN.to_string()) && line.contains("4h"),
+        "{line}"
+    );
 }
 
 /// Another job for the same message writes its own log entry between two

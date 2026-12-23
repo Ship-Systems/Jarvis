@@ -12,9 +12,9 @@
 //! - **No burst.** Replay fills free workers only. A provider-side failure
 //!   holds every stored job; afterwards one job probes before the rest run.
 //! - **No repeated edits.** A retry reuses its turn id, so the operation
-//!   journal supplies receipts; a run that reached its log entry is done,
-//!   unless another job for the message ran in between; any other retry is
-//!   told which pages already cite the message.
+//!   journal supplies receipts and can prove the work complete. Any other
+//!   retry runs, and is told which files already cite the message: a mention
+//!   in the wiki names the message, not the job, so it proves nothing.
 //! - **Current rules.** The trust verdict and the schema are read again on
 //!   every attempt; the row holds only the schema's name.
 
@@ -33,10 +33,14 @@ pub const MAX_ATTEMPTS: i64 = 10;
 /// How often the daemon looks for stored jobs that are due.
 const REPLAY_EVERY: Duration = Duration::from_secs(15);
 const PURGE_EVERY: Duration = Duration::from_secs(60 * 60);
+const BACKLOG_WARN_EVERY: Duration = Duration::from_secs(60 * 60);
 const LEASE_MS: i64 = 2 * 60 * 1000;
 const LEASE_RENEW: Duration = Duration::from_secs(30);
 const MINUTE_MS: i64 = 60 * 1000;
 const MAX_HOLD_MS: i64 = 30 * MINUTE_MS;
+/// Waiting jobs worth a log line. Nothing is dropped: each one costs a model
+/// call sooner or later, so the owner should see the bill coming.
+const BACKLOG_WARN: i64 = 100;
 const DUE_BATCH: usize = 50;
 const MAX_CITED_PAGES: usize = 20;
 
@@ -159,7 +163,8 @@ impl IngestPool {
             .ok_or_else(|| anyhow::anyhow!("unknown ingest schema `{id}`"))?;
         let journal = self.journal.get().context("ingest pool has no journal")?;
         (journal.load_schema)(schema)
-            .with_context(|| format!("ingest schema `{id}` is not readable"))
+            .filter(|text| !text.trim().is_empty())
+            .with_context(|| format!("ingest schema `{id}` is missing or empty"))
     }
 
     fn hold(&self) -> std::sync::MutexGuard<'_, Hold> {
@@ -319,10 +324,18 @@ pub async fn replay_ingest_jobs<R: Reasoner + 'static>(
     let mut tick = tokio::time::interval(REPLAY_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut purged_at: Option<std::time::Instant> = None;
+    let mut warned_at: Option<std::time::Instant> = None;
     loop {
         tokio::select! { _ = shutdown.cancelled() => return Ok(()), _ = tick.tick() => {} }
         if let Err(e) = replay_once(&pool, &reasoner) {
             warn!("stored wiki ingest jobs could not be read: {e:#}");
+        }
+        if warned_at.is_none_or(|at| at.elapsed() >= BACKLOG_WARN_EVERY) {
+            let backlog = pool.journal.get().map(|j| j.store.ingest_backlog());
+            if let Some(line) = backlog_warning(backlog.and_then(Result::ok).flatten(), now()) {
+                warned_at = Some(std::time::Instant::now());
+                warn!("{line} (`augmentagent wiki jobs`)");
+            }
         }
         if purged_at.is_none_or(|at| at.elapsed() >= PURGE_EVERY) {
             purged_at = Some(std::time::Instant::now());
@@ -337,6 +350,27 @@ pub async fn replay_ingest_jobs<R: Reasoner + 'static>(
             }
         }
     }
+}
+
+/// The log line for a large backlog; `backlog` is the waiting count and when
+/// the oldest job was stored.
+fn backlog_warning(backlog: Option<(i64, i64)>, now: i64) -> Option<String> {
+    let (count, oldest) = backlog.filter(|(count, _)| *count >= BACKLOG_WARN)?;
+    Some(format!(
+        "many wiki ingest jobs wait for a model call: {}",
+        waiting_text(count, oldest, now)
+    ))
+}
+
+/// `12 waiting, oldest 3h`, for logs and reports.
+pub fn waiting_text(count: i64, oldest_ms: i64, now_ms: i64) -> String {
+    let minutes = (now_ms - oldest_ms).max(0) / MINUTE_MS;
+    let age = match minutes {
+        0..=59 => format!("{minutes}m"),
+        60..=2879 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1440),
+    };
+    format!("{count} waiting, oldest {age}")
 }
 
 /// Offer due jobs to free workers only, so live messages keep the queue and a
@@ -390,7 +424,7 @@ async fn run_stored<R: Reasoner + 'static>(
     };
     let wiki_root = PathBuf::from(&job.wiki_root);
     let result = tokio::select! {
-        result = attempt(pool, store, reasoner, &job, &token) => result,
+        result = attempt(pool, store, reasoner, &job) => result,
         _ = lose_lease(store, job_id, &token) => {
             warn!(message_id = %job.message_id, "wiki ingest stopped: another process took the job over");
             return Ok(None);
@@ -399,11 +433,6 @@ async fn run_stored<R: Reasoner + 'static>(
     let error = match result {
         Ok(Attempt::Done) => {
             pool.hold().provider_answered();
-            store.finish_ingest_job(job_id, &token)?;
-            return Ok(Some(wiki_root));
-        }
-        Ok(Attempt::AlreadyDone) => {
-            info!(message_id = %job.message_id, "wiki ingest had already finished before it was interrupted");
             store.finish_ingest_job(job_id, &token)?;
             return Ok(Some(wiki_root));
         }
@@ -447,7 +476,6 @@ async fn run_stored<R: Reasoner + 'static>(
 
 enum Attempt {
     Done,
-    AlreadyDone,
     Withheld,
 }
 
@@ -456,7 +484,6 @@ async fn attempt<R: Reasoner + 'static>(
     store: &Arc<Store>,
     reasoner: &Arc<R>,
     job: &IngestJob,
-    token: &str,
 ) -> anyhow::Result<Attempt> {
     let mut payload: Payload = serde_json::from_str(&job.payload)?;
     let trigger = IngestTrigger::from_label(&payload.trigger)
@@ -465,35 +492,15 @@ async fn attempt<R: Reasoner + 'static>(
         return Ok(Attempt::Withheld);
     }
     let schema = pool.load_schema(&job.schema_id)?;
-    let (root, id) = (PathBuf::from(&job.wiki_root), job.message_id.clone());
-    let is_retry = job.attempts > 1;
-    let (logged, cited) = tokio::task::spawn_blocking(move || {
-        (
-            log_mentions(&root, &id),
-            if is_retry {
-                pages_citing(&root, &id)
-            } else {
-                Vec::new()
-            },
-        )
-    })
-    .await?;
-    // The log entry is the workflow's last step. The count only speaks for
-    // this job because no other job for the message can run while this one
-    // holds its lease, and a claim by one clears the stored count.
-    let before = match job.log_mentions {
-        Some(before) if logged > before => return Ok(Attempt::AlreadyDone),
-        Some(before) => before,
-        None => {
-            if !store.set_ingest_log_mentions(&job.job_id, token, logged)? {
-                anyhow::bail!("the lease was lost before the ingest started");
-            }
-            logged
-        }
+    let cited = if job.retried {
+        let (root, id) = (PathBuf::from(&job.wiki_root), job.message_id.clone());
+        tokio::task::spawn_blocking(move || files_citing(&root, &id)).await?
+    } else {
+        Vec::new()
     };
     let note = (!cited.is_empty()).then(|| {
         format!(
-            "\n<earlier_attempt>\nAn earlier attempt at this ingest was cut off. These pages already cite this message: {}. Read them first, do not add a fact or citation that is already there, and complete only what is missing.\n</earlier_attempt>\n",
+            "\n<earlier_attempt>\nAn earlier attempt at this ingest was cut off. These files already cite this message: {}. Read them first, do not add a fact, citation or log entry that is already there, and complete only what is missing.\n</earlier_attempt>\n",
             cited.join(", ")
         )
     });
@@ -517,16 +524,6 @@ async fn attempt<R: Reasoner + 'static>(
                 .is_some() =>
         {
             Ok(Attempt::Done)
-        }
-        // Decided now, under the lease: later the entry could be another job's.
-        Err(e) => {
-            let (root, id) = (PathBuf::from(&job.wiki_root), job.message_id.clone());
-            let logged = tokio::task::spawn_blocking(move || log_mentions(&root, &id)).await?;
-            if logged > before {
-                Ok(Attempt::AlreadyDone)
-            } else {
-                Err(e)
-            }
         }
         result => result.map(|()| Attempt::Done),
     }
@@ -578,11 +575,6 @@ async fn lose_lease(store: &Store, job_id: &str, token: &str) {
     }
 }
 
-fn log_mentions(wiki_root: &Path, id: &str) -> i64 {
-    let log = std::fs::read_to_string(wiki_root.join("log.md")).unwrap_or_default();
-    mentions(&log, id)
-}
-
 /// Whole-id occurrences of `id`: `m1` is not in `m12`.
 fn mentions(text: &str, id: &str) -> i64 {
     if id.is_empty() {
@@ -597,8 +589,10 @@ fn mentions(text: &str, id: &str) -> i64 {
         .count() as i64
 }
 
-/// Wiki-relative paths of pages that already cite `id`.
-fn pages_citing(root: &Path, id: &str) -> Vec<String> {
+/// Wiki-relative paths of pages that already cite `id`, and the log if it
+/// does. A hint for the prompt, never proof that a job finished: another job,
+/// an in-memory run or a hand edit can cite the same message.
+fn files_citing(root: &Path, id: &str) -> Vec<String> {
     let mut found = Vec::new();
     for dir in ["people", "orgs", "threads", "projects", "about"] {
         let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
@@ -617,6 +611,9 @@ fn pages_citing(root: &Path, id: &str) -> Vec<String> {
     }
     found.sort();
     found.truncate(MAX_CITED_PAGES);
+    if std::fs::read_to_string(root.join("log.md")).is_ok_and(|log| mentions(&log, id) > 0) {
+        found.push("log.md".into());
+    }
     found
 }
 

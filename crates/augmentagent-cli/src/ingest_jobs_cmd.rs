@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use augmentagent_channel_core::ingest::{IngestSchema, SchemaLoader};
+use augmentagent_channel_core::ingest::{waiting_text, IngestSchema, SchemaLoader};
 use augmentagent_store::ingest_jobs::{IngestJobRow, IngestJobState};
 use augmentagent_store::Store;
 
@@ -12,10 +12,7 @@ pub(crate) fn run(store: &Store, retry: bool, limit: usize) -> Result<()> {
         let n = store.retry_failed_ingest_jobs(chrono::Utc::now().timestamp_millis())?;
         println!("{n} failed job(s) queued again; the daemon runs them");
     }
-    print!(
-        "{}",
-        render(&store.ingest_jobs(limit)?, &store.ingest_job_counts()?)
-    );
+    print!("{}", render(&store.ingest_jobs(limit)?, &summary(store)?));
     Ok(())
 }
 
@@ -39,20 +36,26 @@ pub(crate) fn schema_loader(path: PathBuf) -> SchemaLoader {
     })
 }
 
-fn summary(counts: &[(IngestJobState, i64)]) -> String {
+fn summary(store: &Store) -> Result<String> {
+    let counts = store.ingest_job_counts()?;
     if counts.is_empty() {
-        return "no stored wiki ingest jobs".into();
+        return Ok("no stored wiki ingest jobs".into());
     }
     let parts: Vec<_> = counts
         .iter()
         .map(|(state, n)| format!("{n} {}", state.as_str()))
         .collect();
-    format!("wiki ingest jobs: {}", parts.join(", "))
+    let mut out = format!("wiki ingest jobs: {}", parts.join(", "));
+    if let Some((count, oldest)) = store.ingest_backlog()? {
+        let now = chrono::Utc::now().timestamp_millis();
+        out.push_str(&format!("; {}", waiting_text(count, oldest, now)));
+    }
+    Ok(out)
 }
 
 /// Ids, states and errors only; message text stays in the store.
-fn render(rows: &[IngestJobRow], counts: &[(IngestJobState, i64)]) -> String {
-    let mut out = summary(counts) + "\n";
+fn render(rows: &[IngestJobRow], summary: &str) -> String {
+    let mut out = format!("{summary}\n");
     for row in rows {
         out.push_str(&format!(
             "{}\t{}\t{}\tattempts={}\t{}\n",
@@ -68,14 +71,13 @@ fn render(rows: &[IngestJobRow], counts: &[(IngestJobState, i64)]) -> String {
 
 /// `(needs attention, message)` for `augmentagent doctor`.
 pub(crate) fn health(store: &Store) -> (bool, String) {
-    match store.ingest_job_counts() {
-        Ok(counts) => (
-            counts
-                .iter()
-                .any(|(state, _)| *state == IngestJobState::Failed),
-            summary(&counts),
-        ),
-        Err(e) => (true, format!("wiki ingest job check failed: {e:#}")),
+    let failed = store
+        .ingest_job_counts()
+        .map(|counts| counts.iter().any(|(s, _)| *s == IngestJobState::Failed));
+    match (failed, summary(store)) {
+        (Ok(failed), Ok(line)) => (failed, line),
+        (Err(e), _) => (true, format!("wiki ingest job check failed: {e:#}")),
+        (_, Err(e)) => (true, format!("wiki ingest job check failed: {e:#}")),
     }
 }
 
@@ -109,10 +111,7 @@ mod tests {
     #[test]
     fn a_failed_job_is_listed_without_its_text_and_can_be_retried() {
         let (_dir, store) = failed_job();
-        let text = render(
-            &store.ingest_jobs(9).unwrap(),
-            &store.ingest_job_counts().unwrap(),
-        );
+        let text = render(&store.ingest_jobs(9).unwrap(), &summary(&store).unwrap());
         assert!(text.contains("1 failed"), "{text}");
         assert!(
             text.contains("m-1") && text.contains("sent") && text.contains("synthetic outage"),
@@ -139,6 +138,49 @@ mod tests {
             assert!(meeting.starts_with(rules), "{meeting}");
             assert!(meeting.ends_with(augmentagent_channel_fotw::distill::RELEVANCE_GATE));
         }
+    }
+
+    #[test]
+    fn doctor_reports_how_many_jobs_wait_and_since_when() {
+        let (_dir, store) = failed_job();
+        assert!(
+            !health(&store).1.contains("waiting"),
+            "{}",
+            health(&store).1
+        );
+        let stored = chrono::Utc::now().timestamp_millis() - 3 * 60 * 60 * 1000 - 1;
+        for message_id in ["m-2", "m-3"] {
+            let job = NewIngestJob {
+                message_id,
+                platform: "gmail",
+                trigger: "sent",
+                payload: "{}",
+                schema_id: "wiki",
+                wiki_root: "/w",
+            };
+            store.enqueue_ingest_job(&job, stored).unwrap();
+        }
+        let (_, message) = health(&store);
+        assert!(message.contains("2 waiting, oldest 3h"), "{message}");
+    }
+
+    /// The daemon arm of `main` has no seam to call, so this reads it: jobs
+    /// are stored before any command can start one, and a daemon that is not
+    /// a dry run replays them on the same pool.
+    #[test]
+    fn main_stores_jobs_and_the_daemon_replays_them() {
+        let src = include_str!("main.rs");
+        let main = &src[src.find("async fn main(").unwrap()..];
+        let journal = main
+            .find("ingest::IngestPool::global().set_journal(")
+            .unwrap();
+        assert!(journal < main.find("    match cli.cmd {\n").unwrap());
+        let replay = main.find("ingest::replay_ingest_jobs(").unwrap();
+        assert!(main[..replay]
+            .rfind("if !dry_run {")
+            .is_some_and(|at| replay - at < 200));
+        let call = &main[replay..replay + 250];
+        assert!(call.contains("IngestPool::global()") && call.contains("shutdown.clone()"));
     }
 
     #[test]

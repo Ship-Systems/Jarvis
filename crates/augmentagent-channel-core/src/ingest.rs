@@ -40,7 +40,7 @@ use crate::reasoner::{ingest_opts, Reasoner, ReasonerError};
 
 mod durable;
 pub use durable::{
-    replay_ingest_jobs, spawn_ingest_from, spawn_ingest_from_on, IngestOrigin, IngestSchema,
+    replay_ingest_jobs, spawn_ingest_from, spawn_ingest_from_on, waiting_text, IngestOrigin, IngestSchema,
     SchemaLoader,
 };
 
