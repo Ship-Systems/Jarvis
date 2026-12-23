@@ -451,7 +451,7 @@ pub struct BuildProc {
 /// build whose evidence this uid cannot read), which callers must treat as
 /// "everything is in use".
 pub fn build_procs() -> Option<Vec<BuildProc>> {
-    let scan = scan_build_procs()?;
+    let scan = scan_build_procs().ok()?;
     // Registered external targets are not necessarily owner-private.
     // Another uid (especially root) may write them, so uid alone cannot turn
     // unreadable build evidence into proof of idleness. Only
@@ -464,13 +464,14 @@ pub fn build_procs() -> Option<Vec<BuildProc>> {
 /// unreadable cargo/rustc of another unprivileged uid is set aside when every
 /// path is provably unreachable for other uids (`foreign_unwritable`). A
 /// remote builder running as its own user on the same host otherwise keeps
-/// every target "possibly in use" for as long as it is busy.
+/// every target "possibly in use" for as long as it is busy. The error names
+/// each process that kept the answer from being known.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn build_procs_for(paths: &[PathBuf]) -> Option<Vec<BuildProc>> {
+pub fn build_procs_for(paths: &[PathBuf]) -> Result<Vec<BuildProc>> {
     use std::os::unix::fs::MetadataExt;
     let scan = scan_build_procs()?;
     if scan.opaque.is_empty() {
-        return Some(scan.procs);
+        return Ok(scan.procs);
     }
     // A path that does not exist yet is created inside its nearest existing
     // ancestor, so that ancestor is what has to be private.
@@ -481,92 +482,125 @@ pub fn build_procs_for(paths: &[PathBuf]) -> Option<Vec<BuildProc>> {
         .map(|m| DirMeta { uid: m.uid(), mode: m.mode(), is_dir: m.is_dir() });
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    opaque_procs_ignorable(&scan.opaque, me, &existing?, &meta).then_some(scan.procs)
+    let (names, opaque): (Vec<String>, Vec<OpaqueProc>) = scan.opaque.into_iter().unzip();
+    if existing.is_some_and(|paths| opaque_procs_ignorable(&opaque, me, &paths, &meta)) {
+        return Ok(scan.procs);
+    }
+    anyhow::bail!("possible live build that cannot be read: {}", names.join("; "))
 }
 
 struct ProcScan {
     procs: Vec<BuildProc>,
-    opaque: Vec<OpaqueProc>,
+    /// What the refusal says about each, and what `opaque_procs_ignorable` needs.
+    opaque: Vec<(String, OpaqueProc)>,
 }
 
-fn scan_build_procs() -> Option<ProcScan> {
-    let rd = std::fs::read_dir("/proc").ok()?;
-    let mut out = Vec::new();
-    let mut opaque = Vec::new();
-    for entry in rd.flatten() {
-        let pid = entry.file_name();
-        if !pid.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+/// One `/proc/<pid>` as the build scan sees it.
+#[derive(Debug)]
+enum Seen {
+    /// Not a build, or one that has exited.
+    Nothing,
+    Build(BuildProc),
+    Opaque(String, OpaqueProc),
+}
+
+fn scan_build_procs() -> Result<ProcScan> {
+    let mut scan = ProcScan { procs: Vec::new(), opaque: Vec::new() };
+    for entry in std::fs::read_dir("/proc")?.flatten() {
+        if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let dir = entry.path();
-        let comm = match std::fs::read_to_string(dir.join("comm")) {
-            Ok(comm) => comm,
-            Err(_) if dir.exists() => return None,
-            Err(_) => continue,
-        };
-        if !matches!(comm.trim(), "cargo" | "rustc" | "rustdoc" | "cargo-clippy" | "clippy-driver") {
-            continue;
+        match read_build_proc(&entry.path())? {
+            Seen::Nothing => {}
+            Seen::Build(build) => scan.procs.push(build),
+            Seen::Opaque(name, opaque) => scan.opaque.push((name, opaque)),
         }
-        let nul_sep = |name: &str| -> Vec<String> {
-            std::fs::read(dir.join(name))
-                .map(|b| {
-                    b.split(|c| *c == 0)
-                        .map(|s| String::from_utf8_lossy(s).into_owned())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        if std::fs::read(dir.join("environ")).is_err() || std::fs::read(dir.join("cmdline")).is_err() {
-            if process_exited(&dir) {
-                continue;
-            }
-            match std::fs::read_to_string(dir.join("status")) {
-                Ok(status) => opaque.push(parse_opaque_status(&status)),
-                Err(_) if dir.exists() => return None,
-                Err(_) => {}
-            }
-            continue;
-        }
-        out.push(BuildProc {
-            cwd: std::fs::read_link(dir.join("cwd")).ok(),
-            target_env: nul_sep("environ")
-                .iter()
-                .find_map(|kv| kv.strip_prefix("CARGO_TARGET_DIR=").map(PathBuf::from)),
-            target_arg: {
-                let args = nul_sep("cmdline");
-                args.iter().enumerate().find_map(|(i, arg)| {
-                    arg.strip_prefix("--target-dir=").map(PathBuf::from).or_else(||
-                        (arg == "--target-dir").then(|| args.get(i + 1).map(PathBuf::from)).flatten())
-                })
-            },
-            cmdline: nul_sep("cmdline").join(" "),
-        });
     }
-    Some(ProcScan { procs: out, opaque })
+    Ok(scan)
 }
 
-/// Has every thread of this process given up its address space? Such a process
-/// never runs user code again, so it cannot write build output, even though it
-/// stays listed until its parent reaps it. The kernel answers ESRCH for its
-/// `environ` from Linux 6.16 on; older kernels return an empty file instead.
+/// `Err` = a process that is there but does not even say what it is.
+fn read_build_proc(dir: &Path) -> Result<Seen> {
+    let unknown = |file: &str, error: std::io::Error| if dir.exists() {
+        Err(anyhow::anyhow!("{}: {error}", dir.join(file).display()))
+    } else {
+        Ok(Seen::Nothing)
+    };
+    let comm = match std::fs::read_to_string(dir.join("comm")) {
+        Ok(comm) => comm,
+        Err(error) => return unknown("comm", error),
+    };
+    let comm = comm.trim();
+    if !matches!(comm, "cargo" | "rustc" | "rustdoc" | "cargo-clippy" | "clippy-driver") {
+        return Ok(Seen::Nothing);
+    }
+    let read = |file: &str| std::fs::read(dir.join(file)).map_err(|error| (file.to_owned(), error));
+    let (environ, cmdline) = match read("environ").and_then(|environ| Ok((environ, read("cmdline")?))) {
+        Ok(evidence) => evidence,
+        Err(_) if process_exited(dir) => return Ok(Seen::Nothing),
+        Err((file, error)) => return match std::fs::read_to_string(dir.join("status")) {
+            Ok(status) => {
+                let line = |key: &str| status.lines().find(|l| l.starts_with(key)).unwrap_or(key)
+                    .split_whitespace().collect::<Vec<_>>().join(" ");
+                let name = format!("{comm} {} ({file}: {error}; {}; {})",
+                    dir.display(), line("State:"), line("Uid:"));
+                Ok(Seen::Opaque(name, parse_opaque_status(&status)))
+            }
+            Err(error) => unknown("status", error),
+        },
+    };
+    let nul_sep = |bytes: &[u8]| -> Vec<String> {
+        bytes.split(|c| *c == 0).map(|s| String::from_utf8_lossy(s).into_owned()).collect()
+    };
+    let args = nul_sep(&cmdline);
+    Ok(Seen::Build(BuildProc {
+        cwd: std::fs::read_link(dir.join("cwd")).ok(),
+        target_env: nul_sep(&environ)
+            .iter()
+            .find_map(|kv| kv.strip_prefix("CARGO_TARGET_DIR=").map(PathBuf::from)),
+        target_arg: args.iter().enumerate().find_map(|(i, arg)| {
+            arg.strip_prefix("--target-dir=").map(PathBuf::from).or_else(||
+                (arg == "--target-dir").then(|| args.get(i + 1).map(PathBuf::from)).flatten())
+        }),
+        cmdline: args.join(" "),
+    }))
+}
+
+/// Is every thread of this process past the point where it can run program
+/// code again? It cannot write build output then, even though it stays listed
+/// until its parent reaps it. Errors on `environ` do not tell: the kernel hands
+/// a dead process's files to root, so its own user gets the same "permission
+/// denied" as for a live build it may not read. `stat` is readable by everyone.
 fn process_exited(proc_dir: &Path) -> bool {
     exited_from(
         &|| std::fs::read_dir(proc_dir.join("task"))?.map(|e| Ok(e?.file_name())).collect(),
-        &|tid| std::fs::read(proc_dir.join("task").join(tid).join("environ")).map(drop),
+        &|tid| std::fs::read_to_string(proc_dir.join("task").join(tid).join("stat")),
     )
 }
 
 fn exited_from(
     tasks: &dyn Fn() -> std::io::Result<Vec<std::ffi::OsString>>,
-    environ: &dyn Fn(&std::ffi::OsStr) -> std::io::Result<()>,
+    stat: &dyn Fn(&std::ffi::OsStr) -> std::io::Result<String>,
 ) -> bool {
     let Ok(checked) = tasks() else { return false };
-    let gone = |tid: &std::ffi::OsString| environ(tid).is_err_and(|e| {
-        e.raw_os_error() == Some(libc::ESRCH) || e.kind() == std::io::ErrorKind::NotFound
-    });
+    let gone = |tid: &std::ffi::OsString| match stat(tid) {
+        Ok(stat) => stat_says_exiting(&stat),
+        Err(e) => e.raw_os_error() == Some(libc::ESRCH) || e.kind() == std::io::ErrorKind::NotFound,
+    };
     // Listing again catches a thread started by one that exited before its turn.
     !checked.is_empty() && checked.iter().all(gone)
         && tasks().is_ok_and(|now| now.iter().all(|tid| checked.contains(tid)))
+}
+
+/// The kernel's `PF_EXITING` in the flags field of a `/proc` `stat` line. It is
+/// set once, on the way out, and never cleared.
+fn stat_says_exiting(stat: &str) -> bool {
+    const PF_EXITING: u64 = 0x4;
+    // The name in parentheses may itself hold spaces and parentheses. After it:
+    // state, ppid, pgrp, session, tty, tpgid, flags.
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(6)?.parse::<u64>().ok())
+        .is_some_and(|flags| flags & PF_EXITING != 0)
 }
 
 /// A running cargo/rustc whose environment or command line this uid cannot
@@ -1837,51 +1871,96 @@ mod tests {
         assert!(!opaque_procs_ignorable(&[foreign_builder()], ME, &[PathBuf::from(PIN), PathBuf::from("/srv")], &mixed));
     }
 
-    /// Since Linux 6.16 an exited process that is not reaped yet still has a
-    /// readable `comm` and `status` but refuses `environ` with ESRCH. Taking
-    /// that for an unreadable live build made any cargo/rustc caught exiting
-    /// fail admission with "cannot prove build target is idle".
+    /// A process whose `comm` is "cargo", running `script` in a shell.
+    #[cfg(target_os = "linux")]
+    fn fake_cargo(cargo: &Path, script: &str) -> (std::process::Child, PathBuf) {
+        let child = std::process::Command::new(cargo).args(["-c", script])
+            .stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let proc_dir = PathBuf::from(format!("/proc/{}", child.id()));
+        // `spawn` can return just before the kernel gives the child its new name.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(proc_dir.join("comm")).unwrap().trim() != "cargo" {
+            assert!(std::time::Instant::now() < until, "fixture was never named cargo");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (child, proc_dir)
+    }
+
+    /// A process that exited but is not reaped yet has no memory, so the kernel
+    /// gives its `environ` to root: our own dead cargo answers "permission
+    /// denied", exactly like a live one we may not read. Taking it for live
+    /// failed admission with "cannot prove build target is idle".
     #[cfg(target_os = "linux")]
     #[test]
     fn an_exited_unreaped_build_does_not_block_the_idle_proof() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         // A symlink keeps the fixture's `comm` "cargo" without writing an executable.
         let cargo = dir.path().join("cargo");
         std::os::unix::fs::symlink("/bin/sh", &cargo).unwrap();
-        let mut child = std::process::Command::new(&cargo).args(["-c", "exit 0"]).spawn().unwrap();
-        let status = PathBuf::from(format!("/proc/{}/status", child.id()));
+        let (mut child, proc_dir) = fake_cargo(&cargo, "exit 0");
         let until = std::time::Instant::now() + Duration::from_secs(10);
-        while !std::fs::read_to_string(&status).unwrap().contains("State:\tZ") {
+        while !std::fs::read_to_string(proc_dir.join("status")).unwrap().contains("State:\tZ") {
             assert!(std::time::Instant::now() < until, "fixture never exited");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(std::fs::read_to_string(status.with_file_name("comm")).unwrap().trim(), "cargo");
-        let procs = build_procs_for(&[dir.path().join("target")]);
+        let seen = read_build_proc(&proc_dir).unwrap();
         child.wait().unwrap();
-        assert!(procs.is_some(), "a dead process cannot be building");
+        assert!(matches!(seen, Seen::Nothing), "a dead process cannot be building: {seen:?}");
+    }
+
+    /// The same "permission denied" from a process that still runs refuses, and
+    /// says which process it was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_unreadable_build_refuses_and_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Nothing is unreadable to root.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // The kernel hides the memory of a program its user may run but not read.
+        let cargo = dir.path().join("cargo");
+        // Copied by another process: a child forked by a parallel test would
+        // inherit our write handle and make the exec fail with "text file busy".
+        assert!(std::process::Command::new("cp").arg("/bin/sh").arg(&cargo).status().unwrap().success());
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let (mut child, proc_dir) = fake_cargo(&cargo, "read line");
+        let seen = read_build_proc(&proc_dir).unwrap();
+        let refusal = build_procs_for(&[dir.path().join("target")]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(seen, Seen::Opaque(..)), "{seen:?}");
+        let refusal = refusal.unwrap_err().to_string();
+        assert!(refusal.contains(&format!("cargo {} (environ: ", proc_dir.display())), "{refusal}");
     }
 
     #[test]
-    fn a_process_counts_as_exited_only_when_every_thread_has_no_address_space() {
+    fn a_process_counts_as_exited_only_when_every_thread_is_exiting() {
         use std::ffi::{OsStr, OsString};
         use std::io::{Error, ErrorKind};
-        let gone = || Err(Error::from_raw_os_error(libc::ESRCH));
+        const DEAD: &str = "7 (cargo) Z 1 7 7 0 -1 4194564 0 0";
+        const LIVE: &str = "8 (cargo) S 1 7 7 0 -1 4194304 0 0";
         let tids = |ids: &[&str]| Ok(ids.iter().map(OsString::from).collect::<Vec<_>>());
-        assert!(exited_from(&|| tids(&["7"]), &|_| gone()));
-        assert!(exited_from(&|| tids(&["7", "8"]), &|t| if t == "8" { Err(ErrorKind::NotFound.into()) } else { gone() }),
-            "a thread reaped during the check is gone too");
+        let dead = |_: &OsStr| Ok(DEAD.to_string());
+        assert!(exited_from(&|| tids(&["7"]), &dead));
+        for reaped in [Some(libc::ESRCH), None] {
+            let error = || reaped.map_or_else(|| ErrorKind::NotFound.into(), Error::from_raw_os_error);
+            assert!(exited_from(&|| tids(&["7", "8"]), &|t| if t == "8" { Err(error()) } else { dead(t) }),
+                "a thread reaped during the check is gone too");
+        }
         // A leader that exited while another thread still runs can write.
-        assert!(!exited_from(&|| tids(&["7", "8"]), &|t| if t == "8" { Ok(()) } else { gone() }));
-        assert!(!exited_from(&|| tids(&["7"]), &|_| Err(ErrorKind::PermissionDenied.into())),
-            "an unreadable live build keeps the refusal");
-        assert!(!exited_from(&|| tids(&["7"]), &|_| Ok(())));
-        assert!(!exited_from(&|| Err(ErrorKind::PermissionDenied.into()), &|_: &OsStr| gone()));
-        assert!(!exited_from(&|| tids(&[]), &|_| gone()), "no thread seen proves nothing");
+        assert!(!exited_from(&|| tids(&["7", "8"]), &|t| if t == "8" { Ok(LIVE.into()) } else { dead(t) }));
+        assert!(!exited_from(&|| tids(&["7"]), &|_| Ok(LIVE.into())));
+        assert!(!exited_from(&|| tids(&["7"]), &|_| Err(ErrorKind::PermissionDenied.into())), "unknown is not dead");
+        assert!(!exited_from(&|| Err(ErrorKind::PermissionDenied.into()), &dead));
+        assert!(!exited_from(&|| tids(&[]), &dead), "no thread seen proves nothing");
         // A thread started while the others were being checked was never checked.
         let calls = std::cell::Cell::new(0);
-        assert!(!exited_from(&|| { calls.set(calls.get() + 1); if calls.get() == 1 { tids(&["7"]) } else { tids(&["7", "9"]) } }, &|_| gone()));
+        assert!(!exited_from(&|| { calls.set(calls.get() + 1); if calls.get() == 1 { tids(&["7"]) } else { tids(&["7", "9"]) } }, &dead));
+        // The name is the program's to choose, and a short line proves nothing.
+        assert!(!stat_says_exiting("8 (x) Z 1 1 1 0 -1 4) S 1 7 7 0 -1 4194304 0"));
+        assert!(!stat_says_exiting("7 (cargo) Z 1 7") && !stat_says_exiting(""));
     }
 
     #[test]
