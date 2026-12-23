@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use augmentagent_store::Email;
+use augmentagent_store::{redact::mask, Email};
 use augmentagent_wiki::{with_page_lock, IdentityIndex, WikiLayout};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
@@ -89,6 +89,12 @@ impl IngestTrigger {
 }
 
 /// Build the user message for the ingest call.
+///
+/// Every channel's ingest passes through here, so this is where secrets are
+/// masked: the model writes wiki pages from this text, and a page outlives
+/// (and is mirrored further than) the message. Subject, body, triage reason
+/// and draft go through the store's own rules. Ids, sender and date do not:
+/// the wiki cites and matches them verbatim.
 pub fn ingest_user_message(
     email: &Email,
     decision: DecisionKind,
@@ -107,7 +113,7 @@ pub fn ingest_user_message(
     // untrusted inbound content, so neutralize boundary tags here too (#299).
     let draft_block = match draft {
         Some(d) if !d.trim().is_empty() => {
-            format!("\n\n<draft>\n{}\n</draft>", sanitize_untrusted(d))
+            format!("\n\n<draft>\n{}\n</draft>", sanitize_untrusted(&mask(d)))
         }
         _ => String::new(),
     };
@@ -117,10 +123,10 @@ pub fn ingest_user_message(
         message_id = email.message_id,
         thread_id = email.thread_id.as_deref().unwrap_or("(none)"),
         from = sanitize_untrusted(&email.from),
-        subject = sanitize_untrusted(&email.subject),
+        subject = sanitize_untrusted(&mask(&email.subject)),
         date = email.date,
-        body = sanitize_untrusted(&email.body),
-        reason = sanitize_untrusted(reason.unwrap_or("")),
+        body = sanitize_untrusted(&mask(&email.body)),
+        reason = sanitize_untrusted(&mask(reason.unwrap_or(""))),
         trigger = trigger.label(),
         platform = sanitize_untrusted(&email.platform),
     )
@@ -687,6 +693,91 @@ mod tests {
         ] {
             assert_eq!(automated_sender_note(platform, from), None, "{platform} {from}");
         }
+    }
+
+    /// Token shapes assembled at runtime so the source holds no key-like text.
+    fn fake_tokens() -> Vec<String> {
+        let tail = "Fake0123456789Fake0123456789";
+        ["sk-", "xoxb-", "ghp_", "AIza", "ak_"]
+            .iter()
+            .map(|p| format!("{p}{tail}"))
+            .collect()
+    }
+
+    #[test]
+    fn secrets_never_reach_the_ingest_prompt() {
+        for token in fake_tokens() {
+            let mut e = email("m-1");
+            e.subject = format!("Key {token} inside");
+            e.body = format!(
+                "Use {token} now.\nAuthorization: Bearer {token}\n{{\"password\": \"{token}\"}}"
+            );
+            let draft = format!("Thanks, saved {token}");
+            let reason = format!("sender shared {token}");
+            let msg = ingest_user_message(
+                &e,
+                DecisionKind::Reply,
+                Some(&reason),
+                Some(&draft),
+                &IngestTrigger::Drafted,
+            );
+            assert!(!msg.contains(&token), "{msg}");
+            assert_eq!(msg.matches("[REDACTED]").count(), 6, "{msg}");
+            assert!(msg.contains("Subject: Key [REDACTED] inside"), "{msg}");
+            assert!(msg.contains("Thanks, saved [REDACTED]"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn masking_leaves_ordinary_ingest_text_unchanged() {
+        let mut e = email("<CAF0a1b2c3d4e5f6@mail.example.com>");
+        e.thread_id = Some("19df83cc50d2c6ff".into());
+        e.date = "Tue, 01 Sep 2026 09:30:00 -0400".into();
+        e.subject = "Q3 plan, please reset the password policy".into();
+        e.body = "See https://example.com/docs/q3?id=42#top on 2026-09-04.\n\
+                  The api_key field is documented."
+            .into();
+        let msg = ingest_user_message(
+            &e,
+            DecisionKind::Reply,
+            Some("direct question"),
+            Some("Sounds good, Friday works."),
+            &IngestTrigger::Drafted,
+        );
+        assert!(!msg.contains("[REDACTED]"), "{msg}");
+        for kept in [
+            "MessageId: <CAF0a1b2c3d4e5f6@mail.example.com>\n",
+            "ThreadId: 19df83cc50d2c6ff\n",
+            "Date: Tue, 01 Sep 2026 09:30:00 -0400\n",
+            e.subject.as_str(),
+            e.body.as_str(),
+            "reason: direct question\n",
+            "Sounds good, Friday works.",
+        ] {
+            assert!(msg.contains(kept), "missing {kept:?} in {msg}");
+        }
+    }
+
+    /// Identifiers are cited verbatim by the wiki, so they are never masked,
+    /// even when one happens to look like a token.
+    #[test]
+    fn masking_never_rewrites_message_or_thread_ids() {
+        let lookalike = fake_tokens().remove(4);
+        let mut e = email(&lookalike);
+        e.thread_id = Some(lookalike.clone());
+        let msg = ingest_user_message(&e, DecisionKind::Skip, None, None, &IngestTrigger::Triaged);
+        assert!(msg.contains(&format!("MessageId: {lookalike}\nThreadId: {lookalike}\n")), "{msg}");
+    }
+
+    /// Known limit of the shared store rules, pinned rather than forked here:
+    /// an unlabelled or `password: value` secret passes.
+    #[test]
+    fn masking_limits_are_those_of_the_store_rules() {
+        let mut e = email("m-1");
+        e.body = "password: synthetic123\nhttps://example.com/risk-management-overview".into();
+        let msg = ingest_user_message(&e, DecisionKind::Skip, None, None, &IngestTrigger::Triaged);
+        assert!(msg.contains("password: synthetic123"), "{msg}");
+        assert!(msg.contains("https://example.com/risk-management-overview"), "{msg}");
     }
 
     #[test]
