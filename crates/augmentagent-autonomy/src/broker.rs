@@ -728,4 +728,10 @@ impl ApprovalBroker for AutonomyBroker {
     async fn post_trust_notice(&self, notice: &TrustNotice) -> Result<(), ApprovalError> {
         self.inner.post_trust_notice(notice).await
     }
+    async fn post_source_review(
+        &self,
+        notice: &augmentagent_approval_discord::source_review::SourceReviewNotice,
+    ) -> Result<(), ApprovalError> {
+        self.inner.post_source_review(notice).await
+    }
 }

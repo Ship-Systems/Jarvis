@@ -170,6 +170,7 @@ fn memory_node(m: &MemoryInput, now_ms: i64) -> GraphNode {
         as_of_ms: m.as_of_ms,
         tags: Vec::new(),
         subtype: Some(m.subtype),
+        review_pending: false,
     }
 }
 

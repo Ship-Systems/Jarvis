@@ -794,6 +794,7 @@ async fn every_trait_method_is_forwarded() {
     b.post_approval_noted("a", &email, "d", "n").await.unwrap();
     assert!(b.can_post_autonomy_notice());
     b.post_trust_notice(&Default::default()).await.unwrap();
+    b.post_source_review(&Default::default()).await.unwrap();
     b.post_approval("a", &email, "d").await.unwrap();
     let names: Vec<String> = inner
         .calls()
@@ -818,6 +819,7 @@ async fn every_trait_method_is_forwarded() {
         "delete_message",
         "post_approval_noted",
         "post_trust_notice",
+        "post_source_review",
         "post_approval",
     ] {
         assert!(

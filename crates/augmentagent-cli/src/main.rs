@@ -83,6 +83,8 @@ mod web_surface_action_tests;
 #[cfg(test)]
 mod web_inbox_tests;
 #[cfg(test)]
+mod wiki_reviews_tests;
+#[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
 mod calendar_live_tests;
@@ -255,6 +257,7 @@ mod gateway_cmd;
 mod gdrive_query;
 mod repo_docs;
 mod wiki_attach;
+mod wiki_reviews;
 mod finance;
 mod handoff_prune;
 mod heartbeat_cmd;
@@ -3529,6 +3532,15 @@ enum WikiOp {
         #[arg(long)]
         include_memory: bool,
     },
+    /// Review wiki claims whose source message or note was deleted (#3643).
+    ///
+    /// Without a subcommand, lists the claims waiting for a decision by page
+    /// and line. Nothing in the wiki changes until you keep, edit or remove
+    /// a claim.
+    Reviews {
+        #[command(subcommand)]
+        op: Option<wiki_reviews::Op>,
+    },
     /// Rank knowledge gaps from the wiki graph (#3099).
     ///
     /// Ghosts (missing pages, most linked first), orphan pages, people with
@@ -5235,6 +5247,14 @@ async fn main() -> Result<()> {
                 }
                 Err(e) => warn!("WhatsApp history disabled: {e:#}"),
             }
+            // #3643 — wiki claims whose source message or note was deleted.
+            if let Some(root) = cli.wiki_dir.clone().filter(|_| !dry_run) {
+                web_inbox::set_wiki_root(root.clone());
+                let (store_c, bk, sd) = (Arc::clone(&store), Arc::clone(&broker), shutdown.clone());
+                track(&mut tasks, tokio::spawn(async move {
+                    wiki_reviews::run_loop(store_c, bk, root, sd).await
+                }));
+            }
             // #1062 — Apple Notes bundle → emails + wiki capture. Same gate
             // shape as WhatsApp history above.
             match augmentagent_channel_apple_notes::Config::load() {
@@ -5595,6 +5615,10 @@ async fn main() -> Result<()> {
                 json,
                 include_memory,
             } => run_wiki_graph(&cli, Arc::clone(&store), *json, *include_memory),
+            WikiOp::Reviews { op } => {
+                let root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki reviews")?;
+                wiki_reviews::run(&store, &root, op.clone()).await
+            }
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
@@ -11055,8 +11079,9 @@ async fn run_wiki_lint(cli: &Cli, store: Arc<Store>, out: Option<PathBuf>) -> Re
 
     // Computed freshness (#642) — mechanical, produced before the model
     // pass so the report carries it even if the reasoner has nothing to say.
-    let freshness_section =
+    let mut freshness_section =
         wiki_freshness_section(&wiki_root, &|id| store.evidence_first_seen_at(id).ok().flatten());
+    freshness_section.push_str(&wiki_reviews::report_line(&store.pages_awaiting_source_review()?));
 
     let reasoner = build_reasoner();
     let opts = augmentagent_channel_core::reasoner::lint_opts(schema, wiki_root.clone());
@@ -11221,6 +11246,7 @@ fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool, include_memory: bool
     let mut graph = augmentagent_wiki::build_graph(&wiki_root, &|id: &str| {
         store.evidence_first_seen_at(id).ok().flatten()
     })?;
+    graph.mark_review_pending(&store.pages_awaiting_source_review()?);
     if include_memory {
         let memory = wiki_graph_memory::load_memory(&store, &graph, &wiki_root)?;
         graph.add_memory(memory);

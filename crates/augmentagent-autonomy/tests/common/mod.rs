@@ -269,6 +269,13 @@ impl ApprovalBroker for Recording {
         self.push(Call::Notice(notice.clone()));
         Ok(format!("notice-{}", notice.plan.id))
     }
+    async fn post_source_review(
+        &self,
+        _: &augmentagent_approval_discord::source_review::SourceReviewNotice,
+    ) -> Result<(), ApprovalError> {
+        self.push(Call::Other("post_source_review"));
+        Ok(())
+    }
     async fn post_trust_notice(&self, notice: &TrustNotice) -> Result<(), ApprovalError> {
         self.push(Call::Trust(notice.clone()));
         Ok(())
