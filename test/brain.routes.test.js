@@ -7,6 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const express = require("express");
+const Database = require("better-sqlite3");
 
 process.env.AUGMENTAGENT_API_KEY = "synthetic-brain-key";
 
@@ -15,7 +16,7 @@ const { requireAuth } = require("../dist/security");
 const { ReadDb } = require("../dist/web/readDb");
 const { ChangeWatcher } = require("../dist/web/changeWatcher");
 const { createWebRoutes } = require("../dist/web/routes");
-const { BrainGraphCache, wikiCacheKey, runGraphCli } = require("../dist/web/brainGraph");
+const { BrainGraphCache, wikiCacheKey, runGraphCli, webBrainGraph } = require("../dist/web/brainGraph");
 
 const tmpRoot = os.platform() === "darwin" ? "/tmp" : os.tmpdir();
 const dir = fs.mkdtempSync(path.join(tmpRoot, "brain-"));
@@ -150,6 +151,32 @@ test("wikiCacheKey moves on a new commit and on a page edit", async () => {
     assert.notEqual(await wikiCacheKey(wiki), k2, "HEAD moves the key");
   } finally {
     fs.rmSync(wiki, { recursive: true, force: true });
+  }
+});
+
+// #3643: a review is queued or decided without touching a page, so the key
+// must follow the reviews too, and must not need their table.
+test("the review stamp moves with the deleted-source reviews and is empty without them", async () => {
+  const file = path.join(dir, "reviews.db");
+  const db = new Database(file);
+  const readDb = new ReadDb(file);
+  try {
+    assert.equal(readDb.sourceReviewStamp(), "", "an older daemon has no such table");
+    db.exec("CREATE TABLE wiki_claim_reviews (id INTEGER PRIMARY KEY, status TEXT, updated_at_ms INTEGER)");
+    const none = readDb.sourceReviewStamp();
+    db.exec("INSERT INTO wiki_claim_reviews (status, updated_at_ms) VALUES ('pending', 10)");
+    const pending = readDb.sourceReviewStamp();
+    assert.notEqual(pending, none);
+    db.exec("UPDATE wiki_claim_reviews SET status = 'kept'");
+    assert.notEqual(readDb.sourceReviewStamp(), pending, "deciding within the same millisecond still counts");
+    let stamp = "a";
+    const graph = webBrainGraph(() => stamp);
+    const before = await graph.key();
+    stamp = "b";
+    assert.notEqual(await graph.key(), before);
+  } finally {
+    readDb.close();
+    db.close();
   }
 });
 

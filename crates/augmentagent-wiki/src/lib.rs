@@ -29,6 +29,8 @@ pub mod resolve;
 pub mod roles;
 pub mod search;
 pub mod slug;
+pub mod source_claims;
+pub mod source_review;
 pub mod strength;
 pub mod tags;
 pub mod touch;

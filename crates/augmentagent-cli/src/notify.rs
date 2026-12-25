@@ -308,6 +308,11 @@ pub static PRODUCERS: &[Producer] = &[
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_digest(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_flag_notice(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_owner_alert(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
+    // -- Wiki claims whose source was deleted (#3643) --------------------------
+    act(p("source_review_card", "crates/augmentagent-approval-discord/src/broker.rs", "send_message(&", 1, BROKER, "wiki claims whose source was deleted (Keep / View or edit / Remove)")),
+    p("source_review_layout", "crates/augmentagent-approval-discord/src/source_review.rs", "CreateMessage::new(", 1, TRANSPORT, "deleted-source review card builder"),
+    p("source_review_default", "crates/augmentagent-approval-discord/src/lib.rs", ".post_digest(", 1, BROKER, "deleted-source review on surfaces without buttons"),
+    p("source_review_summary", "crates/augmentagent-cli/src/wiki_reviews.rs", ".post_digest(", 1, BROKER, "how many deleted-source reviews still wait for a card, at most once a day"),
     // #2873 — the dashboard inbox writes one row, then forwards unchanged.
     p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_digest(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
     p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_flag_notice(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),

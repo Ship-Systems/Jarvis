@@ -156,6 +156,17 @@ test("toRenderer matches the server's toBrainData on the fixture", () => {
   assert.deepEqual(plain(B.toRenderer(fixture, cfg)), plain(toBrainData(fixture)));
 });
 
+test("a page waiting for a deleted-source review (#3643) is marked the same way on both sides and explained", () => {
+  const B = helpers();
+  const node = { id: "people/a.md", title: "A", group: "people", kind: "page", degree: 0, freshness: "unknown", tags: [], review_pending: true };
+  const graph = { nodes: [node], edges: [], groups: ["people"] };
+  assert.equal(toBrainData(graph).notes[0].ring, cfg.reviewRing);
+  assert.deepEqual(plain(B.toRenderer(graph, cfg)), plain(toBrainData(graph)));
+  const rows = Object.fromEntries(B.cardRows(node, null, 0, cfg));
+  assert.match(rows.Review, /source was deleted/);
+  assert.equal(Object.fromEntries(B.cardRows({ ...node, review_pending: undefined }, null, 0, cfg)).Review, undefined);
+});
+
 test("filterGraph keeps stale pages only and drops switched-off edge kinds", () => {
   const B = helpers();
   const g = {

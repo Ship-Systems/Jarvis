@@ -2,7 +2,7 @@
 //! are written the way `scripts/apple-notes/` writes them; one test runs the
 //! real exporter over a synthetic database to pin Python↔Rust compatibility.
 use augmentagent_channel_apple_notes::{
-    capture_email, content_hash, poll_once, read_note, Config, NoteDoc,
+    capture_email, content_hash, poll, poll_once, read_note, Config, NoteDoc,
 };
 use augmentagent_mcp_memory::Server;
 use augmentagent_store::Store;
@@ -250,6 +250,83 @@ fn tombstone_removes_the_row_and_state() {
         }),
     );
     assert_eq!(poll_once(tmp.path(), &store).unwrap().deleted, 0);
+}
+
+fn deletions(store: &Store) -> Vec<(String, String, i64)> {
+    let due = store.due_source_deletions(i64::MAX, 10).unwrap();
+    due.into_iter()
+        .map(|d| (d.source_id, d.platform, d.deleted_at_ms))
+        .collect()
+}
+
+fn tombstone_b(root: &Path, stamp: &str) {
+    index(
+        root,
+        json!({
+            UUID_A: {"title": "Cabin plan", "folder": "Notes", "path": "notes/notes/cabin-plan.md",
+                     "created": "2026-09-01T10:00:00-04:00", "modified": "2026-09-02T10:00:00-04:00"},
+            UUID_B: {"title": "Groceries", "folder": "Notes", "created": "2026-09-01T10:00:00-04:00",
+                     "modified": "2026-09-03T10:00:00-04:00", "deleted": stamp},
+        }),
+    );
+}
+
+/// #3643: the exporter's tombstone is the deletion event; it is recorded once
+/// per deletion, and again when a restored note is deleted again.
+#[test]
+fn a_tombstoned_note_records_one_deletion_event() {
+    let tmp = tempfile::tempdir().unwrap();
+    bundle(tmp.path());
+    let store = Store::open(tmp.path().join("data.db")).unwrap();
+    poll_once(tmp.path(), &store).unwrap();
+    assert!(deletions(&store).is_empty());
+
+    tombstone_b(tmp.path(), "2026-09-10T10:00:00-04:00");
+    poll(tmp.path(), &store, true).unwrap();
+    assert!(deletions(&store).is_empty(), "a dry run records nothing");
+    poll_once(tmp.path(), &store).unwrap();
+    poll_once(tmp.path(), &store).unwrap();
+    let id = format!("apple-notes:{UUID_B}");
+    assert_eq!(
+        deletions(&store),
+        [(id.clone(), "apple_notes".to_string(), 1789048800000)]
+    );
+
+    bundle(tmp.path());
+    poll_once(tmp.path(), &store).unwrap();
+    tombstone_b(tmp.path(), "2026-09-20T10:00:00-04:00");
+    poll_once(tmp.path(), &store).unwrap();
+    assert_eq!(deletions(&store).len(), 2);
+}
+
+/// A note that is merely missing from the bundle is retired as before, but
+/// nothing says the owner deleted it.
+#[test]
+fn a_note_missing_from_the_index_is_not_a_deletion_event() {
+    let tmp = tempfile::tempdir().unwrap();
+    bundle(tmp.path());
+    let store = Store::open(tmp.path().join("data.db")).unwrap();
+    poll_once(tmp.path(), &store).unwrap();
+    index(tmp.path(), json!({}));
+    assert_eq!(poll_once(tmp.path(), &store).unwrap().deleted, 2);
+    assert!(deletions(&store).is_empty());
+}
+
+/// The stored copy, the sync state and the event change together.
+#[test]
+fn a_failed_event_keeps_the_note_for_the_next_poll() {
+    let tmp = tempfile::tempdir().unwrap();
+    bundle(tmp.path());
+    let store = Store::open(tmp.path().join("data.db")).unwrap();
+    poll_once(tmp.path(), &store).unwrap();
+    let sql = |sql: &str| store.with_conn(|c| c.execute_batch(sql)).unwrap();
+    sql("CREATE TRIGGER no_events BEFORE INSERT ON source_deletions
+         BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;");
+    tombstone_b(tmp.path(), "2026-09-10T10:00:00-04:00");
+    assert!(poll_once(tmp.path(), &store).is_err());
+    sql("DROP TRIGGER no_events;");
+    assert_eq!(poll_once(tmp.path(), &store).unwrap().deleted, 1);
+    assert_eq!(deletions(&store).len(), 1);
 }
 
 #[test]

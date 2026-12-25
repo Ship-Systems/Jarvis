@@ -49,9 +49,10 @@
       index.set(n.id, i);
       var ghost = n.kind === "ghost";
       var stale = !ghost && n.freshness === "stale", unknown = !ghost && n.freshness === "unknown";
+      var review = !ghost && n.review_pending === true;
       return { id: n.id, title: n.title || n.id, folder: n.id.indexOf("/") >= 0 ? n.id.slice(0, n.id.lastIndexOf("/")) : "",
         degree: n.degree || 0, unresolved: ghost, group: ghost || !groupIndex.has(n.group) ? -1 : groupIndex.get(n.group),
-        href: nodeHref(n.id, n.kind), ring: stale ? cfg.staleRing : "", fade: unknown ? cfg.unknownFade : 1 };
+        href: nodeHref(n.id, n.kind), ring: review ? cfg.reviewRing : stale ? cfg.staleRing : "", fade: unknown && !review ? cfg.unknownFade : 1 };
     });
     var resolve = function (end) {
       if (typeof end === "number") return Number.isInteger(end) && end >= 0 && end < notes.length ? end : -1;
@@ -113,6 +114,7 @@
     if (!ghost) {
       var fr = node.freshness || "unknown";
       rows.push(["Freshness", fr.charAt(0).toUpperCase() + fr.slice(1) + (node.as_of_ms ? " · as of " + day(node.as_of_ms) : "")]);
+      if (node.review_pending) rows.push(["Review", "A cited source was deleted; keep, edit or remove the claims"]);
       var tags = (node.tags || []).filter(function (t) { return cfg.ownerOnlyTags.indexOf(t) < 0; });
       if (tags.length) rows.push(["Tags", tags.join(", ")]);
     }

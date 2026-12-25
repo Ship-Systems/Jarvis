@@ -91,6 +91,10 @@ pub struct GraphNode {
     /// Set on [`NodeKind::Memory`] nodes only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtype: Option<MemorySubtype>,
+    /// A cited source was deleted and the owner has not reviewed the claims
+    /// yet (#3643).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub review_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +125,13 @@ impl WikiGraph {
             .binary_search_by(|n| n.id.as_str().cmp(id))
             .ok()
             .map(|i| &self.nodes[i])
+    }
+
+    /// Mark the pages that wait for a deleted-source review (#3643).
+    pub fn mark_review_pending(&mut self, pages: &BTreeMap<String, usize>) {
+        for node in self.nodes.iter_mut().filter(|n| n.kind == NodeKind::Page) {
+            node.review_pending = pages.contains_key(&node.id);
+        }
     }
 
     /// One-hop neighbours of `id` with the joining edge, once per edge kind.
@@ -176,6 +187,7 @@ pub fn build_graph_at(root: &Path, resolve: FirstSeenResolver, now_ms: i64) -> R
                     as_of_ms,
                     tags: PageTags::from_page(&page).effective_public(),
                     subtype: None,
+                    review_pending: false,
                     id,
                 },
             );
@@ -295,6 +307,7 @@ fn ghost(id: &str) -> GraphNode {
         as_of_ms: None,
         tags: Vec::new(),
         subtype: None,
+        review_pending: false,
     }
 }
 

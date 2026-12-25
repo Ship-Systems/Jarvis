@@ -20,6 +20,7 @@ dashmap = { workspace = true }
 # #2798 — CRM contact model + stdio MCP server.
 chrono = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
