@@ -1,4 +1,4 @@
-//! Did the owner answer this person? (#2285, backed by #2284 later.)
+//! Did the owner answer this person? (#2285, backed by #2284.)
 //!
 //! The daily sweep asks this of every "unanswered person" candidate before
 //! the model sees it. [`StoreReplyEvidence`] answers from what the store
@@ -29,6 +29,7 @@ pub trait ReplyEvidence: Send + Sync {
 }
 
 /// What the store knows today:
+/// - owner-message ledger evidence later in the same conversation;
 /// - an owner message (`message_index.from_me`) later in the same
 ///   conversation;
 /// - a Gmail send in the same thread, by the owner (`outbound_thread_log`)
@@ -56,6 +57,13 @@ impl StoreReplyEvidence {
 
 impl ReplyEvidence for StoreReplyEvidence {
     fn owner_replied_since(&self, m: &InboundRef) -> bool {
+        if self
+            .store
+            .owner_replied_since(&m.platform, &m.conversation_id, m.at_ms)
+            .unwrap_or(false)
+        {
+            return true;
+        }
         let same_conversation = self.exists(
             "SELECT EXISTS (SELECT 1 FROM message_index \
              WHERE conversation_id = ?1 AND from_me = 1 AND ts_ms > ?2)",
@@ -158,6 +166,54 @@ mod tests {
             "gmail-thread",
             "email:me@example.com",
             Some("email:sample@example.com"),
+            true,
+            2_000,
+        );
+        assert!(ev.owner_replied_since(&m));
+    }
+
+    #[test]
+    fn a_ledger_only_owner_message_in_the_conversation_is_a_reply() {
+        let (_d, s) = store();
+        let ev = StoreReplyEvidence::new(Arc::clone(&s));
+        let m = inbound("conv-a", "phone:+15550000001");
+        index(
+            &s,
+            "in-1",
+            "conv-a",
+            "phone:+15550000001",
+            None,
+            false,
+            1_000,
+        );
+        s.record_owner_message(
+            "imessage",
+            "conv-a",
+            "out-at-inbound",
+            1_000,
+            "test",
+        )
+        .unwrap();
+        assert!(!ev.owner_replied_since(&m));
+        s.record_owner_message("imessage", "conv-a", "out-1", 2_000, "test")
+            .unwrap();
+        assert!(ev.owner_replied_since(&m));
+    }
+
+    #[test]
+    fn a_ledger_query_failure_keeps_legacy_same_person_evidence() {
+        let (_d, s) = store();
+        let ev = StoreReplyEvidence::new(Arc::clone(&s));
+        let m = inbound("conv-a", "phone:+15550000001");
+        s.with_conn(|c| c.execute_batch("DROP TABLE owner_messages"))
+            .unwrap();
+        assert!(!ev.owner_replied_since(&m));
+        index(
+            &s,
+            "out-1",
+            "other-conv",
+            "me",
+            Some("phone:+15550000001"),
             true,
             2_000,
         );
