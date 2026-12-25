@@ -279,6 +279,28 @@ pub fn match_expr(include: &[Term], exclude: &[Term]) -> Option<String> {
     Some(expr)
 }
 
+/// [`match_expr`] with `any_of` joined by OR (#3640): at least one of them
+/// must match, and so must every `required` term. `None` when `any_of` renders
+/// to nothing.
+pub(crate) fn any_match_expr(
+    any_of: &[Term],
+    required: &[Term],
+    exclude: &[Term],
+) -> Option<String> {
+    let any: Vec<String> = any_of.iter().filter_map(render).collect();
+    if any.is_empty() {
+        return None;
+    }
+    let mut expr = format!("({})", any.join(" OR "));
+    for t in required.iter().filter_map(render) {
+        expr = format!("{expr} AND {t}");
+    }
+    for n in exclude.iter().filter_map(render) {
+        expr = format!("({expr}) NOT {n}");
+    }
+    Some(expr)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TextHit {
     pub message_id: String,

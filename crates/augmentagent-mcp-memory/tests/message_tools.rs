@@ -126,6 +126,70 @@ fn search_messages_round_trips_and_reports_errors() {
         .contains("query is required"));
 }
 
+/// #3640 — the tool retries with any word, labels it, pages in that mode, and
+/// sends relaxed hits through the same trust gate as strict ones.
+#[test]
+fn search_messages_relaxes_labels_pages_and_stays_gated() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    seed(&db);
+    let search = |id: u32, args: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"search_messages","arguments":args}});
+    let responses = run(
+        &db,
+        &[
+            search(1, json!({"query":"budget reading wrongword","limit":1})),
+            search(
+                2,
+                json!({"query":"budget reading wrongword","limit":1,"offset":1,"relaxed":true}),
+            ),
+            search(3, json!({"query":"budget"})),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
+        ],
+    );
+    let (first, second) = (payload(&responses[0]), payload(&responses[1]));
+    assert_eq!(first["relaxed"], true);
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(second["relaxed"], true);
+    assert_ne!(
+        first["hits"][0]["message_id"],
+        second["hits"][0]["message_id"]
+    );
+    assert!(payload(&responses[2]).get("relaxed").is_none());
+    let tools = responses[3]["result"]["tools"].as_array().unwrap();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "search_messages")
+        .unwrap();
+    assert!(tool["description"].as_str().unwrap().contains("`relaxed`"));
+    assert_eq!(
+        tool["inputSchema"]["properties"]["relaxed"]["type"],
+        "boolean"
+    );
+
+    // Quarantine the sender of m1: its relaxed hit is withheld and counted.
+    let conn = augmentagent_store::rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO message_trust(platform, message_id, sender, level, reasons, classifier_version, decided_at_ms)
+         VALUES ('imessage', 'm1', '+14155550123', 'junk', '[]', 1, 1)",
+        [],
+    )
+    .unwrap();
+    // A strict hit that is withheld must not trigger the retry either: that
+    // would present other messages as if nothing had matched.
+    let responses = run(
+        &db,
+        &[
+            search(1, json!({"query":"budget wrongword"})),
+            search(2, json!({"query":"budget ready"})),
+        ],
+    );
+    for (r, relaxed) in responses.iter().map(payload).zip([true, false]) {
+        assert_eq!(r["withheld"], 1);
+        assert_eq!(r["hits"].as_array().unwrap().len(), 0);
+        assert_eq!(r.get("relaxed").is_some(), relaxed);
+    }
+}
+
 #[test]
 fn conversation_stats_round_trips_and_returns_no_message_text() {
     let dir = tempfile::tempdir().unwrap();

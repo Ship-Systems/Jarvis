@@ -59,6 +59,9 @@ pub struct QuestionResult {
     pub reciprocal_rank: f64,
     pub tool_calls: usize,
     pub elapsed_ms: u64,
+    /// Whether the hits came from the any-word retry (#3640). `None` when the
+    /// retriever cannot tell (`--agent`: the tool calls are not visible).
+    pub relaxed: Option<bool>,
     pub misses: Vec<Miss>,
 }
 
@@ -74,6 +77,10 @@ pub struct EvalReport {
     /// the embeddings decision rule reads.
     pub vocabulary_miss_rate: f64,
     pub misses_by_class: BTreeMap<String, usize>,
+    /// Questions answered by the any-word retry, and how many of those had at
+    /// least one labelled message in their top k.
+    pub relaxed_questions: usize,
+    pub relaxed_questions_with_hit: usize,
     pub per_question: Vec<QuestionResult>,
 }
 
@@ -83,6 +90,7 @@ pub struct Retrieval {
     pub message_ids: Vec<String>,
     pub tool_calls: usize,
     pub elapsed_ms: u64,
+    pub relaxed: Option<bool>,
 }
 
 /// A retrieval strategy under test.
@@ -103,18 +111,43 @@ pub struct ToolRetriever;
 
 impl Retriever for ToolRetriever {
     fn retrieve(&mut self, conn: &Connection, q: &Question, k: usize) -> anyhow::Result<Retrieval> {
-        let started = std::time::Instant::now();
-        let query = q
-            .query
-            .clone()
-            .unwrap_or_else(|| keyword_query(&q.question));
-        let resp = crate::query::search(conn, &query, Some(k), 0)?;
-        Ok(Retrieval {
-            message_ids: resp.hits.into_iter().map(|h| h.message_id).collect(),
-            tool_calls: 1,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })
+        tool_retrieval(conn, q, k, false)
     }
+}
+
+/// [`ToolRetriever`] without the any-word retry: the "before" side of a
+/// before/after comparison (#3640).
+#[derive(Debug, Default)]
+pub struct StrictToolRetriever;
+
+impl Retriever for StrictToolRetriever {
+    fn retrieve(&mut self, conn: &Connection, q: &Question, k: usize) -> anyhow::Result<Retrieval> {
+        tool_retrieval(conn, q, k, true)
+    }
+}
+
+fn tool_retrieval(
+    conn: &Connection,
+    q: &Question,
+    k: usize,
+    strict: bool,
+) -> anyhow::Result<Retrieval> {
+    let started = std::time::Instant::now();
+    let query = q
+        .query
+        .clone()
+        .unwrap_or_else(|| keyword_query(&q.question));
+    let resp = if strict {
+        crate::query::search(conn, &query, Some(k), 0)?
+    } else {
+        crate::query::search_relaxing(conn, &query, Some(k), 0, false)?
+    };
+    Ok(Retrieval {
+        relaxed: Some(resp.relaxed),
+        message_ids: resp.hits.into_iter().map(|h| h.message_id).collect(),
+        tool_calls: 1,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
 const STOPWORDS: &[&str] = &[
@@ -124,6 +157,10 @@ const STOPWORDS: &[&str] = &[
     "there", "they", "this", "to", "was", "we", "were", "what", "when", "where", "which", "who",
     "whom", "why", "with", "you", "your",
 ];
+
+pub(crate) fn is_stopword(word: &str) -> bool {
+    STOPWORDS.contains(&word)
+}
 
 pub fn content_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -244,6 +281,10 @@ pub fn run(
         if misses.iter().any(|m| m.class == MissClass::Vocabulary) {
             with_vocabulary_miss += 1;
         }
+        if got.relaxed == Some(true) {
+            report.relaxed_questions += 1;
+            report.relaxed_questions_with_hit += usize::from(hits > 0);
+        }
         report.recall_at_k += if q.relevant.is_empty() {
             0.0
         } else {
@@ -265,6 +306,7 @@ pub fn run(
             reciprocal_rank: rr,
             tool_calls: got.tool_calls,
             elapsed_ms: got.elapsed_ms,
+            relaxed: got.relaxed,
             misses,
         });
     }
@@ -366,6 +408,35 @@ mod tests {
         assert_eq!(r.recall_at_k, 0.75);
         assert_eq!(r.mrr, 1.0);
         assert_eq!(r.per_question[0].tool_calls, 1);
+    }
+
+    #[test]
+    fn relaxed_retrieval_is_reported_apart_from_strict() {
+        let (_d, s) = fixture();
+        let questions = vec![
+            q("strict", "budget", &["m-direct"], Some("budget")),
+            q("rescued", "budget", &["m-direct"], Some("budget wrongword")),
+            q(
+                "loose",
+                "budget",
+                &["m-paraphrase"],
+                Some("numbers wrongword"),
+            ),
+            q("empty", "budget", &["m-direct"], Some("nosuch wrongword")),
+        ];
+        let run_with = |r: &mut dyn Retriever| {
+            s.with_conn(|c| Ok(run(c, &questions, 10, r).unwrap()))
+                .unwrap()
+        };
+        let after = run_with(&mut ToolRetriever);
+        let flags: Vec<_> = after.per_question.iter().map(|p| p.relaxed).collect();
+        assert_eq!(flags, [Some(false), Some(true), Some(true), Some(false)]);
+        assert_eq!(after.relaxed_questions, 2);
+        assert_eq!(after.relaxed_questions_with_hit, 1);
+        assert_eq!(after.recall_at_k, 0.5);
+
+        let before = run_with(&mut StrictToolRetriever);
+        assert_eq!((before.relaxed_questions, before.recall_at_k), (0, 0.25));
     }
 
     #[test]
