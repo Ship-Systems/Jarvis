@@ -134,6 +134,60 @@ func TestSendFileOpDuplicateDeliveryKeyUploadsAndSendsOnce(t *testing.T) {
 	}
 }
 
+// stagedFileProbe is a connection that records, at the moment the response is
+// written, whether the staged upload is still on disk.
+type stagedFileProbe struct {
+	net.Conn
+	path   string
+	staged bool
+	frame  []byte
+}
+
+func (c *stagedFileProbe) SetWriteDeadline(time.Time) error { return nil }
+func (c *stagedFileProbe) Close() error                     { return nil }
+func (c *stagedFileProbe) Write(b []byte) (int, error) {
+	_, err := os.Lstat(c.path)
+	c.staged = !os.IsNotExist(err)
+	c.frame = append(c.frame, b...)
+	return len(b), nil
+}
+
+func TestSendFileOpSettlesStagedFileBeforeReplying(t *testing.T) {
+	s, fake, outgoing := fileSidecar(t)
+	const chat = "12025550122@s.whatsapp.net"
+	if _, fresh, err := s.outbound.reserveDelivery(fake.owner, chat, "unconfirmed", "pdf bytes", "EARLIER"); err != nil || !fresh {
+		t.Fatalf("seed reservation: fresh=%v err=%v", fresh, err)
+	}
+	// The cases share one ledger: "duplicate" repeats the key "fresh" confirmed.
+	for _, tc := range []struct {
+		name, key, account string
+		ok, staged         bool
+	}{
+		{"fresh", "answer-1", fake.owner, true, false},
+		{"duplicate", "answer-1", fake.owner, true, false},
+		{"definite failure", "answer-2", "someone-else", false, false},
+		{"uncertain", "unconfirmed", fake.owner, false, true},
+	} {
+		path := stageOutgoing(t, outgoing, "probe.upload", []byte("pdf bytes"))
+		raw, _ := json.Marshal(map[string]string{"chat_jid": chat, "file_name": "report.pdf",
+			"mime_type": "application/pdf", "path": path, "delivery_key": tc.key, "account": tc.account})
+		probe := &stagedFileProbe{path: path}
+		s.registerConn(probe)
+		s.opSendFile(probe, rpcRequest{RequestID: "send", Op: "send_file", Version: 1, Params: raw})
+		s.unregisterConn(probe)
+		var response rpcResponse
+		if err := json.Unmarshal(probe.frame, &response); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if response.OK != tc.ok {
+			t.Errorf("%s: unexpected response: %+v", tc.name, response)
+		}
+		if probe.staged != tc.staged {
+			t.Errorf("%s: staged file present when replying = %v, want %v", tc.name, probe.staged, tc.staged)
+		}
+	}
+}
+
 func TestSendFileOpBuildsImageAndDocumentWithQuotedContext(t *testing.T) {
 	s, fake, outgoing := fileSidecar(t)
 	for _, tc := range []struct{ name, mime string }{{"photo.jpg", "image/jpeg"}, {"report.pdf", "application/pdf"}} {

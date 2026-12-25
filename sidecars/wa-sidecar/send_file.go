@@ -123,38 +123,41 @@ func (s *sidecar) opSendFile(conn net.Conn, req rpcRequest) {
 	if err != nil {
 		s.fail(conn, req.RequestID, "BadRequest", "invalid outgoing file"); return
 	}
-	definite := true
-	defer func() { if definite { _ = os.Remove(p.Path) } }()
+	// A definite outcome removes the staged file before replying, so a caller that
+	// has its answer never finds the file. Outcomes that may still have been
+	// delivered reply through s.fail directly and keep it.
+	succeed := func(result interface{}) { _ = os.Remove(p.Path); s.ok(conn, req.RequestID, result) }
+	reject := func(kind, msg string) { _ = os.Remove(p.Path); s.fail(conn, req.RequestID, kind, msg) }
 	transport := s.fileSender()
 	account, paired := transport.account()
-	if !paired { s.fail(conn, req.RequestID, "NotPaired", "no linked device"); return }
+	if !paired { reject("NotPaired", "no linked device"); return }
 	if p.Key != "" && (len(p.Key) > 256 || p.Account != account) {
-		s.fail(conn, req.RequestID, "BadRequest", "invalid delivery identity"); return
+		reject("BadRequest", "invalid delivery identity"); return
 	}
-	if !transport.connected() { s.fail(conn, req.RequestID, "NotConnected", "websocket not connected"); return }
+	if !transport.connected() { reject("NotConnected", "websocket not connected"); return }
 	jid, err := types.ParseJID(p.ChatJID)
-	if err != nil { s.fail(conn, req.RequestID, "BadRequest", "bad jid"); return }
-	if s.outbound == nil { s.fail(conn, req.RequestID, "Internal", "outbound identity store unavailable"); return }
+	if err != nil { reject("BadRequest", "bad jid"); return }
+	if s.outbound == nil { reject("Internal", "outbound identity store unavailable"); return }
 	chat := jid.ToNonAD().String()
 	messageID := transport.newMessageID()
 	if p.Key != "" {
 		rec, fresh, err := s.outbound.reserveDelivery(account, chat, p.Key, string(data), string(messageID))
-		if err != nil { s.fail(conn, req.RequestID, "Internal", "delivery reservation failed"); return }
+		if err != nil { reject("Internal", "delivery reservation failed"); return }
 		if !fresh {
-			if rec.Sent { s.ok(conn, req.RequestID, map[string]interface{}{"message_id": rec.ID}) } else { definite = false; s.fail(conn, req.RequestID, "Uncertain", "delivery outcome unknown") }
+			if rec.Sent { succeed(map[string]interface{}{"message_id": rec.ID}) } else { s.fail(conn, req.RequestID, "Uncertain", "delivery outcome unknown") }
 			return
 		}
-	} else if err := s.outbound.reserve(account, chat, string(messageID)); err != nil { s.fail(conn, req.RequestID, "Internal", "outbound identity reservation failed"); return }
+	} else if err := s.outbound.reserve(account, chat, string(messageID)); err != nil { reject("Internal", "outbound identity reservation failed"); return }
 	kind := whatsmeow.MediaDocument
 	if strings.HasPrefix(strings.ToLower(p.MimeType), "image/") { kind = whatsmeow.MediaImage }
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second); defer cancel()
 	upload, err := transport.upload(ctx, data, kind)
-	if err != nil { definite = false; s.fail(conn, req.RequestID, "SendFailed", err.Error()); return }
+	if err != nil { s.fail(conn, req.RequestID, "SendFailed", err.Error()); return }
 	msg := fileMessage(kind, upload, p.MimeType, p.Caption, p.FileName, p.ReplyTo)
 	sentID, err := transport.send(ctx, jid, msg, messageID)
-	if err != nil { definite = false; s.fail(conn, req.RequestID, "SendFailed", err.Error()); return }
+	if err != nil { s.fail(conn, req.RequestID, "SendFailed", err.Error()); return }
 	if p.Key != "" && (sentID != messageID || s.outbound.confirmDelivery(account, chat, p.Key, string(sentID)) != nil) {
-		definite = false; s.fail(conn, req.RequestID, "Uncertain", "delivery confirmation unavailable"); return
+		s.fail(conn, req.RequestID, "Uncertain", "delivery confirmation unavailable"); return
 	}
-	s.ok(conn, req.RequestID, map[string]interface{}{"message_id": sentID})
+	succeed(map[string]interface{}{"message_id": sentID})
 }
