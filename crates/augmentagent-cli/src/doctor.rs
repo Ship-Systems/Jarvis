@@ -230,6 +230,7 @@ pub async fn run(
         crate::tabagent_tool::readiness(&|name| std::env::var(name).ok()).await,
     ));
     findings.push(check_message_index(&store));
+    findings.push(check_ingest_jobs(&store));
     findings.extend(check_provider_logins(&augmentagent_channel_core::CooldownLatch::system()));
     findings.push(check_linkedin_session(&store));
     findings.push(check_embeddings_provider());
@@ -1069,6 +1070,14 @@ fn check_message_index(store: &Store) -> Finding {
             format!("message index check failed: {e:#}"),
             Some("augmentagent messages reindex"),
         ),
+    }
+}
+
+/// Stored wiki-ingest jobs. A failed one is a wiki update that never landed.
+fn check_ingest_jobs(store: &Store) -> Finding {
+    match crate::ingest_jobs_cmd::health(store) {
+        (false, message) => Finding::ok("wiki_ingest_jobs", message),
+        (true, message) => Finding::warn("wiki_ingest_jobs", message, Some("augmentagent wiki jobs")),
     }
 }
 

@@ -50,6 +50,7 @@ mod web_owner_commands;
 mod conversation_sources;
 mod web_attachments;
 mod uploads_cmd;
+mod ingest_jobs_cmd;
 mod web_surface;
 mod web_fill_ask;
 mod web_surface_transport;
@@ -3542,6 +3543,19 @@ enum WikiOp {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// List stored wiki-ingest jobs: waiting, running, failed or withheld.
+    ///
+    /// A job is stored before it runs and removed when it succeeds. Failed
+    /// and withheld ones are kept for 30 days. Ids and errors only, never
+    /// message text.
+    Jobs {
+        /// Give every failed job a fresh set of attempts; the daemon runs them.
+        #[arg(long)]
+        retry: bool,
+        /// Jobs listed, failed ones first.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// navigator with separate catalogs for the core wiki directories.
     Index {
@@ -4235,6 +4249,12 @@ async fn main() -> Result<()> {
             store.evidence_first_seen_at(id).ok().flatten()
         }));
     }
+    // Wiki ingest jobs are stored before they are queued, in every process
+    // that can start one; the daemon's replay loop finishes what is left.
+    augmentagent_channel_core::ingest::IngestPool::global().set_journal(
+        Arc::clone(&store),
+        ingest_jobs_cmd::schema_loader(wiki_schema_path(&cli)),
+    );
     // Brain view (#3094): ingest passes report the pages they wrote.
     {
         let store = Arc::clone(&store);
@@ -4771,6 +4791,11 @@ async fn main() -> Result<()> {
                 }));
             }
             if !dry_run {
+                track(&mut tasks, tokio::spawn(augmentagent_channel_core::ingest::replay_ingest_jobs(
+                    augmentagent_channel_core::ingest::IngestPool::global(),
+                    build_reasoner(),
+                    shutdown.clone(),
+                )));
                 let sink = Arc::new(DiscordLatchNoticeSink {
                     broker: Arc::clone(&broker),
                 });
@@ -5672,6 +5697,7 @@ async fn main() -> Result<()> {
                 json,
                 include_memory,
             } => run_wiki_graph(&cli, Arc::clone(&store), *json, *include_memory),
+            WikiOp::Jobs { retry, limit } => ingest_jobs_cmd::run(&store, *retry, *limit),
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
@@ -12291,21 +12317,22 @@ async fn run_transcripts_sync(
         .context("wiki schema not found; transcripts ingest needs schema/wiki-skill.md")?;
     for email in emails {
         let id = email.message_id.clone();
-        augmentagent_channel_core::ingest::spawn_ingest(
+        augmentagent_channel_core::ingest::spawn_ingest_from(
             Arc::clone(&reasoner),
             wiki_root.clone(),
             // The relevance gate rides on the schema for this platform only: a
             // recorded meeting is not a message addressed to anyone, and a
             // personal capture should leave no trace.
-            format!(
-                "{schema}\n{}",
-                augmentagent_channel_fotw::distill::RELEVANCE_GATE
-            ),
+            ingest_jobs_cmd::meeting_schema(&schema),
             email,
             augmentagent_channel_core::decision::DecisionKind::Meeting,
             Some("meeting transcript".to_string()),
             None,
             augmentagent_channel_core::ingest::IngestTrigger::Meeting,
+            augmentagent_channel_core::ingest::IngestOrigin {
+                schema: augmentagent_channel_core::ingest::IngestSchema::Meeting,
+                ..Default::default()
+            },
         );
         println!("[transcripts] ingesting {id}");
     }
@@ -12313,9 +12340,9 @@ async fn run_transcripts_sync(
         return Ok(());
     }
     // PR #922 — this is a one-shot process: returning while jobs are queued
-    // would drop the tokio runtime and kill them mid-ingest, after the dedup
-    // row already marked each meeting seen — never to be retried. Hold the
-    // process open until the pool drains. The pool itself (#899) keeps
+    // would drop the tokio runtime and kill them mid-ingest. The jobs are
+    // stored, so the daemon would finish them, but only where one runs. Hold
+    // the process open until the pool drains. The pool itself (#899) keeps
     // concurrency at its worker cap (2), so this cannot re-create the
     // 2026-08-31 `claude -p` burst; it only makes the process live as long
     // as its own jobs.
@@ -12328,15 +12355,15 @@ async fn run_transcripts_sync(
     if !drained {
         anyhow::bail!(
             "transcripts ingest did not drain in 15m ({} queued, {} in flight) — \
-             the recorded meetings will read as duplicates on the next run; \
-             delete their fotw:<id> rows from `emails` to retry",
+             the jobs are stored and the daemon will finish them; \
+             see `augmentagent wiki jobs`",
             stats.queued,
             stats.in_flight
         );
     }
     println!(
-        "[transcripts] ingest finished ({} completed, {} dropped, {} failed, {} provider-side)",
-        stats.completed, stats.dropped, stats.failed, stats.provider_failed
+        "[transcripts] ingest finished ({} completed, {} left for the daemon, {} failed, {} provider-side)",
+        stats.completed, stats.deferred, stats.failed, stats.provider_failed
     );
     Ok(())
 }
@@ -20488,7 +20515,7 @@ async fn imessage_poll_loop(
             // Inbound trust D14: each entry gated for the wiki by its own verdict.
             .filter_map(|d| augmentagent_channel_imessage::gated_delta(&store, d))
         {
-            augmentagent_channel_core::ingest::spawn_ingest(
+            augmentagent_channel_core::ingest::spawn_ingest_from(
                 Arc::clone(&reasoner),
                 root.clone(),
                 schema.clone(),
@@ -20497,6 +20524,10 @@ async fn imessage_poll_loop(
                 Some("imessage history sync".to_string()),
                 None,
                 augmentagent_channel_core::ingest::IngestTrigger::ImessageHistory,
+                augmentagent_channel_core::ingest::IngestOrigin {
+                    sources: augmentagent_channel_imessage::delta_message_ids(&delta),
+                    ..Default::default()
+                },
             );
         }
     }
@@ -24545,11 +24576,13 @@ fn build_voice_listener(
 /// Resolve the wiki maintenance schema text the same way the gcal/email
 /// channels do: explicit `--wiki-schema`, else `<repo>/schema/wiki-skill.md`.
 fn resolve_wiki_schema(cli: &Cli) -> Option<String> {
-    let path = cli
-        .wiki_schema
+    std::fs::read_to_string(wiki_schema_path(cli)).ok()
+}
+
+fn wiki_schema_path(cli: &Cli) -> PathBuf {
+    cli.wiki_schema
         .clone()
-        .or_else(|| Some(PathBuf::from("schema/wiki-skill.md")))?;
-    std::fs::read_to_string(path).ok()
+        .unwrap_or_else(|| PathBuf::from("schema/wiki-skill.md"))
 }
 
 async fn run_voice_poll_once(
