@@ -58,12 +58,17 @@ pub fn suggest_merges_report(
         let merge = crate::execute_person_merge(Some(wiki_root), store, &stub_slug, &candidate_slug, false)?;
         let (inbound, payload, draft) = crate::build_identity_merge_card(&merge);
         crate::record_identity_merge_proposal(store, &inbound, &payload, &draft)?;
+        let (signal, evidence) = match merge.shown.match_evidence {
+            Some(crate::MatchEvidence::Body) => ("body_text", json!(merge.shown.matched)),
+            _ => ("shared_identity", json!(merge.shared_identities)),
+        };
         suggestions.push(json!({
             "handle": stub_slug,
             "stub_slug": merge.from,
             "candidate_slug": merge.into,
-            "signal": "shared_identity",
-            "evidence": merge.shared_identities,
+            "signal": signal,
+            "evidence": evidence,
+            "left_behind": merge.shown.left_behind,
         }));
     }
 
@@ -115,6 +120,16 @@ mod tests {
         assert_eq!(report["suggestions"][0]["stub_slug"], "kevin-mckenna_at_contact");
         let action = store.latest_action_for_message("merge:kevin-mckenna_at_contact->kevin-mckenna").unwrap().unwrap();
         assert_eq!(action.1, "pending");
+    }
+
+    #[test]
+    fn a_body_text_match_is_not_reported_as_a_shared_identity() {
+        let (_temp, store, wiki) = fixture();
+        let page = "---\nkind: person\n---\n\n# Kevin\n\nAssistant: +15550000001\n";
+        std::fs::write(wiki.join("people/kevin-mckenna.md"), page).unwrap();
+        let report = suggest_merges_report(&store, &wiki, 20, 30, Utc::now()).unwrap();
+        assert_eq!(report["suggestions"][0]["signal"], "body_text");
+        assert_eq!(report["suggestions"][0]["evidence"], json!(["phone:+15550000001"]));
     }
 
     #[test]

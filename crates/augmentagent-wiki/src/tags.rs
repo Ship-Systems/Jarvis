@@ -364,6 +364,34 @@ pub fn apply_findings(page: &str, findings: &[TagFinding], today: &str) -> Optio
     rewrite(page, &next, &CLASSIFIER_KEYS)
 }
 
+/// Add the classifier tags and evidence on `from` to `page`, for a merge that
+/// deletes `from`. The nightly job cannot be relied on to find them again: it
+/// reads recent messages only. `tags_user` and `page`'s own review date stay.
+/// `None` when nothing changes.
+pub fn carry_classifier_tags(page: &str, from: &str) -> Option<String> {
+    let (current, other) = (PageTags::from_page(page), PageTags::from_page(from));
+    let mut next = current.clone();
+    for tag in other.tags {
+        if !next.tags.contains(&tag) {
+            next.tags.push(tag);
+        }
+    }
+    for (tag, ids) in other.tag_evidence {
+        let kept = next.tag_evidence.entry(tag).or_default();
+        for id in ids {
+            if kept.len() < MAX_EVIDENCE_PER_TAG && !kept.contains(&id) {
+                kept.push(id);
+            }
+        }
+    }
+    if next == current {
+        return None;
+    }
+    next.tags
+        .sort_by_key(|t| VOCABULARY.iter().position(|v| v == t));
+    rewrite(page, &next, &CLASSIFIER_KEYS)
+}
+
 /// The romantic rule (owner decision on #2793): at least two of three concrete
 /// signals, each with evidence ids. In-person + flirtation is the strong pair.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
