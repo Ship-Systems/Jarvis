@@ -853,7 +853,8 @@ async fn revise_inner(
             Ok(guard_unsourced_revision(
                 draft,
                 &revision_source_texts(
-                    previous,
+                    // What the owner typed is a source too.
+                    &format!("{previous}\n{feedback}"),
                     email,
                     &seed,
                     &empty_evidence(),
@@ -1276,7 +1277,8 @@ async fn full_redraft(
             guard_unsourced_revision(
                 context.guard_draft(raw.trim()),
                 &revision_source_texts(
-                    previous,
+                    // What the owner typed is a source too.
+                    &format!("{previous}\n{feedback}"),
                     email,
                     &context.seed,
                     &context.evidence,

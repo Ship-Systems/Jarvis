@@ -95,6 +95,9 @@ mod wiki_reviews_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
+mod revise_recipient_tests;
+
+#[cfg(test)]
 mod calendar_live_tests;
 #[cfg(test)]
 mod slack_approval_tests;
@@ -18137,7 +18140,7 @@ impl ReplyApprover {
                 .find(|a| a.entity_id == entity_id)
                 .map(|a| a.email),
         };
-        let to = match revise_recipient(
+        let mut to = match revise_recipient(
             envelope_to,
             &action.email.message_id,
             &action.email.from,
@@ -18166,8 +18169,9 @@ impl ReplyApprover {
         // `Subject:` line. Split it off before anything persists or sends the
         // text, so the header never lands in the body (#650) and the next
         // round's previous_draft stays clean.
-        let (new_subject, redraft) =
-            augmentagent_channel_core::prompt::split_redraft_subject(&redraft);
+        let (headers, redraft) =
+            augmentagent_channel_core::prompt::split_redraft_headers(&redraft, feedback);
+        let new_subject = headers.subject.clone();
 
         // 2. Create a fresh Gmail draft with the revised body, addressed with
         // the envelope resolved above.
@@ -18241,8 +18245,25 @@ impl ReplyApprover {
                 .map(augmentagent_channel_email::gmail::split_recipients)
                 .unwrap_or_default()
         };
-        let cc = envelope.as_ref().map(|env| split(&env.cc)).unwrap_or_default();
-        let bcc = envelope.as_ref().map(|env| split(&env.bcc)).unwrap_or_default();
+        let mut cc = envelope.as_ref().map(|env| split(&env.cc)).unwrap_or_default();
+        let mut bcc = envelope.as_ref().map(|env| split(&env.bcc)).unwrap_or_default();
+        // #2859 — recipients the owner's note named: To replaces, Cc and Bcc
+        // add. An address is listed once, in the strongest place.
+        let readdressed = !(headers.to.is_empty() && headers.cc.is_empty() && headers.bcc.is_empty());
+        if readdressed {
+            if !headers.to.is_empty() {
+                to = headers.to.join(", ");
+            }
+            cc.extend(headers.cc.iter().cloned());
+            bcc.extend(headers.bcc.iter().cloned());
+            let mut listed: std::collections::HashSet<String> =
+                augmentagent_channel_email::gmail::split_recipients(&to)
+                    .iter()
+                    .map(|a| a.to_lowercase())
+                    .collect();
+            cc.retain(|a| listed.insert(a.to_lowercase()));
+            bcc.retain(|a| listed.insert(a.to_lowercase()));
+        }
         // The redraft runs the same system prompt as the first draft, so it
         // may carry its own #785 assumes fence. Gmail gets the scrubbed body;
         // the persisted one keeps the fence so the reposted card can render
@@ -18321,6 +18342,20 @@ impl ReplyApprover {
                     );
                 }
                 return Self::resolved_outcome(&self.store, action_id);
+            }
+        }
+        // #2859 — the card must name who the new draft goes to. If that
+        // cannot be saved, the row keeps its old draft and old recipients.
+        if readdressed {
+            if let Err(e) = self.store.set_action_envelope(
+                action_id, Some(&to), Some(&cc.join(", ")), Some(&bcc.join(", ")),
+            ) {
+                if let Err(e) = self.gmail.delete_draft(entity_id, &new_draft_id).await {
+                    tracing::warn!(action_id, new_draft_id, "revise: cleanup of orphan redraft failed: {e}");
+                }
+                return ApprovalActionOutcome::Failed {
+                    message: format!("could not save the new recipient; press Revise again before approving: {e}"),
+                };
             }
         }
         // The subject override is only meaningful next to the draft id it
