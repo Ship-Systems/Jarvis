@@ -854,8 +854,9 @@ mod tests {
         opts.env.push(("AUGMENTAGENT_BUILD_SCRATCH_HEADROOM_GIB".into(), "1".into()));
         opts.handoff_path = Some(temp.path().join("private-handoff.json"));
         let launch = BridgeLaunch::prepare(&opts, &launch_dir).unwrap();
-        assert!(launch.native_cwd.starts_with(&launch_dir));
-        assert_ne!(launch.native_cwd, wiki);
+        // macOS temp dirs live under /var, a symlink to /private/var.
+        assert!(launch.native_cwd.starts_with(launch_dir.canonicalize().unwrap()));
+        assert_ne!(launch.native_cwd, wiki.canonicalize().unwrap());
         let args = launch.config_overrides.join("\n");
         assert!(args.contains("features.shell_tool=false"));
         assert!(args.contains("features.view_image=false"));

@@ -264,59 +264,59 @@
       "shell": "bash"
     },
     "macos/platform-macos/16": {
-      "body": "cargo test -p augmentagent-store --test surface_approval_cards\ncargo test -p augmentagent-approval-discord --lib -- sync:: outcome::\ncargo test -p augmentagent-channel-slack --test approval_surface\ncargo test -p augmentagent-cli --bin augmentagent -- slack_approval_tests:: approval_routing::\n",
+      "body": "bash scripts/tests/aa-wiki-scope-guard.test.sh\ncargo test -p augmentagent-channel-core --lib -- codex_tools::\n",
       "shell": "bash"
     },
     "macos/platform-macos/17": {
-      "body": "cargo test -p augmentagent-store --test slack_contact_sends\ncargo test -p augmentagent-channel-slack --test contact_send --test contact_surface --test contact_separation --test surface_contract\ncargo test -p augmentagent-channel-slack --lib -- api:: channel:: contact::\ncargo test -p augmentagent-approval-discord --lib -- sync::\n",
+      "body": "cargo test -p augmentagent-store --test surface_approval_cards\ncargo test -p augmentagent-approval-discord --lib -- sync:: outcome::\ncargo test -p augmentagent-channel-slack --test approval_surface\ncargo test -p augmentagent-cli --bin augmentagent -- slack_approval_tests:: approval_routing::\n",
       "shell": "bash"
     },
     "macos/platform-macos/18": {
-      "body": "cargo test -p augmentagent-approval-discord --lib -- timeparse:: sync:: outcome::\ncargo test -p augmentagent-store --lib -- reschedule_moves_only_an_armed_schedule\ncargo test -p augmentagent-channel-email --lib -- scheduled::\ncargo test -p augmentagent-channel-slack --test approval_scheduling --test contact_send\ncargo test -p augmentagent-cli --bin augmentagent -- slack_schedule_tests::\n",
+      "body": "cargo test -p augmentagent-store --test slack_contact_sends\ncargo test -p augmentagent-channel-slack --test contact_send --test contact_surface --test contact_separation --test surface_contract\ncargo test -p augmentagent-channel-slack --lib -- api:: channel:: contact::\ncargo test -p augmentagent-approval-discord --lib -- sync::\n",
       "shell": "bash"
     },
     "macos/platform-macos/19": {
-      "body": "cargo test -p augmentagent-store --lib -- slack_ingest::\ncargo test -p augmentagent-messages --lib -- handles:: extract::\ncargo test -p augmentagent-channel-slack --test ingest_reconcile --test ingest_migration --test ingest_catch_up\ncargo test -p augmentagent-channel-slack --test subscriptions_manage --test conversation_history --test search_identity\ncargo test -p augmentagent-channel-slack --test interactive_surface --test app_manifest\ncargo test -p augmentagent-cli --test slack_subscriptions_cli\n",
+      "body": "cargo test -p augmentagent-approval-discord --lib -- timeparse:: sync:: outcome::\ncargo test -p augmentagent-store --lib -- reschedule_moves_only_an_armed_schedule\ncargo test -p augmentagent-channel-email --lib -- scheduled::\ncargo test -p augmentagent-channel-slack --test approval_scheduling --test contact_send\ncargo test -p augmentagent-cli --bin augmentagent -- slack_schedule_tests::\n",
       "shell": "bash"
     },
     "macos/platform-macos/20": {
-      "body": "cargo test -p augmentagent-auth\ncargo test -p augmentagent-channel-slack --test app_manifest --test app_install --test owner_setup\ncargo test -p augmentagent-cli --test slack_app_cli\n",
+      "body": "cargo test -p augmentagent-store --lib -- slack_ingest::\ncargo test -p augmentagent-messages --lib -- handles:: extract::\ncargo test -p augmentagent-channel-slack --test ingest_reconcile --test ingest_migration --test ingest_catch_up\ncargo test -p augmentagent-channel-slack --test subscriptions_manage --test conversation_history --test search_identity\ncargo test -p augmentagent-channel-slack --test interactive_surface --test app_manifest\ncargo test -p augmentagent-cli --test slack_subscriptions_cli\n",
       "shell": "bash"
     },
     "macos/platform-macos/21": {
-      "body": "cargo test -p augmentagent-auth --test private_file_store --test linux_default_store --test backend_description --test credential_store\ncargo test -p augmentagent-cli --test linux_credential_persistence\n",
+      "body": "cargo test -p augmentagent-auth\ncargo test -p augmentagent-channel-slack --test app_manifest --test app_install --test owner_setup\ncargo test -p augmentagent-cli --test slack_app_cli\n",
       "shell": "bash"
     },
     "macos/platform-macos/22": {
-      "body": "cargo test -p augmentagent-store --test daemon_runtime_report\ncargo test -p augmentagent-channel-slack --test upgrade_state\ncargo test -p augmentagent-cli --test slack_ops_cli --test runbook_commands --test status_schema\n",
+      "body": "cargo test -p augmentagent-auth --test private_file_store --test linux_default_store --test backend_description --test credential_store\ncargo test -p augmentagent-cli --test linux_credential_persistence\n",
       "shell": "bash"
     },
     "macos/platform-macos/23": {
-      "body": "cargo test -p augmentagent-store --test surface_commands\ncargo test -p augmentagent-channel-core --lib -- model_selection::\ncargo test -p augmentagent-approval-discord --test owner_command_registry\ncargo test -p augmentagent-channel-slack --test owner_commands --test owner_commands_surface --test surface_contract\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
+      "body": "cargo test -p augmentagent-store --test daemon_runtime_report\ncargo test -p augmentagent-channel-slack --test upgrade_state\ncargo test -p augmentagent-cli --test slack_ops_cli --test runbook_commands --test status_schema\n",
       "shell": "bash"
     },
     "macos/platform-macos/24": {
-      "body": "cargo test -p augmentagent-store --test surface_delivery\ncargo test -p augmentagent-channel-slack --test notifications\ncargo test -p augmentagent-cli --bin augmentagent -- notify_tests::\n",
+      "body": "cargo test -p augmentagent-store --test surface_commands\ncargo test -p augmentagent-channel-core --lib -- model_selection::\ncargo test -p augmentagent-approval-discord --test owner_command_registry\ncargo test -p augmentagent-channel-slack --test owner_commands --test owner_commands_surface --test surface_contract\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
       "shell": "bash"
     },
     "macos/platform-macos/25": {
-      "body": "set -euo pipefail\nbin=target/debug/augmentagent\ncargo test -p augmentagent-channel-slack --test parity_matrix\ncargo test -p augmentagent-cli --test slack_parity_cli\n\"$bin\" slack parity report\n\"$bin\" slack parity commands > \"$RUNNER_TEMP/slack-parity.sh\"\nwhile IFS= read -r cmd; do\n  echo \"::group::$cmd\"\n  eval \"$cmd\" < /dev/null\n  echo \"::endgroup::\"\ndone < \"$RUNNER_TEMP/slack-parity.sh\"\n",
+      "body": "cargo test -p augmentagent-store --test surface_delivery\ncargo test -p augmentagent-channel-slack --test notifications\ncargo test -p augmentagent-cli --bin augmentagent -- notify_tests::\n",
       "shell": "bash"
     },
     "macos/platform-macos/26": {
-      "body": "cargo test -p augmentagent-cli --bin augmentagent -- platform:: service:: logs:: status:: installers:: handoff_prune:: doctor:: autopr_eval:: autopr_health:: slack_app::",
+      "body": "set -euo pipefail\nbin=target/debug/augmentagent\ncargo test -p augmentagent-channel-slack --test parity_matrix\ncargo test -p augmentagent-cli --test slack_parity_cli\n\"$bin\" slack parity report\n\"$bin\" slack parity commands > \"$RUNNER_TEMP/slack-parity.sh\"\nwhile IFS= read -r cmd; do\n  echo \"::group::$cmd\"\n  eval \"$cmd\" < /dev/null\n  echo \"::endgroup::\"\ndone < \"$RUNNER_TEMP/slack-parity.sh\"\n",
       "shell": "bash"
     },
     "macos/platform-macos/27": {
-      "body": "set -euo pipefail\nbin=target/debug/augmentagent\n# Nothing is installed on the runner: these must answer cleanly,\n# not crash on a missing /proc or service manager.\n\"$bin\" loops list --json >/dev/null\nif [ \"$(uname -s)\" = Darwin ]; then\n  # launchd is always reachable on macOS; an uninstalled daemon\n  # reports \"not installed\" and exits 0.\n  \"$bin\" service --unit daemon status\n  \"$bin\" service --unit daemon --json status\nfi\n",
+      "body": "cargo test -p augmentagent-cli --bin augmentagent -- platform:: service:: logs:: status:: installers:: handoff_prune:: doctor:: autopr_eval:: autopr_health:: slack_app::",
       "shell": "bash"
     },
     "macos/platform-macos/28": {
-      "body": "python3 -m unittest scripts.tests.macos_parity_inventory_test -v",
+      "body": "set -euo pipefail\nbin=target/debug/augmentagent\n# Nothing is installed on the runner: these must answer cleanly,\n# not crash on a missing /proc or service manager.\n\"$bin\" loops list --json >/dev/null\nif [ \"$(uname -s)\" = Darwin ]; then\n  # launchd is always reachable on macOS; an uninstalled daemon\n  # reports \"not installed\" and exits 0.\n  \"$bin\" service --unit daemon status\n  \"$bin\" service --unit daemon --json status\nfi\n",
       "shell": "bash"
     },
     "macos/platform-macos/29": {
-      "body": "python3 -m unittest scripts.tests.sidecar_launchd_test scripts.tests.sidecar_socket_owner_test -v",
+      "body": "python3 -m unittest scripts.tests.macos_parity_inventory_test -v",
       "shell": "bash"
     },
     "macos/platform-macos/3": {
@@ -324,18 +324,22 @@
       "shell": "bash"
     },
     "macos/platform-macos/30": {
-      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update install-autoship-worker-host update-autoship-worker refresh-provider-auth; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
+      "body": "python3 -m unittest scripts.tests.sidecar_launchd_test scripts.tests.sidecar_socket_owner_test -v",
       "shell": "bash"
     },
     "macos/platform-macos/31": {
+      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update install-autoship-worker-host update-autoship-worker refresh-provider-auth; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
+      "shell": "bash"
+    },
+    "macos/platform-macos/32": {
       "body": "python3 -m unittest scripts.tests.launchd_installers_test scripts.tests.scheduled_sync_installers_test scripts.tests.sync_source_watchdog_test scripts.tests.secure_release_executables_test -v",
       "shell": "bash"
     },
-    "macos/platform-macos/33": {
+    "macos/platform-macos/34": {
       "body": "npm ci\nnpm test\n",
       "shell": "bash"
     },
-    "macos/platform-macos/34": {
+    "macos/platform-macos/35": {
       "body": "npm ci\nnode --input-type=module -e \"import('@remotion/renderer').then(m => m.ensureBrowser())\"\ncd ../..\npython3 -m unittest sidecars.renderer.test_smoke -v\n",
       "shell": "bash",
       "vm_provisioning": [
@@ -544,7 +548,7 @@
       "shell": "bash"
     },
     "platform/platform/17": {
-      "body": "bash scripts/tests/aa-wiki-scope-guard.test.sh",
+      "body": "bash scripts/tests/aa-wiki-scope-guard.test.sh\ncargo test -p augmentagent-channel-core --lib -- codex_tools::\n",
       "shell": "bash"
     },
     "platform/platform/18": {
@@ -1956,69 +1960,73 @@
             },
             {
               "command_id": "macos/platform-macos/16",
-              "name": "Slack approvals"
+              "name": "Wiki scope guard script and tool policy"
             },
             {
               "command_id": "macos/platform-macos/17",
-              "name": "Slack contact sends"
+              "name": "Slack approvals"
             },
             {
               "command_id": "macos/platform-macos/18",
-              "name": "Slack scheduled sends"
+              "name": "Slack contact sends"
             },
             {
               "command_id": "macos/platform-macos/19",
-              "name": "Slack subscriptions, reconciliation and search"
+              "name": "Slack scheduled sends"
             },
             {
               "command_id": "macos/platform-macos/20",
-              "name": "Slack app credentials and CLI"
+              "name": "Slack subscriptions, reconciliation and search"
             },
             {
               "command_id": "macos/platform-macos/21",
-              "name": "Credential persistence (#1325)"
+              "name": "Slack app credentials and CLI"
             },
             {
               "command_id": "macos/platform-macos/22",
-              "name": "Slack operations, upgrade and runbook"
+              "name": "Credential persistence (#1325)"
             },
             {
               "command_id": "macos/platform-macos/23",
-              "name": "Slack owner commands"
+              "name": "Slack operations, upgrade and runbook"
             },
             {
               "command_id": "macos/platform-macos/24",
-              "name": "Slack notifications"
+              "name": "Slack owner commands"
             },
             {
               "command_id": "macos/platform-macos/25",
+              "name": "Slack notifications"
+            },
+            {
+              "command_id": "macos/platform-macos/26",
               "name": "Slack parity gate",
               "shell": "bash"
             },
             {
-              "command_id": "macos/platform-macos/26",
+              "command_id": "macos/platform-macos/27",
               "name": "Host-dependent CLI surface"
             },
             {
-              "command_id": "macos/platform-macos/27",
+              "command_id": "macos/platform-macos/28",
               "name": "CLI smoke on this host",
               "shell": "bash"
             },
             {
-              "command_id": "macos/platform-macos/28",
+              "command_id": "macos/platform-macos/29",
               "name": "macOS parity inventory guard"
             },
             {
-              "command_id": "macos/platform-macos/29",
+              "command_id": "macos/platform-macos/30",
               "name": "Sidecar installer and socket ownership contracts"
             },
             {
-              "command_id": "macos/platform-macos/30",
+              "command_id": "macos/platform-macos/31",
               "name": "Updater + installer shell suites",
               "shell": "bash"
             },
             {
-              "command_id": "macos/platform-macos/31",
+              "command_id": "macos/platform-macos/32",
               "name": "Launchd installer contract tests"
             },
             {
@@ -2028,12 +2036,12 @@
               }
             },
             {
-              "command_id": "macos/platform-macos/33",
+              "command_id": "macos/platform-macos/34",
               "name": "Fetch sidecar protocol and synthetic page",
               "working-directory": "sidecars/fetch"
             },
             {
-              "command_id": "macos/platform-macos/34",
+              "command_id": "macos/platform-macos/35",
               "name": "Renderer synthetic media artifact",
               "working-directory": "sidecars/renderer"
             }
@@ -2042,7 +2050,7 @@
         }
       },
       "role": "validation",
-      "sha256": "c3981e37d68720c9ee79cd810719c94f7927df32b1d78e288eb4c5bc5a8467f1"
+      "sha256": "365c75e1b86da5ee8e257ee0e8177c84fa056bceca70f47002cd2a3afba9dab9"
     },
     ".github/workflows/model-router.yml": {
       "defaults": {},
@@ -2529,8 +2537,7 @@
             },
             {
               "command_id": "platform/platform/17",
-              "if": "runner.os == 'Linux'",
-              "name": "Wiki scope guard script (Linux)"
+              "name": "Wiki scope guard script and tool policy"
             },
             {
               "command_id": "platform/platform/18",
@@ -2628,7 +2635,7 @@
         }
       },
       "role": "validation",
-      "sha256": "8c2da6fc9d6a2c11b5124e689dfc86b01250aaabf29b58bb74785b67a98b121d"
+      "sha256": "2695a7e4301d7a63f8688a2691701a86097ffdb62965b30087c9c29f9926f244"
     },
     ".github/workflows/privacy.yml": {
       "defaults": {},
