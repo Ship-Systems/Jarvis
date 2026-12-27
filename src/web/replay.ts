@@ -12,6 +12,7 @@
 // `aws`), TABAGENT_HOME (default ~/.tabagent). The bucket and prefix come
 // from the s3Uri TabAgent reports for each upload.
 
+import { turnDomId } from "./domId";
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -450,7 +451,7 @@ export function createReplayRoutes(): Router {
   const turnRun = (req: Request) => {
     const turnId = String(req.params.id);
     const runId = TURN_ID_RE.test(turnId) ? runIdForTurn(turnId) : null;
-    return runId ? { runId, slot: `replay-${turnId}`, prefix: turnPrefix(turnId) } : null;
+    return runId ? { runId, slot: turnDomId("replay", turnId), prefix: turnPrefix(turnId) } : null;
   };
   const discordRun = (req: Request) => {
     const messageId = String(req.params.msg);

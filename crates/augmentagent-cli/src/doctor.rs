@@ -230,6 +230,7 @@ pub async fn run(
         crate::tabagent_tool::readiness(&|name| std::env::var(name).ok()).await,
     ));
     findings.push(check_message_index(&store));
+    findings.push(check_ingest_jobs(&store));
     findings.extend(check_provider_logins(&augmentagent_channel_core::CooldownLatch::system()));
     findings.push(check_linkedin_session(&store));
     findings.push(check_embeddings_provider());
@@ -1072,6 +1073,14 @@ fn check_message_index(store: &Store) -> Finding {
     }
 }
 
+/// Stored wiki-ingest jobs. A failed one is a wiki update that never landed.
+fn check_ingest_jobs(store: &Store) -> Finding {
+    match crate::ingest_jobs_cmd::health(store) {
+        (false, message) => Finding::ok("wiki_ingest_jobs", message),
+        (true, message) => Finding::warn("wiki_ingest_jobs", message, Some("augmentagent wiki jobs")),
+    }
+}
+
 /// #2255 — a LinkedIn session that needs a new login. An error, not a warn:
 /// nothing on the channel is read until the owner logs in again.
 fn check_linkedin_session(store: &Store) -> Finding {
@@ -1143,22 +1152,25 @@ fn check_embeddings_provider() -> Finding {
 }
 
 /// #376 — the calendar channel is deliberately not spawned by `serve`; an
-/// external timer drives `calendar poll-once`. Its prerequisites (Composio
-/// key + ≥1 gmail account as the entity list) are often satisfied long
+/// external timer drives `calendar poll-once`. Its prerequisites (≥1 gmail
+/// account it can reach) are often satisfied long
 /// before anyone schedules it, leaving the feature silently dead. Surface
 /// that state. Linux-only probe: the timer is a systemd user unit.
 fn check_calendar_scheduled(store: &Store) -> Finding {
     let composio = std::env::var("COMPOSIO_API_KEY")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
+    // Accounts connected through Google directly need no Composio key (#3652).
     let gmail_accounts = store
         .get_active_gmail_accounts()
-        .map(|v| v.len())
-        .unwrap_or(0);
-    if !composio || gmail_accounts == 0 {
+        .unwrap_or_default()
+        .iter()
+        .filter(|a| composio || a.entity_id.starts_with("google:"))
+        .count();
+    if gmail_accounts == 0 {
         return Finding::ok(
             "calendar_scheduled",
-            "calendar not configured (needs COMPOSIO_API_KEY + a connected gmail account) — skipped".to_string(),
+            "calendar not configured (needs a mailbox connected through Google, or COMPOSIO_API_KEY and one connected through Composio) — skipped".to_string(),
         );
     }
     if cfg!(target_os = "macos") {
@@ -1180,7 +1192,7 @@ fn check_calendar_scheduled(store: &Store) -> Finding {
             Finding::warn(
                 "calendar_scheduled",
                 format!(
-                    "calendar ingest is configured ({gmail_accounts} gmail entity(ies), Composio key set) but nothing schedules it"
+                    "calendar ingest is configured ({gmail_accounts} gmail entity(ies)) but nothing schedules it"
                 ),
                 Some("augmentagent install calendar"),
             )
@@ -1207,7 +1219,7 @@ fn check_calendar_scheduled(store: &Store) -> Finding {
         Finding::warn(
             "calendar_scheduled",
             format!(
-                "calendar ingest is configured ({gmail_accounts} gmail entity(ies), Composio key set) but nothing schedules it"
+                "calendar ingest is configured ({gmail_accounts} gmail entity(ies)) but nothing schedules it"
             ),
             Some("augmentagent install calendar"),
         )

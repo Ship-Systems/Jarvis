@@ -40,7 +40,9 @@ import {
   resolveActionIfPending,
   OwnerDecisionConflict,
   addPushSubscription,
+  listPushSubscriptions,
   removePushSubscription,
+  setPushKinds,
   getActiveGmailAccounts,
   getActiveDriveAccounts,
   getActiveSlackWorkspaces,
@@ -48,6 +50,7 @@ import {
   getConfig,
 } from "./db";
 import type { ActionStatus } from "./types";
+import { parsePushKinds, PUSH_KINDS } from "./web/inboxPush";
 import { isPlausibleEmail } from "./types";
 
 export const MODE = (process.env.MODE || "local").toLowerCase();
@@ -348,6 +351,24 @@ pwa.post("/api/push/subscribe", (req, res) => {
   }
   addPushSubscription(sub);
   res.status(201).json({ ok: true });
+});
+
+// #2879 — what this device is told about: approvals, alerts, notices. Without
+// `kinds` it only answers with the current choice.
+pwa.post("/api/push/kinds", (req, res) => {
+  const { endpoint, kinds } = (req.body ?? {}) as { endpoint?: unknown; kinds?: unknown };
+  const wanted = kinds === undefined ? undefined : parsePushKinds(kinds);
+  if (typeof endpoint !== "string" || !endpoint || wanted === null) {
+    res.status(400).json({ error: `endpoint required; kinds may be ${PUSH_KINDS.join(", ")}` });
+    return;
+  }
+  if (wanted) setPushKinds(endpoint, wanted);
+  const device = listPushSubscriptions().find((s) => s.endpoint === endpoint);
+  if (!device) {
+    res.status(404).json({ error: "this device is not subscribed" });
+    return;
+  }
+  res.json({ kinds: device.kinds ?? PUSH_KINDS });
 });
 
 pwa.post("/api/push/unsubscribe", (req, res) => {

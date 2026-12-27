@@ -103,6 +103,10 @@ augmentagent google check --account me@example.com
 augmentagent google disconnect --account me@example.com
 ```
 
-Calendar, Drive and Contacts still go through Composio for now; the token
-stored here already carries their scopes so those ports need no new consent.
-Calendar polling skips Google-connected mailboxes until that port lands.
+Calendar uses this grant directly, polling included, and needs no Composio
+key. `COMPOSIO_API_KEY` is only needed for mailboxes connected through Composio;
+without it those accounts fail and the rest are still polled. An account without
+calendar access also fails alone: reconnect it to grant access.
+
+Drive and Contacts still go through Composio for now; the token stored here
+already carries their scopes so those ports need no new consent.

@@ -115,6 +115,18 @@ pub trait GmailApi: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// [`Self::fetch_thread_messages`] without saved drafts (#2676). A thread
+    /// read includes them, and a card's own unsent draft would otherwise look
+    /// like the owner's reply. Fakes that hold no drafts can keep the default.
+    async fn fetch_sent_thread_messages(
+        &self,
+        entity_id: &str,
+        thread_id: &str,
+        max: u32,
+    ) -> Result<Vec<Email>, GmailError> {
+        self.fetch_thread_messages(entity_id, thread_id, max).await
+    }
+
     /// #2332 — the image attachments of one message, as (lower-case
     /// extension, bytes), at most `max`, for the drafter to look at. Best
     /// effort: a failure yields fewer images, never an error. The default
@@ -869,6 +881,51 @@ impl ComposioClient {
             path: att.path.clone(),
             tool_slug: att.tool_slug.clone(),
         })
+    }
+
+    /// The messages of one thread, oldest first, with or without drafts.
+    async fn thread_messages(
+        &self,
+        entity_id: &str,
+        thread_id: &str,
+        max: u32,
+        drafts: bool,
+    ) -> Result<Vec<Email>, GmailError> {
+        if let Some(route) = self.google_route(entity_id) {
+            let (g, email) = route?;
+            return g.thread_messages(&email, thread_id, max, drafts).await;
+        }
+        // Composio's GMAIL_FETCH_MESSAGE_BY_THREAD_ID returns every message in
+        // the thread in one shot (a thread is small relative to the inbox, so
+        // no pagination is needed). We trim to the last `max` here and let the
+        // prompt layer apply the hard char cap.
+        // No inline user_id: it is NOT a harmless duplicate of the envelope
+        // user_id — the tool forwards it as the Gmail API `users/<id>/…` path
+        // segment, and a Composio entity id there 403s with "Delegation
+        // denied", killing thread context entirely. Verified live 2026-07-08.
+        let args = serde_json::json!({
+            "thread_id": thread_id,
+        });
+        let v = self
+            .execute("GMAIL_FETCH_MESSAGE_BY_THREAD_ID", entity_id, args)
+            .await?;
+        let parsed: FetchResp =
+            serde_json::from_value(v).map_err(|e| GmailError::Decode(e.to_string()))?;
+        let mut msgs: Vec<Email> = parsed
+            .data
+            .messages
+            .into_iter()
+            .filter(|m| drafts || !m.label_ids.iter().any(|l| l == "DRAFT"))
+            .filter_map(|m| m.into_email(entity_id))
+            .collect();
+        // Keep only the last `max` messages, preserving chronological order.
+        // `max == 0` means no trim, not "keep none": `fetch_thread_subject`
+        // relies on it to see the message the thread was started under (#651).
+        if max > 0 && msgs.len() > max as usize {
+            let drop = msgs.len() - max as usize;
+            msgs.drain(0..drop);
+        }
+        Ok(msgs)
     }
 
     /// `create_draft` with zero or more uploaded attachments (#417) and
@@ -3863,40 +3920,16 @@ impl GmailApi for ComposioClient {
         thread_id: &str,
         max: u32,
     ) -> Result<Vec<Email>, GmailError> {
-        if let Some(route) = self.google_route(entity_id) {
-            let (g, email) = route?;
-            return g.thread_messages(&email, thread_id, max).await;
-        }
-        // Composio's GMAIL_FETCH_MESSAGE_BY_THREAD_ID returns every message in
-        // the thread in one shot (a thread is small relative to the inbox, so
-        // no pagination is needed). We trim to the last `max` here and let the
-        // prompt layer apply the hard char cap.
-        // No inline user_id: it is NOT a harmless duplicate of the envelope
-        // user_id — the tool forwards it as the Gmail API `users/<id>/…` path
-        // segment, and a Composio entity id there 403s with "Delegation
-        // denied", killing thread context entirely. Verified live 2026-07-08.
-        let args = serde_json::json!({
-            "thread_id": thread_id,
-        });
-        let v = self
-            .execute("GMAIL_FETCH_MESSAGE_BY_THREAD_ID", entity_id, args)
-            .await?;
-        let parsed: FetchResp =
-            serde_json::from_value(v).map_err(|e| GmailError::Decode(e.to_string()))?;
-        let mut msgs: Vec<Email> = parsed
-            .data
-            .messages
-            .into_iter()
-            .filter_map(|m| m.into_email(entity_id))
-            .collect();
-        // Keep only the last `max` messages, preserving chronological order.
-        // `max == 0` means no trim, not "keep none": `fetch_thread_subject`
-        // relies on it to see the message the thread was started under (#651).
-        if max > 0 && msgs.len() > max as usize {
-            let drop = msgs.len() - max as usize;
-            msgs.drain(0..drop);
-        }
-        Ok(msgs)
+        self.thread_messages(entity_id, thread_id, max, true).await
+    }
+
+    async fn fetch_sent_thread_messages(
+        &self,
+        entity_id: &str,
+        thread_id: &str,
+        max: u32,
+    ) -> Result<Vec<Email>, GmailError> {
+        self.thread_messages(entity_id, thread_id, max, false).await
     }
 
     async fn create_draft(

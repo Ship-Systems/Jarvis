@@ -656,6 +656,16 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
     }
 }
 
+/// The stored message ids behind a [`batched_delta_email`], each with its own
+/// trust verdict.
+pub fn delta_message_ids(delta: &PollDelta) -> Vec<String> {
+    delta
+        .new_entries
+        .iter()
+        .map(|(idx, entry)| synthetic_imessage_email(&delta.conversation, *idx, entry).message_id)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,6 +715,24 @@ mod tests {
     }
 
     const DM_MD: &str = "---\ntitle: 'John Smith'\n---\n\n### [2026-08-20T10:00:00-04:00] me\nhey\n\n### [2026-08-26T11:00:00-04:00] +14155550123\nyo\n";
+
+    /// The merge refuses a stub holding anything it cannot carry, so the page
+    /// this sync writes (here twice, as the poll does) has to stay mergeable.
+    #[test]
+    fn a_synced_contact_stub_merges_without_loss() {
+        let (dir, layout, store) = fresh_env();
+        for md in [DM_MD.to_string(), format!("{DM_MD}\n### [2026-08-27T11:00:00-04:00] me\nok\n")] {
+            let bundle = fixture_bundle(dir.path(), &[("+14155550123", "John_Smith", "John Smith", &md)]);
+            ImessageSyncer { bundle: &bundle, layout: &layout, store: &store, apply: true }
+                .run()
+                .unwrap();
+        }
+        let stub =
+            std::fs::read_to_string(layout.people_dir().join("john_smith_at_contact.md")).unwrap();
+        let target = "---\nkind: person\nidentities:\n  phone: [\"+14155550123\"]\n---\n\n# J\n";
+        let merged = augmentagent_wiki::crm::merge_stub_into(target, &stub, "john_smith_at_contact");
+        assert!(merged.left_behind.is_empty(), "{:?}\n{stub}", merged.left_behind);
+    }
 
     #[test]
     fn backfill_creates_page_with_last_message_date() {
@@ -1429,6 +1457,10 @@ mod tests {
         };
         let email = batched_delta_email(&delta);
         assert_eq!(email.message_id, "imessage:+14155550123:batch:6");
+        assert_eq!(
+            delta_message_ids(&delta),
+            ["imessage:+14155550123:5", "imessage:+14155550123:6"]
+        );
         assert!(email.body.contains("first") && email.body.contains("second"));
         assert_eq!(email.date, "2026-08-26T11:06:00-04:00");
         assert_eq!(email.platform, "imessage");

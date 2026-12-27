@@ -20,6 +20,7 @@ mod loop_spec;
 mod test_env;
 #[cfg(test)]
 mod provider_migration_tests;
+mod owner_reply_check;
 mod model_tool;
 mod yolo_command;
 mod yolo_turn;
@@ -51,6 +52,7 @@ mod web_owner_commands;
 mod conversation_sources;
 mod web_attachments;
 mod uploads_cmd;
+mod ingest_jobs_cmd;
 mod web_surface;
 mod web_fill_ask;
 mod web_surface_transport;
@@ -83,6 +85,8 @@ mod web_command_tests;
 mod web_surface_action_tests;
 #[cfg(test)]
 mod web_inbox_tests;
+#[cfg(test)]
+mod wiki_reviews_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
@@ -256,6 +260,7 @@ mod gateway_cmd;
 mod gdrive_query;
 mod repo_docs;
 mod wiki_attach;
+mod wiki_reviews;
 mod finance;
 mod handoff_prune;
 mod heartbeat_cmd;
@@ -2009,10 +2014,11 @@ enum CrmOp {
 #[derive(Subcommand)]
 enum PersonOp {
     /// Fold an auto-created contact stub (`*_at_contact.md`) into a canonical
-    /// person page: move its identities + `## Source` lines (fill-blanks via
-    /// `merge_person_page`), delete the stub, and repoint `identity_phone`
-    /// rows so future syncs resolve to the surviving page. Dry-run JSON
-    /// report by default; `--apply` writes.
+    /// person page: move its identities, `## Profile` rows, `## Source` lines
+    /// (fill-blanks via `merge_person_page`) and `do_not_contact`, delete the
+    /// stub, and repoint `identity_phone` rows so future syncs resolve to the
+    /// surviving page. Dry-run JSON report by default; `--apply` writes, and
+    /// refuses when `left_behind` names anything the stub holds beyond that.
     Merge {
         /// Slug of the stub to fold in (must end in `_at_contact`).
         from: String,
@@ -2040,6 +2046,9 @@ enum PersonOp {
         #[arg(long)]
         json: bool,
     },
+    /// #3180 — list the person pages without a `name:`, one slug per line.
+    /// Reads the wiki only and calls no model.
+    Unnamed,
     /// #3319 — fold `## Merged from <slug>` blocks on person pages back into
     /// one section per heading: the page's own text first, repeated
     /// paragraphs and bullets once, empty absorbed sections dropped, and a
@@ -3530,6 +3539,15 @@ enum WikiOp {
         #[arg(long)]
         include_memory: bool,
     },
+    /// Review wiki claims whose source message or note was deleted (#3643).
+    ///
+    /// Without a subcommand, lists the claims waiting for a decision by page
+    /// and line. Nothing in the wiki changes until you keep, edit or remove
+    /// a claim.
+    Reviews {
+        #[command(subcommand)]
+        op: Option<wiki_reviews::Op>,
+    },
     /// Rank knowledge gaps from the wiki graph (#3099).
     ///
     /// Ghosts (missing pages, most linked first), orphan pages, people with
@@ -3540,6 +3558,19 @@ enum WikiOp {
         #[arg(long)]
         json: bool,
         /// Entries listed per section in the summary.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// List stored wiki-ingest jobs: waiting, running, failed or withheld.
+    ///
+    /// A job is stored before it runs and removed when it succeeds. Failed
+    /// and withheld ones are kept for 30 days. Ids and errors only, never
+    /// message text.
+    Jobs {
+        /// Give every failed job a fresh set of attempts; the daemon runs them.
+        #[arg(long)]
+        retry: bool,
+        /// Jobs listed, failed ones first.
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -4236,6 +4267,12 @@ async fn main() -> Result<()> {
             store.evidence_first_seen_at(id).ok().flatten()
         }));
     }
+    // Wiki ingest jobs are stored before they are queued, in every process
+    // that can start one; the daemon's replay loop finishes what is left.
+    augmentagent_channel_core::ingest::IngestPool::global().set_journal(
+        Arc::clone(&store),
+        ingest_jobs_cmd::schema_loader(wiki_schema_path(&cli)),
+    );
     // Brain view (#3094): ingest passes report the pages they wrote.
     {
         let store = Arc::clone(&store);
@@ -4772,6 +4809,11 @@ async fn main() -> Result<()> {
                 }));
             }
             if !dry_run {
+                track(&mut tasks, tokio::spawn(augmentagent_channel_core::ingest::replay_ingest_jobs(
+                    augmentagent_channel_core::ingest::IngestPool::global(),
+                    build_reasoner(),
+                    shutdown.clone(),
+                )));
                 let sink = Arc::new(DiscordLatchNoticeSink {
                     broker: Arc::clone(&broker),
                 });
@@ -5313,6 +5355,14 @@ async fn main() -> Result<()> {
                 }
                 Err(e) => warn!("WhatsApp history disabled: {e:#}"),
             }
+            // #3643 — wiki claims whose source message or note was deleted.
+            if let Some(root) = cli.wiki_dir.clone().filter(|_| !dry_run) {
+                web_inbox::set_wiki_root(root.clone());
+                let (store_c, bk, sd) = (Arc::clone(&store), Arc::clone(&broker), shutdown.clone());
+                track(&mut tasks, tokio::spawn(async move {
+                    wiki_reviews::run_loop(store_c, bk, root, sd).await
+                }));
+            }
             // #1062 — Apple Notes bundle → emails + wiki capture. Same gate
             // shape as WhatsApp history above.
             match augmentagent_channel_apple_notes::Config::load() {
@@ -5673,6 +5723,11 @@ async fn main() -> Result<()> {
                 json,
                 include_memory,
             } => run_wiki_graph(&cli, Arc::clone(&store), *json, *include_memory),
+            WikiOp::Reviews { op } => {
+                let root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki reviews")?;
+                wiki_reviews::run(&store, &root, op.clone()).await
+            }
+            WikiOp::Jobs { retry, limit } => ingest_jobs_cmd::run(&store, *retry, *limit),
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
@@ -6204,6 +6259,11 @@ async fn main() -> Result<()> {
             PersonOp::Duplicates { json } => {
                 let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
                 print!("{}", person_duplicates_report(wiki, *json)?);
+                Ok(())
+            }
+            PersonOp::Unnamed => {
+                let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
+                print!("{}", person_unnamed_report(wiki)?);
                 Ok(())
             }
             PersonOp::SuggestMerges { limit, window_days } => {
@@ -11133,8 +11193,9 @@ async fn run_wiki_lint(cli: &Cli, store: Arc<Store>, out: Option<PathBuf>) -> Re
 
     // Computed freshness (#642) — mechanical, produced before the model
     // pass so the report carries it even if the reasoner has nothing to say.
-    let freshness_section =
+    let mut freshness_section =
         wiki_freshness_section(&wiki_root, &|id| store.evidence_first_seen_at(id).ok().flatten());
+    freshness_section.push_str(&wiki_reviews::report_line(&store.pages_awaiting_source_review()?));
 
     let reasoner = build_reasoner();
     let opts = augmentagent_channel_core::reasoner::lint_opts(schema, wiki_root.clone());
@@ -11299,6 +11360,7 @@ fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool, include_memory: bool
     let mut graph = augmentagent_wiki::build_graph(&wiki_root, &|id: &str| {
         store.evidence_first_seen_at(id).ok().flatten()
     })?;
+    graph.mark_review_pending(&store.pages_awaiting_source_review()?);
     if include_memory {
         let memory = wiki_graph_memory::load_memory(&store, &graph, &wiki_root)?;
         graph.add_memory(memory);
@@ -12292,21 +12354,22 @@ async fn run_transcripts_sync(
         .context("wiki schema not found; transcripts ingest needs schema/wiki-skill.md")?;
     for email in emails {
         let id = email.message_id.clone();
-        augmentagent_channel_core::ingest::spawn_ingest(
+        augmentagent_channel_core::ingest::spawn_ingest_from(
             Arc::clone(&reasoner),
             wiki_root.clone(),
             // The relevance gate rides on the schema for this platform only: a
             // recorded meeting is not a message addressed to anyone, and a
             // personal capture should leave no trace.
-            format!(
-                "{schema}\n{}",
-                augmentagent_channel_fotw::distill::RELEVANCE_GATE
-            ),
+            ingest_jobs_cmd::meeting_schema(&schema),
             email,
             augmentagent_channel_core::decision::DecisionKind::Meeting,
             Some("meeting transcript".to_string()),
             None,
             augmentagent_channel_core::ingest::IngestTrigger::Meeting,
+            augmentagent_channel_core::ingest::IngestOrigin {
+                schema: augmentagent_channel_core::ingest::IngestSchema::Meeting,
+                ..Default::default()
+            },
         );
         println!("[transcripts] ingesting {id}");
     }
@@ -12314,9 +12377,9 @@ async fn run_transcripts_sync(
         return Ok(());
     }
     // PR #922 — this is a one-shot process: returning while jobs are queued
-    // would drop the tokio runtime and kill them mid-ingest, after the dedup
-    // row already marked each meeting seen — never to be retried. Hold the
-    // process open until the pool drains. The pool itself (#899) keeps
+    // would drop the tokio runtime and kill them mid-ingest. The jobs are
+    // stored, so the daemon would finish them, but only where one runs. Hold
+    // the process open until the pool drains. The pool itself (#899) keeps
     // concurrency at its worker cap (2), so this cannot re-create the
     // 2026-08-31 `claude -p` burst; it only makes the process live as long
     // as its own jobs.
@@ -12329,15 +12392,15 @@ async fn run_transcripts_sync(
     if !drained {
         anyhow::bail!(
             "transcripts ingest did not drain in 15m ({} queued, {} in flight) — \
-             the recorded meetings will read as duplicates on the next run; \
-             delete their fotw:<id> rows from `emails` to retry",
+             the jobs are stored and the daemon will finish them; \
+             see `augmentagent wiki jobs`",
             stats.queued,
             stats.in_flight
         );
     }
     println!(
-        "[transcripts] ingest finished ({} completed, {} dropped, {} failed, {} provider-side)",
-        stats.completed, stats.dropped, stats.failed, stats.provider_failed
+        "[transcripts] ingest finished ({} completed, {} left for the daemon, {} failed, {} provider-side)",
+        stats.completed, stats.deferred, stats.failed, stats.provider_failed
     );
     Ok(())
 }
@@ -15506,7 +15569,11 @@ impl CliJournalOps {
                 Arc::clone(&self.reasoner),
                 root.clone(),
                 schema.clone(),
-                journal::channel::synthetic_journal_email(&entry, &text_for_replies),
+                // Stored until the ingest succeeds, so scrub it as the poller does.
+                journal::channel::synthetic_journal_email(
+                    &entry,
+                    &journal::scrub::scrub_secrets(&text_for_replies).0,
+                ),
                 DecisionKind::Capture,
                 Some("discord journaling session".to_string()),
                 None,
@@ -17162,6 +17229,15 @@ impl ReplyApprover {
             );
         }
 
+        match owner_reply_check::retire_if_owner_replied(&self.store, self.gmail.as_ref(), entity_id, &action).await {
+            owner_reply_check::Verdict::Send => {}
+            owner_reply_check::Verdict::Retired(message) => {
+                self.trigger_next_nudge().await;
+                return ApprovalActionOutcome::Failed { message };
+            }
+            owner_reply_check::Verdict::Resolved => return Self::resolved_outcome(&self.store, action_id),
+        }
+
         // #500 — claim the row (`pending → sending`) before the multi-second
         // Composio round-trip. The status read at the top of this fn is not a
         // gate: a Schedule pick, a second Approve click, or the dashboard can
@@ -17466,6 +17542,9 @@ impl ReplyApprover {
         action_id: &str,
         action: augmentagent_store::ActionWithEmail,
     ) -> ApprovalActionOutcome {
+        if let Some(outcome) = Self::recheck_identity_merge(store, wiki_root, action_id, &action) {
+            return outcome;
+        }
         // CAS `pending → sending` before ANY write — the wiki's or this row's:
         // a double-click must not run the merge twice (the second would fail on
         // the deleted stub), nor a racing Skip reject one that ran.
@@ -17510,6 +17589,47 @@ impl ReplyApprover {
                 ApprovalActionOutcome::Failed { message: msg }
             }
         }
+    }
+
+    /// #3656 — the answer on the card is for the pages it described. If they
+    /// now say something else the card is retired (`superseded` is not
+    /// "settled", so the next scan raises a fresh one). If they still hold
+    /// something the merge would lose, the card stays up for when they don't.
+    /// `None`: go ahead, or leave the failure to the merge itself to report.
+    fn recheck_identity_merge(
+        store: &Store,
+        wiki_root: Option<&Path>,
+        action_id: &str,
+        action: &augmentagent_store::ActionWithEmail,
+    ) -> Option<ApprovalActionOutcome> {
+        let raw = action.action.original_body.as_deref()?;
+        let card: IdentityMergePayload = serde_json::from_str(raw).ok()?;
+        let (from, into) = (&card.stub_slug, &card.candidate_slug);
+        let now = execute_person_merge(wiki_root, store, from, into, false).ok()?.shown;
+        if card.shown.as_ref() != Some(&now) {
+            let reason = "superseded: these pages changed after the card was posted, so nothing \
+                          was merged. The next scan raises a new card if they still match.";
+            return Some(
+                match store.try_resolve_action(
+                    action_id,
+                    ActionStatus::Superseded,
+                    decision_source(),
+                    Some(reason),
+                ) {
+                    Ok(_) => Self::resolved_outcome(store, action_id),
+                    Err(e) => ApprovalActionOutcome::Failed {
+                        message: format!("identity merge: retiring an outdated card failed: {e}"),
+                    },
+                },
+            );
+        }
+        (!now.left_behind.is_empty()).then(|| ApprovalActionOutcome::Failed {
+            message: format!(
+                "identity merge: nothing was changed. Deleting {from}.md would lose {}. Move that \
+                 to {into}.md or remove it from the stub, or Skip.",
+                now.left_behind.join(", "),
+            ),
+        })
     }
 
     /// #927 — Skip: no draft to delete and no platform to tell, so all it owes
@@ -19671,6 +19791,9 @@ async fn run_linkedin_connections_sync(
 /// the guards, file IO, `updated:` carry-forward, and the `identity_phone`
 /// repoint that keeps future syncs from resurrecting the deleted stub. Every
 /// guard lives HERE, so Approve re-runs them all on an hours-old payload (#927).
+///
+/// The stub is deleted last, once the target is on disk: a run that dies
+/// part-way leaves a stub that merges again, never a fact that is gone.
 fn execute_person_merge(
     wiki_dir: Option<&Path>,
     store: &Store,
@@ -19716,22 +19839,40 @@ fn execute_person_merge(
 
     let mut repointed = 0usize;
     if apply {
+        anyhow::ensure!(
+            merged.left_behind.is_empty(),
+            "refusing to merge '{from}' into '{into}': deleting the stub would lose {}. Move \
+             that to people/{into}.md or remove it from the stub, then merge again. Nothing was \
+             changed.",
+            merged.left_behind.join(", "),
+        );
         if merged.changed || bumped {
-            std::fs::write(&into_path, &content)?;
+            replace_page(&into_path, &content)
+                .with_context(|| format!("writing {}", into_path.display()))?;
         }
+        repointed = store.repoint_phone_identity(from, into)?;
         std::fs::remove_file(&from_path)
             .with_context(|| format!("removing stub {}", from_path.display()))?;
-        repointed = store.repoint_phone_identity(from, into)?;
+    }
+    type Keys = std::collections::BTreeSet<augmentagent_wiki::IdentityKey>;
+    let as_text = |keys: Keys| keys.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let keys = |src: &str| augmentagent_wiki::identity_keys(src).into_iter().collect::<Keys>();
+    // A page named after a phone number names that person's number.
+    let own = |slug: &str, src: &str| {
+        &keys(src) | &augmentagent_wiki::normalize_identity("phone", slug).into_iter().collect()
+    };
+    let mut match_evidence = Some(MatchEvidence::FrontMatter);
+    let mut matched = as_text(&own(from, &stub_src) & &own(into, &target_src));
+    if matched.is_empty() {
+        matched = as_text(&page_merge_signals(from, &stub_src) & &page_merge_signals(into, &target_src));
+        match_evidence = (!matched.is_empty()).then_some(MatchEvidence::Body);
     }
     let display_name = |src: &str, slug: &str| {
-        src.lines()
-            .find_map(|l| l.strip_prefix("# ").map(str::trim))
-            .filter(|t| !t.is_empty())
-            .unwrap_or(slug)
-            .to_string()
+        augmentagent_wiki::page_name(src).unwrap_or_else(|| slug.to_string())
     };
     let stub_identities = augmentagent_wiki::crm::identity_summary(&stub_src);
     let target_identities = augmentagent_wiki::crm::identity_summary(&target_src);
+    let (stub_title, target_title) = (display_name(&stub_src, from), display_name(&target_src, into));
     Ok(PersonMergeReport {
         from: from.to_string(),
         into: into.to_string(),
@@ -19740,15 +19881,41 @@ fn execute_person_merge(
         updated_bumped: bumped,
         moved: merged.moved,
         phone_rows_repointed: repointed,
-        stub_title: display_name(&stub_src, from),
-        target_title: display_name(&target_src, into),
+        stub_title: stub_title.clone(),
+        target_title: target_title.clone(),
         last_message: stub_updated,
         evidence: augmentagent_wiki::crm::source_lines(&stub_src),
         target_evidence: augmentagent_wiki::crm::source_lines(&target_src),
         shared_identities: shared_identities(&stub_identities, &target_identities),
         stub_identities,
         target_identities,
+        shown: MergeShown {
+            match_evidence,
+            matched,
+            stub_keys: as_text(keys(&stub_src)),
+            target_keys: as_text(keys(&target_src)),
+            titles: [stub_title, target_title],
+            left_behind: merged.left_behind,
+        },
     })
+}
+
+/// Replace a page so a crash leaves the old text or the new, never part of
+/// one, and the new text is on disk before the caller deletes its source.
+fn replace_page(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("md.merge-{}.tmp", std::process::id()));
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written?;
+    match path.parent() {
+        Some(dir) => std::fs::File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
 }
 
 /// #968 — why the pair matched: the identity values both pages carry, labelled
@@ -19803,6 +19970,35 @@ struct PersonMergeReport {
     stub_identities: Vec<(String, String)>,
     target_identities: Vec<(String, String)>,
     shared_identities: Vec<(String, String)>,
+    #[serde(flatten)]
+    shown: MergeShown,
+}
+
+/// #3657 — where the identity that pairs two pages was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MatchEvidence {
+    /// Both pages list it, or are named after it: the only match auto mode
+    /// acts on.
+    FrontMatter,
+    /// At least one page only mentions it, so it may be someone else's.
+    Body,
+}
+
+/// #3656 — the facts a merge card asks the owner about. The card stores them
+/// and Approve merges only if they still hold. Message counts, dates and
+/// scores are left out on purpose: they move daily and change no answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct MergeShown {
+    /// `None` when nothing pairs the pages (a merge the owner typed).
+    match_evidence: Option<MatchEvidence>,
+    matched: Vec<String>,
+    stub_keys: Vec<String>,
+    target_keys: Vec<String>,
+    /// The names on the card, stub first.
+    titles: [String; 2],
+    /// What deleting the stub would lose; a merge refuses unless empty.
+    left_behind: Vec<String>,
 }
 
 fn run_person_merge(cli: &Cli, store: Arc<Store>, from: &str, into: &str, apply: bool) -> Result<()> {
@@ -19820,6 +20016,9 @@ const IDENTITY_MERGE_KIND: &str = "identity_merge";
 struct IdentityMergePayload {
     stub_slug: String,
     candidate_slug: String,
+    /// Absent on cards raised before #3656, which then count as outdated.
+    #[serde(default)]
+    shown: Option<MergeShown>,
 }
 
 /// #927 — decided? A card is up (`pending`), it ran (`sent`), or Skip armed the
@@ -19850,6 +20049,7 @@ fn build_identity_merge_card(
     let payload = serde_json::to_string(&IdentityMergePayload {
         stub_slug: report.from.clone(),
         candidate_slug: report.into.clone(),
+        shown: Some(report.shown.clone()),
     })
     .expect("IdentityMergePayload serializes");
     // How much history is at stake, off the `iMessage history: N messages
@@ -19911,15 +20111,36 @@ fn build_identity_merge_card(
             "Match: both pages carry {}\n",
             identity_list(&report.shared_identities),
         ));
+    } else if !report.shown.matched.is_empty() {
+        let shown: Vec<String> =
+            report.shown.matched.iter().take(MAX_CARD_IDENTITIES).map(|k| clip(k)).collect();
+        let shown = shown.join(", ");
+        evidence.push_str(&match report.shown.match_evidence {
+            Some(MatchEvidence::Body) => format!(
+                "Match: found only in page text ({shown}), not in both pages' identities. It may \
+                 be someone else's.\n",
+            ),
+            _ => format!("Match: both pages carry {shown}\n"),
+        });
     }
     let moved = report.moved.join(", ");
     let fills = if moved.is_empty() { "(nothing new — provenance only)" } else { &moved };
-    let draft = format!(
-        "Approve folds this stub into {} — moves its identities and Source \
-         lines onto the target (fill-blanks only), deletes the stub, and \
-         repoints its phone rows.\nfills: {fills}",
+    let mut draft = format!(
+        "Approve folds this stub into {} — moves its identities, Profile rows \
+         and Source lines onto the target (fill-blanks only), deletes the stub, \
+         and repoints its phone rows.\nfills: {fills}",
         report.into,
     );
+    if !report.shown.left_behind.is_empty() {
+        draft = format!(
+            "Approve will refuse this merge for now: deleting the stub would lose {}. Move that \
+             to {into}.md or remove it from the stub first, or Skip to keep both pages.\n\
+             Full list: augmentagent person merge {} {into}",
+            truncate(&report.shown.left_behind.join(", "), 8 * MAX_CARD_VALUE),
+            report.from,
+            into = report.into,
+        );
+    }
     let email = augmentagent_store::Email {
         attachments: Vec::new(),
         to: String::new(),
@@ -19959,7 +20180,11 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
     let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
     let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
     let is_stub = |p: &&augmentagent_wiki::PersonPage| p.slug.ends_with("_at_contact");
-    let signals: Vec<_> = index.pages().iter().map(page_merge_signals).collect();
+    let signals: Vec<_> = index
+        .pages()
+        .iter()
+        .map(|page| page_merge_signals(&page.slug, &std::fs::read_to_string(&page.path).unwrap_or_default()))
+        .collect();
     let mut pairs: Vec<(String, String)> = index
         .pages()
         .iter()
@@ -19980,15 +20205,14 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
 }
 
 /// Body emails, `Intro:` lines, and phone-like page slugs remain useful merge
-/// signals until a later edit moves them into front matter.
-fn page_merge_signals(page: &augmentagent_wiki::PersonPage) -> std::collections::BTreeSet<augmentagent_wiki::IdentityKey> {
-    let mut signals: std::collections::BTreeSet<_> = page.keys.iter().cloned().collect();
-    if let Some(phone) = augmentagent_wiki::normalize_identity("phone", &page.slug) {
+/// signals until a later edit moves them into front matter. They suggest a
+/// pair; only a front-matter match is merged without asking.
+fn page_merge_signals(slug: &str, body: &str) -> std::collections::BTreeSet<augmentagent_wiki::IdentityKey> {
+    let mut signals: std::collections::BTreeSet<_> =
+        augmentagent_wiki::identity_keys(body).into_iter().collect();
+    if let Some(phone) = augmentagent_wiki::normalize_identity("phone", slug) {
         signals.insert(phone);
     }
-    let Ok(body) = std::fs::read_to_string(&page.path) else {
-        return signals;
-    };
     for token in body.split(|c: char| c.is_whitespace() || "<>()[]{}.,;:!?'\"".contains(c)) {
         if let Some(email) = augmentagent_wiki::normalize_identity("email", token) {
             signals.insert(email);
@@ -20023,6 +20247,17 @@ fn person_duplicates_report(wiki_dir: &Path, json: bool) -> Result<String> {
     Ok(out)
 }
 
+/// #3180 — `person unnamed`: the slugs, then a count.
+fn person_unnamed_report(wiki_dir: &Path) -> Result<String> {
+    let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
+    let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
+    let mut slugs = index.unnamed();
+    slugs.sort_unstable();
+    let mut out: String = slugs.iter().map(|slug| format!("{slug}\n")).collect();
+    out.push_str(&format!("{} page(s) without a name\n", slugs.len()));
+    Ok(out)
+}
+
 /// #927 — a first pass over a 1,300-page wiki must not bury the channel.
 const MAX_MERGE_CARDS_PER_SCAN: usize = 5;
 
@@ -20054,7 +20289,8 @@ const MAX_AUTO_MERGE_DIGEST_LINES: usize = 25;
 /// #927 — the unattended path, run after every iMessage poll (and by `person
 /// propose-merges`): suggest, then raise a card each. One bad pair must not
 /// swallow the scan. With `auto`, eligible pairs are merged on the spot and
-/// summarised in ONE digest instead of a card each.
+/// summarised in ONE digest instead of a card each. A pair matched only by body
+/// text, or whose stub holds something the merge would lose, gets a card.
 async fn run_merge_scan(
     wiki_dir: &Path,
     store: &Store,
@@ -20063,7 +20299,14 @@ async fn run_merge_scan(
 ) -> Result<MergeScan> {
     let mut scan = MergeScan::default();
     for (stub, canonical) in high_confidence_merge_candidates(wiki_dir)? {
-        if auto && auto_merge_eligible(&canonical) {
+        let certain = || {
+            execute_person_merge(Some(wiki_dir), store, &stub, &canonical, false)
+                .is_ok_and(|r| {
+                    r.shown.match_evidence == Some(MatchEvidence::FrontMatter)
+                        && r.shown.left_behind.is_empty()
+                })
+        };
+        if auto && auto_merge_eligible(&canonical) && certain() {
             match auto_apply_identity_merge(wiki_dir, store, &stub, &canonical) {
                 Ok(Some(r)) => scan.merged.push(format!("{} → {}", r.stub_title, r.target_title)),
                 Ok(None) => {}
@@ -20504,7 +20747,7 @@ async fn imessage_poll_loop(
             // Inbound trust D14: each entry gated for the wiki by its own verdict.
             .filter_map(|d| augmentagent_channel_imessage::gated_delta(&store, d))
         {
-            augmentagent_channel_core::ingest::spawn_ingest(
+            augmentagent_channel_core::ingest::spawn_ingest_from(
                 Arc::clone(&reasoner),
                 root.clone(),
                 schema.clone(),
@@ -20513,6 +20756,10 @@ async fn imessage_poll_loop(
                 Some("imessage history sync".to_string()),
                 None,
                 augmentagent_channel_core::ingest::IngestTrigger::ImessageHistory,
+                augmentagent_channel_core::ingest::IngestOrigin {
+                    sources: augmentagent_channel_imessage::delta_message_ids(&delta),
+                    ..Default::default()
+                },
             );
         }
     }
@@ -23468,12 +23715,13 @@ async fn run_calendar_poll_once(
     dry_run: bool,
 ) -> Result<()> {
     use augmentagent_channel_calendar::{
-        CalendarChannel, CalendarChannelConfig, ComposioCalendarClient,
+        finish_poll, CalendarChannel, CalendarChannelConfig, ComposioCalendarClient,
     };
 
-    let api_key =
-        std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let gcal = Arc::new(ComposioCalendarClient::new(api_key));
+    // Only accounts on Composio need the key; without it they fail alone.
+    let gcal = Arc::new(ComposioCalendarClient::with_optional_key(
+        std::env::var("COMPOSIO_API_KEY").ok(),
+    ));
     let rsvp_api = Arc::clone(&gcal);
     let rsvp_store = Arc::clone(&store);
     let reasoner = build_reasoner();
@@ -23526,8 +23774,15 @@ async fn run_calendar_poll_once(
         Ok(report) => println!("{report:#?}"),
         Err(e) => warn!("calendar auto-accept pass failed: {e:#}"),
     }
-    ingest?;
-    Ok(())
+    // The events are already marked processed, so the process must outlive
+    // their person-page ingests (#3651, as `transcripts sync` does, #922).
+    finish_poll(
+        ingest,
+        &augmentagent_channel_core::ingest::IngestPool::global(),
+        std::time::Duration::from_secs(15 * 60),
+        dry_run,
+    )
+    .await
 }
 
 /// #396/#397 — calendar alerts. #1295: routed to Discord (the shared
@@ -23587,9 +23842,8 @@ async fn run_calendar_list_events(
     };
     use chrono::{DateTime, Local, Utc};
 
-    let api_key =
-        std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let client = ComposioCalendarClient::new(api_key);
+    let client =
+        ComposioCalendarClient::with_optional_key(std::env::var("COMPOSIO_API_KEY").ok());
 
     let now = Utc::now();
     let parse = |label: &str, s: &str| -> Result<DateTime<Utc>> {
@@ -23676,6 +23930,10 @@ async fn run_calendar_list_events(
         }
     }
 
+    let failed = per_account.iter().filter(|a| a.result.is_err()).count();
+    // Printed first: the accounts that worked are still the answer.
+    let finish = || augmentagent_channel_calendar::require_all_accounts(failed, per_account.len());
+
     // The owner's response, unless they organize it (organizers don't RSVP).
     let my_response = |p: &MeetingPayload| -> Option<String> {
         let me = p.attendees.iter().find(|a| a.is_self)?;
@@ -23751,7 +24009,7 @@ async fn run_calendar_list_events(
                 "accounts": accounts_json,
             }))?
         );
-        return Ok(());
+        return finish();
     }
 
     println!("now: {}", Local::now().format("%A %Y-%m-%d %H:%M %Z"));
@@ -23808,7 +24066,7 @@ async fn run_calendar_list_events(
             Err(msg) => println!("\naccount {}: ERROR — {}", a.email, msg),
         }
     }
-    Ok(())
+    finish()
 }
 
 /// #398 — propose a calendar event. Prints a preview, or with `--post true`
@@ -24474,17 +24732,20 @@ fn run_proactive_snooze(store: Arc<Store>, id: String, days: u32) -> Result<()> 
     if store.snooze_signal(&id, now_ms(), days).context("snooze")? {
         println!("signal {id} snoozed {days}d");
     } else {
-        println!("no signal with id {id}");
+        println!("no signal with id {id}; nothing changed");
     }
     Ok(())
 }
 
 fn run_proactive_dismiss(store: Arc<Store>, id: String) -> Result<()> {
     use augmentagent_proactive::store_ext::ProactiveStore;
+    let signal = store.get_signal(&id).context("dismiss")?;
     if store.dismiss_signal(&id).context("dismiss")? {
+        let person = signal.and_then(|s| s.signal.person_slug);
         println!("signal {id} dismissed");
+        println!("{}", augmentagent_proactive::store_ext::dismissed_note(person.as_deref()));
     } else {
-        println!("no signal with id {id}");
+        println!("no signal with id {id}; nothing changed");
     }
     Ok(())
 }
@@ -24561,11 +24822,13 @@ fn build_voice_listener(
 /// Resolve the wiki maintenance schema text the same way the gcal/email
 /// channels do: explicit `--wiki-schema`, else `<repo>/schema/wiki-skill.md`.
 fn resolve_wiki_schema(cli: &Cli) -> Option<String> {
-    let path = cli
-        .wiki_schema
+    std::fs::read_to_string(wiki_schema_path(cli)).ok()
+}
+
+fn wiki_schema_path(cli: &Cli) -> PathBuf {
+    cli.wiki_schema
         .clone()
-        .or_else(|| Some(PathBuf::from("schema/wiki-skill.md")))?;
-    std::fs::read_to_string(path).ok()
+        .unwrap_or_else(|| PathBuf::from("schema/wiki-skill.md"))
 }
 
 async fn run_voice_poll_once(
@@ -26377,6 +26640,21 @@ mod person_duplicates_tests {
     use super::*;
 
     #[test]
+    fn person_unnamed_lists_pages_without_a_name() {
+        let wiki = tempfile::tempdir().unwrap();
+        let people = wiki.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        for (slug, name) in [("b", ""), ("a", ""), ("named", "name: Pat Doe\n")] {
+            let page = format!("---\nkind: person\n{name}---\n# Pat\n");
+            std::fs::write(people.join(format!("{slug}.md")), page).unwrap();
+        }
+        assert_eq!(
+            person_unnamed_report(wiki.path()).unwrap(),
+            "a\nb\n2 page(s) without a name\n"
+        );
+    }
+
+    #[test]
     fn report_lists_strong_and_suggested_groups_and_writes_nothing() {
         let wiki = tempfile::TempDir::new().unwrap();
         let people = wiki.path().join("people");
@@ -26663,6 +26941,318 @@ mod identity_merge_tests {
         assert!(!auto_merge_eligible("1-555-555-0100"));
     }
 
+    fn page_path(wiki: &Path, slug: &str) -> PathBuf {
+        wiki.join("people").join(format!("{slug}.md"))
+    }
+
+    /// Insert `line` at the end of a page's front matter.
+    fn add_front(wiki: &Path, slug: &str, line: &str) {
+        let page = std::fs::read_to_string(page_path(wiki, slug)).unwrap();
+        let page = page.replacen("\n---\n", &format!("\n{line}\n---\n"), 1);
+        std::fs::write(page_path(wiki, slug), page).unwrap();
+    }
+
+    /// Whichever way a merge is started, the owner's no-contact flag outlives
+    /// the stub it was set on.
+    #[tokio::test]
+    async fn do_not_contact_survives_the_cli_card_and_auto_merge() {
+        use clap::Parser;
+        for path in ["cli", "card", "auto"] {
+            let (store, _t, wiki) = seeded_env();
+            add_front(&wiki, STUB, "do_not_contact: true");
+            let (mut text, ..) = build_identity_merge_card(&dry_run(&store, &wiki));
+            (text.from, text.platform) = (PHONE.into(), "imessage".into());
+            let discord = RecordingBroker::default();
+            let store = Arc::new(store);
+            match path {
+                "cli" => {
+                    let dir = wiki.to_str().unwrap();
+                    let args =
+                        ["augmentagent", "--wiki-dir", dir, "person", "merge", STUB, TARGET, "--apply"];
+                    let cli = Cli::try_parse_from(args).unwrap();
+                    run_person_merge(&cli, Arc::clone(&store), STUB, TARGET, true).unwrap();
+                }
+                "card" => {
+                    run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+                    let (id, card) = discord.posts.lock().unwrap().remove(0);
+                    assert!(card.contains("do_not_contact"), "the card says the flag moves: {card}");
+                    let row = store.get_action_with_email(&id).unwrap().unwrap();
+                    let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+                    assert!(matches!(out, ApprovalActionOutcome::Approved));
+                }
+                _ => {
+                    let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+                    assert_eq!(scan.merged.len(), 1);
+                }
+            }
+            assert!(!page_path(&wiki, STUB).exists(), "{path}: the merge ran");
+            let refused = do_not_contact_refusal(Some(&wiki), &text);
+            assert!(refused.is_some_and(|m| m.contains(TARGET)), "{path}: the flag was lost");
+        }
+    }
+
+    /// A stub holding more than the merge carries: the CLI and an Approve click
+    /// refuse and touch nothing, and auto mode asks instead of merging.
+    #[tokio::test]
+    async fn merge_with_uncarried_notes_changes_nothing() {
+        let (store, _t, wiki) = seeded_env();
+        store
+            .upsert_phone_identity(&PhoneIdentity {
+                phone: PHONE.into(),
+                person_slug: STUB.into(),
+                display_name: None,
+                source: "carddav".into(),
+            })
+            .unwrap();
+        add_front(&wiki, STUB, "tags_user: [romantic]");
+        let mut page = std::fs::read_to_string(page_path(&wiki, STUB)).unwrap();
+        page.push_str("\n## Commitments\n\n- owes the deposit back\n");
+        std::fs::write(page_path(&wiki, STUB), page).unwrap();
+        let read = || {
+            [STUB, TARGET].map(|slug| std::fs::read_to_string(page_path(&wiki, slug)).unwrap())
+        };
+        let before = read();
+        let untouched = || {
+            assert_eq!(read(), before);
+            assert_eq!(store.lookup_person_by_phone(PHONE).unwrap().unwrap().person_slug, STUB);
+        };
+
+        assert_eq!(
+            dry_run(&store, &wiki).shown.left_behind,
+            ["tags_user", "body text under `## Commitments`"]
+        );
+        let err = execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap_err().to_string();
+        assert!(err.contains("tags_user, body text under `## Commitments`"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        untouched();
+
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (1, 0), "auto mode asks");
+        assert!(discord.digests.lock().unwrap().is_empty());
+        let (id, card) = discord.posts.lock().unwrap().remove(0);
+        assert!(card.contains("Approve will refuse"), "{card}");
+        assert!(card.contains("tags_user, body text under `## Commitments`"), "{card}");
+        assert!(!card.contains("romantic") && !card.contains("deposit"), "names only: {card}");
+        untouched();
+        let again = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((again.raised, again.merged.len()), (0, 0), "one card, not one per poll");
+
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+        assert!(matches!(out, ApprovalActionOutcome::Failed { message } if message.contains("tags_user")));
+        assert_eq!(status_of(&store, &id), "pending", "nothing decided: no new card each scan");
+        untouched();
+    }
+
+    /// Leftovers cards share the scan's card limit; they are not extra.
+    #[tokio::test]
+    async fn auto_merge_with_leftovers_raises_a_card() {
+        let (store, _t, wiki) = seeded_env();
+        std::fs::remove_file(page_path(&wiki, STUB)).unwrap();
+        std::fs::remove_file(page_path(&wiki, TARGET)).unwrap();
+        for i in 0..MAX_MERGE_CARDS_PER_SCAN + 2 {
+            let ids = format!("identities:\n  phone: [\"+1555000010{i}\"]\n---\n\n# P{i}\n");
+            let write = |slug: String, front: &str| {
+                std::fs::write(page_path(&wiki, &slug), format!("---\nkind: person\n{front}{ids}")).unwrap();
+            };
+            write(format!("p{i}_at_contact"), "aliases: [Pat]\n");
+            write(format!("person-{i}"), "");
+        }
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (MAX_MERGE_CARDS_PER_SCAN, 0));
+        assert_eq!(discord.posts.lock().unwrap().len(), MAX_MERGE_CARDS_PER_SCAN);
+        let next = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!(next.raised, 2, "pending cards are left alone, the rest get theirs");
+    }
+
+    /// Approve answers the card the owner read. If the stub now holds other
+    /// leftovers, another identity or no longer matches, that card is retired
+    /// unmerged and the next scan asks again. Jobs that only refresh counts,
+    /// dates and scores must not retire it.
+    #[tokio::test]
+    async fn approve_refuses_when_the_stub_changed_after_the_card() {
+        type Edit = fn(String) -> String;
+        let edits: [(&str, Edit, bool); 6] = [
+            ("notes added", |p| format!("{p}\n## Notes\n\nMoved.\n"), true),
+            ("identity added", |p| p.replacen("  phone:", "  email: [l@example.com]\n  phone:", 1), true),
+            ("number corrected", |p| p.replace(PHONE, "+15550000009"), true),
+            ("card from before this check", |p| p, true),
+            ("another message", |p| format!("{p}- iMessage history: 413 messages through 2026-08-27 (SMS)\n"), false),
+            ("nightly score", |p| p.replacen("\n---\n", "\nstrength:\n  score: 9\n---\n", 1), false),
+        ];
+        for (what, edit, outdated) in edits {
+            let (store, _t, wiki) = seeded_env();
+            let discord = RecordingBroker::default();
+            run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+            let (id, _) = discord.posts.lock().unwrap().remove(0);
+            let stub = edit(std::fs::read_to_string(page_path(&wiki, STUB)).unwrap());
+            std::fs::write(page_path(&wiki, STUB), &stub).unwrap();
+            let target = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+            let mut row = store.get_action_with_email(&id).unwrap().unwrap();
+            if what.starts_with("card from before") {
+                row.action.original_body =
+                    Some(format!(r#"{{"stub_slug":"{STUB}","candidate_slug":"{TARGET}"}}"#));
+            }
+            let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+            if !outdated {
+                assert!(matches!(out, ApprovalActionOutcome::Approved), "{what}");
+                continue;
+            }
+            assert!(
+                matches!(&out, ApprovalActionOutcome::AlreadyResolved { status, detail: Some(d) }
+                    if status == "superseded" && d.contains("changed")),
+                "{what}: {out:?}"
+            );
+            assert_eq!(status_of(&store, &id), "superseded", "{what}");
+            assert_eq!(std::fs::read_to_string(page_path(&wiki, STUB)).unwrap(), stub, "{what}");
+            assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target, "{what}");
+            if what != "number corrected" {
+                let again = run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+                assert_eq!(again.raised, 1, "{what}: the next scan asks again");
+            }
+        }
+    }
+
+    /// The card names the target and lists its identities, so a target that
+    /// has become someone else since then is not the one the owner approved.
+    #[tokio::test]
+    async fn approve_refuses_when_the_target_changed_after_the_card() {
+        for (what, front, outdated) in [
+            ("renamed", "name: Karen Other", true),
+            ("nightly score", "strength:\n  score: 9", false),
+        ] {
+            let (store, _t, wiki) = seeded_env();
+            let discord = RecordingBroker::default();
+            run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+            let (id, _) = discord.posts.lock().unwrap().remove(0);
+            add_front(&wiki, TARGET, front);
+            let row = store.get_action_with_email(&id).unwrap().unwrap();
+            let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+            assert_eq!(matches!(out, ApprovalActionOutcome::Approved), !outdated, "{what}: {out:?}");
+            assert_eq!(page_path(&wiki, STUB).exists(), outdated, "{what}");
+            assert_eq!(status_of(&store, &id), if outdated { "superseded" } else { "sent" }, "{what}");
+        }
+        let (store, _t, wiki) = seeded_env();
+        let before = dry_run(&store, &wiki).shown;
+        let page = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        let page = page.replacen("identities:\n", "identities:\n  email: [other@example.com]\n", 1);
+        std::fs::write(page_path(&wiki, TARGET), page).unwrap();
+        assert_ne!(before, dry_run(&store, &wiki).shown, "another identity on the target");
+    }
+
+    /// A page named after a phone number names that person's number, so it
+    /// counts like front matter. A stub's own `name:` is what the card shows.
+    #[test]
+    fn a_phone_number_slug_counts_as_front_matter_evidence() {
+        let (store, _t, wiki) = seeded_env();
+        std::fs::write(page_path(&wiki, "15550000001"), "---\nkind: person\n---\n\n# Old page\n").unwrap();
+        let renamed = std::fs::read_to_string(page_path(&wiki, STUB))
+            .unwrap()
+            .replace("name: \"Landlord Philly\"", "name: Pat Landlord");
+        std::fs::write(page_path(&wiki, STUB), renamed).unwrap();
+        let report = execute_person_merge(Some(&wiki), &store, STUB, "15550000001", false).unwrap();
+        let (email, payload, _) = build_identity_merge_card(&report);
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["shown"]["match_evidence"], "front_matter");
+        assert!(email.body.contains(&format!("Match: both pages carry phone:{PHONE}")), "{}", email.body);
+        assert!(email.subject.contains("Pat Landlord"), "{}", email.subject);
+    }
+
+    /// The stub as it looks weeks later: contact-card fields, then the nightly
+    /// strength and tag jobs. If this stopped merging the feature would be dead.
+    #[tokio::test]
+    async fn an_ordinary_stub_the_nightly_jobs_touched_still_auto_merges() {
+        use augmentagent_channel_contacts::source::contact_patch;
+        use augmentagent_channel_contacts::vcard::VCard;
+        use augmentagent_wiki::{crm_contacts::Strength, merge_person_page, strength, tags};
+        let (store, _t, wiki) = seeded_env();
+        let card = VCard {
+            full_name: "Landlord Philly".into(),
+            organization: Some("Centra".into()),
+            address: Some("1 Main St, Anytown".into()),
+            ..Default::default()
+        };
+        let page = std::fs::read_to_string(page_path(&wiki, STUB)).unwrap();
+        let page =
+            merge_person_page(Some(&page), &contact_patch(&card, &[PHONE.into()], "2026-08-27")).content;
+        let score = Strength { score: 12.0, computed: Some("2026-08-28".into()), ..Default::default() };
+        let page = strength::apply(&page, &score).unwrap();
+        let found = tags::TagFinding { tag: "romantic".into(), evidence: vec!["m-1".into()] };
+        let page = tags::apply_findings(&page, &[found], "2026-08-28").unwrap();
+        std::fs::write(page_path(&wiki, STUB), &page).unwrap();
+        let (card, ..) = build_identity_merge_card(&dry_run(&store, &wiki));
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (0, 1), "{page}");
+        let merged = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        assert_eq!(augmentagent_wiki::PageTags::from_page(&merged).tags, ["romantic"]);
+        let said = format!("{}{}{:?}", card.subject, card.body, discord.digests.lock().unwrap());
+        assert!(!said.contains("romantic"), "tags are private: {said}");
+        assert!(merged.contains("- **Company:** Centra"), "{merged}");
+        assert!(merged.contains("address: 1 Main St, Anytown"), "{merged}");
+    }
+
+    /// A number in a page's prose may be someone else's (an assistant's, a
+    /// sibling's), so auto mode asks, and the card says where the match is.
+    #[tokio::test]
+    async fn body_only_match_is_not_auto_merged() {
+        let (store, _t, wiki) = seeded_env();
+        let target = format!("---\nkind: person\n---\n\n# Centra Associates\n\nAssistant: {PHONE}\n");
+        std::fs::write(page_path(&wiki, TARGET), &target).unwrap();
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (1, 0));
+        assert!(page_path(&wiki, STUB).exists());
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target);
+        let (id, card) = discord.posts.lock().unwrap().remove(0);
+        assert!(card.contains(&format!("Match: found only in page text (phone:{PHONE})")), "{card}");
+        assert!(!card.contains("both pages carry"), "{card}");
+        let stored = |id: &str| -> serde_json::Value {
+            let row = store.get_action_with_email(id).unwrap().unwrap();
+            serde_json::from_str(row.action.original_body.as_deref().unwrap()).unwrap()
+        };
+        assert_eq!(stored(&id)["shown"]["match_evidence"], "body");
+        // The owner can still say yes.
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+        assert!(matches!(out, ApprovalActionOutcome::Approved));
+        // A front-matter match, by contrast, never claims to be body text.
+        let (store, _t, wiki) = seeded_env();
+        let report = dry_run(&store, &wiki);
+        assert_eq!(report.shown.match_evidence, Some(MatchEvidence::FrontMatter));
+        assert_eq!(report.shown.matched, [format!("phone:{PHONE}")]);
+    }
+
+    /// The stub is deleted last, after the target is safely replaced: a merge
+    /// that dies part-way leaves the stub, and a re-run finishes the job.
+    #[test]
+    fn a_merge_that_dies_part_way_keeps_the_stub_and_the_flag() {
+        let (store, tmp, wiki) = seeded_env();
+        add_front(&wiki, STUB, "do_not_contact: true");
+        let before = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        // A second link to the old target sees any in-place (torn) write.
+        let old = tmp.path().join("old-target");
+        std::fs::hard_link(page_path(&wiki, TARGET), &old).unwrap();
+        let rename = |from: &str, to: &str| {
+            store
+                .with_conn(|c| c.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}")))
+                .unwrap();
+        };
+        rename("identity_phone", "identity_phone_gone");
+        execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap_err();
+        assert!(page_path(&wiki, STUB).exists(), "deleted before the merge finished");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), before, "target written in place");
+        let target = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        assert!(target.contains("do_not_contact: true"), "{target}");
+        rename("identity_phone_gone", "identity_phone");
+        execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap();
+        assert!(!page_path(&wiki, STUB).exists());
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target, "idempotent");
+        assert_eq!(std::fs::read_dir(wiki.join("people")).unwrap().count(), 1, "no temp file left");
+    }
+
     /// #968 — Discord hands `email.body` half of the embed's ~3.8K description,
     /// so a canonical page must not push the target section, or the Match line
     /// that closes the body, off the card — whether it is long because it
@@ -26673,8 +27263,8 @@ mod identity_merge_tests {
         let (store, _t, wiki) = seeded_env();
         let target = wiki.join("people").join(format!("{TARGET}.md"));
         let mut page = std::fs::read_to_string(&target).unwrap().replace(
-            "# Centra Associates",
-            &format!("# Centra Associates {}", "of Fishtown ".repeat(80)),
+            "Centra Associates",
+            &format!("Centra Associates {}", "of Fishtown ".repeat(80)),
         );
         page = page.replace(
             "  phone:",

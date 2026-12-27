@@ -2,8 +2,46 @@
 
 This is the authoritative current-state description for Autoship. It is checked by
 `autoship_registry_contract`; historical design notes do not change this registry.
+It is a static contract: it records what a parked or waiting workflow means and
+who may resolve it. It does not change controller behavior, and nothing reads it
+at runtime.
+
+The registry borrows the controller's vocabulary verbatim. Stage names are the
+serialized snake-case `Stage` variants, and `Reason` / `Action` are the
+machine-readable `NextAction` fields, never prose from a model transcript.
+
+## Terminology
+
+- **Reason** — the `NextAction.reason` the controller emitted.
+- **Action** — the `NextAction.action` paired with that reason.
+- **Stage** — the `Stage` the checkpoint sits at while the state is current.
+- **Owner** — the single component that may resolve the reason. One reason has
+  exactly one owner across the whole registry; a reason two components could
+  clear is a reason nobody clears.
+- **Automatic exit** — the condition that ends the state without further input.
+- **Backoff** — how long the controller waits before re-examining the state.
+- **Spend limit** — the budget a single resolution attempt may consume.
+
+## Required fields
+
+Every registry row supplies all seven fields; a blank cell is a malformed row.
+
+| Field | Accepted values |
+| --- | --- |
+| Reason | a `NextAction.reason`, lowercase snake_case |
+| Action | a `NextAction.action`, lowercase snake_case |
+| Stage | a stage listed under *Stages and legal transitions* |
+| Owner | a single component name |
+| Automatic exit | the condition that releases the state |
+| Backoff | `none`, `fixed polling`, or `exponential <from>-<to>` with `s`, `m` or `h` units (`exponential 5m-60m`) |
+| Spend limit | `none`, or `bounded <count> <unit>` (`bounded 8 attempts`) |
+
+A `Reason` / `Action` pair appears at most once. Two stages that park for the
+same cause share one row; if they genuinely differ, the reasons differ too.
 
 ## Stages and legal transitions
+
+Every `Stage` variant has exactly one row.
 
 | From | Legal next stages |
 | --- | --- |
@@ -55,6 +93,11 @@ not exponential retry. A bounded limit is consumed by the named owner only.
 | scope_policy_changed | rescope_executable_acceptance | scope | scope-policy | policy-compliant scope is recorded | none | bounded 1 rescope |
 | verification_infrastructure_retry | retry_verification | verify | verification-retry | verification succeeds or retry budget exhausts | exponential 1m-60m | bounded 8 attempts |
 | verification_started | run_verifier | verify | verification-controller | verifier result is recorded | none | bounded 1 verification |
+
+`acceptance_contract_invalid` is a scope-stage park: the issue's acceptance
+inputs do not describe a contract the verifier can check. No amount of retrying
+changes that, so the state has no backoff and no spend limit, and it exits only
+when the acceptance inputs themselves change.
 
 ## Bounded declarations
 

@@ -117,16 +117,16 @@
   // Open one approval in the rail from a chat link: show the rail (or the
   // approvals pane on a phone), scroll to the card, highlight it and open
   // its conversation. A card resolved meanwhile refreshes the rail instead.
-  function openApproval(id) {
+  function openApproval(id, withConversation) {
     if (phone.matches) showPane("approvals");
     else if (!railVisible()) setRail("open");
-    var card = document.querySelector('.j-card[data-action-id="' + CSS.escape(id) + '"]');
+    var card = document.querySelector('.j-card[data-action-id="' + window.CSS.escape(id) + '"]');
     if (!card) { refresh("#approvals"); return; }
     document.querySelectorAll(".j-card.is-focus").forEach(function (c) { c.classList.remove("is-focus"); });
     card.classList.add("is-focus");
     card.scrollIntoView({ block: "start", behavior: "smooth" });
     var convo = card.querySelector("details.j-conv");
-    if (convo && !convo.open) convo.open = true;
+    if (convo && !convo.open && withConversation) convo.open = true;
   }
 
   // Approvals rail. From 1200 px it sits inline and its open/closed state is
@@ -163,6 +163,24 @@
   wide.addEventListener("change", applyRail);
   drawer.addEventListener("change", syncToggle);
   applyRail();
+
+  // #3107: a link to one card (a push, for example). The rail reloads as soon
+  // as the event stream opens, which would undo this, so the card opens for
+  // good after that first reload (or a moment later if the stream is down).
+  // The address loses the card, so a later page reload does not reopen it.
+  if (body.dataset.openAction) {
+    var linked = body.dataset.openAction;
+    var openLinked = function () {
+      if (!linked) return;
+      var id = linked;
+      linked = "";
+      openApproval(id, body.dataset.openView === "conversation");
+    };
+    openApproval(linked, false);
+    body.addEventListener("htmx:afterSettle", function (e) { if (e.detail.elt && e.detail.elt.id === "approvals") openLinked(); });
+    setTimeout(openLinked, 2000);
+    window.history.replaceState(null, "", "/?pane=approvals");
+  }
 
   // Live updates: refetch the sidebar and the open thread on every SSE (re)open,
   // the open thread on a matching `changed`, and reload after 3 errors in a row.
@@ -907,6 +925,42 @@
     for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
     return out;
   }
+  // #2879: what this device is told about. The server keeps the choice.
+  async function pushKinds(endpoint, kinds) {
+    var res = await fetch("/api/push/kinds", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(kinds ? { endpoint: endpoint, kinds: kinds } : { endpoint: endpoint }),
+    });
+    if (!res.ok) throw new Error("kinds " + res.status);
+    return (await res.json()).kinds;
+  }
+  var pushDevice = { endpoint: "", kinds: [] };
+  function pushBoxes(dialog) { return Array.from(dialog.querySelectorAll('input[name="push-kind"]')); }
+  function showPushKinds(dialog, kinds) {
+    pushDevice.kinds = kinds;
+    pushBoxes(dialog).forEach(function (b) { b.checked = kinds.indexOf(b.value) >= 0; });
+  }
+  async function choosePushKinds(endpoint) {
+    var dialog = document.getElementById("push-dialog");
+    if (!dialog || !endpoint) return;
+    pushDevice.endpoint = endpoint;
+    try {
+      showPushKinds(dialog, await pushKinds(endpoint));
+    } catch (err) { return; } // notifications are on either way
+    dialog.showModal();
+  }
+  var pushDialog = document.getElementById("push-dialog");
+  if (pushDialog) pushDialog.addEventListener("change", async function () {
+    var wanted = pushBoxes(pushDialog).filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+    try {
+      pushDevice.kinds = await pushKinds(pushDevice.endpoint, wanted);
+    } catch (err) {
+      showPushKinds(pushDialog, pushDevice.kinds);
+      toast("Jarvis couldn’t save that. Try again.");
+    }
+  });
   async function enablePush() {
     if (!navigator.serviceWorker || !window.PushManager || !window.Notification) {
       return toast("This browser can’t show notifications. On iPhone, add Jarvis to your Home Screen and open it from there.");
@@ -930,6 +984,7 @@
       });
       if (!res.ok) throw new Error("subscribe " + res.status);
       toast("Notifications are on for this device.");
+      await choosePushKinds(sub.endpoint);
     } catch (err) {
       toast("Jarvis couldn’t turn on notifications. Try again.");
     }
@@ -969,7 +1024,7 @@
       case "dismiss-toast": document.getElementById("j-toast").innerHTML = ""; return;
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
-      case "open-approval": return openApproval(el.dataset.id);
+      case "open-approval": return openApproval(el.dataset.id, true);
       case "replay-seek": return seekReplay(el);
       case "fullscreen": return toggleFullscreen(el);
       case "revise": {

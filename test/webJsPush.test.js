@@ -104,3 +104,56 @@ test("a failed save is reported, not shown as success", async () => {
   assert.doesNotMatch(span.textContent, /are on/);
   assert.match(span.textContent, /couldn.t/i);
 });
+
+// --- #2879: pick what this device is told about ---
+
+function kindsPage({ kinds = ["approvals", "alerts", "notices"], saveStatus = 200 } = {}) {
+  const existing = { endpoint: "https://push.example/old", toJSON: () => ({ endpoint: "https://push.example/old", keys: { p256dh: "p", auth: "a" } }) };
+  const reg = { pushManager: { getSubscription: async () => existing } };
+  const calls = [];
+  const boxes = ["approvals", "alerts", "notices"].map((value) => ({ value, checked: false, name: "push-kind" }));
+  const fetch = async (url, init = {}) => {
+    if (url === "/api/push/vapid") return { ok: true, json: async () => ({ publicKey: "AQID" }) };
+    if (url === "/api/push/subscribe") return { ok: true, status: 201, json: async () => ({}) };
+    if (url !== "/api/push/kinds") throw new Error("unexpected fetch " + url);
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    if (body.kinds && saveStatus !== 200) return { ok: false, status: saveStatus, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ kinds: body.kinds ?? kinds }) };
+  };
+  const p = loadWebJs({
+    navigator: { serviceWorker: { register: async () => reg, ready: Promise.resolve(reg) } },
+    window: { atob: (s) => Buffer.from(s, "base64").toString("binary"), PushManager: function () {}, Notification: { requestPermission: async () => "granted" } },
+    fetch,
+    setup: ({ add }) => { add("push-dialog", { tagName: "DIALOG", queryAll: { 'input[name="push-kind"]': boxes } }); },
+  });
+  const span = withSpan(p);
+  const button = p.makeElement("", { tagName: "BUTTON" });
+  button.dataset.action = "enable-push";
+  button.closest = () => button;
+  return { p, calls, boxes, span, dialog: p.byId["push-dialog"], click: async () => { p.docFire("click", { target: button }); await settle(); } };
+}
+
+test("turning notifications on shows this device's current choices", async () => {
+  const t = kindsPage({ kinds: ["alerts"] });
+  await t.click();
+  assert.equal(t.dialog.open, true);
+  assert.deepEqual(t.boxes.map((b) => b.checked), [false, true, false]);
+  assert.deepEqual(t.calls, [{ endpoint: "https://push.example/old" }]);
+});
+
+test("changing a choice saves every checked kind, and says so when it could not", async () => {
+  const t = kindsPage();
+  await t.click();
+  t.boxes[2].checked = false;
+  t.dialog.dispatch("change");
+  await settle();
+  assert.deepEqual(t.calls.at(-1), { endpoint: "https://push.example/old", kinds: ["approvals", "alerts"] });
+  const bad = kindsPage({ saveStatus: 500 });
+  await bad.click();
+  bad.boxes[0].checked = false;
+  bad.dialog.dispatch("change");
+  await settle();
+  assert.match(bad.span.textContent, /couldn’t save/);
+  assert.deepEqual(bad.boxes.map((b) => b.checked), [true, true, true], "back to what the server has");
+});

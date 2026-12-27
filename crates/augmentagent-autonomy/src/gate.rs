@@ -39,6 +39,7 @@ pub enum Reason {
     AutonomyOff,
     ChannelNotEnabled,
     NotTrusted,
+    TriagedLate,
     SenderUnauthenticated,
     ContactPaused,
     GroupThread,
@@ -53,10 +54,11 @@ pub enum Reason {
 
 impl Reason {
     /// All reasons in D6 check order.
-    pub const ORDER: [Reason; 13] = [
+    pub const ORDER: [Reason; 14] = [
         Reason::AutonomyOff,
         Reason::ChannelNotEnabled,
         Reason::NotTrusted,
+        Reason::TriagedLate,
         Reason::SenderUnauthenticated,
         Reason::ContactPaused,
         Reason::GroupThread,
@@ -74,6 +76,7 @@ impl Reason {
             Reason::AutonomyOff => "autonomy_off",
             Reason::ChannelNotEnabled => "channel_not_enabled",
             Reason::NotTrusted => "not_trusted",
+            Reason::TriagedLate => "triaged_late",
             Reason::SenderUnauthenticated => "sender_unauthenticated",
             Reason::ContactPaused => "contact_paused",
             Reason::GroupThread => "group_thread",
@@ -92,6 +95,7 @@ impl Reason {
             Reason::AutonomyOff => "autonomy is off or paused",
             Reason::ChannelNotEnabled => "this channel is not enabled for autonomy",
             Reason::NotTrusted => "the sender is not an active trusted contact",
+            Reason::TriagedLate => "Jarvis read this email late, after an outage",
             Reason::SenderUnauthenticated => "the sender's email could not be authenticated",
             Reason::ContactPaused => "autonomy is paused for this person",
             Reason::GroupThread => "not a 1:1 thread",
@@ -328,6 +332,14 @@ impl AutonomyGate {
             return hold(Reason::NotTrusted, None, None);
         };
         let c = Some(&contact);
+
+        // 3b. Mail the untriaged-mail pass picked up after an outage always
+        // waits for the owner (#3655): it may be days old.
+        match store.was_triaged_late(&email.message_id) {
+            Ok(false) => {}
+            Ok(true) => return hold(Reason::TriagedLate, c, None),
+            Err(e) => return hold(Reason::TriagedLate, c, Some(format!("store: {e}"))),
+        }
 
         // 4. Email sender authentication (D12). iMessage is authenticated
         // by the platform (AR3).

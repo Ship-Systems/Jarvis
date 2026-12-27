@@ -8,6 +8,7 @@
 pub mod autonomy;
 // #1289 — durable approval-card pointers per surface.
 pub mod email_guards;
+mod email_triage_retry;
 pub mod conversation_context;
 pub mod draft_context_receipts;
 pub mod approval_cards;
@@ -42,6 +43,8 @@ mod local_chat;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
 pub mod owner_alert_digest;
+// Durable wiki-ingest jobs: persisted before they are queued.
+pub mod ingest_jobs;
 pub mod recipients;
 pub mod redact;
 pub mod team_coverage;
@@ -52,6 +55,8 @@ pub mod slack_contact;
 pub mod address_book;
 // #1296 — live/poll reconciliation ledger for subscribed Slack messages.
 pub mod slack_ingest;
+// #3643 — explicit source deletions and the wiki claims that cite them.
+pub mod source_deletions;
 mod store;
 pub mod surface;
 // #1292 — reset, cancel-all and loop pause/resume behind owner commands.

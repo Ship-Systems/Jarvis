@@ -97,6 +97,13 @@ impl ApprovalBroker for Surfaces {
         self.calls.lock().unwrap().push("trust".into());
         Ok(())
     }
+    async fn post_source_review(
+        &self,
+        _: &augmentagent_approval_discord::source_review::SourceReviewNotice,
+    ) -> Result<(), ApprovalError> {
+        self.calls.lock().unwrap().push("source_review".into());
+        Ok(())
+    }
     async fn refresh_owner_alert(
         &self,
         url: &str,
@@ -230,6 +237,88 @@ async fn each_broker_notice_writes_exactly_one_row_and_still_reaches_the_surface
             "au:confirm:sam-rivera@0123456789abcdef"
         )]
     );
+}
+
+/// Surfaces that refuse flag notices until `up`.
+#[derive(Default)]
+struct Flaky {
+    up: std::sync::atomic::AtomicBool,
+    posts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ApprovalBroker for Flaky {
+    async fn post_approval(&self, _: &str, _: &Email, _: &str) -> Result<(), ApprovalError> {
+        Ok(())
+    }
+    async fn post_flag_notice(&self, _: &Email, reason: &str) -> Result<(), ApprovalError> {
+        self.posts.lock().unwrap().push(reason.into());
+        if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(ApprovalError::Discord("offline".into()))
+        }
+    }
+}
+
+/// #3670: a caller that retries a notice leaves one inbox entry, even when the
+/// daemon restarts between tries.
+#[tokio::test]
+async fn retried_notice_writes_one_inbox_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let surfaces = Arc::new(Flaky::default());
+    let id = {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let broker = InboxBroker::new(surfaces.clone(), store.clone());
+        for _ in 0..2 {
+            assert!(broker.post_notice_once("follow_up:1", &email(), "no reply").await.is_err());
+        }
+        assert_eq!(rows(&store), 1);
+        let id = store.web_notifications(1, 0).unwrap()[0].id;
+        store.web_notifications_mark_read(None, T0).unwrap();
+        id
+    };
+    let store = Arc::new(Store::open(&path).unwrap());
+    let broker = InboxBroker::new(surfaces.clone(), store.clone());
+    surfaces.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    broker.post_notice_once("follow_up:1", &email(), "no reply").await.unwrap();
+    assert_eq!(rows(&store), 1);
+    let row = store.web_notification(id).unwrap().unwrap();
+    assert_eq!(row.read_at, Some(T0), "a retry does not reopen what the owner read");
+    assert_eq!(surfaces.posts.lock().unwrap().len(), 3, "every try reached the surface");
+    // Another key is another notice.
+    broker.post_notice_once("follow_up:2", &email(), "no reply").await.unwrap();
+    assert_eq!(rows(&store), 2);
+}
+
+#[tokio::test]
+async fn discord_failure_is_returned_after_the_inbox_entry_exists() {
+    let (_dir, store) = store();
+    let broker = InboxBroker::new(Arc::new(Flaky::default()), store.clone());
+    let error = broker.post_notice_once("k", &email(), "why").await.unwrap_err();
+    assert!(error.to_string().contains("offline"), "{error}");
+    let row = store.web_notifications(1, 0).unwrap().remove(0);
+    assert_eq!((row.kind.as_str(), row.title.as_str()), ("flag", "Quarterly numbers"));
+    assert!(row.body.contains("why"));
+    // The inbox alone is not delivery.
+    let noop = InboxBroker::new(Arc::new(augmentagent_approval_discord::NoopBroker), store.clone());
+    assert!(!noop.is_available() && !noop.can_post_notices());
+    assert!(noop.post_notice_once("k2", &email(), "why").await.is_err());
+}
+
+#[tokio::test]
+async fn post_flag_notice_is_unchanged() {
+    let (_dir, store) = store();
+    let surfaces = Arc::new(Surfaces::default());
+    let broker = InboxBroker::new(surfaces.clone(), store.clone());
+    broker.post_flag_notice(&email(), "a").await.unwrap();
+    broker.post_flag_notice(&email(), "a").await.unwrap();
+    assert_eq!(rows(&store), 2, "one row per call, as before");
+    assert_eq!(surfaces.calls(), ["flag", "flag"]);
+    let down = InboxBroker::new(Arc::new(Flaky::default()), store.clone());
+    assert!(down.post_flag_notice(&email(), "b").await.is_err());
+    assert_eq!(rows(&store), 3);
 }
 
 #[tokio::test]
@@ -508,6 +597,58 @@ async fn act_pauseall_runs_the_installed_autonomy_controls() {
         "{out}"
     );
     assert!(store.autonomy_global_pause().unwrap());
+}
+
+/// #3643: one row per claim, so each keeps its own decision. The claim itself
+/// is not in the row.
+#[tokio::test]
+async fn a_deleted_source_review_is_decided_from_the_inbox() {
+    let (dir, store) = store();
+    let wiki = dir.path().join("wiki");
+    std::fs::create_dir_all(wiki.join("people")).unwrap();
+    let page = wiki.join("people/ada.md");
+    std::fs::write(
+        &page,
+        "- SENTINEL (m: C1:1700000000.000100)\n- Stays\n- Two (m: C1:1700000000.000100)\n",
+    )
+    .unwrap();
+    let key =
+        augmentagent_store::slack_ingest::SlackMessageKey::new("T1", "C1", "1700000000.000100")
+            .unwrap();
+    store.apply_slack_delete(&key, T0).unwrap();
+    augmentagent_wiki::source_review::scan(&store, &wiki, T0).unwrap();
+    crate::web_inbox::set_wiki_root(wiki.clone());
+
+    let surfaces = Arc::new(Surfaces::default());
+    let broker = InboxBroker::new(surfaces.clone(), Arc::clone(&store));
+    let reviews = store.pending_claim_reviews().unwrap();
+    let notice = augmentagent_approval_discord::source_review::SourceReviewNotice { reviews };
+    broker.post_source_review(&notice).await.unwrap();
+    broker.post_source_review(&notice).await.unwrap();
+    assert_eq!(surfaces.calls(), ["source_review", "source_review"]);
+    let list = store.web_notifications(10, 0).unwrap();
+    assert_eq!(list.len(), 2, "a repeated card updates its rows");
+    assert!(list.iter().all(|n| !n.body.contains("SENTINEL")));
+    let verbs: Vec<&str> = list[0].actions.iter().map(|a| a.verb.as_str()).collect();
+    assert_eq!(verbs, ["keep", "remove"], "editing needs a private editor");
+
+    let first = list.iter().find(|n| n.body.contains("line 1")).unwrap().id;
+    // The page changed since: nothing is applied, the row says so and works again.
+    let text = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, text.replace("Stays", "Still stays")).unwrap();
+    let out = act(&store, None, first, "remove", T0).await.unwrap();
+    assert!(
+        out["summary"].as_str().unwrap().contains("press again"),
+        "{out}"
+    );
+    assert!(std::fs::read_to_string(&page).unwrap().contains("SENTINEL"));
+    let out = act(&store, None, first, "remove", T0).await.unwrap();
+    assert!(
+        out["summary"].as_str().unwrap().contains("people/ada.md"),
+        "{out}"
+    );
+    let left = std::fs::read_to_string(&page).unwrap();
+    assert_eq!(left, "- Still stays\n- Two (m: C1:1700000000.000100)\n");
 }
 
 // -- Socket ops ---------------------------------------------------------------

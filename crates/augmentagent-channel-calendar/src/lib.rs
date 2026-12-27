@@ -12,6 +12,7 @@ pub mod alerts;
 pub mod candidates;
 pub mod channel;
 pub mod filter;
+pub mod finish;
 pub mod gcal;
 pub mod google_direct;
 pub mod outlook;
@@ -37,6 +38,7 @@ pub use channel::{
     PollOutcome,
 };
 pub use filter::{passes_filter, SkipReason};
+pub use finish::{finish_poll, require_all_accounts};
 pub use gcal::{
     ensure_organizer_accepted, CalendarApi, CalendarError, ComposioCalendarClient,
     CreatedEvent, EventDraft, RsvpResponse,

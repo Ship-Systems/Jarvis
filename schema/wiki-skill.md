@@ -25,6 +25,7 @@ You have Read, Grep, Glob, Write, and Edit tools scoped to `wiki/`. You may NOT 
 type: Person | Organization | Thread | Project
 kind: person | org | thread | project
 key: <slug matching filename>
+name: "<full name>"            # person pages: required when the name is known
 created: <ISO date>
 updated: <ISO date>
 sources:
@@ -52,6 +53,8 @@ entries deterministically into `journal/<year>/…` with revision history under
 person/thread/about page, cite the `shadownote:<id>:<version>` messageId.
 
 **people/`<slug>`.md** — One page per person. The filename slug is derived from a primary email, but the `identities:` block is authoritative for cross-platform routing.
+
+**`name:` is required** on every `kind: person` page when the name is known. Write the best full name you have, in double quotes, and use it as the `# ` heading too. It is never a sentence, a label ("Home address:"), a phone number, an email address or a handle. When only a handle is known, leave `name:` out and use the handle as the heading; add `name:` as soon as a message gives it. Never write "Unknown". `augmentagent person unnamed` lists the pages without one.
 
 **Populating `identities:`**
 - Always include the sender's email address in `identities.email` when creating the page.
