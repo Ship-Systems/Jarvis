@@ -366,7 +366,7 @@ impl ApprovalBroker for InboxBroker {
             let row = NewWebNotification {
                 key: Some(&key),
                 actions,
-                ..plain("source_review", source_review::TITLE, &body)
+                ..plain("source_review", notice.title(), &body)
             };
             write(&self.store, &row, now_ms());
         }

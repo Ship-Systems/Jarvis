@@ -198,3 +198,24 @@ async fn claims_decided_before_their_card_leave_the_queue_and_a_failed_summary_i
     announce(&more, &cards, DAY + 34 * MIN).await.unwrap();
     assert_eq!(cards.posted(), (6, 1));
 }
+
+/// Every message of a junk sender is one subject: the owner gets one list, not
+/// a card per message.
+#[tokio::test]
+async fn a_junk_senders_claims_share_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("data.db")).unwrap();
+    let wiki = dir.path().join("wiki");
+    std::fs::create_dir_all(wiki.join("people")).unwrap();
+    let mut page = String::new();
+    for i in 0..4 {
+        store.upsert_message_trust("gmail", &format!("g{i}"), "email:spam@x.example", "junk", &[], 1, 1).unwrap();
+        page.push_str(&format!("- Claim {i} (m: g{i})\n"));
+    }
+    std::fs::write(wiki.join("people/ada.md"), page).unwrap();
+    assert_eq!(store.review_junk_sender("gmail", "email:spam@x.example", 5).unwrap(), 4);
+    augmentagent_wiki::source_review::scan(&store, &wiki, 5).unwrap();
+    let cards = Cards::default();
+    assert_eq!(announce(&store, &cards, 6).await.unwrap(), 4);
+    assert_eq!(*cards.sizes.lock().unwrap(), [4]);
+}

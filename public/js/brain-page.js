@@ -155,7 +155,7 @@
     if (!ghost) {
       var fr = node.freshness || "unknown";
       rows.push(["Freshness", fr.charAt(0).toUpperCase() + fr.slice(1) + (node.as_of_ms ? " · as of " + day(node.as_of_ms) : "")]);
-      if (node.review_pending) rows.push(["Review", "A cited source was deleted; keep, edit or remove the claims"]);
+      if (node.review_pending) rows.push(["Review", "A cited source was deleted or its sender marked as junk; keep, edit or remove the claims"]);
       var tags = (node.tags || []).filter(function (t) { return cfg.ownerOnlyTags.indexOf(t) < 0; });
       if (tags.length) rows.push(["Tags", tags.join(", ")]);
     }
