@@ -34,9 +34,11 @@ pub mod last_contact;
 pub mod linkedin_archive;
 pub mod loop_declared;
 pub mod notes;
+pub mod outbound_observer_health;
 pub mod owner;
 // #2284 — cross-channel "has the owner replied?" signal.
 pub mod owner_reply;
+pub mod thread_inbound;
 pub mod phone;
 // #3406 — per-call timing for chat turns.
 pub mod chat_metrics;

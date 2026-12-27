@@ -8278,6 +8278,30 @@ fn body_for_gmail_write(body: String, subject: &str, inbound: Option<&str>) -> R
     }
 }
 
+/// #1451 — refuse a body carrying a phone number that is not its supposed
+/// owner's, or that belongs to somebody outside the message. Runs on the body
+/// as it would ship, before any provider call.
+fn refuse_untraceable_phones(
+    store: &Store,
+    body: &str,
+    to: &str,
+    copies: [&[String]; 2],
+    inbound: Option<&str>,
+) -> Result<()> {
+    use augmentagent_channel_email::{gmail::split_recipients, provenance};
+    let mut participants = split_recipients(to);
+    participants.extend(copies.into_iter().flatten().cloned());
+    let wiki = std::env::var_os("WIKI_ROOT").map(PathBuf::from);
+    provenance::refuse_untraceable_phones(
+        store,
+        wiki.as_deref(),
+        provenance::Mode::from_env(),
+        body,
+        &participants,
+        inbound,
+    )
+}
+
 /// #994 — the register gate on a Gmail body, keyed on the payload alone (not
 /// the env: `WIKI_ROOT` is also an owner-shell variable, `docs/PDF-GENERATION.md`).
 /// A `register:` receipt on the first line (the wiki-ask drafter's) is
@@ -8575,7 +8599,11 @@ async fn run_gmail_compose(
     // #994 — the inbound is read here, ahead of the body gate, so a reply
     // is held to the recipient's own casing before any Gmail write.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
-    let body_str = match body_for_gmail_write(body, &subject, inbound.as_deref()) {
+    let checked = body_for_gmail_write(body, &subject, inbound.as_deref()).and_then(|body| {
+        refuse_untraceable_phones(&store, &body, &to, [&cc, &bcc], inbound.as_deref())?;
+        Ok(body)
+    });
+    let body_str = match checked {
         Ok(body) => body,
         Err(error) => {
             if let Some(message_id) = reply_to_message_id.as_deref() {
@@ -9612,6 +9640,7 @@ async fn run_gmail_update_draft(
     // sent in lowercase behind a matching-but-misclassified receipt.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
     let body_str = body_for_gmail_write(read_body(body, body_file)?, &subject, inbound.as_deref())?;
+    refuse_untraceable_phones(&store, &body_str, &to, [&cc, &bcc], inbound.as_deref())?;
     let (entity_id, email) = resolve_gmail_entity_id(&store, account)?;
     // #500 — refuse while a send of exactly this draft is in flight: update
     // is create-replacement + DELETE-old, which would yank the draft out
@@ -10021,6 +10050,7 @@ async fn run_gmail_send_now(
     // sent in lowercase behind a matching-but-misclassified receipt.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
     let body_str = body_for_gmail_write(read_body(body, body_file)?, &subject, inbound.as_deref())?;
+    refuse_untraceable_phones(&store, &body_str, &to, [&cc, &bcc], inbound.as_deref())?;
     let (entity_id, email) = resolve_gmail_entity_id(&store, account)?;
     let api_key = std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
     let gmail = ComposioClient::new(api_key);
@@ -14404,6 +14434,63 @@ mod gmail_pii_guard_cli_tests {
             "Synthetic body containing 15555550123" // pii-ok: synthetic redaction assertion
         ));
     }
+
+    /// #1451 — a contact's private number once reached a six-person email as
+    /// the owner's own. All three write commands refuse it before they look for
+    /// a provider, and the refusal repeats neither the digits nor the name.
+    #[tokio::test]
+    async fn every_gmail_write_refuses_someone_elses_phone_before_provider_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("state.db")).unwrap());
+        store
+            .upsert_phone_identity(&augmentagent_store::PhoneIdentity {
+                phone: "+14155550122".into(), // pii-ok: synthetic
+                person_slug: "dana-roe".into(),
+                display_name: Some("Dana Roe".into()),
+                source: "test".into(),
+            })
+            .unwrap();
+        let to = || vec!["client@example.test".to_string()];
+        let body = || Some("Team contacts:\nMy cell is (415) 555-0122".to_string()); // pii-ok: synthetic
+        let subject = || "Team contacts".to_string();
+        let errors = [
+            run_gmail_compose(
+                Arc::clone(&store), None, to(), vec![], vec![], subject(), body(), None, None, false, true, false,
+                vec![], Some("message-synthetic".into()), None, None, None, None, None,
+            )
+            .await
+            .unwrap_err(),
+            run_gmail_update_draft(
+                Arc::clone(&store), None, "draft-1".into(), to(), vec![], vec![], subject(), body(), None, None,
+                vec![], None, None,
+            )
+            .await
+            .unwrap_err(),
+            run_gmail_send_now(
+                Arc::clone(&store), None, to(), vec![], vec![], subject(), body(), None, None, vec![], None, None,
+            )
+            .await
+            .unwrap_err(),
+        ];
+        for error in errors {
+            let error = error.to_string();
+            assert!(error.contains("line 2") && error.contains("#1451"), "{error}");
+            assert!(!error.contains("0122") && !error.contains("Dana"), "{error}");
+        }
+        let guards = store.email_guards_since(0, 9).unwrap();
+        assert_eq!(guards.len(), 1);
+        assert_eq!(guards[0].guard, "gmail_pii_refusal");
+    }
+
+    /// #1451 — Revise writes a Gmail draft too, on a body the model just wrote.
+    #[test]
+    fn revise_checks_phone_ownership_before_the_draft_write() {
+        let src = include_str!("main.rs");
+        let start = src.find(concat!("async fn ", "run_revise(")).expect("revise");
+        let body = &src[start..start + src[start..].find("\n}\n").expect("fn end")];
+        let gate = body.find("refuse_untraceable_phones(").expect("revise must check phone ownership");
+        assert!(gate < body.find("_with_attachment(").expect("draft write"));
+    }
 }
 
 #[cfg(test)]
@@ -18080,6 +18167,21 @@ impl ReplyApprover {
         // the persisted one keeps the fence so the reposted card can render
         // the warning against the NEW draft's assumptions.
         let gmail_redraft = augmentagent_approval_discord::strip_assumes_for_send(&redraft);
+        // #1451 — the redraft is new model text, so it can bring in a number
+        // the first draft did not have.
+        let participants: Vec<String> =
+            split(&Some(to.clone())).into_iter().chain(cc.iter().cloned()).chain(bcc.iter().cloned()).collect();
+        if let Err(e) = augmentagent_channel_email::provenance::refuse_untraceable_phones(
+            &self.store,
+            self.wiki_root.as_deref(),
+            augmentagent_channel_email::provenance::Mode::from_env(),
+            &gmail_redraft,
+            &participants,
+            Some(&action.email.body),
+        ) {
+            tracing::warn!(action_id, "revise: redraft refused by the phone ownership check");
+            return ApprovalActionOutcome::Failed { message: e.to_string() };
+        }
         // A subject that no longer names the inbound one cannot ride the
         // thread (Gmail would send under the thread's subject, #651): it
         // starts a new thread instead, which is what the user asked for.

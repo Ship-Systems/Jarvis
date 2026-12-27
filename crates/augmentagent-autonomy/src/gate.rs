@@ -11,7 +11,7 @@
 //! | 6 | thread not 1:1 (D9) | `group_thread` |
 //! | 7 | owner wrote in the thread after the inbound (D9) | `owner_took_over` |
 //! | 8 | triage verdict ≠ reply (D9) | `not_a_reply` |
-//! | 9 | evidence incomplete (D7, amended 2026-11-03): the calendar lookup for calendar plans; the draft-context receipt only for `reply` steps | `evidence_incomplete` |
+//! | 9 | evidence incomplete (D7, amended 2026-11-03): the calendar lookup for calendar plans; the draft-context receipt only for `reply` steps, which must also cite the owner's own mail or calendar when they ask something or speak about the owner (#3278) | `evidence_incomplete` |
 //! | 10 | plan step not allowed for the tier (D2) | `action_not_allowed` |
 //! | 11 | content floor hit (D9) | `content_floor` |
 //! | 12 | daily cap reached (D9) | `daily_cap` |
@@ -544,6 +544,11 @@ impl AutonomyGate {
                 }
                 if text.is_empty() {
                     return hold(Reason::EvidenceIncomplete, c, Some("empty draft".into()));
+                }
+                // 9b (reply, #3278). A question or a claim about the owner
+                // needs the owner's own mail or calendar behind it.
+                if let Err(why) = crate::evidence::check_grounded(store, input.action_id, &text) {
+                    return hold(Reason::EvidenceIncomplete, c, Some(why));
                 }
                 (ReadyKind::Reply, text, "reply", None)
             }

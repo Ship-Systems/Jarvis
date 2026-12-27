@@ -2042,6 +2042,21 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         // so the card never renders half-parsed markup. A Gmail body has no
         // such luxury, so it gets the strict scrub on top.
         let gmail_body = augmentagent_approval_discord::strip_assumes_for_send(&human_draft);
+        // #1451 — a number that is somebody else's never becomes a Gmail
+        // draft. The error names the line only: it renders on the card.
+        let participants: Vec<String> =
+            crate::gmail::split_recipients(&email.from).into_iter().chain(cc.iter().cloned()).collect();
+        if let Err(e) = crate::provenance::refuse_untraceable_phones(
+            &self.store,
+            self.config.wiki_root.as_deref(),
+            crate::provenance::Mode::from_env(),
+            &gmail_body,
+            &participants,
+            Some(&email.body),
+        ) {
+            self.record_initial_failure(&action_id, &email, "draft-content", &e.to_string())?;
+            return Err(e);
+        }
         let subject = reply_subject(&email.subject);
         let draft_id = match existing_draft_id {
             Some(d) => d,
@@ -4452,6 +4467,29 @@ Where: Microsoft Teams
     #[tokio::test]
     async fn a_whitespace_only_draft_errors_without_a_draft() {
         dispatch_refuses_a_textless_draft(" \n".into()).await;
+    }
+
+    /// #1451 — the drafter reads the wiki, so it can also put a contact's
+    /// private number into an ordinary reply.
+    #[tokio::test]
+    async fn a_draft_carrying_a_strangers_phone_number_never_reaches_gmail_or_a_card() {
+        let (store, _f, gmail, broker) = scrub_fixture();
+        store
+            .upsert_phone_identity(&augmentagent_store::PhoneIdentity {
+                phone: "+14155550122".into(), // pii-ok: synthetic
+                person_slug: "dana-roe".into(),
+                display_name: Some("Dana Roe".into()),
+                source: "test".into(),
+            })
+            .unwrap();
+        let err = scrub_channel(store, gmail.clone(), broker.clone())
+            .dispatch_reply("acc1", threaded_inbound(), "Sure, my cell is 415-555-0122.".into(), None) // pii-ok: synthetic
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("#1451") && !err.contains("0122") && !err.contains("Dana"), "{err}");
+        assert!(gmail.recorded_body.lock().unwrap().is_none());
+        assert!(broker.bodies.lock().unwrap().is_empty());
     }
 
     async fn dispatch_refuses_a_textless_draft(draft: String) {

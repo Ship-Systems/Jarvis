@@ -236,9 +236,11 @@ pub async fn run(
     findings.push(check_embeddings_provider());
     // 12. calendar — configured (Composio + gmail entities) but unscheduled? (#376)
     findings.push(check_calendar_scheduled(&store));
+    findings.extend(outbound_observer_findings(&store, chrono::Utc::now().timestamp_millis()));
     // 13. reasoner chain — configured providers + the model each tier runs (#658)
     findings.push(check_reasoner_chain());
     findings.push(check_gemini_cwd_env());
+    findings.push(check_wiki_injection_files());
     findings.extend(check_reasoner_workloads());
     // 14. reasoner CLI gate — is the daemon's #898 gate wedged? (#954)
     findings.push(check_reasoner_gate());
@@ -1225,6 +1227,54 @@ fn check_embeddings_provider() -> Finding {
     }
 }
 
+const OUTBOUND_OBSERVER_STALE_MS: i64 = 60 * 60 * 1000;
+
+/// #2673 — the outbound observer is the only thing that notices a reply the
+/// owner sent themselves. While it fails, every staleness rule reads "no
+/// reply yet", so say which account is blind and since when.
+fn outbound_observer_findings(store: &Store, now_ms: i64) -> Vec<Finding> {
+    const NAME: &str = "outbound_observer";
+    let accounts = match store.get_active_gmail_accounts() {
+        Ok(accounts) => accounts,
+        Err(e) => return vec![Finding::warn(NAME, format!("could not read the Gmail accounts: {e}"), None)],
+    };
+    if accounts.is_empty() {
+        return vec![Finding::ok(NAME, "no active Gmail accounts — skipped")];
+    }
+    let total = accounts.len();
+    let unhealthy: Vec<Finding> = accounts
+        .into_iter()
+        .filter_map(|account| {
+            let who = if account.email.is_empty() { &account.entity_id } else { &account.email };
+            let health = match store.outbound_observer_health(&account.entity_id) {
+                Ok(health) => health,
+                Err(e) => return Some(Finding::warn(NAME, format!("{who}: could not read observer health: {e}"), None)),
+            };
+            let last_ok = health.as_ref().and_then(|h| h.last_ok_ms);
+            let failures = health.as_ref().map_or(0, |h| h.consecutive_failures);
+            let fresh = last_ok.is_some_and(|at| now_ms - at <= OUTBOUND_OBSERVER_STALE_MS);
+            if fresh && failures < augmentagent_store::outbound_observer_health::FAILING_AFTER {
+                return None;
+            }
+            let last_ok = last_ok
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map_or_else(|| "never".to_string(), |at| at.format("%Y-%m-%d %H:%M UTC").to_string());
+            Some(Finding::warn(
+                NAME,
+                format!(
+                    "{who}: replies the owner sends directly are not being detected \
+                     ({failures} failed polls in a row; last success: {last_ok})"
+                ),
+                Some("check that `augmentagent serve` is running and this account is still connected"),
+            ))
+        })
+        .collect();
+    if unhealthy.is_empty() {
+        return vec![Finding::ok(NAME, format!("sent mail read within the last hour on {total} account(s)"))];
+    }
+    unhealthy
+}
+
 /// #376 — the calendar channel is deliberately not spawned by `serve`; an
 /// external timer drives `calendar poll-once`. Its prerequisites (≥1 gmail
 /// account it can reach) are often satisfied long
@@ -1374,6 +1424,57 @@ fn stray_env_files(start: &Path) -> Vec<PathBuf> {
     }
 
     files
+}
+
+/// #1078 — a file agent CLIs load as instructions has no business in the
+/// wiki. The write guards and `wiki sync` refuse new ones; this finds one that
+/// got there another way (a hand edit, a restored backup).
+fn check_wiki_injection_files() -> Finding {
+    match std::env::var_os("WIKI_ROOT").map(PathBuf::from) {
+        Some(root) => wiki_injection_finding(&root),
+        None => Finding::ok("wiki_injection_files", "WIKI_ROOT is not set — skipped"),
+    }
+}
+
+fn wiki_injection_finding(root: &Path) -> Finding {
+    const NAME: &str = "wiki_injection_files";
+    let mut found = Vec::new();
+    if let Err(e) = collect_injection_files(root, &mut found) {
+        return Finding::warn(NAME, format!("could not scan the wiki: {e}"), None);
+    }
+    if found.is_empty() {
+        return Finding::ok(NAME, "no agent instruction files in the wiki");
+    }
+    found.sort();
+    let listed: Vec<String> =
+        found.iter().map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string()).collect();
+    Finding::warn(
+        NAME,
+        format!("agent CLIs would load these wiki files as instructions: {}", listed.join(", ")),
+        Some("review these files, then delete them from the wiki"),
+    )
+}
+
+/// Paths with a protected name, matched on any component like the write
+/// guards. A protected directory is listed once, not walked. Links are not
+/// followed.
+fn collect_injection_files(dir: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let protected = augmentagent_channel_core::codex_tools::PROTECTED_INJECTION_NAMES
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+        if protected {
+            found.push(entry.path());
+        } else if entry.file_type()?.is_dir() {
+            collect_injection_files(&entry.path(), found)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_gemini_cwd_env() -> Finding {
@@ -2702,6 +2803,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let finding = gemini_cwd_env_finding("gemini", dir.path());
         assert_eq!(finding.severity, Severity::Ok);
+    }
+
+    #[test]
+    fn wiki_injection_check_names_planted_files_and_ignores_lookalikes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path();
+        for sub in ["people", ".git", "projects"] {
+            std::fs::create_dir_all(wiki.join(sub)).unwrap();
+        }
+        for page in ["index.md", "people/claude-shannon.md", "projects/agents.md.md", ".git/CLAUDE.md"] {
+            std::fs::write(wiki.join(page), "# page\n").unwrap();
+        }
+        assert_eq!(wiki_injection_finding(wiki).severity, Severity::Ok);
+
+        std::fs::create_dir_all(wiki.join("people/.claude")).unwrap();
+        std::fs::write(wiki.join("people/.claude/settings.json"), "{}").unwrap();
+        std::fs::write(wiki.join("projects/claude.md"), "synthetic-unread-content").unwrap();
+        std::fs::write(wiki.join(".mcp.json"), "{}").unwrap();
+        let finding = wiki_injection_finding(wiki);
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(
+            finding.message.ends_with(": .mcp.json, people/.claude, projects/claude.md"),
+            "{}",
+            finding.message
+        );
+        assert!(!finding.message.contains("synthetic-unread-content"));
+    }
+
+    #[test]
+    fn wiki_injection_check_warns_when_the_wiki_cannot_be_read() {
+        let finding = wiki_injection_finding(Path::new("/nonexistent-wiki-root"));
+        assert_eq!(finding.severity, Severity::Warn);
     }
 
     #[test]
@@ -4167,5 +4300,29 @@ mod tests {
         )));
         assert_eq!(err[0].severity, Severity::Error);
         assert!(err[0].suggested_cmd.is_some());
+    }
+
+    #[test]
+    fn outbound_observer_warns_after_three_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data.db")).unwrap();
+        let severity = |now| outbound_observer_findings(&store, now)[0].severity;
+        assert_eq!(severity(0), Severity::Ok, "no accounts");
+        let account = store.upsert_google_gmail_account("observer@example.com").unwrap();
+        assert_eq!(severity(0), Severity::Warn, "never polled");
+
+        let at = 1_798_300_000_000;
+        store.record_outbound_poll_ok(&account, at).unwrap();
+        assert_eq!(severity(at + 1), Severity::Ok);
+        assert_eq!(severity(at + OUTBOUND_OBSERVER_STALE_MS + 1), Severity::Warn, "stale");
+        for n in 1..=3 {
+            assert_eq!(severity(at + n), Severity::Ok, "{n}");
+            store.record_outbound_poll_failure(&account, "unavailable", at + n).unwrap();
+        }
+        let findings = outbound_observer_findings(&store, at + 4);
+        assert_eq!((findings.len(), findings[0].severity), (1, Severity::Warn));
+        let message = &findings[0].message;
+        assert!(message.contains("observer@example.com") && message.contains("3 failed polls in a row"), "{message}");
+        assert!(message.contains("last success: 2026-12-26 "), "{message}");
     }
 }
