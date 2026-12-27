@@ -16,7 +16,7 @@
   <header class="j-head">
     <a href="/" class="j-brand" style="flex:none"><span class="j-mark" aria-hidden="true">J</span><span class="hidden sm:inline">Jarvis</span></a>
     <nav class="flex flex-1 items-center gap-1 overflow-x-auto" aria-label="People views">
-      <% [['table', 'People', '/people'], ['board', 'Board', '/people?view=kanban'], ['stats', 'Stats', '/people/stats']].forEach(([id, label, href]) => { %>
+      <% [['table', 'People', '/people'], ['board', 'Board', '/people?view=kanban'], ['stats', 'Stats', '/people/stats'], ['signals', 'Signals', '/people/signals']].forEach(([id, label, href]) => { %>
       <a href="<%= href %>" class="rounded-lg px-3 py-2 text-sm font-medium <%= active === id ? 'bg-j-elev text-j-fg' : 'text-j-muted hover:bg-j-elev' %>"<%- active === id ? ' aria-current="page"' : '' %>><%= label %></a>
       <% }) %>
     </nav>

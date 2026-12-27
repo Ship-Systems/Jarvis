@@ -75,7 +75,7 @@ the CRM engine), add a single **Relationships** section. Rules:
   due / events upcoming.
 - List **at most 3** items, highest urgency first. One line each:
   `- <person or thing> — <why>` grounded in the signal's detail.
-- End with the dashboard pointer: `Full list + actions: /relationships`.
+- End with the dashboard pointer: `Full list + actions: /people/signals`.
 - Same tone rules as the rest of the digest: clear, not cheerful, specific
   names, no padding. If there are more than 3 signals, say "+N more" rather
   than listing them.
@@ -87,7 +87,7 @@ Example:
 - `jane@corp.example.com` — no contact in 96d (your cadence: monthly)
 - `sam@acme.example.com` — you owe "send the deck", 12d late
 - Priya's birthday is in 3 days
-- +2 more. Full list + actions: /relationships
+- +2 more. Full list + actions: /people/signals
 ```
 
 ## You are NOT the drafting agent
