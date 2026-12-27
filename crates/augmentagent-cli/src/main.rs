@@ -19,6 +19,7 @@ mod loop_spec;
 mod test_env;
 #[cfg(test)]
 mod provider_migration_tests;
+mod owner_reply_check;
 mod model_tool;
 mod yolo_command;
 mod yolo_turn;
@@ -17203,6 +17204,15 @@ impl ReplyApprover {
                 at_ms,
                 "approve: --send-at proposal already due; sending immediately"
             );
+        }
+
+        match owner_reply_check::retire_if_owner_replied(&self.store, self.gmail.as_ref(), entity_id, &action).await {
+            owner_reply_check::Verdict::Send => {}
+            owner_reply_check::Verdict::Retired(message) => {
+                self.trigger_next_nudge().await;
+                return ApprovalActionOutcome::Failed { message };
+            }
+            owner_reply_check::Verdict::Resolved => return Self::resolved_outcome(&self.store, action_id),
         }
 
         // #500 — claim the row (`pending → sending`) before the multi-second
