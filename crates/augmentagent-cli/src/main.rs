@@ -13297,6 +13297,16 @@ fn set_text_request(socket: &Path, action_id: &str, text: &str) -> Result<()> {
     )
 }
 
+/// #2825 — where the owner sees approval cards, for a turn from the app.
+fn surface_note(session_id: &str) -> &'static str {
+    if session_id.starts_with("web:") {
+        "The owner is using the Jarvis app. Approval cards show in its Approvals panel: \
+         tell them to look in Approvals, not in Discord.\n\n"
+    } else {
+        ""
+    }
+}
+
 fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
     // #389 — prepend the owner's standing rules as a highest-priority
     // block so they apply on the first attempt, every turn.
@@ -13700,7 +13710,7 @@ impl QueryHandler for WikiQuerier {
         } else {
             question
         };
-        let prompt = owner_prompt(&self.wiki_root, question);
+        let prompt = format!("{}{}", surface_note(&ctx.session_id), owner_prompt(&self.wiki_root, question));
         // #446 — see `wiki ask`: the Discord reply must carry every text block
         // the model emitted, not just the trailing wiki-filing receipt.
         // The dispatch override is resolved once, before the option set is

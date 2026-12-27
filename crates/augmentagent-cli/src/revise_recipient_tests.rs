@@ -118,3 +118,13 @@ async fn a_recipient_the_owner_did_not_name_is_ignored() {
         assert_eq!(card.cc.as_deref(), Some("c@x.example"));
     }
 }
+
+/// #2825: the app has its own approvals list.
+#[test]
+fn only_app_turns_are_told_where_the_app_shows_cards() {
+    let note = surface_note("web:thread:turn");
+    assert!(note.contains("Approvals") && note.contains("Jarvis app"), "{note}");
+    for other in ["discord:1:2", "slack:C1:3", "heartbeat", ""] {
+        assert_eq!(surface_note(other), "", "{other}");
+    }
+}

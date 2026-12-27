@@ -125,7 +125,11 @@ impl crate::WikiQuerier {
         if defer_filing {
             question = format!("{}{question}", crate::deferred_filing::TURN_RULES);
         }
-        let prompt = crate::owner_prompt(&self.wiki_root, &question);
+        let prompt = format!(
+            "{}{}",
+            crate::surface_note(&ctx.session_id),
+            crate::owner_prompt(&self.wiki_root, &question)
+        );
         // Claude only: an exact pin, with no provider chain behind it.
         let answer = augmentagent_channel_core::model_selection::SELECTED_PROFILE
             .scope(
