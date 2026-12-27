@@ -25,6 +25,7 @@ pub mod history;
 pub mod inbound;
 pub mod own_posts;
 mod media;
+mod people;
 pub mod types;
 pub mod window;
 

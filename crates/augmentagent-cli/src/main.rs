@@ -19350,6 +19350,7 @@ fn build_socialapi_dm_channel(
         config: SocialApiDmConfig {
             dry_run,
             wiki_root: cli.wiki_dir.clone(),
+            wiki_schema: resolve_wiki_schema(cli),
             skill_dir: socialapi_triage_skill_dir(cli),
         },
     });
