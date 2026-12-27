@@ -885,8 +885,8 @@ mod tests {
         for helper in ["codex-build-vm.py", "sandbox_backend.py", "gvisor-wrapper.py", "build-dependency-proxy.py", "provider-supervisor.py"] {
             assert_eq!(std::fs::metadata(launch_dir.join(helper)).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        assert_eq!(policy["write_roots"], serde_json::json!([wiki]));
-        assert!(policy["read_roots"].as_array().unwrap().contains(&serde_json::json!(transcripts)));
+        assert_eq!(policy["write_roots"], serde_json::json!([wiki.canonicalize().unwrap()]));
+        assert!(policy["read_roots"].as_array().unwrap().contains(&serde_json::json!(transcripts.canonicalize().unwrap())));
         assert_eq!(std::fs::metadata(launch.policy_path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
@@ -1451,7 +1451,8 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+// Linux only: other hosts refuse isolated builds before this preflight runs.
+#[cfg(all(test, target_os = "linux"))]
 mod required_build_preflight_tests {
     use super::*;
     /// #2532: every autoship build failed `mcp_start` with no reason. The
