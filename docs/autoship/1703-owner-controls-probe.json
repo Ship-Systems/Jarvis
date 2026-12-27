@@ -71,7 +71,7 @@
   ],
   "limits": [
     "Pause is a dispatch request, not proof that current processes stopped. Active admitted work may finish; CLI responses explicitly leave live-worker enforcement and quiescence unverified. Older deployed workers do not gain support from writing the new state.",
-    "Resume currently clears only explicit pause. Resume --wait, merge-authority upgrades, cancel/teardown, provider switch, and adopt/readopt controls remain unfinished.",
+    "Resume currently clears only explicit pause. Resume --wait, cancel/teardown, provider switch, and adopt/readopt controls remain unfinished. Merge-authority upgrades are available through `autopr run --until merged` (see 1703-submission-probe.json).",
     "Successful ready native resume has not been accepted live; compiled tests prove durable pause and failed readiness/authorization refusal, while store/guard tests prove safe clearing and hold preservation.",
     "Discord pause/resume/selection controls, durable owner follow-up inbox, owned-candidate native conversation handoff, scope revision/re-review, and durable progress/deployment updates remain open.",
     "No production rollout, live Discord/native acceptance, hosted CI acceptance, fault soak or unattended live soak completed in this change. No child issue is closed."

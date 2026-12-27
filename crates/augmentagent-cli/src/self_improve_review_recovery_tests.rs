@@ -635,10 +635,11 @@ fn controller_integrated_head_keeps_review_recovery_provenance() {
     drop(store);
     let record = OpenedPr { pr, head: opened.clone(), verdict: None };
     let later = 10 * 60 * 60 * 1000;
-    // A head the controller never bound is still refused.
+    // A head the controller never bound is still refused review-recovery
+    // custody; it is declined to the adoption lane, not scheduled here.
     assert_eq!(
         review_recovery::observe(&path, "owner/repo", 2360, pr, branch, &"f".repeat(40), Some(&record), later).unwrap(),
-        Some(false)
+        None
     );
     let store = WorkflowStore::open(&path).unwrap();
     assert!(!store.events(id).unwrap().iter().any(|e| e.1.starts_with("review_recovery_")));
@@ -723,10 +724,11 @@ fn own_pr_adjudicated_amendment_retry_runs_on_exactly_one_lane() {
     assert_eq!(store.retained_candidate_head(repository, pr, branch, &pushed, &amended, now).unwrap(), Some(amended.clone()));
     drop(store);
 
-    // A head nobody pushed for this workflow is still refused.
+    // A head nobody pushed for this workflow is still refused review
+    // recovery; it is declined to the adoption lane (None), not dropped.
     assert_eq!(
         review_recovery::observe(&path, repository, issue, pr, branch, &"f".repeat(40), Some(&record), now).unwrap(),
-        Some(false)
+        None
     );
     // The dedup still blocks a different PR, or a different workflow, for
     // the same issue.
@@ -787,12 +789,12 @@ fn own_pushed_head_keeps_review_recovery_provenance_while_the_workflow_waits() {
         // An older head the same workflow once pushed was superseded.
         assert_eq!(
             review_recovery::observe(&path, repository, issue, pr, branch, &earlier, Some(&record), now).unwrap(),
-            Some(false),
+            None,
             "{wait}: a superseded push cannot vouch for the PR head"
         );
         assert_eq!(
             review_recovery::observe(&path, repository, issue, pr, branch, &"f".repeat(40), Some(&record), now).unwrap(),
-            Some(false),
+            None,
             "{wait}: a head nobody pushed for this workflow stays unproven"
         );
         let store = WorkflowStore::open(&path).unwrap();
@@ -802,4 +804,55 @@ fn own_pushed_head_keeps_review_recovery_provenance_while_the_workflow_waits() {
         assert_eq!(store.retained_candidate_head(repository, pr, branch, &pushed, &retained, now).unwrap(), None, "{wait}");
         drop(held);
     }
+}
+
+/// Production shape (PRs #3219, #3294, #3305 and ~30 more): the controller
+/// recorded the opened PR at one head, then the owner or GitHub's update
+/// branch pushed a newer head the workflow never bound. #1537 (explicit
+/// adoption of existing PRs) is closed and shipped, so nothing will ever make
+/// that head controller-bound again. The review-recovery lane must decline
+/// the PR (None) and leave it to adoption, never drop it on every sweep.
+#[test]
+fn unbound_pushed_head_is_left_to_adoption_not_dropped_forever() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("workflow.db");
+    let (id, branch, pr) = ("owner/repo#2792", "agent-fix/issue-2792", 3219);
+    let (opened, owner_pushed) = ("4a85".repeat(10), "6381".repeat(10));
+    let mut store = WorkflowStore::open(&path).unwrap();
+    let binding = Binding { head: opened.clone(), contract: "contract".into(), evidence_hash: "evidence".into() };
+    store.register(id, branch, binding, 1).unwrap();
+    let lease = store.claim(id, "reviewer", 2, 100).unwrap().unwrap();
+    store.attach_pr_in_repo(&lease, "owner/repo", pr, 3).unwrap();
+    store.release(&lease, 4).unwrap();
+    drop(store);
+    let record = OpenedPr { pr, head: opened.clone(), verdict: None };
+    let later = 10 * 60 * 60 * 1000;
+    for sweep in 0..3 {
+        assert_eq!(
+            review_recovery::observe(&path, "owner/repo", 2792, pr, branch, &owner_pushed, Some(&record), later + sweep).unwrap(),
+            None,
+            "sweep {sweep}: Some(false) drops the adopted candidate with no release condition"
+        );
+    }
+    let store = WorkflowStore::open(&path).unwrap();
+    assert!(
+        !store.events(id).unwrap().iter().any(|e| e.1.starts_with("review_recovery_")),
+        "an unbound head never gains review-recovery provenance"
+    );
+}
+
+/// Same shape without any workflow custody for the PR (it was published
+/// before durable workflows, or its workflow was retired): no later event
+/// creates that custody, so the PR stays an adopted candidate.
+#[test]
+fn pr_without_workflow_custody_is_left_to_adoption_not_dropped_forever() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("workflow.db");
+    drop(WorkflowStore::open(&path).unwrap());
+    let head = "72f8".repeat(10);
+    let record = OpenedPr { pr: 3294, head: head.clone(), verdict: None };
+    assert_eq!(
+        review_recovery::observe(&path, "owner/repo", 2762, 3294, "agent-fix/issue-2762", &head, Some(&record), 1_000).unwrap(),
+        None
+    );
 }

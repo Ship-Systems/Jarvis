@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Family-budget observation contract, schema version 1
 
 Part of #1703 / #1706, stacked on the native fence in #2139. This document describes the internal S read API implemented in `autoship_family_budget_observation.rs`. T owns authenticated command/funding intent, full readiness composition and activation; N owns private delivery; M owns shipping debits. None of these facts or actions creates authority or a new model call.

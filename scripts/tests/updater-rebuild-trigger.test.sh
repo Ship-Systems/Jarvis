@@ -22,11 +22,14 @@ bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n     %s\n' "$1" "${2:-}"; }
 # not change a production binary, so they must not cost a release rebuild.
 # A new include outside crates/ must be classified here or trigger a rebuild.
 TEST_ONLY_EMBEDS=(
+  docs/INBOUND-TRUST.md
   docs/fixtures/whatsapp/wire-v1.ndjson
+  docs/phone/adr/1592-live-transport.md
   docs/reasoner-capabilities.json
   eval/autopr-cases.json
   eval/last-run.json
   eval/wiki-ask-multihop.json
+  eval/wiki-ingest-cases.json
   scripts/tests/fixtures/scoped-document.pdf
   scripts/tests/fixtures/grep_timeout_observer.py
   scripts/tests/fixtures/code-mode-compute/numbers.xlsx
@@ -186,6 +189,7 @@ expect_no_rebuild docs/BUILD-VM.md
 expect_no_rebuild scripts/check-no-personal-data.sh
 expect_no_rebuild eval/last-run.json
 expect_no_rebuild eval/wiki-ask-multihop.json
+expect_no_rebuild eval/wiki-ingest-cases.json
 expect_no_rebuild scripts/tests/fixtures/code-mode-compute/numbers.xlsx
 expect_no_rebuild scripts/tests/fixtures/code-mode-compute/sum-xlsx.ts
 expect_no_rebuild scripts/tests/fixtures/grep_timeout_observer.py
@@ -201,7 +205,7 @@ else
   bad "deploys dependencies and restarts browser worker on sidecar changes" "sidecar would keep stale code/dependencies"
 fi
 rm -rf "$TMP"
-for sidecar in browser renderer fetch wa-sidecar; do
+for sidecar in renderer fetch wa-sidecar; do
   make_case "sidecars/$sidecar/source.fixture"
   printf '#!/usr/bin/env bash\necho Darwin\n' > "$TMP/bin/uname"
   chmod +x "$TMP/bin/uname"
@@ -213,7 +217,6 @@ STUB
   chmod +x "$TMP/work/sidecars/$sidecar/setup.sh"
   mkdir -p "$TMP/Library/LaunchAgents"
   label="$sidecar"
-  [ "$sidecar" = browser ] && label=browser-sidecar
   touch "$TMP/Library/LaunchAgents/com.nolanmak.augmentagent.$label.plist"
   cat > "$TMP/bin/launchctl" <<'STUB'
 #!/usr/bin/env bash
@@ -296,10 +299,12 @@ chmod +x "$TMP/work/sidecars/browser/setup.sh" "$TMP/work/target/release/augment
 cp "$TMP/work/target/release/augmentagent" "$TMP/work/target/release/augmentagent-mcp-memory"
 publish_fixture_setup
 updater_rebuilt || true
-if grep -q '^install browser-sidecar$' "$TMP/browser-install-calls" 2>/dev/null; then
-  ok "refreshes installed macOS browser plists when the installer changes"
+# The Playwright browser sidecar is retired (TabAgent drives the owner's
+# Chrome): a leftover plist must not make the updater rebuild or reinstall it.
+if ! grep -q browser-sidecar "$TMP/browser-install-calls" 2>/dev/null; then
+  ok "leaves a leftover macOS browser-sidecar plist alone when the installer changes"
 else
-  bad "refreshes installed macOS browser plists when the installer changes" "old socket path would remain loaded"
+  bad "leaves a leftover macOS browser-sidecar plist alone when the installer changes" "install calls: $(cat "$TMP/browser-install-calls" 2>/dev/null)"
 fi
 rm -rf "$TMP"
 make_case sidecars/fetch/src/index.ts

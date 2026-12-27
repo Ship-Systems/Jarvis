@@ -826,6 +826,10 @@ impl WorkflowStore {
                 payload TEXT NOT NULL CHECK(length(payload)<=1024));
             CREATE TABLE IF NOT EXISTS command_lane_turn (
                 repository TEXT PRIMARY KEY, yield_normal INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS command_authority_upgrade (
+                request_id TEXT PRIMARY KEY, workflow TEXT NOT NULL REFERENCES command_job(workflow),
+                principal TEXT NOT NULL, previous_principal TEXT NOT NULL, from_milestone TEXT NOT NULL,
+                to_milestone TEXT NOT NULL, upgraded_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS command_client_intent (
                 request_id TEXT PRIMARY KEY, principal TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS command_request (
@@ -1160,6 +1164,38 @@ impl WorkflowStore {
     /// Eligibility and ownership are checked atomically with the new lease.
     pub fn claim_reconciliation(&mut self, workflow: &str, owner: &str, now_ms: i64, ttl_ms: i64) -> Result<Option<Lease>> {
         self.claim_inner(workflow, owner, now_ms, ttl_ms, ClaimPurpose::MergeReconciliation, None, None)
+    }
+
+    /// Why a productive claim would be refused for something no resume pass
+    /// can provide: an owner pause, or a command workflow that is held, has a
+    /// merge in flight, or sits at checks/merge, where only the owner (an
+    /// `--until pr` milestone) or the merge sweep can act. Mirrors those
+    /// refusals in `claim_inner`. Read-only.
+    pub(crate) fn productive_wait(&self, workflow: &str) -> Result<Option<&'static str>> {
+        let Some(raw) = self.conn.query_row("SELECT checkpoint FROM workflow WHERE id=?1", [workflow],
+            |r| r.get::<_, String>(0)).optional()? else { return Ok(None) };
+        let cp: Checkpoint = serde_json::from_str(&raw)?;
+        if owner_control::read(&self.conn, workflow)?.is_some_and(|c| c.paused) {
+            return Ok(Some("owner_paused"));
+        }
+        let commands: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='command_job')", [], |r| r.get(0))?;
+        if !commands { return Ok(None); }
+        let policy: Option<String> = self.conn.query_row("SELECT until_milestone FROM command_job WHERE workflow=?1",
+            [workflow], |r| r.get(0)).optional()?;
+        let Some(policy) = policy else { return Ok(None) };
+        let until: submission::Milestone = serde_json::from_str(&policy)?;
+        let pending_merge: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM operation o LEFT JOIN merge_allowance_dispatch d ON d.operation=o.id WHERE o.workflow=?1 AND o.kind=?2 AND (o.receipt IS NULL OR d.state='dispatched'))",
+            params![workflow, serde_json::to_string(&OperationKind::MergePr)?], |r| r.get(0))?;
+        Ok(if pending_merge {
+            Some("merge_pending")
+        } else if cp.stage == Stage::Held {
+            Some("command_held")
+        } else if matches!(cp.stage, Stage::AwaitChecks | Stage::Merge) {
+            Some(if until == submission::Milestone::Pr { "pr_milestone_reached" } else { "merge_reconciliation" })
+        } else {
+            None
+        })
     }
 
     /// Productive workers cannot restart command holds or spend models on work

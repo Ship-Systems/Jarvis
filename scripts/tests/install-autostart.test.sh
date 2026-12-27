@@ -56,9 +56,12 @@ run_installer() {
 
 has_line() { grep -qx -- "$2" "$1"; }
 
+# expect_directives <unit> <label> <nofile> — the daemon launches gVisor build
+# sandboxes that share its open-file limit, so its default is 65536; a tenant
+# never builds and keeps 4096.
 expect_directives() {
-  local unit="$1" label="$2"
-  for d in "MemoryHigh=8G" "MemoryMax=10G" "MemorySwapMax=0" "TasksMax=2048" "LimitNOFILE=4096" "OOMPolicy=continue"; do
+  local unit="$1" label="$2" nofile="$3"
+  for d in "MemoryHigh=8G" "MemoryMax=10G" "MemorySwapMax=0" "TasksMax=2048" "LimitNOFILE=$nofile" "OOMPolicy=continue"; do
     if has_line "$unit" "$d"; then ok "$label renders $d"; else bad "$label renders $d" "missing from $unit"; fi
   done
 }
@@ -73,7 +76,7 @@ else bad "installer runs against a throwaway HOME" "$(tail -3 "$TMP/install.out"
 if [ ! -e "$TMP/unsafe-cli" ]; then ok "installer secures cached executables before its CLI preflight"
 else bad "installer secures cached executables before its CLI preflight"; fi
 [ -s "$UNIT" ] && ok "renders the unit" || bad "renders the unit" "no file at $UNIT"
-expect_directives "$UNIT" "daemon unit"
+expect_directives "$UNIT" "daemon unit" 65536
 for d in "CPUQuota=400%"; do
   has_line "$UNIT" "$d" && ok "daemon renders $d" || bad "daemon renders $d" "missing directive"
 done
@@ -326,7 +329,7 @@ make_case
 if run_installer install-tenant.sh t1; then ok "tenant installer runs against a throwaway HOME"
 else bad "tenant installer runs against a throwaway HOME" "$(tail -3 "$TMP/install.out")"; fi
 [ -s "$TENANT_UNIT" ] && ok "renders the tenant unit" || bad "renders the tenant unit" "no file at $TENANT_UNIT"
-expect_directives "$TENANT_UNIT" "tenant unit"
+expect_directives "$TENANT_UNIT" "tenant unit" 4096
 rm -rf "$TMP"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

@@ -70,6 +70,10 @@ pub enum Op {
         limit: Option<usize>,
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// With `--offset`: continue a search whose previous page was
+        /// `"relaxed": true` (matched any word because none matched all).
+        #[arg(long)]
+        relaxed: bool,
     },
     /// Counts and rankings: who you message most, first/last contact, busiest
     /// channels or months. Never prints message text.
@@ -112,6 +116,9 @@ pub enum Op {
         /// running the tools directly from each question's `query`.
         #[arg(long)]
         agent: bool,
+        /// Turn off the any-word retry, for a before/after comparison.
+        #[arg(long, conflicts_with = "agent")]
+        strict: bool,
     },
     /// Print an empty question-set template to stdout.
     EvalTemplate,
@@ -202,10 +209,11 @@ pub async fn run(store: Arc<Store>, op: Op, wiki_dir: Option<std::path::PathBuf>
             query,
             limit,
             offset,
+            relaxed,
         } => {
             let resp = store.with_conn(|c| {
-                Ok(augmentagent_messages::query::search(
-                    c, &query, limit, offset,
+                Ok(augmentagent_messages::query::search_relaxing(
+                    c, &query, limit, offset, relaxed,
                 ))
             })??;
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -275,6 +283,7 @@ pub async fn run(store: Arc<Store>, op: Op, wiki_dir: Option<std::path::PathBuf>
             questions,
             k,
             agent,
+            strict,
         } => {
             use augmentagent_messages::eval;
             let repo_root = std::env::current_dir()?;
@@ -291,8 +300,10 @@ pub async fn run(store: Arc<Store>, op: Op, wiki_dir: Option<std::path::PathBuf>
             let report = tokio::task::spawn_blocking(move || -> Result<eval::EvalReport> {
                 let mut agent_retriever = agent_retriever;
                 let mut tool_retriever = eval::ToolRetriever;
+                let mut strict_retriever = eval::StrictToolRetriever;
                 let retriever: &mut dyn eval::Retriever = match agent_retriever.as_mut() {
                     Some(a) => a,
+                    None if strict => &mut strict_retriever,
                     None => &mut tool_retriever,
                 };
                 store_e.with_conn(|c| Ok(eval::run(c, &set, k, retriever)))?
@@ -320,6 +331,40 @@ pub async fn run(store: Arc<Store>, op: Op, wiki_dir: Option<std::path::PathBuf>
 
 #[cfg(test)]
 mod tests {
+    #[derive(clap::Parser)]
+    struct Harness {
+        #[command(subcommand)]
+        op: super::Op,
+    }
+
+    #[test]
+    fn relaxed_paging_and_strict_eval_are_opt_in_flags() {
+        use clap::Parser;
+        let parse = |args: &[&str]| Harness::try_parse_from([&["x"], args].concat()).map(|h| h.op);
+        assert!(matches!(
+            parse(&["search", "a b"]),
+            Ok(super::Op::Search { relaxed: false, .. })
+        ));
+        assert!(matches!(
+            parse(&["search", "a b", "--offset", "10", "--relaxed"]),
+            Ok(super::Op::Search {
+                relaxed: true,
+                offset: 10,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["eval", "--questions", "q.json"]),
+            Ok(super::Op::Eval { strict: false, .. })
+        ));
+        assert!(matches!(
+            parse(&["eval", "--questions", "q.json", "--strict"]),
+            Ok(super::Op::Eval { strict: true, .. })
+        ));
+        // The agent picks its own tool calls, so `--strict` could not hold.
+        assert!(parse(&["eval", "--questions", "q.json", "--strict", "--agent"]).is_err());
+    }
+
     #[test]
     fn guide_documents_every_search_operator() {
         for op in augmentagent_messages::query::OPERATORS {
@@ -497,6 +542,7 @@ impl augmentagent_messages::eval::Retriever for AgentRetriever {
             message_ids: ids,
             // The agent's own tool usage isn't visible here; count the turn.
             tool_calls: 1,
+            relaxed: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }

@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Durable stage activity (#1706)
 
 The workflow store persists `workflow_activity` in the same transaction as

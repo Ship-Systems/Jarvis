@@ -82,7 +82,7 @@ fn valid_conversation_key(id: &str) -> bool {
     let surface = id.starts_with("v1|")
         && id.len() <= 256
         && id.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'|' | b':' | b'.' | b'/' | b'_' | b'-')
+            b.is_ascii_alphanumeric() || matches!(b, b'|' | b':' | b'.' | b'/' | b'_' | b'-' | b'@')
         })
         && !id.contains("..");
     let web = id.strip_prefix("web:").is_some_and(|thread| {
@@ -345,6 +345,17 @@ mod tests {
         assert_eq!(store.selected(Some("42")).unwrap(), None);
         assert!(run_command(&store, "42", "/model codex", |_| Ok(())).unwrap().contains("Model set to codex"));
         assert_eq!(store.selected(Some("42")).unwrap(), Some(ProviderKind::Codex));
+    }
+
+    /// A WhatsApp conversation's storage key carries a JID (`…@s.whatsapp.net`).
+    #[test]
+    fn whatsapp_conversation_keys_are_valid_selection_scopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SelectionStore::new(temp.path().join("selection.json"));
+        let key = "v1|8:whatsapp|17:device:12025550111|26:12025550111@s.whatsapp.net|N";
+        store.set(Some(key), Some(ProviderKind::Codex)).unwrap();
+        assert_eq!(store.selected(Some(key)).unwrap(), Some(ProviderKind::Codex));
+        assert!(!valid_conversation_key("v1|8:whatsapp|1:a|3:a@b|N@@ "), "spaces stay invalid");
     }
 
     #[test]

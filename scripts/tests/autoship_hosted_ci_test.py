@@ -401,6 +401,73 @@ class CallCountTests(unittest.TestCase):
   with patch.object(hosted.sys,'stdin',io.StringIO(json.dumps({'gh':'fake-gh','repository':'o/r','pr':7}))),contextlib.redirect_stdout(out):
    with patch.object(hosted.subprocess,'run',return_value=subprocess.CompletedProcess([],1,'','boom')):hosted.main()
   self.assertEqual(json.loads(out.getvalue())['calls'],1)
+class ConditionalReadTests(unittest.TestCase):
+ """Re-polled reads (PR identity, main's tip, run and job inventories) are
+ conditional: GitHub answers 304 for an unchanged one, which does not count
+ against the rate limit. The validator and a trimmed body ride the cache."""
+ def response(self,status,body='',etag='"v1"'):
+  head=f'HTTP/2.0 {status} {"OK" if status==200 else "Not Modified"}\nEtag: {etag}\r\nX-Ratelimit-Resource: core\r\n\r\n'
+  return subprocess.CompletedProcess([],0 if status==200 else 1,head+body,'' if status==200 else 'gh: HTTP 304')
+ def pull(self,sha='a'*40):
+  return json.dumps({'url':'u','title':'t'*500,'head':{'sha':sha,'ref':'x','repo':{'full_name':'o/r'}},'base':{'sha':'b'*40,'ref':'main','repo':{'full_name':'o/r','description':'d'}},'state':'open','changed_files':1,'body':'b'*500})
+ def test_an_unchanged_read_is_free_and_serves_the_kept_body(self):
+  cache=hosted.Cache({});gh=hosted.GitHub('fake-gh',cache)
+  with patch.object(hosted.subprocess,'run',return_value=self.response(200,self.pull())) as run:
+   first=gh.api('repos/o/r/pulls/7')
+  self.assertEqual(run.call_args[0][0][:3],['fake-gh','api','repos/o/r/pulls/7'])
+  self.assertIn('-i',run.call_args[0][0]);self.assertFalse(any(a.startswith('If-None-Match') for a in run.call_args[0][0]))
+  self.assertEqual(first['head']['sha'],'a'*40);self.assertEqual(first['base']['repo']['full_name'],'o/r')
+  self.assertNotIn('body',first,'only what the evidence uses is kept')
+  self.assertEqual(gh.calls,1)
+  kept=hosted.Cache(dict(cache.updates));gh=hosted.GitHub('fake-gh',kept)
+  with patch.object(hosted.subprocess,'run',return_value=self.response(304)) as run:
+   self.assertEqual(gh.api('repos/o/r/pulls/7'),first)
+  self.assertIn('If-None-Match: "v1"',run.call_args[0][0])
+  self.assertEqual(gh.calls,0,'a 304 costs no request')
+  self.assertEqual(kept.updates,{})
+  # A changed resource is a normal, counted read that replaces the entry.
+  with patch.object(hosted.subprocess,'run',return_value=self.response(200,self.pull('c'*40),'"v2"')):
+   self.assertEqual(gh.api('repos/o/r/pulls/7')['head']['sha'],'c'*40)
+  self.assertEqual(gh.calls,1)
+  self.assertEqual(list(kept.updates.values())[0]['etag'],'"v2"')
+ def test_run_and_job_inventories_and_main_are_conditional(self):
+  runs={'total_count':1,'workflow_runs':[{'id':1,'run_attempt':1,'status':'completed','conclusion':'success','head_sha':'a'*40,'head_branch':'main','event':'push','path':'p','repository':{'full_name':'o/r','owner':{}},'pull_requests':[{'number':7,'url':'u'}],'display_title':'x'}]}
+  jobs={'total_count':1,'jobs':[{'id':2,'name':'n','status':'completed','conclusion':'success','html_url':'h','run_id':1,'head_sha':'a'*40,'run_attempt':1,'steps':[{}]}]}
+  for endpoint,body,check in [
+    ('repos/o/r/actions/runs?head_sha='+'a'*40+'&event=push&per_page=100&page=1',runs,lambda r:r['workflow_runs'][0]['pull_requests']==[{'number':7}] and r['total_count']==1 and 'display_title' not in r['workflow_runs'][0]),
+    ('repos/o/r/actions/runs/1/jobs?filter=latest&per_page=100&page=1',jobs,lambda r:r['jobs'][0]['html_url']=='h' and 'steps' not in r['jobs'][0]),
+    ('repos/o/r/branches/main',{'name':'main','commit':{'sha':'a'*40,'url':'u'}},lambda r:r=={'commit':{'sha':'a'*40}})]:
+   with self.subTest(endpoint=endpoint):
+    cache=hosted.Cache({});gh=hosted.GitHub('fake-gh',cache)
+    with patch.object(hosted.subprocess,'run',return_value=self.response(200,json.dumps(body))):
+     self.assertTrue(check(gh.api(endpoint)))
+    with patch.object(hosted.subprocess,'run',return_value=self.response(304)):
+     self.assertTrue(check(hosted.GitHub('fake-gh',hosted.Cache(dict(cache.updates))).api(endpoint)))
+ def test_headers_read_through_a_text_mode_pipe(self):
+  # subprocess text mode turns gh's CRLF header lines into LF.
+  self.assertEqual(hosted.split_response('HTTP/2.0 200 OK\nEtag: "v"\nX: y\n\n{"a":1}'),(200,{'etag':'"v"','x':'y'},'{"a":1}'))
+  self.assertEqual(hosted.split_response('HTTP/2.0 304 Not Modified\r\nEtag: "v"\r\n\r\n')[:2],(304,{'etag':'"v"'}))
+  self.assertEqual(hosted.split_response('{"a":1}'),(None,{},'{"a":1}'))
+ def test_immutable_and_unknown_endpoints_are_not_conditional(self):
+  gh=hosted.GitHub('fake-gh',hosted.Cache({}))
+  for endpoint in ['repos/o/r/pulls/7/files?per_page=100&page=1','repos/o/r/contents/x?ref='+'a'*40,'repos/o/r/compare/a...b']:
+   with patch.object(hosted.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'{}','')) as run:
+    gh.api(endpoint)
+   self.assertNotIn('-i',run.call_args[0][0],endpoint)
+ def test_a_304_without_a_kept_body_and_a_headerless_reply(self):
+  # A 304 the reader did not ask for is not evidence.
+  with patch.object(hosted.subprocess,'run',return_value=self.response(304)):
+   with self.assertRaisesRegex(ValueError,'unavailable'):hosted.GitHub('fake-gh',hosted.Cache({})).api('repos/o/r/pulls/7')
+  # A reply without headers (an older gh, a scripted one) is a plain read.
+  cache=hosted.Cache({})
+  with patch.object(hosted.subprocess,'run',return_value=subprocess.CompletedProcess([],0,self.pull(),'')):
+   self.assertEqual(hosted.GitHub('fake-gh',cache).api('repos/o/r/pulls/7')['state'],'open')
+  self.assertEqual(cache.updates,{},'nothing to validate against later')
+  # A rate-limited conditional read still defers.
+  limited=subprocess.CompletedProcess([],1,'HTTP/2.0 403 Forbidden\r\n\r\n{}','gh: API rate limit exceeded (HTTP 403)')
+  kept=hosted.Cache({'etag:repos/o/r/pulls/7':{'etag':'"v1"','body':{'state':'open'}}})
+  with patch.object(hosted.subprocess,'run',return_value=limited):
+   with self.assertRaisesRegex(ValueError,'rate limit'):hosted.GitHub('fake-gh',kept).api('repos/o/r/pulls/7')
 class RunInventoryPaginationTests(unittest.TestCase):
  def test_filtered_search_limit_and_incomplete_inventory_hold(self):
   for total,rows in [(1001,100),(101,99),(99,100)]:

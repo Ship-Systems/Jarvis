@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Remaining provider transport boundary (#1453)
 
 Tool commands use the confined command bridge, including its no-network policy.

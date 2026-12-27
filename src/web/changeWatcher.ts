@@ -1,4 +1,4 @@
-// Polls the web chat tables and tells SSE clients what changed (spec D4, §5.3).
+// Polls the web chat and inbox tables and tells SSE clients what changed (spec D4, §5.3).
 // Cursors use `>=`, so a row written in the same millisecond as the boundary
 // is never missed. Rows already emitted at the boundary are remembered by
 // (id, timestamp) and not emitted again: the database file is shared with the
@@ -22,7 +22,8 @@ export type WatchEvent =
   | { type: "changed"; thread_id: string }
   | { type: "threads_changed" }
   | { type: "wiki_touch"; path: string; kind: WikiTouch["kind"]; actor: string; at_ms: number }
-  | { type: "wiki_changed" };
+  | { type: "wiki_changed" }
+  | { type: "inbox_changed" };
 
 export interface ChangeWatcherOptions {
   intervalMs?: number;
@@ -63,6 +64,7 @@ export class ChangeWatcher extends EventEmitter {
   private readonly turns: Cursor;
   private readonly threads: Cursor;
   private readonly touches: Cursor;
+  private readonly inbox: Cursor;
   private readonly wikiKey?: () => Promise<string>;
   private readonly wikiIntervalMs: number;
   private lastVersion: number | null = null;
@@ -78,6 +80,7 @@ export class ChangeWatcher extends EventEmitter {
     this.turns = new Cursor(now);
     this.threads = new Cursor(now);
     this.touches = new Cursor(now);
+    this.inbox = new Cursor(now);
     this.wikiKey = opts.wikiKey;
     this.wikiIntervalMs = opts.wikiIntervalMs ?? WIKI_INTERVAL_MS;
   }
@@ -124,12 +127,14 @@ export class ChangeWatcher extends EventEmitter {
     let turnRows: ReturnType<ReadDb["turnsUpdatedSince"]>;
     let threadRows: ReturnType<ReadDb["threadsChangedSince"]>;
     let touchRows: WikiTouch[];
+    let inboxRows: ReturnType<ReadDb["notificationsChangedSince"]>;
     try {
       version = this.db.dataVersion();
       if (version === this.lastVersion) return;
       turnRows = this.db.turnsUpdatedSince(this.turns.value);
       threadRows = this.db.threadsChangedSince(this.threads.value);
       touchRows = this.db.wikiTouchesSince(this.touches.value, TOUCH_BATCH);
+      inboxRows = this.db.notificationsChangedSince(this.inbox.value);
     } catch (err) {
       // A transient read error (e.g. SQLITE_BUSY) must not stop the watcher;
       // leaving lastVersion unchanged retries on the next tick.
@@ -144,6 +149,9 @@ export class ChangeWatcher extends EventEmitter {
     for (const thread_id of changed) this.emit("event", { type: "changed", thread_id } satisfies WatchEvent);
     if (this.threads.fresh(threadRows, (r) => r.id, (r) => r.changed_at).length) {
       this.emit("event", { type: "threads_changed" } satisfies WatchEvent);
+    }
+    if (this.inbox.fresh(inboxRows, (r) => String(r.id), (r) => r.changed_at).length) {
+      this.emit("event", { type: "inbox_changed" } satisfies WatchEvent);
     }
     for (const { path, kind, actor, at_ms } of this.touches.fresh(touchRows, (r) => String(r.id), (r) => r.at_ms)) {
       this.emit("event", { type: "wiki_touch", path, kind, actor, at_ms } satisfies WatchEvent);

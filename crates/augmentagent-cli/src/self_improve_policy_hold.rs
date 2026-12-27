@@ -447,19 +447,10 @@ else: sys.exit(2)
         let mut p = policy();
         p.automerge_enabled = true;
         assert_eq!(reason(Some(&record), 42, "approved-head", &p), None);
+        // Receipt-gated files and the issue author no longer hold (owner delegation).
         p.receipt_gated_file = Some("protected.rs".into());
-        assert_eq!(
-            reason(Some(&record), 42, "approved-head", &p),
-            Some("receipt-required")
-        );
-        p.lgtm_overrides_receipt = Some("1".into());
         assert_eq!(reason(Some(&record), 42, "approved-head", &p), None);
         p.issue_author = "untrusted".into();
-        assert_eq!(
-            reason(Some(&record), 42, "approved-head", &p),
-            Some("author-authorization-required")
-        );
-        p.automerge_authors = Some("untrusted".into());
         assert_eq!(reason(Some(&record), 42, "approved-head", &p), None);
     }
 

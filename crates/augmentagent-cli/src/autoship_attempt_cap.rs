@@ -8,11 +8,15 @@
 //! time an owner cleared a give-up (an issue edit or removing the
 //! `agent-gave-up` label).
 //!
-//! When either cap is reached, productive claims stop at once and the
-//! model-free give-up sweep closes the workflow out: one issue comment, the
-//! `agent-gave-up` label, then retirement, which releases its native sessions
-//! through the ordinary terminal path. The close-out is terminal, never a
-//! hold: nothing here waits on a person.
+//! Never give up (2026-12-15): when either cap is reached, productive claims
+//! stop and the model-free sweep escalates the stuck episode to the owner
+//! once (one issue comment and one owner notice; no `agent-gave-up` label),
+//! then switches the issue to slow repair. The workflow stays queued: each
+//! round waits an exponential backoff (1 h doubling, capped at 24 h) and then
+//! gets one try and a third of the call budget. Progress (a published PR), an
+//! issue edit or an owner readmit ends the episode with a fresh count. Only
+//! owner stops end the work: `autoship-manual`, an owner pause, a closed
+//! issue. Workflows the old close-out retired for a cap are reopened.
 //!
 //! The global budget counts every charged model call in the rolling 24 hours.
 //! While it is spent no productive claim and no new model admission is made;
@@ -38,6 +42,28 @@ pub(crate) const DECOMPOSITION_SPENT_REASON: &str = "observable_decomposition_sp
 pub(crate) const GIVE_UP_ACTION: &str = "give_up";
 /// Reason of the checkpoint a cleared give-up starts again from.
 pub(crate) const CLEARED_REASON: &str = "give_up_cleared";
+/// Refusal and checkpoint reason while a slow-repair round waits.
+pub(crate) const SLOW_REPAIR_REASON: &str = "slow_repair_backoff";
+const SLOW_REPAIR_BASE_MS: i64 = 60 * 60 * 1000;
+/// The longest wait between two slow-repair tries.
+pub(crate) const SLOW_REPAIR_MAX_MS: i64 = 24 * 60 * 60 * 1000;
+/// The wait before slow-repair round `round` (1-based) opens.
+pub(crate) fn slow_repair_backoff(round: u32) -> i64 {
+    SLOW_REPAIR_BASE_MS.saturating_mul(1_i64 << round.saturating_sub(1).min(16)).min(SLOW_REPAIR_MAX_MS)
+}
+/// Reasons the old close-out retired a workflow for; each is reopened.
+fn cap_reason(reason: &str) -> bool {
+    matches!(reason, ATTEMPTS_REASON | CALLS_REASON | DECOMPOSITION_SPENT_REASON)
+}
+/// A stuck issue's slow-repair schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlowRepair {
+    pub rounds: u32,
+    /// Usage counts from here: the current round's budget.
+    pub window_at: i64,
+    /// Productive claims and model admissions wait until then.
+    pub next_at: i64,
+}
 const DECOMPOSED_REASON: &str = "acceptance_decomposed_into_observable_children";
 const CYCLE_KIND: &str = "acceptance_strategy_cycle_exhausted";
 const BLOCKERS: usize = 3;
@@ -49,6 +75,9 @@ pub(super) const SCHEMA: &str = "
         updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS workflow_give_up_clear(
         workflow TEXT PRIMARY KEY REFERENCES workflow(id), cleared_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS workflow_slow_repair(
+        workflow TEXT PRIMARY KEY REFERENCES workflow(id), rounds INTEGER NOT NULL,
+        window_at INTEGER NOT NULL, next_at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS workflow_event_kind_at ON workflow_event(kind,at_ms);
     CREATE INDEX IF NOT EXISTS workflow_event_workflow_kind ON workflow_event(workflow,kind);";
 
@@ -118,6 +147,34 @@ fn cleared_at(conn: &Connection, workflow: &str) -> Result<i64> {
         .unwrap_or(0))
 }
 
+fn read_slow_repair(conn: &Connection, workflow: &str) -> Result<Option<SlowRepair>> {
+    if !table_exists(conn, "workflow_slow_repair")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row("SELECT rounds,window_at,next_at FROM workflow_slow_repair WHERE workflow=?1", [workflow], |r| {
+            Ok(SlowRepair { rounds: r.get::<_, i64>(0)?.clamp(0, i64::from(u32::MAX)) as u32, window_at: r.get(1)?, next_at: r.get(2)? })
+        })
+        .optional()?)
+}
+
+/// Where the current budget starts: the last owner clear, or the current
+/// slow-repair round.
+fn counted_since(conn: &Connection, workflow: &str) -> Result<i64> {
+    let window = read_slow_repair(conn, workflow)?.map_or(0, |r| r.window_at);
+    Ok(cleared_at(conn, workflow)?.max(window))
+}
+
+/// The caps of the current budget: a slow-repair round gets one try and its
+/// share of the call cap.
+fn round_caps(conn: &Connection, workflow: &str, caps: Caps) -> Result<Caps> {
+    Ok(if read_slow_repair(conn, workflow)?.is_some() {
+        Caps { tries: 1, issue_calls: (caps.issue_calls / u64::from(caps.tries.max(1))).max(1), ..caps }
+    } else {
+        caps
+    })
+}
+
 fn in_try(stage: Stage) -> bool {
     matches!(stage, Stage::Build | Stage::Verify | Stage::Review | Stage::Publish | Stage::AwaitChecks | Stage::Merge)
 }
@@ -135,9 +192,10 @@ fn rank(stage: Stage) -> u8 {
     }
 }
 
-/// Durable usage of `workflow` since its last cleared give-up.
+/// Durable usage of `workflow` since its last cleared give-up or the start
+/// of its current slow-repair round.
 pub(crate) fn usage(conn: &Connection, workflow: &str) -> Result<Usage> {
-    let since = cleared_at(conn, workflow)?;
+    let since = counted_since(conn, workflow)?;
     let mut usage = Usage { since_ms: since, ..Usage::default() };
     usage.calls = if since == 0 {
         conn.query_row("SELECT model_calls FROM workflow WHERE id=?1", [workflow], |r| r.get::<_, i64>(0))
@@ -261,15 +319,21 @@ pub(crate) fn global_budget(conn: &Connection, now: i64, cap: u64) -> Result<Glo
     Ok(GlobalModelBudget { used, cap, reopens_at_ms: retry_policy::budget_reopens_at(&charges, now, cap) })
 }
 
-fn give_up_row_exists(conn: &Connection, workflow: &str) -> Result<bool> {
+/// A stuck episode whose escalation has not finished yet.
+fn escalation_pending(conn: &Connection, workflow: &str) -> Result<bool> {
     if !table_exists(conn, "workflow_give_up")? {
         return Ok(false);
     }
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM workflow_give_up WHERE workflow=?1)", [workflow], |r| r.get(0))?)
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_give_up WHERE workflow=?1 AND state NOT IN ('escalated','retired'))",
+        [workflow],
+        |r| r.get(0),
+    )?)
 }
 
 /// Why a NEW model admission for `workflow` is refused, if it is: the global
-/// budget is spent, the issue is given up, or its spend cap is reached.
+/// budget is spent, the issue's escalation is in flight, its slow-repair
+/// round has not opened, or its (round's) spend cap is reached.
 pub(crate) fn admission_refusal(conn: &Connection, workflow: &str, now: i64, caps: Caps) -> Result<Option<String>> {
     let global = global_budget(conn, now, caps.global_calls)?;
     if global.exhausted() {
@@ -281,9 +345,13 @@ pub(crate) fn admission_refusal(conn: &Connection, workflow: &str, now: i64, cap
     if issue_number(workflow).is_none() {
         return Ok(None);
     }
-    if give_up_row_exists(conn, workflow)? {
-        return Ok(Some("issue_given_up: autoship gave up on this issue".into()));
+    if escalation_pending(conn, workflow)? {
+        return Ok(Some("issue_stuck: the stuck escalation to the owner is in flight".into()));
     }
+    if let Some(repair) = read_slow_repair(conn, workflow)?.filter(|r| r.next_at > now) {
+        return Ok(Some(format!("{SLOW_REPAIR_REASON}: slow-repair round {} opens at {}", repair.rounds + 1, repair.next_at)));
+    }
+    let caps = round_caps(conn, workflow, caps)?;
     let usage = usage(conn, workflow)?;
     Ok((usage.calls >= caps.issue_calls).then(|| {
         format!("{CALLS_REASON}: {} of {} model calls spent on this issue", usage.calls, caps.issue_calls)
@@ -302,6 +370,7 @@ pub(crate) fn give_up_reason(conn: &Connection, workflow: &str, checkpoint: &Che
     if checkpoint.next.action == GIVE_UP_ACTION {
         return Ok(Some(checkpoint.next.reason.clone()));
     }
+    let caps = round_caps(conn, workflow, caps)?;
     let usage = usage(conn, workflow)?;
     if usage.calls >= caps.issue_calls {
         return Ok(Some(CALLS_REASON.into()));
@@ -375,6 +444,7 @@ pub(crate) enum GiveUpState {
     Commented,
     Labelled,
     Retired,
+    Escalated,
 }
 impl GiveUpState {
     fn name(self) -> &'static str {
@@ -384,6 +454,7 @@ impl GiveUpState {
             Self::Commented => "commented",
             Self::Labelled => "labelled",
             Self::Retired => "retired",
+            Self::Escalated => "escalated",
         }
     }
     fn parse(raw: &str) -> Result<Self> {
@@ -393,6 +464,7 @@ impl GiveUpState {
             "commented" => Self::Commented,
             "labelled" => Self::Labelled,
             "retired" => Self::Retired,
+            "escalated" => Self::Escalated,
             _ => bail!("unknown give-up state {raw}"),
         })
     }
@@ -431,17 +503,20 @@ pub(crate) fn comment_detail(give_up: &GiveUp, caps: Caps) -> String {
         u.blockers.iter().map(|b| format!("`{b}`")).collect::<Vec<_>>().join(", ")
     };
     format!(
-        "Autoship stopped working on this issue: {why}\n\n\
+        "Autoship is stuck on this issue: {why}\n\n\
          - Tried: {tried}. {} of {} tries used.\n\
          - Last blockers: {blockers}.\n\
          - Model calls spent: {} since the last reset ({} in total; cap {}).\n\n\
-         The workflow is retired and its native sessions are released. Editing the issue or removing the \
-         `agent-gave-up` label puts it back in the pool with a fresh count.\n{}",
+         Autoship has not given up. The issue stays queued in slow repair: one try per round, with the wait \
+         between rounds doubling from 1 hour up to 24 hours. This is the only notice until it makes progress. \
+         Editing the issue (or `augmentagent autopr run --issue {}`) gives it a fresh budget at once; the \
+         `autoship-manual` label, an owner pause or closing the issue stops it.\n{}",
         u.tries(),
         caps.tries,
         u.calls,
         give_up.total_calls,
         caps.issue_calls,
+        give_up.issue,
         comment_marker(give_up)
     )
 }
@@ -508,13 +583,21 @@ impl WorkflowStore {
         let mut due = Vec::new();
         for (id, raw, decided, state) in rows {
             if let (Some(reason), Some(state)) = (decided, state) {
-                if state != GiveUpState::Retired.name() {
-                    due.push((id, reason));
+                // A retired row is the old close-out's; the migration reopens it.
+                if state == GiveUpState::Retired.name() {
+                    continue;
                 }
-                continue;
+                // An unfinished escalation is finished first.
+                if state != GiveUpState::Escalated.name() {
+                    due.push((id, reason));
+                    continue;
+                }
             }
             let checkpoint: Checkpoint = serde_json::from_str(&raw)?;
             if owner_control::read(&self.conn, &id)?.is_some_and(|c| c.paused) {
+                continue;
+            }
+            if read_slow_repair(&self.conn, &id)?.is_some_and(|r| r.next_at > now) {
                 continue;
             }
             if let Some(reason) = give_up_reason(&self.conn, &id, &checkpoint, caps)? {
@@ -562,97 +645,175 @@ impl WorkflowStore {
         Ok(())
     }
 
-    /// Retire a given-up workflow. Terminal: the native owners are queued for
-    /// the ordinary terminal retirement and no lease is held. `false` while a
-    /// lease or an unresolved operation still holds it.
-    pub(crate) fn retire_given_up(&mut self, workflow: &str, now: i64) -> Result<bool> {
+    /// The next slow-repair round of a stuck issue: a fresh one-try budget
+    /// from `now`, opening after the round's backoff. A ladder stop restarts
+    /// from intake. `None` while a lease or an unresolved operation holds it.
+    pub(crate) fn enter_slow_repair(&mut self, workflow: &str, now: i64) -> Result<Option<i64>> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reason: Option<String> =
-            tx.query_row("SELECT reason FROM workflow_give_up WHERE workflow=?1", [workflow], |r| r.get(0)).optional()?;
-        let reason = reason.context("give-up decision missing")?;
         let (raw, leased, generation): (String, i64, i64) = tx.query_row(
             "SELECT checkpoint,lease_until,generation FROM workflow WHERE id=?1",
             [workflow],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let mut checkpoint: Checkpoint = serde_json::from_str(&raw)?;
-        if checkpoint.stage == Stage::Retired {
-            tx.execute("UPDATE workflow_give_up SET state='retired',updated_at=?2 WHERE workflow=?1", params![workflow, now])?;
-            tx.commit()?;
-            return Ok(true);
+        if matches!(checkpoint.stage, Stage::Merged | Stage::Retired) {
+            return Ok(None);
         }
-        ensure!(checkpoint.stage != Stage::Merged, "merged workflow cannot give up");
         let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM operation WHERE workflow=?1 AND receipt IS NULL)", [workflow], |r| r.get(0))?;
         if leased > now || pending || merge_allowance::merge_reconciliation_needed(&tx, workflow)? {
-            return Ok(false);
+            return Ok(None);
         }
-        checkpoint.stage = Stage::Retired;
-        checkpoint.next = NextAction { reason: reason.clone(), action: "complete".into(), eligible_at_ms: 0 };
-        let evidence = format!("give-up:{reason}");
-        if checkpoint.evidence.len() < 128 && !checkpoint.evidence.contains(&evidence) {
-            checkpoint.evidence.push(evidence);
-            checkpoint.evidence.sort();
-        }
-        let raw = serde_json::to_string(&checkpoint)?;
-        tx.execute("UPDATE workflow SET checkpoint=?2,progress_at=?3 WHERE id=?1", params![workflow, raw, now])?;
-        event(&tx, workflow, generation, "checkpoint", &raw, now)?;
+        let rounds = read_slow_repair(&tx, workflow)?.map_or(0, |r| r.rounds).saturating_add(1);
+        let next_at = now.saturating_add(slow_repair_backoff(rounds));
         tx.execute(
-            "UPDATE workflow_native_owner SET retirement_reason=COALESCE(retirement_reason,'terminal_workflow') WHERE workflow=?1 AND retired_at IS NULL",
-            [workflow],
+            "INSERT INTO workflow_slow_repair(workflow,rounds,window_at,next_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(workflow) DO UPDATE SET rounds=excluded.rounds,window_at=excluded.window_at,next_at=excluded.next_at",
+            params![workflow, i64::from(rounds), now, next_at],
         )?;
-        tx.execute("UPDATE workflow_give_up SET state='retired',updated_at=?2 WHERE workflow=?1", params![workflow, now])?;
+        if checkpoint.next.action == GIVE_UP_ACTION {
+            checkpoint.stage = Stage::Intake;
+            checkpoint.evidence.clear();
+            checkpoint.next = NextAction { reason: SLOW_REPAIR_REASON.into(), action: "scope".into(), eligible_at_ms: next_at };
+            let raw = serde_json::to_string(&checkpoint)?;
+            tx.execute("UPDATE workflow SET checkpoint=?2 WHERE id=?1", params![workflow, raw])?;
+            event(&tx, workflow, generation, "checkpoint", &raw, now)?;
+        }
+        event(&tx, workflow, generation, "slow_repair_round", &serde_json::json!({"rounds":rounds,"next_at":next_at}).to_string(), now)?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(next_at))
     }
 
-    /// Given-up workflows of `repository` whose close-out reached the label,
-    /// the ones an issue edit or a label removal can clear.
+    pub(crate) fn slow_repair(&self, workflow: &str) -> Result<Option<SlowRepair>> {
+        read_slow_repair(&self.conn, workflow)
+    }
+
+    /// Escalated episodes of `repository` whose workflow has since made
+    /// progress: it published a PR (or got further).
+    pub(crate) fn progressed_episodes(&self, repository: &str) -> Result<Vec<String>> {
+        if !table_exists(&self.conn, "workflow_give_up")? {
+            return Ok(Vec::new());
+        }
+        let repository = repository.to_ascii_lowercase();
+        let mut q = self.conn.prepare(
+            "SELECT g.workflow,w.checkpoint FROM workflow_give_up g JOIN workflow w ON w.id=g.workflow
+             WHERE instr(g.workflow,?1||'#')=1 AND g.state='escalated' ORDER BY g.decided_at",
+        )?;
+        let rows = q
+            .query_map([repository], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut progressed = Vec::new();
+        for (id, raw) in rows {
+            let checkpoint: Checkpoint = serde_json::from_str(&raw)?;
+            if matches!(checkpoint.stage, Stage::Publish | Stage::AwaitChecks | Stage::Merge | Stage::Merged) {
+                progressed.push(id);
+            }
+        }
+        Ok(progressed)
+    }
+
+    /// Progress ends the stuck episode: its escalation record and slow-repair
+    /// schedule go, and the caps count afresh from `now`.
+    pub(crate) fn end_episode(&mut self, workflow: &str, now: i64) -> Result<bool> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ended = tx.execute("DELETE FROM workflow_give_up WHERE workflow=?1", [workflow])? > 0;
+        if ended {
+            tx.execute("DELETE FROM workflow_slow_repair WHERE workflow=?1", [workflow])?;
+            tx.execute(
+                "INSERT INTO workflow_give_up_clear(workflow,cleared_at) VALUES(?1,?2) ON CONFLICT(workflow) DO UPDATE SET cleared_at=excluded.cleared_at",
+                params![workflow, now],
+            )?;
+            let generation: i64 = tx.query_row("SELECT generation FROM workflow WHERE id=?1", [workflow], |r| r.get(0))?;
+            event(&tx, workflow, generation, "stuck_episode_ended", r#"{"why":"progress"}"#, now)?;
+        }
+        tx.commit()?;
+        Ok(ended)
+    }
+
+    /// Issue workflows of `repository` the old close-out retired for a cap,
+    /// with that reason. Owner-paused ones are left alone.
+    pub(crate) fn retired_for_caps(&self, repository: &str) -> Result<Vec<(String, String)>> {
+        let repository = repository.to_ascii_lowercase();
+        let mut q = self.conn.prepare(
+            "SELECT id,json_extract(checkpoint,'$.next.reason') FROM workflow
+             WHERE instr(id,?1||'#')=1 AND json_extract(checkpoint,'$.stage')='retired' ORDER BY id",
+        )?;
+        let rows = q
+            .query_map([repository], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut retired = Vec::new();
+        for (id, reason) in rows {
+            let Some(reason) = reason.filter(|r| cap_reason(r)) else { continue };
+            if issue_number(&id).is_none() || owner_control::read(&self.conn, &id)?.is_some_and(|c| c.paused) {
+                continue;
+            }
+            retired.push((id, reason));
+        }
+        Ok(retired)
+    }
+
+    /// Escalated episodes of `repository`, the ones an issue edit can clear.
     pub(crate) fn clearable_give_ups(&self, repository: &str) -> Result<Vec<GiveUp>> {
         let repository = repository.to_ascii_lowercase();
         let mut q = self.conn.prepare(
-            "SELECT workflow FROM workflow_give_up WHERE instr(workflow,?1||'#')=1 AND state IN ('labelled','retired') ORDER BY decided_at",
+            "SELECT workflow FROM workflow_give_up WHERE instr(workflow,?1||'#')=1 AND state='escalated' ORDER BY decided_at",
         )?;
         let ids = q.query_map([repository], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         ids.iter().filter_map(|id| read_give_up(&self.conn, id).transpose()).collect()
     }
 
-    /// An owner cleared the give-up: the caps count afresh from `now` and a
-    /// retired give-up starts again from intake, so the picker can take it.
+    /// An owner cleared the stuck episode (an issue edit, a readmit, a run):
+    /// the caps count afresh from `now`, slow repair ends, and a workflow
+    /// retired for a give-up or a cap starts again from intake.
     pub(crate) fn clear_give_up(&mut self, workflow: &str, why: &str, now: i64) -> Result<bool> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reason: Option<String> =
-            tx.query_row("SELECT reason FROM workflow_give_up WHERE workflow=?1", [workflow], |r| r.get(0)).optional()?;
-        let Some(reason) = reason else { return Ok(false) };
-        let (raw, leased, generation): (String, i64, i64) = tx.query_row(
-            "SELECT checkpoint,lease_until,generation FROM workflow WHERE id=?1",
-            [workflow],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        if leased > now {
-            return Ok(false);
-        }
-        let mut checkpoint: Checkpoint = serde_json::from_str(&raw)?;
-        tx.execute("DELETE FROM workflow_give_up WHERE workflow=?1", [workflow])?;
-        tx.execute(
-            "INSERT INTO workflow_give_up_clear(workflow,cleared_at) VALUES(?1,?2) ON CONFLICT(workflow) DO UPDATE SET cleared_at=excluded.cleared_at",
-            params![workflow, now],
-        )?;
-        if checkpoint.stage == Stage::Retired && checkpoint.next.reason == reason {
-            checkpoint.stage = Stage::Intake;
-            checkpoint.evidence.clear();
-            checkpoint.next = NextAction { reason: CLEARED_REASON.into(), action: "scope".into(), eligible_at_ms: now };
-            let raw = serde_json::to_string(&checkpoint)?;
-            tx.execute("UPDATE workflow SET checkpoint=?2,progress_at=?3 WHERE id=?1", params![workflow, raw, now])?;
-            event(&tx, workflow, generation, "checkpoint", &raw, now)?;
-        }
-        event(&tx, workflow, generation, "give_up_cleared", &serde_json::json!({"reason":reason,"why":why}).to_string(), now)?;
+        let cleared = clear_in(&tx, workflow, why, now)?;
         tx.commit()?;
-        Ok(true)
+        Ok(cleared)
     }
 }
 
+/// [`WorkflowStore::clear_give_up`] inside the caller's transaction, so an
+/// owner's `autopr run` reopens the workflow in its admission transaction.
+pub(crate) fn clear_in(tx: &Transaction<'_>, workflow: &str, why: &str, now: i64) -> Result<bool> {
+    let row: Option<String> = if table_exists(tx, "workflow_give_up")? {
+        tx.query_row("SELECT reason FROM workflow_give_up WHERE workflow=?1", [workflow], |r| r.get(0)).optional()?
+    } else {
+        None
+    };
+    let Some((raw, leased, generation)) = tx
+        .query_row("SELECT checkpoint,lease_until,generation FROM workflow WHERE id=?1", [workflow], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if leased > now {
+        return Ok(false);
+    }
+    let mut checkpoint: Checkpoint = serde_json::from_str(&raw)?;
+    let retired_for_cap = checkpoint.stage == Stage::Retired && cap_reason(&checkpoint.next.reason);
+    let Some(reason) = row.or_else(|| retired_for_cap.then(|| checkpoint.next.reason.clone())) else { return Ok(false) };
+    tx.execute("DELETE FROM workflow_give_up WHERE workflow=?1", [workflow])?;
+    tx.execute("DELETE FROM workflow_slow_repair WHERE workflow=?1", [workflow])?;
+    tx.execute(
+        "INSERT INTO workflow_give_up_clear(workflow,cleared_at) VALUES(?1,?2) ON CONFLICT(workflow) DO UPDATE SET cleared_at=excluded.cleared_at",
+        params![workflow, now],
+    )?;
+    if checkpoint.stage == Stage::Retired && checkpoint.next.reason == reason {
+        checkpoint.stage = Stage::Intake;
+        checkpoint.evidence.clear();
+        checkpoint.next = NextAction { reason: CLEARED_REASON.into(), action: "scope".into(), eligible_at_ms: now };
+        let raw = serde_json::to_string(&checkpoint)?;
+        tx.execute("UPDATE workflow SET checkpoint=?2,progress_at=?3 WHERE id=?1", params![workflow, raw, now])?;
+        event(tx, workflow, generation, "checkpoint", &raw, now)?;
+    }
+    event(tx, workflow, generation, "give_up_cleared", &serde_json::json!({"reason":reason,"why":why}).to_string(), now)?;
+    Ok(true)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const ID: &str = "owner/repo#2467";
@@ -760,38 +921,6 @@ mod tests {
         assert!(!productive_claim_refused(&store.conn, "owner/repo#3", &fresh, later, caps).unwrap());
     }
 
-    #[test]
-    fn retirement_is_terminal_releases_native_owners_and_an_owner_clear_restarts_the_count() {
-        let (_dir, mut store) = store();
-        store.register(ID, "branch", binding(), 1).unwrap();
-        let lease = store.claim(ID, "worker", 2, 1_000).unwrap().unwrap();
-        store.register_native_owner(&lease, "/tmp/audit", 2).unwrap();
-        store.charge(&lease, "paid", ResourceCharge { model_calls: 400, tokens: 1, wall_ms: 1 }, 2).unwrap();
-        store.release(&lease, 3).unwrap();
-        let reason = store.give_ups_due("owner/repo", 4, CAPS).unwrap();
-        assert_eq!(reason, vec![(ID.to_owned(), CALLS_REASON.to_owned())]);
-        let decided = store.decide_give_up(ID, CALLS_REASON, Some("request-a"), 5).unwrap();
-        assert_eq!(store.decide_give_up(ID, CALLS_REASON, None, 6).unwrap(), decided, "decided once");
-        assert_eq!(decided.usage.calls, 400);
-        assert!(comment_detail(&decided, CAPS).contains("400 since the last reset"));
-        store.set_give_up_state(ID, GiveUpState::Labelled, 7).unwrap();
-        assert!(store.retire_given_up(ID, 8).unwrap());
-        let retired = store.snapshot(ID).unwrap().unwrap();
-        assert_eq!((retired.checkpoint.stage, retired.checkpoint.next.reason.as_str(), retired.checkpoint.next.action.as_str()),
-            (Stage::Retired, CALLS_REASON, "complete"));
-        assert_eq!(retired.lease_until_ms, 0);
-        assert_eq!(store.pending_native_retirements(9, 16).unwrap().len(), 1, "native sessions are released");
-        assert!(store.give_ups_due("owner/repo", 10, CAPS).unwrap().is_empty(), "closed out once");
-        assert!(store.claim_productive(ID, "next", 11, 100).unwrap().is_none());
-        assert_eq!(store.clearable_give_ups("owner/repo").unwrap().len(), 1);
-        assert!(store.clear_give_up(ID, "label_removed", 12).unwrap());
-        let revived = store.snapshot(ID).unwrap().unwrap();
-        assert_eq!((revived.checkpoint.stage, revived.checkpoint.next.reason.as_str()), (Stage::Intake, CLEARED_REASON));
-        assert_eq!(store.attempt_usage(ID).unwrap(), Usage { since_ms: 12, ..Usage::default() });
-        assert!(store.give_up(ID).unwrap().is_none());
-        assert!(store.claim_productive(ID, "next", 13, 100).unwrap().is_some(), "cleared issue is claimable again");
-    }
-
     /// 2026-11-25 Legion: #1725 rested at build / plan_registered after each
     /// build came back ~9,500 lines over the diff cap and was thrown away. Every
     /// claim re-scoped and rebuilt (17 tries, 68 calls) because the cap only
@@ -829,14 +958,143 @@ mod tests {
         assert_eq!(store.give_ups_due("owner/repo", at + 3, CAPS).unwrap(), vec![(ID.to_owned(), ATTEMPTS_REASON.to_owned())]);
     }
 
+    const HOUR: i64 = 3_600_000;
+    fn cap_reached(store: &mut WorkflowStore, id: &str) {
+        store.register(id, "branch", binding(), 1).unwrap();
+        for k in 0..3 {
+            failed_try(store, id, 10 + k * 10);
+        }
+    }
+    /// The pre-fix close-out: a workflow retired for a cap, with or without
+    /// its give-up row (the row is what the old sweep wrote first).
+    pub(crate) fn retire_legacy(store: &mut WorkflowStore, id: &str, reason: &str, with_row: bool, at: i64) {
+        if with_row {
+            store.decide_give_up(id, reason, Some("request"), at).unwrap();
+            store.set_give_up_state(id, GiveUpState::Labelled, at).unwrap();
+        }
+        let mut cp = store.snapshot(id).unwrap().unwrap().checkpoint;
+        cp.stage = Stage::Retired;
+        cp.next = NextAction { reason: reason.into(), action: "complete".into(), eligible_at_ms: 0 };
+        store.conn.execute("UPDATE workflow SET checkpoint=?2 WHERE id=?1", params![id, serde_json::to_string(&cp).unwrap()]).unwrap();
+        if with_row {
+            store.conn.execute("UPDATE workflow_give_up SET state='retired' WHERE workflow=?1", [id]).unwrap();
+        }
+    }
+
+    /// 2026-12-12..15: #2619 and others were retired for `attempt_cap_reached`
+    /// and never selected again. A reached cap now switches the issue to slow
+    /// repair: it stays in the queue, waits an exponential backoff capped at a
+    /// day, then gets one try per round. The workflow is never retired.
     #[test]
-    fn a_leased_or_mid_operation_workflow_is_not_retired_until_it_drains() {
+    fn the_attempt_cap_switches_to_slow_repair_instead_of_retiring() {
+        assert_eq!((slow_repair_backoff(1), slow_repair_backoff(2), slow_repair_backoff(5)), (HOUR, 2 * HOUR, 16 * HOUR));
+        assert_eq!((slow_repair_backoff(6), slow_repair_backoff(400)), (SLOW_REPAIR_MAX_MS, SLOW_REPAIR_MAX_MS));
+        assert_eq!(SLOW_REPAIR_MAX_MS, 24 * HOUR);
+        let (_dir, mut store) = store();
+        cap_reached(&mut store, ID);
+        assert_eq!(store.give_ups_due("owner/repo", 100, CAPS).unwrap(), vec![(ID.to_owned(), ATTEMPTS_REASON.to_owned())]);
+        store.decide_give_up(ID, ATTEMPTS_REASON, None, 100).unwrap();
+        store.set_give_up_state(ID, GiveUpState::Escalated, 101).unwrap();
+        assert_eq!(store.enter_slow_repair(ID, 102).unwrap(), Some(102 + HOUR));
+        let s = store.snapshot(ID).unwrap().unwrap();
+        assert_ne!(s.checkpoint.stage, Stage::Retired, "a cap never retires the workflow");
+        assert!(store.give_ups_due("owner/repo", 103, CAPS).unwrap().is_empty(), "nothing due while it backs off");
+        assert!(store.claim_productive(ID, "next", 103, 100).unwrap().is_none(), "backing off");
+        assert!(admission_refusal(&store.conn, ID, 103, CAPS).unwrap().unwrap().starts_with(SLOW_REPAIR_REASON));
+        // The round opens: one more try.
+        let at = 102 + HOUR + 1;
+        assert_eq!(admission_refusal(&store.conn, ID, at, CAPS).unwrap(), None);
+        let lease = store.claim_productive(ID, "next", at, 100).unwrap().expect("the round's try");
+        store.release(&lease, at).unwrap();
+        failed_try(&mut store, ID, at + 1);
+        // One try per round: the cap is reached again and the wait doubles.
+        assert_eq!(store.give_ups_due("owner/repo", at + 10, CAPS).unwrap(), vec![(ID.to_owned(), ATTEMPTS_REASON.to_owned())]);
+        assert_eq!(store.enter_slow_repair(ID, at + 10).unwrap(), Some(at + 10 + 2 * HOUR));
+        assert_eq!(store.slow_repair(ID).unwrap().unwrap().rounds, 2);
+        assert_eq!(store.give_up(ID).unwrap().unwrap().state, GiveUpState::Escalated, "the episode keeps its one escalation");
+        // Many rounds later the wait stays capped at a day.
+        for round in 3..12 {
+            let now = 1_000 * HOUR * round;
+            store.enter_slow_repair(ID, now).unwrap();
+        }
+        let repair = store.slow_repair(ID).unwrap().unwrap();
+        assert_eq!(repair.next_at - 1_000 * HOUR * 11, SLOW_REPAIR_MAX_MS);
+    }
+
+    /// A ladder stop (`give_up` action) re-enters from intake on the next
+    /// round instead of sitting at the stop forever. Decomposition into
+    /// observable children still happens at most once per owner reset.
+    #[test]
+    fn a_ladder_stop_restarts_from_intake_and_decomposition_stays_spent() {
+        let (_dir, mut store) = store();
+        store.register(ID, "branch", binding(), 1).unwrap();
+        step(&mut store, ID, Stage::Scope, DECOMPOSED_REASON, 5);
+        let lease = store.claim(ID, "fixture", 6, 1_000).unwrap().unwrap();
+        let mut cp = store.snapshot(ID).unwrap().unwrap().checkpoint;
+        cp.next = NextAction { reason: DECOMPOSITION_SPENT_REASON.into(), action: GIVE_UP_ACTION.into(), eligible_at_ms: 0 };
+        store.checkpoint(&lease, &cp, 6).unwrap();
+        store.release(&lease, 6).unwrap();
+        assert_eq!(store.give_ups_due("owner/repo", 7, CAPS).unwrap(), vec![(ID.to_owned(), DECOMPOSITION_SPENT_REASON.to_owned())]);
+        store.decide_give_up(ID, DECOMPOSITION_SPENT_REASON, None, 7).unwrap();
+        store.set_give_up_state(ID, GiveUpState::Escalated, 7).unwrap();
+        assert_eq!(store.enter_slow_repair(ID, 8).unwrap(), Some(8 + HOUR));
+        let s = store.snapshot(ID).unwrap().unwrap().checkpoint;
+        assert_eq!((s.stage, s.next.action.as_str()), (Stage::Intake, "scope"));
+        assert!(store.give_ups_due("owner/repo", 9 + HOUR, CAPS).unwrap().is_empty());
+        assert!(store.observable_decomposition_spent(ID).unwrap(), "children are never published twice");
+    }
+
+    /// Progress (a published PR) ends the stuck episode: the escalation
+    /// record and the slow-repair schedule go, and the budget is fresh.
+    #[test]
+    fn progress_ends_the_stuck_episode_with_a_fresh_budget() {
+        let (_dir, mut store) = store();
+        cap_reached(&mut store, ID);
+        store.decide_give_up(ID, ATTEMPTS_REASON, None, 100).unwrap();
+        store.set_give_up_state(ID, GiveUpState::Escalated, 100).unwrap();
+        store.enter_slow_repair(ID, 100).unwrap();
+        assert!(store.progressed_episodes("owner/repo").unwrap().is_empty());
+        step(&mut store, ID, Stage::Publish, "published", 200 + HOUR);
+        assert_eq!(store.progressed_episodes("owner/repo").unwrap(), vec![ID.to_owned()]);
+        assert!(store.end_episode(ID, 300 + HOUR).unwrap());
+        assert!(store.give_up(ID).unwrap().is_none() && store.slow_repair(ID).unwrap().is_none());
+        assert_eq!(store.attempt_usage(ID).unwrap().tries(), 0);
+        assert!(store.progressed_episodes("owner/repo").unwrap().is_empty());
+    }
+
+    /// Workflows the old close-out retired for a cap are reopened with a
+    /// fresh budget, with or without their give-up row. Other retirements
+    /// (a closed target, a merge) are not.
+    #[test]
+    fn a_workflow_retired_for_a_cap_is_reopened_with_a_fresh_budget() {
+        for with_row in [true, false] {
+            let (_dir, mut store) = store();
+            cap_reached(&mut store, ID);
+            retire_legacy(&mut store, ID, ATTEMPTS_REASON, with_row, 40);
+            store.register("owner/repo#5", "branch", binding(), 1).unwrap();
+            retire_legacy(&mut store, "owner/repo#5", "target_closed", false, 40);
+            assert!(store.claim_productive(ID, "next", 41, 100).unwrap().is_none());
+            assert_eq!(store.retired_for_caps("owner/repo").unwrap(), vec![(ID.to_owned(), ATTEMPTS_REASON.to_owned())], "with_row={with_row}");
+            assert!(store.clear_give_up(ID, "owner_readmit", 50).unwrap(), "with_row={with_row}");
+            assert!(!store.clear_give_up("owner/repo#5", "owner_readmit", 50).unwrap());
+            let s = store.snapshot(ID).unwrap().unwrap();
+            assert_eq!((s.checkpoint.stage, s.checkpoint.next.reason.as_str()), (Stage::Intake, CLEARED_REASON));
+            assert_eq!(store.attempt_usage(ID).unwrap().tries(), 0);
+            assert!(store.retired_for_caps("owner/repo").unwrap().is_empty());
+            assert!(store.claim_productive(ID, "next", 51, 100).unwrap().is_some(), "selected again");
+            assert_eq!(store.snapshot("owner/repo#5").unwrap().unwrap().checkpoint.stage, Stage::Retired);
+        }
+    }
+
+    #[test]
+    fn a_leased_workflow_enters_slow_repair_once_it_drains() {
         let (_dir, mut store) = store();
         store.register(ID, "branch", binding(), 1).unwrap();
         store.decide_give_up(ID, ATTEMPTS_REASON, None, 2).unwrap();
         let lease = store.claim(ID, "worker", 3, 1_000).unwrap().unwrap();
-        assert!(!store.retire_given_up(ID, 4).unwrap());
+        assert_eq!(store.enter_slow_repair(ID, 4).unwrap(), None);
+        assert!(store.slow_repair(ID).unwrap().is_none());
         store.release(&lease, 5).unwrap();
-        assert!(store.retire_given_up(ID, 6).unwrap());
+        assert_eq!(store.enter_slow_repair(ID, 6).unwrap(), Some(6 + HOUR));
     }
 }

@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Construct verifier corrections from original production source
 
 Implementation owner: the repair agent on #2050, under #1703/#1710/#1943.

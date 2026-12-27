@@ -34,5 +34,8 @@ pub(super) fn delay(path: &Path, now: i64, ordinary: std::time::Duration) -> Res
         value.schema_version == 1 && value.reason_code == REASON) else { return Ok(ordinary); };
     // A backwards wall-clock adjustment must not postpone readiness forever.
     let remaining = observation.next_observation_at_ms.saturating_sub(now).clamp(0, OBSERVATION_MS);
-    Ok(ordinary.min(std::time::Duration::from_millis(remaining as u64)))
+    // #2642: the observation cadence, not the ordinary interval. A long
+    // interval re-checks sooner; a short one (30 s) no longer re-runs a
+    // host-wide readiness block on every tick.
+    Ok(std::time::Duration::from_millis(remaining as u64))
 }

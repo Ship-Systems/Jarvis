@@ -140,6 +140,7 @@ fn env_days(key: &str, default: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
 
     fn line(ts: &str, tool: &str) -> String {
@@ -254,6 +255,7 @@ mod tests {
 
     #[test]
     fn the_two_logs_have_the_windows_the_owner_asked_for() {
+        let _env = test_env_lock();
         for (key, expect) in [
             ("AUGMENTAGENT_TOOL_AUDIT_RETENTION_DAYS", 14u32),
             ("AUGMENTAGENT_TOKEN_USAGE_RETENTION_DAYS", 90),

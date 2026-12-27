@@ -120,3 +120,31 @@ async fn unrelated_error_before_midnight_charges_the_actual_attempt_day() {
     let base = fixture_base() + chrono::Duration::hours(11) + chrono::Duration::minutes(45);
     assert_eq!(assert_unrelated_error_accounting(base).await, utc_day_of(base) + 1);
 }
+
+/// #2642: the production worker ticks every 30 s. A host-wide readiness
+/// block (expired provider credentials) must be re-observed on the
+/// five-minute readiness cadence, not on every 30-second tick.
+#[tokio::test(start_paused = true)]
+async fn readiness_block_backs_off_a_short_interval_to_the_observation_cadence() {
+    let state = tempfile::tempdir().unwrap();
+    let start = tokio::time::Instant::now();
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let observed = times.clone();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let done = stop.clone();
+    let mut worker = worker(state.path(), start, fixture_base());
+    worker.interval = std::time::Duration::from_secs(30);
+    let run = worker.run_builds(stop, move || {
+        let mut times = observed.lock().unwrap();
+        times.push(start.elapsed().as_secs());
+        let last = times.len() == 4;
+        let done = done.clone();
+        async move { if last { done.cancel(); } Err(blocked()) }
+    });
+    tokio::select! {
+        result = run => result.unwrap(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(1200)) => {},
+    }
+    let times = times.lock().unwrap();
+    assert!(times.windows(2).all(|t| t[1] - t[0] == 300), "readiness was re-checked on every short tick: {times:?}");
+}
