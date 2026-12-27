@@ -171,39 +171,6 @@ pub fn classify_outbound(
 /// both turn a stored `receivedAt` into the "only replies after this" cutoff,
 /// and both map a `0` (unknown) result to `i64::MAX` so an unparseable date
 /// never over-retires. Do not add a second date parser.
-/// Returns the newest owner reply after the inbound message. Provider ordering
-/// is not trusted, and unparseable dates do not qualify.
-pub fn owner_replied_on_thread(
-    messages: &[Email],
-    owner_addresses: &[String],
-    inbound_ms: i64,
-) -> Option<i64> {
-    let mut newest_owner_reply: Option<i64> = None;
-
-    for message in messages {
-        let timestamp = parse_rfc2822_or_ms(&message.date);
-        if timestamp <= inbound_ms {
-            continue;
-        }
-        let sender = bare_address(&message.from);
-        if owner_addresses.iter().any(|owner| {
-            !owner.trim().is_empty() && bare_address(owner).eq_ignore_ascii_case(sender)
-        }) {
-            newest_owner_reply = Some(newest_owner_reply.map_or(timestamp, |newest| newest.max(timestamp)));
-        }
-    }
-
-    newest_owner_reply
-}
-
-fn bare_address(value: &str) -> &str {
-    value
-        .rsplit_once('<')
-        .and_then(|(_, rest)| rest.strip_suffix('>'))
-        .unwrap_or(value)
-        .trim()
-}
-
 /// Every address in a sent message's To and Cc, as bare lowercase emails.
 /// Quoted display names keep their commas (`"Doe, Jane" <j@x>`).
 pub fn sent_recipient_addresses(email: &augmentagent_store::Email) -> Vec<String> {
@@ -585,6 +552,39 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     let y = y + if m <= 2 { 1 } else { 0 };
     (y as i32, m as u32, d as u32)
+}
+
+/// Returns the newest owner reply after the inbound message. Provider ordering
+/// is not trusted, and unparseable dates do not qualify.
+pub fn owner_replied_on_thread(
+    messages: &[Email],
+    owner_addresses: &[String],
+    inbound_ms: i64,
+) -> Option<i64> {
+    let mut newest_owner_reply: Option<i64> = None;
+
+    for message in messages {
+        let timestamp = parse_rfc2822_or_ms(&message.date);
+        if timestamp <= inbound_ms {
+            continue;
+        }
+        let sender = bare_address(&message.from);
+        if owner_addresses.iter().any(|owner| {
+            !owner.trim().is_empty() && bare_address(owner).eq_ignore_ascii_case(sender)
+        }) {
+            newest_owner_reply = Some(newest_owner_reply.map_or(timestamp, |newest| newest.max(timestamp)));
+        }
+    }
+
+    newest_owner_reply
+}
+
+fn bare_address(value: &str) -> &str {
+    value
+        .rsplit_once('<')
+        .and_then(|(_, rest)| rest.strip_suffix('>'))
+        .unwrap_or(value)
+        .trim()
 }
 
 #[cfg(test)]
