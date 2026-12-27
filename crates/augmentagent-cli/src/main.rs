@@ -29,6 +29,7 @@ mod yolo_isolation_tests;
 #[cfg(test)]
 mod yolo_acceptance_tests;
 mod composio_auth_tool;
+mod calendar_lookup;
 mod calendar_rsvp;
 mod calendar_reschedule;
 mod calendar_repeat;
@@ -16009,7 +16010,7 @@ impl ReplyApprover {
         // LinkedIn has no server-side draft to swap — we just regenerate
         // text, update the action row, and re-post the card.
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -16112,7 +16113,7 @@ impl ReplyApprover {
         action: augmentagent_store::ActionWithEmail,
     ) -> ApprovalActionOutcome {
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -16362,7 +16363,7 @@ impl ReplyApprover {
         // text, update the action row in place, and let the broker re-post the
         // card. Mirrors `revise_discord` / `revise_linkedin`.
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -16469,7 +16470,7 @@ impl ReplyApprover {
         action: augmentagent_store::ActionWithEmail,
     ) -> ApprovalActionOutcome {
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -16614,7 +16615,7 @@ impl ReplyApprover {
         action: augmentagent_store::ActionWithEmail,
     ) -> ApprovalActionOutcome {
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -17752,7 +17753,7 @@ impl ReplyApprover {
         };
 
         // 1. Generate revised draft via reasoner.
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
