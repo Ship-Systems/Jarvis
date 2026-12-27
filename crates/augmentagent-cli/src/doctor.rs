@@ -245,6 +245,7 @@ pub async fn run(
     findings.push(check_handoff_journals());
     // 16. build VM — Codex cargo/npm/npx runner readiness (#1041)
     findings.push(check_build_vm());
+    findings.push(check_command_confinement());
     // 17. build scratch — admission-limit validity and capacity (#1092)
     findings.push(check_build_scratch());
     findings.push(check_disk_filesystems());
@@ -365,6 +366,61 @@ fn check_provider_supervision() -> Finding {
         _ => false,
     };
     provider_supervision_finding(os, process_evidence)
+}
+
+/// Guarded command tools run through `scripts/codex-command-sandbox.py`, which
+/// refuses to start without Landlock ABI 6 and libseccomp. Say so up front
+/// (#1251) and never suggest running without it.
+fn command_confinement_finding(os: &str, landlock_abi: Option<u32>, seccomp: bool) -> Finding {
+    const NAME: &str = "command_confinement";
+    const REQUIRED_ABI: u32 = 6;
+    if os != "linux" {
+        return Finding::error(
+            NAME,
+            "no supported command confinement backend on this host; guarded command tools fail closed (#1251)",
+            None,
+        );
+    }
+    let mut missing = Vec::new();
+    match landlock_abi {
+        Some(abi) if abi >= REQUIRED_ABI => {}
+        Some(abi) => missing.push(format!("Landlock ABI {abi} is older than the required {REQUIRED_ABI}")),
+        None => missing.push("Landlock is unavailable".to_string()),
+    }
+    if !seccomp {
+        missing.push("libseccomp.so.2 cannot be loaded".to_string());
+    }
+    if missing.is_empty() {
+        let abi = landlock_abi.unwrap_or(REQUIRED_ABI);
+        return Finding::ok(NAME, format!("landlock+seccomp available (Landlock ABI {abi})"));
+    }
+    Finding::error(
+        NAME,
+        format!("guarded command tools fail closed: {}", missing.join("; ")),
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn check_command_confinement() -> Finding {
+    // landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) returns
+    // the ABI and changes nothing. Same syscall number on every architecture.
+    let abi = unsafe {
+        libc::syscall(444, std::ptr::null::<libc::c_void>(), 0usize, 1u32)
+    };
+    let seccomp = unsafe {
+        let handle = libc::dlopen(c"libseccomp.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if !handle.is_null() {
+            libc::dlclose(handle);
+        }
+        !handle.is_null()
+    };
+    command_confinement_finding("linux", u32::try_from(abi).ok().filter(|abi| *abi > 0), seccomp)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_command_confinement() -> Finding {
+    command_confinement_finding(std::env::consts::OS, None, false)
 }
 
 async fn check_sqlite_open() -> Finding {
@@ -2684,6 +2740,53 @@ mod tests {
     #[test]
     fn provider_supervision_is_available_on_this_mac() {
         assert_eq!(check_provider_supervision().severity, Severity::Ok);
+    }
+
+    #[test]
+    fn command_confinement_finding_covers_every_backend_state() {
+        let ready = command_confinement_finding("linux", Some(6), true);
+        assert_eq!(ready.name, "command_confinement");
+        assert_eq!(ready.severity, Severity::Ok);
+        assert!(ready.message.contains("landlock+seccomp"), "{}", ready.message);
+        assert!(ready.message.contains("ABI 6"), "{}", ready.message);
+        assert_eq!(command_confinement_finding("linux", Some(7), true).severity, Severity::Ok);
+
+        for (abi, seccomp, named) in [
+            (Some(5), true, vec!["Landlock ABI 5"]),
+            (None, true, vec!["Landlock is unavailable"]),
+            (Some(6), false, vec!["libseccomp"]),
+            (None, false, vec!["Landlock is unavailable", "libseccomp"]),
+        ] {
+            let finding = command_confinement_finding("linux", abi, seccomp);
+            assert_eq!(finding.severity, Severity::Error);
+            assert!(finding.message.contains("fail closed"), "{}", finding.message);
+            for part in named {
+                assert!(finding.message.contains(part), "{}", finding.message);
+            }
+            assert_eq!(finding.message.contains("libseccomp"), !seccomp, "{}", finding.message);
+        }
+    }
+
+    #[test]
+    fn command_confinement_finding_on_macos_fails_closed_without_bypass_hints() {
+        for os in ["macos", "windows"] {
+            // Even claimed Linux facts cannot make another OS ready.
+            let finding = command_confinement_finding(os, Some(6), true);
+            assert_eq!(finding.severity, Severity::Error);
+            assert!(finding.message.contains("#1251"));
+            assert!(finding.message.contains("fail closed"));
+            let text = format!("{} {}", finding.message, finding.suggested_cmd.unwrap_or_default())
+                .to_lowercase();
+            for hint in ["disable", "unsandboxed", "on the host", "bypass"] {
+                assert!(!text.contains(hint), "{text}");
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn command_confinement_check_reports_an_error_off_linux() {
+        assert_eq!(check_command_confinement().severity, Severity::Error);
     }
 
     #[test]
