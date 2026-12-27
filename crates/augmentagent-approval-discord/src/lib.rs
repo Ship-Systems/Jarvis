@@ -297,6 +297,23 @@ pub trait ApprovalBroker: Send + Sync {
         reason: &str,
     ) -> Result<(), ApprovalError>;
 
+    /// [`Self::post_flag_notice`] for a caller that retries (#3670). `key`
+    /// names the notice durably: however often it is retried, the dashboard
+    /// Inbox gets one entry. `Ok` means a surface other than the Inbox
+    /// accepted it; with no such surface this is an error, not a success.
+    async fn post_notice_once(
+        &self,
+        key: &str,
+        email: &Email,
+        reason: &str,
+    ) -> Result<(), ApprovalError> {
+        let _ = key;
+        if !self.is_available() || !self.can_post_notices() {
+            return Err(ApprovalError::NotReady);
+        }
+        self.post_flag_notice(email, reason).await
+    }
+
     /// Post a heartbeat card with owner controls. Brokers that do not expose
     /// Discord controls retain the plain notice fallback.
     async fn post_heartbeat_notice(
@@ -439,6 +456,14 @@ pub struct NoopBroker;
 
 #[async_trait]
 impl ApprovalBroker for NoopBroker {
+    /// Nothing is delivered, so a caller that retries must not stop here
+    /// (#3670). The post calls still return `Ok` for everyone else.
+    fn is_available(&self) -> bool {
+        false
+    }
+    fn can_post_notices(&self) -> bool {
+        false
+    }
     async fn post_approval(
         &self,
         _: &str,
@@ -460,6 +485,58 @@ impl ApprovalBroker for NoopBroker {
 #[cfg(test)]
 mod approval_broker_tests {
     use super::*;
+
+    fn notice() -> Email {
+        Email {
+            attachments: Vec::new(),
+            to: String::new(),
+            cc: String::new(),
+            message_id: "follow_up:1".into(),
+            thread_id: None,
+            from: "Robin".into(),
+            subject: "No reply yet".into(),
+            body: String::new(),
+            date: String::new(),
+            account_entity_id: None,
+            platform: "proactive".into(),
+            kind: "notice".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn noop_broker_is_not_available() {
+        assert!(!NoopBroker.is_available());
+        assert!(!NoopBroker.can_post_notices());
+        let error = NoopBroker.post_notice_once("k", &notice(), "r").await;
+        assert!(matches!(error, Err(ApprovalError::NotReady)));
+        // Existing callers still see their posts succeed.
+        assert!(NoopBroker.post_flag_notice(&notice(), "r").await.is_ok());
+        assert!(NoopBroker.post_approval("a", &notice(), "d").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn surfaces_that_are_all_unavailable_are_not_available() {
+        use crate::sync::MultiSurfaceBroker;
+        struct Up;
+        #[async_trait]
+        impl ApprovalBroker for Up {
+            async fn post_approval(&self, _: &str, _: &Email, _: &str) -> Result<(), ApprovalError> {
+                Ok(())
+            }
+            async fn post_flag_notice(&self, _: &Email, _: &str) -> Result<(), ApprovalError> {
+                Ok(())
+            }
+        }
+        let down = MultiSurfaceBroker::new(vec![("discord", std::sync::Arc::new(NoopBroker))]);
+        assert!(!down.is_available() && !down.can_post_notices());
+        assert!(down.post_notice_once("k", &notice(), "r").await.is_err());
+        let up = MultiSurfaceBroker::new(vec![
+            ("discord", std::sync::Arc::new(NoopBroker)),
+            ("slack", std::sync::Arc::new(Up)),
+        ]);
+        assert!(up.is_available() && up.can_post_notices());
+        assert!(up.post_notice_once("k", &notice(), "r").await.is_ok());
+    }
 
     #[tokio::test]
     async fn post_owner_dm_default_is_unsupported() {
