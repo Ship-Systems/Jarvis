@@ -2130,13 +2130,23 @@ router.post("/api/resume", resumeUpload.single("resume"), (req, res) => {
     child.kill("SIGKILL");
   }, 180_000);
 
-  child.on("close", (code) => {
+  // A child that cannot start emits `error` and then `close`; only the first may
+  // answer, or the second throws ERR_HTTP_HEADERS_SENT and kills the server.
+  let settled = false;
+  const settle = (): boolean => {
+    if (settled) return false;
+    settled = true;
     clearTimeout(timeout);
     try {
       fs.unlinkSync(finalPath);
     } catch {
       /* best-effort cleanup */
     }
+    return true;
+  };
+
+  child.on("close", (code) => {
+    if (!settle()) return;
 
     if (code !== 0) {
       res.status(500).json({ ok: false, code, stderr, stdout });
@@ -2155,8 +2165,8 @@ router.post("/api/resume", resumeUpload.single("resume"), (req, res) => {
   });
 
   child.on("error", (e) => {
-    clearTimeout(timeout);
-    res.status(500).json({ ok: false, error: e.message });
+    if (!settle()) return;
+    res.status(500).json({ ok: false, error: `could not start the augmentagent CLI: ${e.message}` });
   });
 });
 

@@ -39,6 +39,11 @@
     </section>
   </div>
 
+  <section class="j-card" id="notes">
+    <h2 class="j-section" style="padding:0">Notes</h2>
+    <% if (notes) { %><div class="j-prose text-sm"><%- notes %></div><% } else { %><p class="text-sm text-j-faint">No notes yet.</p><% } %>
+  </section>
+
   <div class="grid gap-4 md:grid-cols-2">
     <section class="j-card">
       <h2 class="j-section" style="padding:0">Identities</h2>
