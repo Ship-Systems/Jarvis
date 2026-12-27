@@ -288,12 +288,7 @@ impl IdentityIndex {
                 Ok((fm, name)) if fm.redirect.is_none()
                     && !matches!(fm.status.as_deref(), Some("draft" | "deprecated"))
                     && matches!(fm.kind.as_deref(), None | Some("person")) => {
-                    let household = fm.household.iter().map(|s| page_slug(s)).collect();
-                    let keys = fm.identities.keys();
-                    people.push(PersonPage {
-                        slug, path, identities: fm.identities, close: fm.close,
-                        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, keys,
-                    })
+                    people.push(person_page(slug, path, fm, name))
                 }
                 Ok(_) => {}
                 Err(e) => warn!(path = %path.display(), error = %e, "skipping page with bad front-matter"),
@@ -387,6 +382,24 @@ impl IdentityIndex {
             })
             .collect()
     }
+}
+
+fn person_page(slug: String, path: PathBuf, fm: FrontMatter, name: Option<String>) -> PersonPage {
+    let household = fm.household.iter().map(|s| page_slug(s)).collect();
+    let keys = fm.identities.keys();
+    PersonPage {
+        slug, path, identities: fm.identities, close: fm.close,
+        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, keys,
+    }
+}
+
+/// Read one page outside `people/` as a person: `about/me.md`, which
+/// describes the owner. `None` when it is missing or its front matter does
+/// not parse.
+pub fn read_person_page(path: &Path) -> Option<PersonPage> {
+    let slug = path.file_stem()?.to_str()?.to_string();
+    let (fm, name) = parse_front_matter(path).ok()?;
+    Some(person_page(slug, path.to_path_buf(), fm, name))
 }
 
 /// A `household:` entry as written by hand: `sam-doe`, `[[sam-doe]]` and

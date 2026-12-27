@@ -20,6 +20,8 @@ pub mod outlook_outbound;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
 pub mod prefilter;
+// #1451 — no phone number leaves without a record of whose it is.
+pub mod provenance;
 pub mod scheduled;
 // #1833 D12 — Gmail-direct sender authentication.
 pub mod sender_auth;
