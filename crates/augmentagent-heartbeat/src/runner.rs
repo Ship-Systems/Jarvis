@@ -244,6 +244,13 @@ enum CallError {
 /// eligible rather than guessed at.
 fn important_contacts(root: &Path, default_cadence_days: i64) -> Result<Vec<WarmTouchContact>> {
     let people = root.join("people");
+    let logged: HashMap<String, i64> = augmentagent_wiki::crm_contacts::load_contacts(&people)
+        .into_iter()
+        .filter_map(|c| {
+            let at = c.last_interaction?.and_hms_opt(0, 0, 0)?;
+            Some((c.slug, at.and_utc().timestamp_millis()))
+        })
+        .collect();
     let mut contacts = Vec::new();
     for entry in std::fs::read_dir(people)? {
         let entry = entry?;
@@ -286,6 +293,7 @@ fn important_contacts(root: &Path, default_cadence_days: i64) -> Result<Vec<Warm
         contacts.push(WarmTouchContact {
             slug: slug.to_string(),
             cadence_days,
+            last_logged_ms: logged.get(slug).copied(),
         });
     }
     Ok(contacts)
@@ -553,7 +561,7 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
                 &self.wiki_root,
                 self.config.relationship_gap_default_cadence_days,
             ) {
-                if self.store.refresh_warm_touch(&contacts).is_ok() {
+                if self.store.refresh_warm_touch(&contacts, now_ms).is_ok() {
                     candidates.extend(sweep::relationship_gaps(
                         &self.store,
                         window,
@@ -1078,6 +1086,38 @@ mod tests {
         broker: Arc<RecordingBroker>,
         clock: Arc<FixedClock>,
         runner: HeartbeatRunner<ScriptedReasoner>,
+    }
+
+    /// #3664 — the page's own log counts as contact, read by the wiki parser.
+    #[test]
+    fn important_contacts_carry_their_newest_logged_interaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = dir.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        let page = |slug: &str, close: &str, log: &str| {
+            std::fs::write(
+                people.join(format!("{slug}.md")),
+                format!("---\nkind: person\nclose: {close}\n---\n\n# {slug}\n{log}"),
+            )
+            .unwrap();
+        };
+        page("robin", "true", "\n## Interactions\n\n- 2026-01-05: call\n- 2026-02-10: coffee\n");
+        page("casey", "true", "");
+        page("avery", "false", "\n## Interactions\n\n- 2026-02-10: coffee\n");
+        let mut got = important_contacts(dir.path(), 30).unwrap();
+        got.sort_by(|a, b| a.slug.cmp(&b.slug));
+        let feb_10 = Utc.with_ymd_and_hms(2026, 2, 10, 0, 0, 0).unwrap();
+        let got: Vec<_> = got
+            .into_iter()
+            .map(|c| (c.slug, c.last_logged_ms))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("casey".to_string(), None),
+                ("robin".to_string(), Some(feb_10.timestamp_millis())),
+            ]
+        );
     }
 
     fn config() -> HeartbeatConfig {
