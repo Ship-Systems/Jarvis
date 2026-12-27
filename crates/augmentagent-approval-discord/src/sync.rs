@@ -172,6 +172,10 @@ impl ApprovalActionHandler for SyncingActionHandler {
         let out = deciding(self.origin, self.inner.back_to_queue(action_id)).await;
         self.synced(action_id, out).await
     }
+    // Not a decision: nothing about the action changes, so no card is redrawn.
+    async fn save_feedback_rule(&self, action_id: &str) -> Result<String, String> {
+        self.inner.save_feedback_rule(action_id).await
+    }
     async fn recompose(&self, action_id: &str) -> ApprovalActionOutcome {
         let out = deciding(self.origin, self.inner.recompose(action_id)).await;
         self.synced(action_id, out).await

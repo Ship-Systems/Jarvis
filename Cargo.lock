@@ -850,6 +850,7 @@ dependencies = [
  "augmentagent-auth",
  "augmentagent-channel-core",
  "augmentagent-store",
+ "augmentagent-wiki",
  "chrono",
  "reqwest",
  "serde",

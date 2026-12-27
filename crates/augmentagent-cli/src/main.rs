@@ -6,6 +6,7 @@ mod crm_cmd;
 mod crm_enrich;
 mod wiki_graph_memory;
 mod team_coverage;
+mod owner_rule_save;
 // #2284 — cross-channel owner-reply rule of the stale-approval sweep.
 mod owner_reply_sweep;
 mod linkedin_archive;
@@ -13029,25 +13030,35 @@ fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
     format!("{}{prompt}", now_awareness_line())
 }
 
-fn owner_rules_block(wiki_root: &std::path::Path) -> Option<String> {
-    // "Writing style preferences" = how drafts read; "Agent behavior rules"
-    // = how turns are conducted (deliverable placement, routing). The split
-    // is documented in schema/wiki-ask.md's durable-facts pass.
-    const SECTIONS: [&str; 2] = ["Writing style preferences", "Agent behavior rules"];
+/// "Writing style preferences" = how drafts read; "Agent behavior rules" =
+/// how turns are conducted (deliverable placement, routing). The split is
+/// documented in schema/wiki-ask.md's durable-facts pass.
+const OWNER_RULE_SECTIONS: [&str; 2] = [WRITING_RULES_SECTION, "Agent behavior rules"];
+const WRITING_RULES_SECTION: &str = "Writing style preferences";
 
-    let me = std::fs::read_to_string(wiki_root.join("about").join("me.md")).ok()?;
-    let sections: Vec<(&str, &str)> = SECTIONS
-        .iter()
+/// The non-empty owner-rule sections of `about/me.md`.
+fn owner_rule_sections(me: &str) -> Vec<(&'static str, &str)> {
+    OWNER_RULE_SECTIONS
+        .into_iter()
         .filter_map(|sec| {
-            let body = extract_md_section(&me, sec)?.trim();
-            (!body.is_empty()).then_some((*sec, body))
+            let body = extract_md_section(me, sec)?.trim();
+            (!body.is_empty()).then_some((sec, body))
         })
-        .collect();
+        .collect()
+}
+
+fn render_owner_rules(sec: &str, body: &str) -> String {
+    format!("### {sec}\n{body}\n\n")
+}
+
+fn owner_rules_block(wiki_root: &std::path::Path) -> Option<String> {
+    let me = std::fs::read_to_string(wiki_root.join("about").join("me.md")).ok()?;
+    let sections = owner_rule_sections(&me);
     if sections.is_empty() {
         return None;
     }
 
-    let rendered = |sec: &str, body: &str| format!("### {sec}\n{body}\n\n");
+    let rendered = render_owner_rules;
     // CHARACTERS, not bytes. The cap is named and documented in characters,
     // and `str::len()` counts UTF-8 bytes — so an owner writing accented
     // words, curly quotes or emoji had their rules cut thousands of
@@ -16851,6 +16862,10 @@ impl ApprovalActionHandler for ReplyApprover {
         self.audited(action_id, "back_to_queue", self.run_back_to_queue(action_id)).await
     }
 
+    async fn save_feedback_rule(&self, action_id: &str) -> std::result::Result<String, String> {
+        owner_rule_save::save(&self.store, self.wiki_root.as_deref(), action_id)
+    }
+
     async fn recompose(&self, action_id: &str) -> ApprovalActionOutcome {
         self.audited(action_id, "recompose", self.run_recompose(action_id)).await
     }
@@ -19350,6 +19365,7 @@ fn build_socialapi_dm_channel(
         config: SocialApiDmConfig {
             dry_run,
             wiki_root: cli.wiki_dir.clone(),
+            wiki_schema: resolve_wiki_schema(cli),
             skill_dir: socialapi_triage_skill_dir(cli),
         },
     });

@@ -1,15 +1,15 @@
-//! Thin async wrapper over `scripts/meetup-events.mjs` (Node). Precedent:
+//! Thin async wrapper over the Meetup readers in `scripts/` (Node). Precedent:
 //! `crates/augmentagent-cli/src/invoice.rs` shelling out to Python.
 //!
-//! The mjs script speaks Meetup's public GraphQL (`meetup.com/gql2`) via
-//! persisted-query sha256 hashes — no auth. Those hashes are tied to Meetup's
-//! frontend bundle: when Meetup ships a new bundle the script exits 2
-//! (`PersistedQueryNotFound`). We then retry through
-//! `scripts/meetup-events-ssr.mjs`, which reads the same events out of the
-//! server-rendered page and emits the same JSON — the fallback
-//! `scripts/wix-events-sync.mjs` already uses. Only when that also fails do we
-//! surface the non-fatal `MeetupError::StalePersistedQuery`, so a rotated hash
-//! costs a degraded event list rather than zero events.
+//! `scripts/meetup-events-ssr.mjs` reads a group's events out of the
+//! server-rendered page and is the source (#1389). It returns the ~10-12
+//! events the page shows, with no auth and nothing to refresh.
+//!
+//! `scripts/meetup-events.mjs` speaks Meetup's GraphQL through persisted-query
+//! hashes that rot with every frontend release (exit 2,
+//! `PersistedQueryNotFound`). It is kept behind [`GRAPHQL_ENV`], off by
+//! default. With it on, a stale hash falls back to the page reader, and only
+//! when that fails too is [`MeetupError::StalePersistedQuery`] returned.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -78,9 +78,12 @@ struct MeetupCliOut {
     events: Vec<MeetupEvent>,
 }
 
-/// Resolves + invokes `node scripts/meetup-events.mjs`, with
-/// `scripts/meetup-events-ssr.mjs` as the stale-hash fallback.
+/// `1`, `true` or `on` tries the persisted-query GraphQL client first.
+pub const GRAPHQL_ENV: &str = "AUGMENTAGENT_MEETUP_GRAPHQL";
+
+/// Resolves + invokes the Meetup scripts with `node`.
 pub struct MeetupClient {
+    graphql: bool,
     node_bin: String,
     script: PathBuf,
     ssr_script: PathBuf,
@@ -95,21 +98,26 @@ impl MeetupClient {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "node".to_string());
+        let graphql = std::env::var(GRAPHQL_ENV)
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
         Self {
+            graphql,
             node_bin,
             script: repo_root.join("scripts/meetup-events.mjs"),
             ssr_script: repo_root.join("scripts/meetup-events-ssr.mjs"),
         }
     }
 
-    /// Fetch up to `limit` upcoming events for `urlname` (the group slug).
-    /// A rotated persisted-query hash falls back to the SSR reader, which
-    /// returns only the ~10-12 events the page renders — degraded, not empty.
+    /// Fetch up to `limit` upcoming events for `urlname` (the group slug), at
+    /// most the ~10-12 the group's page renders.
     pub async fn upcoming_events(
         &self,
         urlname: &str,
         limit: usize,
     ) -> Result<Vec<MeetupEvent>, MeetupError> {
+        if !self.graphql {
+            return self.run_script(&self.ssr_script, urlname, limit).await;
+        }
         match self.run_script(&self.script, urlname, limit).await {
             Err(MeetupError::StalePersistedQuery(_)) => {
                 warn!(
@@ -180,7 +188,7 @@ mod tests {
     const SSR_PAYLOAD: &str = r#"{
         "urlname": "ai-philly",
         "kind": "upcoming",
-        "totalCount": 1,
+        "totalCount": null,
         "count": 1,
         "events": [{
             "id": "315721664",
@@ -215,10 +223,32 @@ mod tests {
         dir
     }
 
+    /// A client with the GraphQL switch set, whatever the environment says.
+    fn client(repo: &TempDir, graphql: bool) -> MeetupClient {
+        MeetupClient { graphql, ..MeetupClient::new(repo.path()) }
+    }
+
+    /// #1389 — the page reader answers on its own: no GraphQL process, so no
+    /// stale-hash warning on every lookup.
+    #[tokio::test]
+    async fn ssr_primary_never_spawns_graphql() {
+        let repo = repo_with_scripts(SENTINEL_STUB, &print_stub(SSR_PAYLOAD));
+        let events = client(&repo, false).upcoming_events("ai-philly", 8).await.expect("page reader");
+        assert_eq!(events.len(), 1);
+        assert!(!repo.path().join("scripts/ssr-invoked").exists(), "the GraphQL script ran");
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_read_names_its_cause_and_no_hash() {
+        let repo = repo_with_scripts(SENTINEL_STUB, PAGE_SHAPE_STUB);
+        let msg = client(&repo, false).upcoming_events("ai-philly", 8).await.expect_err("no source").to_string();
+        assert!(msg.contains("__NEXT_DATA__") && !msg.contains("hash"), "{msg}");
+    }
+
     #[tokio::test]
     async fn stale_hash_falls_back_to_ssr() {
         let repo = repo_with_scripts(STALE_HASH_STUB, &print_stub(SSR_PAYLOAD));
-        let events = MeetupClient::new(repo.path())
+        let events = client(&repo, true)
             .upcoming_events("ai-philly", 8)
             .await
             .expect("stale hash should degrade to the SSR reader, not to zero events");
@@ -232,7 +262,7 @@ mod tests {
     #[tokio::test]
     async fn both_paths_failing_keeps_intercept_guidance() {
         let repo = repo_with_scripts(STALE_HASH_STUB, PAGE_SHAPE_STUB);
-        let err = MeetupClient::new(repo.path())
+        let err = client(&repo, true)
             .upcoming_events("ai-philly", 8)
             .await
             .expect_err("no source left");
@@ -244,7 +274,7 @@ mod tests {
     #[tokio::test]
     async fn primary_success_never_spawns_the_fallback() {
         let repo = repo_with_scripts(&print_stub(SSR_PAYLOAD), SENTINEL_STUB);
-        let events = MeetupClient::new(repo.path())
+        let events = client(&repo, true)
             .upcoming_events("ai-philly", 8)
             .await
             .expect("primary path");
