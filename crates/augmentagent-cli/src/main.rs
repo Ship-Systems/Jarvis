@@ -10,6 +10,7 @@ mod team_coverage;
 mod owner_reply_sweep;
 mod linkedin_archive;
 mod disk_pressure;
+mod disk_scan;
 mod digest_coverage;
 mod autoship_worktree_cleanup;
 mod document_signing;
@@ -1366,6 +1367,14 @@ enum DiskOp {
         /// Idle days an artifact needs before a `--cap-mb` trim takes it.
         #[arg(long, requires = "cap_mb")]
         stale_days: Option<f64>,
+    },
+    /// Measure what fills the disk: bytes per owned path, and paths nothing
+    /// owns that grew by 500 MiB or more since the last scan (#3495). Writes
+    /// `disk-scan.json` in the state dir and removes nothing.
+    Scan {
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Free space on every filesystem that holds build output or state
     /// (#1409), one line per mount, with what lives there.
@@ -4142,6 +4151,7 @@ async fn main() -> Result<()> {
                 },
                 &mut std::io::stdout().lock(),
             ),
+            DiskOp::Scan { json } => disk_scan::run(&repo_root, *json, &mut std::io::stdout().lock()),
             DiskOp::Status { json, unmanaged } => {
                 disk::run_status(&repo_root, *json, *unmanaged, &mut std::io::stdout().lock())
             }
