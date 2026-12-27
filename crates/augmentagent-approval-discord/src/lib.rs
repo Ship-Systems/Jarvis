@@ -18,6 +18,7 @@ pub mod conversation_card;
 pub mod interaction;
 pub mod owner_text;
 pub mod owner_work;
+pub mod turn_queue;
 #[cfg(test)]
 mod yolo_isolation_tests;
 pub mod voice_bridge;
@@ -464,7 +465,7 @@ pub trait ApprovalBroker: Send + Sync {
         &self,
         notice: &source_review::SourceReviewNotice,
     ) -> Result<(), ApprovalError> {
-        self.post_digest(source_review::TITLE, &notice.text()).await
+        self.post_digest(notice.title(), &notice.text()).await
     }
 }
 

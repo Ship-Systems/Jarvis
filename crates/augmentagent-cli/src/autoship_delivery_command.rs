@@ -79,13 +79,19 @@ async fn discord_destination(channel:Option<u64>)->Result<Destination> {
     Ok(verified)
 }
 
+/// The durable workflow `workflow` names. A PR may belong to an issue's workflow.
+pub(crate) fn resolve_workflow(store:&WorkflowStore,workflow:&str)->Result<String> {
+    let (repository,target)=super::target(workflow)?;
+    Ok(if target["kind"]=="pr" {
+        store.resolve_pr(&repository,target["number"].as_u64().unwrap())?.unwrap_or(workflow.to_ascii_lowercase())
+    }else {workflow.to_ascii_lowercase()})
+}
+
 async fn apply_rebind(workflow:&str,channel:Option<u64>)->Result<Value> {
     let repo=std::env::current_dir()?;let path=crate::autoship_workflow::default_path();
-    let (repository,target)=super::target(workflow)?;
+    let (repository,_)=super::target(workflow)?;
     let store=WorkflowStore::open_read_only(&path)?.context("no durable workflow state")?;
-    let workflow=if target["kind"]=="pr" {
-        store.resolve_pr(&repository,target["number"].as_u64().unwrap())?.unwrap_or(workflow.to_ascii_lowercase())
-    }else {workflow.to_ascii_lowercase()};
+    let workflow=resolve_workflow(&store,workflow)?;
     ensure!(store.command_request(&workflow)?.is_some() || store.snapshot(&workflow)?.is_some(),"unknown workflow");
     drop(store);
     let principal=crate::self_improve::targeted::authorize_repository(&repo,&repository).await?;

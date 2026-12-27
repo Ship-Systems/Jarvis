@@ -5,7 +5,9 @@ carousel. The daemon evaluates their persistent schedule every 15 seconds.
 Critical alerts post immediately with the configured owner's actual Discord
 mention. High alerts also post immediately; an unacknowledged item gets one
 follow-up after ten minutes. Unresolved meeting preparation gets reminders at
-60 and 15 minutes before the meeting, including after acknowledgment. Overlapping
+60 and 15 minutes before the meeting, including after acknowledgment. While such
+an alert is unseen, each of these reminders is also texted when owner texts are
+on, unless an earlier text for it is still waiting for the Mac. Overlapping
 triggers coalesce; the default cap is six notices per alert, including reschedules.
 
 Email triage supplies a concrete request and verbatim supporting evidence. The

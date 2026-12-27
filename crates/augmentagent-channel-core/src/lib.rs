@@ -66,6 +66,7 @@ pub mod stale_time;
 pub mod resolve;
 pub mod run_resources;
 pub mod secret_loader;
+pub mod serving;
 pub mod skills;
 pub mod state_dir;
 // #1930 — one storage authority for every writer: the CLI build gate and the

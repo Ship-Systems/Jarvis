@@ -2,7 +2,7 @@
 //! and the claims found for it wait for one owner decision.
 use augmentagent_store::slack_ingest::{SlackDeleteOutcome, SlackIngestSource, SlackMessageKey};
 use augmentagent_store::source_deletions::{
-    record_source_deletion, ClaimKind, ClaimLocation, ClaimReviewStatus, RESCAN_AFTER_MS,
+    record_source_deletion, ClaimKind, ClaimLocation, ClaimReviewStatus, ReviewReason, RESCAN_AFTER_MS,
 };
 use augmentagent_store::{Email, Store};
 
@@ -241,4 +241,85 @@ fn migration_is_additive_and_repeatable() {
         // A deletion from before the upgrade is not replayed (documented limit).
         assert!(store.due_source_deletions(i64::MAX, 10).unwrap().is_empty());
     }
+}
+
+/// Two messages from one sender and one from somebody else, all classified.
+fn from_senders(store: &Store) {
+    for (id, sender, level) in [("m1", "email:spam@x.example", "junk"), ("m2", "email:spam@x.example", "junk"),
+        ("m3", "email:spam@x.example", "known"), ("m4", "email:pal@x.example", "junk")] {
+        store.upsert_message_trust("gmail", id, sender, level, &[], 1, 1).unwrap();
+    }
+}
+
+fn due(store: &Store) -> Vec<(String, ReviewReason)> {
+    store.due_source_deletions(i64::MAX, 10).unwrap().into_iter().map(|e| (e.source_id, e.reason)).collect()
+}
+
+/// Marking a sender as junk asks about what the wiki took from them. A message
+/// the owner released on its own is not part of it.
+#[test]
+fn a_junk_sender_queues_their_junk_messages_once() {
+    let (_dir, store) = store();
+    from_senders(&store);
+    assert_eq!(store.review_junk_sender("gmail", "email:spam@x.example", 50).unwrap(), 2);
+    assert_eq!(store.review_junk_sender("gmail", "email:spam@x.example", 60).unwrap(), 0, "marking twice asks once");
+    assert_eq!(due(&store), [("m1".into(), ReviewReason::Junk), ("m2".into(), ReviewReason::Junk)]);
+}
+
+#[test]
+fn deletions_are_looked_up_before_a_junk_senders_backlog() {
+    let (_dir, store) = store();
+    from_senders(&store);
+    store.review_junk_sender("gmail", "email:spam@x.example", 50).unwrap();
+    store.apply_slack_delete(&key(), 60).unwrap();
+    assert_eq!(due(&store)[0], (ID.to_string(), ReviewReason::Deleted));
+}
+
+/// Trusting the sender again takes back the open questions, not the answers,
+/// and marking them as junk once more asks again.
+#[test]
+fn releasing_the_sender_withdraws_what_is_still_open() {
+    let (_dir, store) = store();
+    from_senders(&store);
+    store.review_junk_sender("gmail", "email:spam@x.example", 50).unwrap();
+    let event = store.due_source_deletions(100, 10).unwrap().remove(0);
+    store.finish_source_deletion_scan(&event, &[found("people/a.md", "h1"), found("people/b.md", "h2")], 100).unwrap();
+    let pending = store.pending_claim_reviews().unwrap();
+    assert!(pending.iter().all(|r| r.reason == ReviewReason::Junk));
+    store.settle_claim_review(pending[0].id, ClaimReviewStatus::Kept, None, 110).unwrap();
+    store.withdraw_junk_sender("gmail", "email:spam@x.example", 120).unwrap();
+    assert!(store.pending_claim_reviews().unwrap().is_empty());
+    assert!(due(&store).is_empty());
+    assert_eq!(store.claim_review(pending[0].id).unwrap().unwrap().status, ClaimReviewStatus::Kept);
+
+    assert_eq!(store.review_junk_sender("gmail", "email:spam@x.example", 130).unwrap(), 2);
+    let event = store.due_source_deletions(200, 10).unwrap().remove(0);
+    store.finish_source_deletion_scan(&event, &[found("people/a.md", "h1"), found("people/b.md", "h2")], 200).unwrap();
+    let again: Vec<_> = store.pending_claim_reviews().unwrap().into_iter().map(|r| r.at.page).collect();
+    assert_eq!(again, ["people/b.md"], "the owner's decision stands");
+}
+
+/// A review of a deleted message stays open when its sender is released.
+#[test]
+fn releasing_a_sender_leaves_deletion_reviews_open() {
+    let (_dir, store) = store();
+    store.upsert_message_trust("slack", ID, "slack:U1", "junk", &[], 1, 1).unwrap();
+    store.apply_slack_delete(&key(), 20).unwrap();
+    let event = store.due_source_deletions(100, 10).unwrap().remove(0);
+    store.finish_source_deletion_scan(&event, &[found("people/a.md", "h1")], 100).unwrap();
+    store.withdraw_junk_sender("slack", "slack:U1", 120).unwrap();
+    assert_eq!(store.pending_claim_reviews().unwrap().len(), 1);
+}
+
+#[test]
+fn a_database_from_before_the_junk_reason_is_upgraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.db");
+    let old = Store::open(&path).unwrap();
+    old.apply_slack_delete(&key(), 20).unwrap();
+    old.with_conn(|c| c.execute_batch(
+        "ALTER TABLE source_deletions DROP COLUMN reason; ALTER TABLE wiki_claim_reviews DROP COLUMN reason;")).unwrap();
+    drop(old);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(due(&store), [(ID.to_string(), ReviewReason::Deleted)]);
 }

@@ -50,6 +50,7 @@ fn eligible(c: &Connection, now: i64, slot: Option<&str>) -> rusqlite::Result<Ve
         AND (?2 IS NULL OR EXISTS(SELECT 1 FROM owner_alert_digest_items d WHERE d.alert_id=a.id AND d.slot=?2))
         AND NOT EXISTS(SELECT 1 FROM owner_alert_texts t JOIN imessage_outbox o ON o.id=t.outbox_id
             WHERE t.alert_id=a.id AND o.status IN ('sent','claimed','unknown'))
+        AND NOT EXISTS(SELECT 1 FROM owner_alert_earlier_texts e WHERE e.alert_id=a.id)
         ORDER BY a.created_at_ms,a.id LIMIT 20")?;
     let rows = q.query_map(params![now, slot], row)?;
     rows.collect()
@@ -152,8 +153,9 @@ const MORNING: std::ops::Range<u32> = 8..12;
 /// A digest is a glance, not an inbox.
 const MAX_SUBJECTS: usize = 10;
 /// An individual text was claimed, sent, or left unknown.
-const TEXTED: &str = "EXISTS(SELECT 1 FROM owner_alert_texts t JOIN imessage_outbox o ON o.id=t.outbox_id
-    WHERE t.alert_id=a.id AND o.status IN ('sent','claimed','unknown'))";
+const TEXTED: &str = "(EXISTS(SELECT 1 FROM owner_alert_texts t JOIN imessage_outbox o ON o.id=t.outbox_id
+    WHERE t.alert_id=a.id AND o.status IN ('sent','claimed','unknown')) OR EXISTS(SELECT 1 FROM owner_alert_earlier_texts e JOIN imessage_outbox o ON o.id=e.outbox_id
+    WHERE e.alert_id=a.id AND o.status IN ('sent','unknown')))";
 
 fn local_midnight(tz: chrono_tz::Tz, date: chrono::NaiveDate) -> StoreResult<i64> {
     use chrono::TimeZone;

@@ -118,6 +118,7 @@ impl GeminiCliReasoner {
         clean: Arc<AtomicBool>,
     ) -> anyhow::Result<String> {
         let model = model_for(ProviderKind::Gemini, tier_of(opts));
+        crate::serving::note(ProviderKind::Gemini, &model);
 
         // `IMAGE:` markers can't be viewed here (json headless mode, file
         // tools stripped/workspace-confined) — replace them with an honest
@@ -407,8 +408,9 @@ echo '{{"response":"a fine summary","stats":{{}}}}'
             bin,
             gate: crate::cli_gate::CliGate::global(),
         };
-        let got = r.call(&opts(vec![]), "summarize this").await.unwrap();
-        assert_eq!(got, "a fine summary");
+        let (got, served) = crate::serving::observe(r.call(&opts(vec![]), "summarize this")).await;
+        assert_eq!(got.unwrap(), "a fine summary");
+        assert_eq!(served.as_deref(), Some("gemini/gemini-3.7-flash"));
         let rec = std::fs::read_to_string(&record).unwrap();
         assert!(rec.contains("gemini-3.7-flash"), "haiku-tier preset → fast tier: {rec}");
         assert!(rec.contains("SYSTEM_MD=set"), "system prompt must travel via GEMINI_SYSTEM_MD");

@@ -197,7 +197,9 @@ impl Store {
         }
         let alerts: Vec<Alert> = self.with_conn(|c| {
             let mut q = c.prepare(
-                "SELECT a.created_at_ms,a.id,a.urgency,a.state,a.expires_at_ms<=?2,o.status,t.disposition
+                "SELECT a.created_at_ms,a.id,a.urgency,a.state,a.expires_at_ms<=?2,
+                    CASE WHEN EXISTS(SELECT 1 FROM owner_alert_earlier_texts e JOIN imessage_outbox eo ON eo.id=e.outbox_id
+                        WHERE e.alert_id=a.id AND eo.status='sent') THEN 'sent' ELSE o.status END,t.disposition
                 FROM owner_alerts a LEFT JOIN owner_alert_texts t ON t.alert_id=a.id
                 LEFT JOIN imessage_outbox o ON o.id=t.outbox_id WHERE a.created_at_ms>=?1",
             )?;

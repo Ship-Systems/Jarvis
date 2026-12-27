@@ -33,6 +33,7 @@ pub static GUIDES: &[Guide] = &[
     Guide { topic: "whatsapp", summary: "augmentagent whatsapp compose: WhatsApp approval cards", body: include_str!("../../../schema/guides/whatsapp.md") },
     Guide { topic: "invoice", summary: "augmentagent invoice: status, draft, configuration", body: include_str!("../../../schema/guides/invoice.md") },
     Guide { topic: "loops", summary: "augmentagent loop / loops: list, create, stop scheduled tasks", body: include_str!("../../../schema/guides/loops.md") },
+    Guide { topic: "follow-ups", summary: "augmentagent follow-up: remind the owner about someone unless they reply first", body: include_str!("../../../schema/guides/follow-ups.md") },
     Guide { topic: "meetup", summary: "augmentagent meetup events", body: include_str!("../../../schema/guides/meetup.md") },
     Guide { topic: "finance", summary: "augmentagent finance: status, transactions, summary", body: include_str!("../../../schema/guides/finance.md") },
     Guide { topic: "repo-docs", summary: "augmentagent repo-docs: documents from configured repositories", body: include_str!("../../../schema/guides/repo-docs.md") },
@@ -120,6 +121,8 @@ mod tests {
                               "- <short description>: [<file>](<link>)"]),
             ("transcripts", &["fotw:<meeting-id>", "*.summary.md", "call_remote_handle"]),
             ("github-issues", &["aa-gh issue list --repo nolanmak/Jarvis", "aa-gh issue create --repo nolanmak/Jarvis", "Newline followed by #"]),
+            ("follow-ups", &["augmentagent follow-up add \"<person>\" --in 3d", "--on YYYY-MM-DD", "--note", "augmentagent follow-up list",
+                             "augmentagent follow-up cancel <id>", "replies can't be detected"]),
             ("alerts", &["augmentagent imessage alerts priority", "AUGMENTAGENT_ALERT_EMAIL_GATES", "AUGMENTAGENT_ALERT_HIGH_DIGEST"]),
         ];
         assert_eq!(cases.len(), GUIDES.len(), "every guide needs a content check");
@@ -139,7 +142,7 @@ mod tests {
             "augmentagent gdrive search --query", "Cron field order", "augmentagent socialapi dm --conversation-id",
             "augmentagent imessage compose --to", "aa-gh issue list --repo", "ATTACH: deliverables/packet.pdf",
             "--anchor-text", "augmentagent wiki attach <image-path>", "| operator | meaning |", "code-coffee-philly",
-            "call_remote_handle", "AUGMENTAGENT_ALERT_HIGH_DIGEST", "HISTORICAL_UPDATE_COMPLETE",
+            "call_remote_handle", "augmentagent follow-up add", "AUGMENTAGENT_ALERT_HIGH_DIGEST", "HISTORICAL_UPDATE_COMPLETE",
         ] {
             assert!(!PROMPT.contains(manual_only), "manual text {manual_only:?} is still in wiki-ask.md");
         }

@@ -41,3 +41,17 @@ fn receipts_outlive_the_look_back_but_not_forever() {
     assert!(!store.discord_message_taken(1).unwrap());
     assert!(store.discord_message_taken(2).unwrap());
 }
+
+/// #390 — a message waiting behind a running turn is given back, so a process
+/// that dies before answering it leaves it for the next one.
+#[test]
+fn a_released_message_can_be_taken_again_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("t.db")).unwrap();
+    assert!(store.discord_take_message(42, 7, 1_000).unwrap());
+    store.discord_release_message(42).unwrap();
+    assert!(!store.discord_message_taken(42).unwrap());
+    assert!(store.discord_take_message(42, 7, 2_000).unwrap());
+    assert!(!store.discord_take_message(42, 7, 2_001).unwrap());
+    store.discord_release_message(99).unwrap();
+}

@@ -227,3 +227,15 @@ async fn a_surface_without_buttons_gets_a_digest() {
         "{sent}"
     );
 }
+
+#[test]
+fn a_junk_senders_card_says_why_and_still_hides_the_claim_and_the_sender() {
+    let (_dir, _store, mut reviews) = fixture(&[ada()]);
+    reviews[0].reason = ReviewReason::Junk;
+    let notice = SourceReviewNotice { reviews };
+    let content = serde_json::to_value(notice_message(&notice)).unwrap()["content"].as_str().unwrap().to_string();
+    assert!(content.contains("You marked a sender as junk on 2026-12-22"), "{content}");
+    assert!(content.contains("people/ada.md") && content.contains("wiki reviews"), "{content}");
+    assert!(!content.contains("deleted") && !content.contains("SENTINEL"), "{content}");
+    assert!(notice.title().contains("junk"), "{}", notice.title());
+}

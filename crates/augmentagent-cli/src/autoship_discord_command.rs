@@ -101,6 +101,14 @@ fn parse_control(text:&str)->Result<Option<(Action,Option<String>)>> {
     ensure!(text.len()<=1024,"autoship-command-too-large");
     let words:Vec<_>=text.split_whitespace().collect();
     if words.first()!=Some(&"!autoship") {return Ok(None);}
+    // #2134 — the DM this is sent from is the only destination, so no channel
+    // is taken. Resending an uncertain update stays with the CLI.
+    if words.get(1)==Some(&"delivery") {
+        ensure!(words.len()==5 && words[3]=="--workflow","expected !autoship delivery retry|rebind --workflow ID");
+        let action=match words[2] {"retry"=>Action::DeliveryRetry,"rebind"=>Action::DeliveryRebind,
+            _=>anyhow::bail!("expected !autoship delivery retry|rebind --workflow ID")};
+        return Ok(Some((action,Some(words[4].to_string()))));
+    }
     let action=match words.get(1).copied() {
         Some("status")=>Action::Status,Some("pause")=>Action::Pause,
         Some("resume")=>Action::Resume,Some("use")=>Action::Use,Some("cancel")=>Action::Cancel,_=>return Ok(None),
@@ -145,7 +153,12 @@ async fn control(repo:&Path,path:&Path,origin:&DiscordOrigin,text:&str,action:Ac
                 .map_or("workflow-state-unavailable",|failure|failure.reason).into()),
         }
     }
-    let status=if action==Action::Cancel {canceled} else if action==Action::Status && refusal.is_none() {
+    let retried=if action==Action::DeliveryRetry && refusal.is_none() {
+        let summary=WorkflowStore::open(path)?.retry_progress_now(&workflow,chrono::Utc::now().timestamp_millis())?;
+        Some(format!("Autoship updates for {workflow}: {} unsent update(s) will be sent again now. {} may already have arrived and were not resent; `augmentagent autopr delivery resolve` settles those.",
+            summary.rescheduled,summary.uncertain))
+    } else {None};
+    let status=if retried.is_some() {retried} else if action==Action::Cancel {canceled} else if action==Action::Status && refusal.is_none() {
         // The configured daily cap, as every other status caller uses. Cap 0
         // is not a valid allowance and failed every registered workflow.
         let cap=std::env::var("AUGMENTAGENT_AUTOPR_DAILY_CAP").ok().and_then(|v|v.parse::<u32>().ok()).unwrap_or(5).max(1);
@@ -164,6 +177,32 @@ async fn control(repo:&Path,path:&Path,origin:&DiscordOrigin,text:&str,action:Ac
     WorkflowStore::open(path)?.commit_discord_control(origin,&digest,&PreparedControl {
         workflow,action,explicit:explicit.is_some(),revision,refusal,status,
     },chrono::Utc::now().timestamp_millis())?;
+    Ok(())
+}
+
+/// #2134 — route a workflow's updates, and its commands, to the owner DM this
+/// message came from. Unlike the other controls the workflow is usually not
+/// bound here yet. `bind_delivery` moves both bindings in one transaction,
+/// fences the old route and changes nothing when repeated, so a crash before
+/// the reply commit re-runs harmlessly.
+async fn rebind(repo:&Path,path:&Path,origin:&DiscordOrigin,text:&str,requested:&str)->Result<()> {
+    let digest=format!("{:x}",Sha256::digest(text.as_bytes()));
+    let store=WorkflowStore::open_read_only(path)?.ok_or_else(||anyhow::anyhow!("workflow-not-found"))?;
+    let replay=store.replay_discord_control(origin,&digest)?;
+    let workflow=match &replay {
+        Some(reply)=>reply.workflow.clone(),
+        None=>crate::autoship_commands::delivery_command::resolve_workflow(&store,requested)?,
+    };
+    let request=store.command_request(&workflow)?.ok_or_else(||anyhow::anyhow!("workflow-not-found"))?;drop(store);
+    let principal=crate::self_improve::targeted::authorize_command(repo,&request).await?;
+    if replay.is_some() {return Ok(());}
+    let now=chrono::Utc::now().timestamp_millis();
+    let mut store=WorkflowStore::open(path)?;
+    store.bind_delivery(&workflow,&principal,crate::autoship_workflow::delivery::Destination {
+        bot:origin.bot,owner:origin.owner,channel:origin.channel},now)?;
+    let status=Some(format!("Autoship updates and commands for {workflow} now use this DM. Nothing was started."));
+    store.commit_discord_control(origin,&digest,&PreparedControl {
+        workflow,action:Action::DeliveryRebind,explicit:true,revision:0,refusal:None,status},now)?;
     Ok(())
 }
 
@@ -238,17 +277,27 @@ pub(crate) async fn gateway_command(repo:&Path,path:&Path,context:&GatewayContex
             }
             return gateway_claim_ack(path,context);
         }
-        Err(_)=>return Ok(plain("Autoship command not recognized. Use `!autoship readopt <issue URL> --reason TEXT`.")),
+        Err(_)=>return Ok(plain("Autoship command not recognized. Use `!autoship readopt <issue or PR URL> --reason TEXT`.")),
         Ok(None)=>{},
     }
     match parse_control(text) {
+        Ok(Some((Action::DeliveryRebind,Some(workflow))))=> {
+            if let Err(error)=rebind(repo,path,&origin,text,&workflow).await {
+                return Ok(plain(match error.to_string().as_str() {
+                    "delivery-uncertain-reconcile-before-rebind"=>"Autoship delivery was not moved: an update to the old destination may or may not have arrived. Settle it with `augmentagent autopr delivery resolve`, then try again.",
+                    "owner-followup-pending"=>"Autoship delivery was not moved: a message to this workflow is still waiting.",
+                    _=>"Autoship delivery could not be moved. Check the workflow ID and current GitHub access; the workflow must have been submitted as a command. No route change is confirmed.",
+                }));
+            }
+            return gateway_claim_ack(path,context);
+        }
         Ok(Some((action,explicit)))=> {
             if control(repo,path,&origin,text,action,explicit.as_deref()).await.is_err() {
                 return Ok(plain("Autoship control could not be recorded. Use `!autoship use ID` or `--workflow ID` to select a workflow bound to this DM; check current GitHub access and durable state from the CLI. No control change is confirmed."));
             }
             return gateway_claim_ack(path,context);
         }
-        Err(_)=>return Ok(plain("Autoship command not recognized. Use `!autoship status|pause|resume [--workflow ID]`, `!autoship cancel --workflow ID` or `!autoship use ID`. Extra options are not supported.")),
+        Err(_)=>return Ok(plain("Autoship command not recognized. Use `!autoship status|pause|resume [--workflow ID]`, `!autoship cancel --workflow ID`, `!autoship delivery retry|rebind --workflow ID` or `!autoship use ID`. Extra options are not supported.")),
         Ok(None)=>{},
     }
     if parse(text).is_err() {
@@ -351,6 +400,12 @@ mod tests {
         // #1713 — cancel is terminal, so it never acts on an implicit selection.
         assert_eq!(parse_control("!autoship cancel --workflow owner/repo#42").unwrap(),Some((Action::Cancel,Some("owner/repo#42".into()))));
         for text in ["!autoship cancel","!autoship cancel owner/repo#42","!autoship cancel --workflow"] {assert!(parse_control(text).is_err(),"{text}");}
+        // #2134 — delivery changes name their workflow, and the private DM they
+        // are sent from is the only destination.
+        assert_eq!(parse_control("!autoship delivery retry --workflow owner/repo#42").unwrap(),Some((Action::DeliveryRetry,Some("owner/repo#42".into()))));
+        assert_eq!(parse_control("!autoship delivery rebind --workflow owner/repo/pr/42").unwrap(),Some((Action::DeliveryRebind,Some("owner/repo/pr/42".into()))));
+        for text in ["!autoship delivery","!autoship delivery retry","!autoship delivery rebind --workflow","!autoship delivery resend --workflow owner/repo#42",
+            "!autoship delivery rebind --workflow owner/repo#42 --channel 9","!autoship delivery retry --event owner/repo#42:3"] {assert!(parse_control(text).is_err(),"{text}");}
     }
     #[test]
     fn discord_target_grammar_cannot_turn_prose_or_extra_flags_into_authority() {

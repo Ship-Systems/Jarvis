@@ -1788,11 +1788,13 @@ impl ClaudeCliReasoner {
         // #1001 — record what the call cost. Best effort by construction: the
         // logger swallows its own IO errors, so accounting can never fail a
         // call the model already answered.
+        let served_model = routed_model.clone().or_else(|| opts.model.clone()).unwrap_or_else(|| "(inherited)".into());
+        crate::serving::note(crate::providers::ProviderKind::Claude, &served_model);
         if let Some(usage) = observed_usage {
             crate::token_usage::UsageLogger::global().append(
                 &crate::token_usage::UsageRecord::for_call(
                     crate::providers::ProviderKind::Claude,
-                    routed_model.clone().or_else(|| opts.model.clone()).unwrap_or_else(|| "(inherited)".into()),
+                    served_model,
                     crate::providers::classify(opts),
                     usage,
                     call_started,
@@ -6170,7 +6172,10 @@ mod failover_error_tests {
             "env":{"AUGMENTAGENT_VOICE_TOOL_SOCKET":"/fixture/voice.sock",
                 "AUGMENTAGENT_VOICE_TOOL_GRANT":"SYNTHETIC_PRIVATE_GRANT"}
         }}}).to_string());
-        assert_eq!(reasoner.call(&opts, "synthetic voice request").await.unwrap(), "ok");
+        opts.model = Some("claude-haiku-4-5-20251001".into());
+        let (answer, served) = crate::serving::observe(reasoner.call(&opts, "synthetic voice request")).await;
+        assert_eq!(answer.unwrap(), "ok");
+        assert_eq!(served.as_deref(), Some("claude/claude-haiku-4-5-20251001"));
         let args = std::fs::read_to_string(args_path).unwrap();
         assert!(args.contains("--mcp-config"));
         assert!(!args.contains("SYNTHETIC_PRIVATE_GRANT"));

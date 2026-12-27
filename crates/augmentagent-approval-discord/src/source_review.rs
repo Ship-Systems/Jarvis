@@ -1,5 +1,5 @@
 //! #3643 — the owner's card for wiki claims whose source was deleted: keep,
-//! edit or remove each one.
+//! edit or remove each one. A sender the owner marked as junk gets the same card.
 //!
 //! The card never shows a claim, because a claim may quote what was deleted,
 //! and a card is stored by Discord and copied to other surfaces. It shows
@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use augmentagent_store::source_deletions::{ClaimKind, ClaimReview, ClaimReviewStatus};
+use augmentagent_store::source_deletions::{ClaimKind, ClaimReview, ClaimReviewStatus, ReviewReason};
 use augmentagent_store::Store;
 use augmentagent_wiki::source_review::{claim_text, decide, Decision, Outcome};
 use serenity::all::{
@@ -27,17 +27,29 @@ pub const EXPLANATION: &str = "The claims are not shown here because they may qu
      reviews`.";
 /// Discord's limit for a modal text field.
 const MODAL_CHARS: usize = 4000;
-pub const TITLE: &str = "Wiki claims to review: a source was deleted";
 
-/// Pending reviews of one deleted source.
+/// Pending reviews of one deleted source, or of one junk sender's messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceReviewNotice {
     pub reviews: Vec<ClaimReview>,
 }
 
 impl SourceReviewNotice {
+    fn reason(&self) -> ReviewReason {
+        self.reviews.first().map_or(ReviewReason::Deleted, |r| r.reason)
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.reason() {
+            ReviewReason::Deleted => "Wiki claims to review: a source was deleted",
+            ReviewReason::Junk => "Wiki claims to review: you marked a sender as junk",
+        }
+    }
+
     pub fn text(&self) -> String {
+        let junk = self.reason() == ReviewReason::Junk;
         let what = match self.reviews.first().map(|r| r.platform.as_str()) {
+            _ if junk => "You marked a sender as junk",
             Some("slack") => "A Slack message was deleted",
             Some("apple_notes") => "An Apple Note was deleted (or locked)",
             _ => "A source was deleted",
@@ -48,7 +60,8 @@ impl SourceReviewNotice {
             .and_then(|r| chrono::DateTime::from_timestamp_millis(r.deleted_at_ms))
             .map(|t| format!(" on {}", t.format("%Y-%m-%d")))
             .unwrap_or_default();
-        let mut out = format!("{what}{on}, and the wiki cites it. {EXPLANATION}");
+        let cited = if junk { "messages from them" } else { "it" };
+        let mut out = format!("{what}{on}, and the wiki cites {cited}. {EXPLANATION}");
         for (n, review) in self.reviews.iter().enumerate() {
             out.push_str(&format!("\n{}. {}", n + 1, describe(review)));
         }
@@ -260,7 +273,7 @@ const HISTORY: &str = "If the wiki is kept in git, its history still has the old
 
 fn settled(status: ClaimReviewStatus) -> String {
     match status {
-        ClaimReviewStatus::Gone => "This claim already left its page; nothing to review.".into(),
+        ClaimReviewStatus::Gone => "This claim left its page, or its sender is no longer junk; nothing to review.".into(),
         status => format!("This claim was already {}.", status.as_str()),
     }
 }
