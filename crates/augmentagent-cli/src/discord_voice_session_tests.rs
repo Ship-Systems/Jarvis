@@ -6,45 +6,15 @@ use augmentagent_channel_core::{
 };
 use std::sync::Mutex;
 
+/// #1496: the sidecar is gone, so an old flag must say where voice went and
+/// must not be mistaken for a request to connect to a socket.
 #[test]
-fn voice_socket_defaults_to_private_user_runtime_and_requires_absolute_path() {
-    assert_eq!(resolve_discord_voice_socket(false, None, None, "linux").unwrap(), None);
-    assert_eq!(resolve_discord_voice_socket(true, None, Some("/run/user/1000".into()), "linux").unwrap(),
-        Some(PathBuf::from("/run/user/1000/augmentagent/discord-voice.sock")));
-    assert_eq!(resolve_discord_voice_socket(true, Some("/private/voice.sock".into()),
-        Some("/run/user/1000".into()), "linux").unwrap(), Some(PathBuf::from("/private/voice.sock")));
-    assert!(resolve_discord_voice_socket(true, None, None, "linux").is_err());
-    assert!(resolve_discord_voice_socket(true, Some("relative.sock".into()), None, "linux").is_err());
-    assert!(resolve_discord_voice_socket(true, Some("relative.sock".into()), None, "macos").is_err());
-}
-
-/// launchd gives macOS agents no `XDG_RUNTIME_DIR`, so voice resolves to the
-/// owner-private runtime dir the other macOS sidecars already share.
-#[test]
-fn voice_socket_falls_back_to_the_private_runtime_dir_on_macos() {
-    let uid = unsafe { libc::getuid() };
-    assert_eq!(resolve_discord_voice_socket(true, None, None, "macos").unwrap(),
-        Some(PathBuf::from(format!("/tmp/augmentagent-{uid}/discord-voice.sock"))));
-    assert_eq!(resolve_discord_voice_socket(true, None, Some("/run/user/501".into()), "macos").unwrap(),
-        Some(PathBuf::from("/run/user/501/augmentagent/discord-voice.sock")));
-    assert!(resolve_discord_voice_socket(true, None, None, "linux").is_err());
-    assert_eq!(resolve_discord_voice_socket(false, None, None, "macos").unwrap(), None);
-}
-
-#[test]
-fn voice_socket_rejects_paths_over_the_platform_limit() {
-    let path_of = |len: usize| format!("/tmp/{}.sock", "v".repeat(len - "/tmp/.sock".len()));
-    let over_both = path_of(120);
-    assert_eq!(over_both.len(), 120);
-    for (os, limit) in [("macos", "104"), ("linux", "108")] {
-        let error = resolve_discord_voice_socket(true, Some(over_both.clone().into()), None, os)
-            .unwrap_err().to_string();
-        assert!(error.contains(limit), "{os}: {error}");
+fn a_leftover_voice_flag_points_to_phone_calls() {
+    let notice = retired_discord_voice_notice(Some("1")).unwrap();
+    assert!(notice.contains("removed") && notice.contains("phone"), "{notice}");
+    for off in [None, Some("0"), Some("")] {
+        assert_eq!(retired_discord_voice_notice(off), None, "{off:?}");
     }
-    let over_macos = path_of(105);
-    assert!(resolve_discord_voice_socket(true, Some(over_macos.clone().into()), None, "macos").is_err());
-    assert_eq!(resolve_discord_voice_socket(true, Some(over_macos.clone().into()), None, "linux").unwrap(),
-        Some(PathBuf::from(over_macos)));
 }
 
 struct McpCaptureFixture(Arc<Mutex<Vec<(Option<serde_json::Value>, Vec<String>)>>>);
