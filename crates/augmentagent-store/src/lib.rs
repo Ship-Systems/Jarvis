@@ -19,6 +19,7 @@ pub mod document_signatures;
 pub mod alert_schedule;
 pub mod daemon_report;
 pub mod delivery;
+mod discord_receipts;
 // #2924 — tells a composed draft from a message.
 pub mod draft_rows;
 pub mod imessage;

@@ -33,6 +33,32 @@ fn runner(
     (store, runner)
 }
 
+/// A message sent as the daemon stops is not recorded, so the restart sweep
+/// cannot fail it: the dashboard retries until the next process takes it.
+#[tokio::test]
+async fn a_turn_submitted_while_stopping_is_left_for_the_next_process() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::a_turn_submitted_while_stopping_is_left_for_the_next_process",
+        "WEB_TURN_STOPPING_ROOT",
+    ) else {
+        return;
+    };
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let (store, mut runner) = runner(&root, &provider);
+    let thread = store.web_create_thread(None).unwrap().id;
+    let work = augmentagent_approval_discord::owner_work::OwnerWork::new();
+    Arc::get_mut(&mut runner).unwrap().work = work.clone();
+
+    runner.submit(&thread, "t1", "hello").unwrap();
+    let hour = std::time::Duration::from_secs(3600);
+    work.close_when_idle(|| false, hour, hour).await;
+    assert_eq!(store.web_turn("t1").unwrap().status, WebTurnStatus::Done, "the stop waited for the running turn");
+
+    let refused = runner.submit(&thread, "t2", "and this?").unwrap_err();
+    assert_eq!(refused.code(), "jarvis_offline");
+    assert!(matches!(store.web_turn("t2"), Err(WebChatError::TurnNotFound)));
+}
+
 async fn wait_for(store: &Store, turn_id: &str, done: impl Fn(&WebTurn) -> bool) -> WebTurn {
     for _ in 0..1000 {
         if let Ok(turn) = store.web_turn(turn_id) {

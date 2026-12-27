@@ -3782,17 +3782,56 @@ async fn drain_and_name(tasks: Vec<Tracked>, shutdown: CancellationToken, budget
 const PHONE_STOP_BUDGET: Duration =
     Duration::from_secs(augmentagent_phone::runtime::SHUTDOWN_BUDGET.as_secs() + 2);
 
-/// Drain the runners, then stop the phone transport last. Twilio gives a webhook 15s, and the
-/// drain can take `DRAIN_BUDGET` (20s): stopping the phone listener at SIGTERM left mid-deploy
-/// calls queued in the systemd socket past that timeout. Serving through the drain keeps the
-/// queue for the next process down to its own stop and start.
-async fn drain_then_stop_phone<T: Into<Tracked>>(
+/// After SIGTERM the daemon carries on as normal until no owner request is running, for at
+/// most this long. Longer than any ordinary turn; a stuck one must not block deploys for good.
+const QUIET_BUDGET: Duration = Duration::from_secs(20 * 60);
+/// With the runners stopped, requests that arrived meanwhile: how long new ones are still taken,
+/// then how long the running ones get.
+const CLOSE_SOFT: Duration = Duration::from_secs(5 * 60);
+const CLOSE_HARD: Duration = Duration::from_secs(10 * 60);
+/// Button clicks taken after the door closed.
+const LATE_WORK_BUDGET: Duration = Duration::from_secs(30);
+/// `TimeoutStopSec` of the daemon unit (`STOP_TIMEOUT_SECS` in scripts/lib/service-restart.sh);
+/// systemd kills the daemon, and any request it is finishing, after this.
+const UNIT_STOP_TIMEOUT: Duration = Duration::from_secs(2400);
+const _: () = assert!(
+    QUIET_BUDGET.as_secs() + DRAIN_BUDGET.as_secs() + CLOSE_SOFT.as_secs() + CLOSE_HARD.as_secs()
+        + web_surface_transport::STOP_BUDGET.as_secs() + LATE_WORK_BUDGET.as_secs()
+        + PHONE_STOP_BUDGET.as_secs() < UNIT_STOP_TIMEOUT.as_secs()
+);
+
+/// Work that holds no guard: a native turn on any surface, or a phone call, begun by this process.
+fn owner_busy_since(store: Arc<Store>, started_ms: i64) -> impl Fn() -> bool + Clone + Send + 'static {
+    move || {
+        store.owner_turn_pending_since(started_ms).unwrap_or(false)
+            || store.phone_active_calls().is_ok_and(|calls| calls.iter().any(|call| call.created_ms >= started_ms))
+    }
+}
+
+type ServedLast = Option<(tokio::task::JoinHandle<Result<()>>, CancellationToken)>;
+
+/// Drain the runners, then stop what the owner talks to, so a deploy's gap is only this
+/// process's exit and the next one's start:
+/// 1. the runners drain while Discord, the dashboard and the phone keep serving;
+/// 2. `finish_owner_work` lets running requests end and stops new ones being taken;
+/// 3. the dashboard socket stops, then the phone transport. Twilio gives a webhook 15s, less than
+///    the drain can take, so stopping the phone first left mid-deploy calls to time out.
+async fn drain_then_stop_serving<T: Into<Tracked>>(
     tasks: Vec<T>,
     shutdown: CancellationToken,
     budget: Duration,
-    phone: Option<(tokio::task::JoinHandle<Result<()>>, CancellationToken)>,
+    finish_owner_work: impl std::future::Future<Output = ()>,
+    web: ServedLast,
+    phone: ServedLast,
 ) -> Result<()> {
     let result = drain_daemon_tasks(tasks, shutdown, budget).await;
+    finish_owner_work.await;
+    if let Some((handle, stop)) = web {
+        stop.cancel();
+        if tokio::time::timeout(web_surface_transport::STOP_BUDGET + Duration::from_secs(1), handle).await.is_err() {
+            warn!("dashboard socket did not stop within its budget; exiting anyway");
+        }
+    }
     if let Some((handle, stop)) = phone {
         stop.cancel();
         match tokio::time::timeout(PHONE_STOP_BUDGET, handle).await {
@@ -4782,9 +4821,23 @@ async fn main() -> Result<()> {
             // #1071 — a stop or restart sends SIGTERM. Without this the process dies at
             // once and every in-flight call leaves a lifecycle marker.
             let s3 = shutdown.clone();
+            let owner_work = augmentagent_approval_discord::owner_work::owner_work();
+            let owner_busy = owner_busy_since(Arc::clone(&store), chrono::Utc::now().timestamp_millis());
+            let term_busy = owner_busy.clone();
             tokio::spawn(async move {
                 match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                    Ok(mut term) => { term.recv().await; info!("SIGTERM received"); s3.cancel(); }
+                    Ok(mut term) => {
+                        term.recv().await;
+                        info!("SIGTERM received; finishing owner requests first");
+                        let started = std::time::Instant::now();
+                        // A second SIGTERM stops waiting.
+                        let quiet = tokio::select! {
+                            quiet = owner_work.wait_quiet(term_busy, QUIET_BUDGET) => quiet,
+                            _ = term.recv() => false,
+                        };
+                        info!(quiet, waited_secs = started.elapsed().as_secs(), "stopping");
+                        s3.cancel();
+                    }
                     Err(e) => warn!("SIGTERM handler unavailable; a stop may orphan markers: {e:#}"),
                 }
             });
@@ -4823,7 +4876,7 @@ async fn main() -> Result<()> {
                 );
             }
             // The phone transport is stopped last, after the other runners drain
-            // (`drain_then_stop_phone`), so Twilio webhooks are answered during a stop.
+            // (`drain_then_stop_serving`), so Twilio webhooks are answered during a stop.
             let mut phone_task = None;
             let phone = if cli.wiki_dir.is_some() {
                 match phone_runtime::start(Arc::clone(&store), dry_run).await {
@@ -4854,8 +4907,11 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // Jarvis Dashboard socket: restart sweep, then listen.
+            // Jarvis Dashboard socket: restart sweep, then listen. Stopped after the
+            // runners drain (`drain_then_stop_serving`), like the phone.
+            let mut web_task = None;
             if !dry_run {
+                let web_stop = CancellationToken::new();
                 let web_store = store.clone();
                 let web_journal = journal_ops_from_env(&cli, &build_reasoner()).await;
                 if let Some(worker) = web_surface::start(cli.wiki_dir.as_ref(), store.clone(), |wiki| {
@@ -4878,8 +4934,8 @@ async fn main() -> Result<()> {
                         web_journal,
                     )) as Arc<dyn web_turn_runner::WebCommand>],
                     conversation_viewer.clone(),
-                    shutdown.clone()) {
-                    track(&mut tasks, worker);
+                    web_stop.clone()) {
+                    web_task = Some((worker, web_stop));
                 }
             }
 
@@ -5667,7 +5723,17 @@ async fn main() -> Result<()> {
                     }
                 });
             }
-            drain_then_stop_phone(tasks, shutdown, DRAIN_BUDGET, phone_task).await
+            let finish_owner_work = async {
+                use augmentagent_approval_discord::owner_work::Closed;
+                if let Closed::StillRunning(n) = owner_work.close_when_idle(owner_busy, CLOSE_SOFT, CLOSE_HARD).await {
+                    warn!(requests = n, "stopping with owner requests unfinished");
+                }
+            };
+            let result = drain_then_stop_serving(tasks, shutdown, DRAIN_BUDGET, finish_owner_work, web_task, phone_task).await;
+            if !owner_work.wait_idle(LATE_WORK_BUDGET).await {
+                warn!("stopping with a late owner action unfinished");
+            }
+            result
         }
         Cmd::Transcripts { ref op } => match op {
             TranscriptsOp::Sync {
@@ -27515,6 +27581,35 @@ async fn an_error_during_the_stop_does_not_cut_the_drain_short() {
     assert!(unwound.load(Ordering::SeqCst));
 }
 
+/// A deploy's order: the runners drain while the owner is still served, the owner's running
+/// request finishes, and only then do the dashboard socket and the phone stop.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_stop_finishes_the_owners_request_before_it_stops_serving() {
+    use augmentagent_approval_discord::owner_work::OwnerWork;
+    let work = Arc::new(OwnerWork::new());
+    let (shutdown, web_stop) = (CancellationToken::new(), CancellationToken::new());
+    let ws = web_stop.clone();
+    let web = tokio::spawn(async move { ws.cancelled().await; Ok(()) });
+    let request = work.admit().unwrap();
+    shutdown.cancel();
+    let start = tokio::time::Instant::now();
+    let stop = tokio::spawn({
+        let (work, web_stop) = (work.clone(), web_stop.clone());
+        async move {
+            let finish = async { work.close_when_idle(|| false, CLOSE_SOFT, CLOSE_HARD).await; };
+            drain_then_stop_serving(Vec::<Tracked>::new(), shutdown, DRAIN_BUDGET, finish, Some((web, web_stop)), None).await
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(!web_stop.is_cancelled() && !stop.is_finished(), "still serving while a request runs");
+    assert!(work.admit().is_some(), "and still taking new ones");
+    drop(request);
+    stop.await.unwrap().unwrap();
+    assert!(web_stop.is_cancelled() && work.admit().is_none());
+    assert!(start.elapsed() < Duration::from_secs(125));
+}
+
 /// Twilio gives a webhook 15s. Stopping the phone listener at SIGTERM left calls queued in the
 /// systemd socket for the whole drain (~20s), so a call that arrived mid-deploy failed. The phone
 /// transport must keep answering until the other runners have drained, then stop last; a runner
@@ -27537,7 +27632,7 @@ async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
     };
     let stop = tokio::time::Instant::now();
     shutdown.cancel();
-    drain_then_stop_phone(vec![slow_runner], shutdown.clone(), DRAIN_BUDGET, Some((phone, phone_stop)))
+    drain_then_stop_serving(vec![slow_runner], shutdown.clone(), DRAIN_BUDGET, async {}, None, Some((phone, phone_stop)))
         .await
         .unwrap();
     let phone_stopped = watcher.await.unwrap();
@@ -27550,8 +27645,8 @@ async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
     let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
     shutdown.cancel();
     let stop = tokio::time::Instant::now();
-    drain_then_stop_phone(vec![tokio::spawn(async { std::future::pending().await })],
-        shutdown.clone(), DRAIN_BUDGET, Some((phone, phone_stop.clone()))).await.unwrap();
+    drain_then_stop_serving(vec![tokio::spawn(async { std::future::pending().await })],
+        shutdown.clone(), DRAIN_BUDGET, async {}, None, Some((phone, phone_stop.clone()))).await.unwrap();
     assert!(phone_stop.is_cancelled() && stop.elapsed() >= DRAIN_BUDGET);
 
     // A failing runner still surfaces its error, and the phone is still stopped.
@@ -27559,7 +27654,7 @@ async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
     let ps = phone_stop.clone();
     let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
     let failed = vec![tokio::spawn(async { Err(anyhow::anyhow!("synthetic runner failure")) })];
-    assert!(drain_then_stop_phone(failed, CancellationToken::new(), DRAIN_BUDGET, Some((phone, phone_stop.clone())))
+    assert!(drain_then_stop_serving(failed, CancellationToken::new(), DRAIN_BUDGET, async {}, None, Some((phone, phone_stop.clone())))
         .await
         .is_err());
     assert!(phone_stop.is_cancelled());
@@ -27567,7 +27662,7 @@ async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
     // A phone transport that will not stop cannot hold the exit open past its own budget.
     let stop = tokio::time::Instant::now();
     let wedged_phone = tokio::spawn(async { std::future::pending().await });
-    drain_then_stop_phone(Vec::<Tracked>::new(), CancellationToken::new(), DRAIN_BUDGET,
+    drain_then_stop_serving(Vec::<Tracked>::new(), CancellationToken::new(), DRAIN_BUDGET, async {}, None,
         Some((wedged_phone, CancellationToken::new()))).await.unwrap();
     assert!(stop.elapsed() <= PHONE_STOP_BUDGET + Duration::from_secs(1));
     assert!(DRAIN_BUDGET + PHONE_STOP_BUDGET < Duration::from_secs(90),

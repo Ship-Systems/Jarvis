@@ -87,6 +87,10 @@ pub enum WebChatError {
     TurnConflict,
     #[error("turn not found")]
     TurnNotFound,
+    /// Nothing was recorded: the daemon is stopping for a restart and the
+    /// next process takes the turn.
+    #[error("Jarvis is restarting")]
+    Restarting,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -108,6 +112,8 @@ impl WebChatError {
             Self::ThreadBusy => "thread_busy",
             Self::TurnConflict => "turn_conflict",
             Self::TurnNotFound => "turn_not_found",
+            // The dashboard retries this code until the next process answers.
+            Self::Restarting => "jarvis_offline",
             Self::Store(_) => "internal",
         }
     }

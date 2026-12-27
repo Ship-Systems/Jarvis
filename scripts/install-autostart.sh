@@ -247,6 +247,9 @@ Environment=AUGMENTAGENT_DEFT_ENABLED=1
 CPUQuota=${AUGMENTAGENT_UNIT_CPU_QUOTA:-400%}
 Restart=on-failure
 RestartSec=10
+# A stop finishes the owner's running requests first (STOP_TIMEOUT_SECS in
+# scripts/lib/service-restart.sh).
+TimeoutStopSec=2400
 # #902 — die alone: a fan-out is killed inside this cgroup, not by the
 # kernel's global OOM killer picking off the desktop session.
 MemoryHigh=$MEMORY_HIGH
