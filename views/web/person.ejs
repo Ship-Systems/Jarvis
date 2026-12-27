@@ -25,7 +25,7 @@
         <dt class="text-j-muted">Shared groups</dt><dd class="tabular-nums"><%= n(person.breakdown.sharedGroups) %></dd>
         <dt class="text-j-muted">Last from them</dt><dd><%= ago(person.daysSinceLast) %></dd>
         <dt class="text-j-muted">Responsiveness</dt><dd><%= person.responsiveness === null ? '—' : Math.round(person.responsiveness * 100) + '%' %></dd>
-        <dt class="text-j-muted">Awaiting your reply</dt><dd><%= person.awaitingReplyDays ? person.awaitingReplyDays + ' d' : 'no' %></dd>
+        <dt class="text-j-muted">Awaiting your reply</dt><dd><%= person.awaitingReplyDays === null ? 'unknown' : person.awaitingReplyDays ? person.awaitingReplyDays + ' d' : 'no' %></dd>
         <dt class="text-j-muted">Channels</dt><dd><%= person.channels.map((c) => platformLabel(c)).join(', ') || '—' %></dd>
         <dt class="text-j-muted">Computed</dt><dd><%= n(person.computed) %></dd>
       </dl>
@@ -38,6 +38,11 @@
       <p class="text-xs text-j-faint">Counts only. Message bodies are not shown here.</p>
     </section>
   </div>
+
+  <section class="j-card" id="notes">
+    <h2 class="j-section" style="padding:0">Notes</h2>
+    <% if (notes) { %><div class="j-prose text-sm"><%- notes %></div><% } else { %><p class="text-sm text-j-faint">No notes yet.</p><% } %>
+  </section>
 
   <div class="grid gap-4 md:grid-cols-2">
     <section class="j-card">

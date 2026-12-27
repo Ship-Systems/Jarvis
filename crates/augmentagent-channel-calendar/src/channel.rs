@@ -438,6 +438,9 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
             .filter(|a| !a.is_self)
             .filter(|a| !a.is_resource)
             .filter(|a| !a.email.eq_ignore_ascii_case(my_email))
+            // #3653: someone who declined was not met. No answer, or
+            // "tentative", still counts.
+            .filter(|a| a.response_status.as_deref() != Some("declined"))
             .collect();
 
         // Always upsert the per-event dedup row first. We use a stable
@@ -823,6 +826,85 @@ mod tests {
         assert_eq!(email.platform, "gcal");
         assert_eq!(email.kind, "meeting");
         assert!(email.message_id.starts_with("gcal:e1:"));
+    }
+
+    /// A channel with a wiki, so events fan out to attendee rows and ingests.
+    fn wiki_channel(
+        store: Arc<Store>,
+        events: Vec<CalendarEvent>,
+    ) -> (CalendarChannel<StubApi, StubReasoner>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = dir.path().join("schema.md");
+        std::fs::write(&schema, "schema").unwrap();
+        let ch = CalendarChannel::new(
+            store,
+            Arc::new(StubApi { events }),
+            Arc::new(StubReasoner),
+            CalendarChannelConfig {
+                dry_run: false,
+                wiki_root: Some(dir.path().join("wiki")),
+                wiki_schema_path: Some(schema),
+                ..Default::default()
+            },
+        );
+        (ch, dir)
+    }
+
+    fn event_with_responses(id: &str, responses: &[(&str, Option<&str>)]) -> CalendarEvent {
+        let mut ev = standard_event(id);
+        let list = ev.attendees.as_mut().unwrap();
+        list.truncate(1); // the owner
+        list.extend(responses.iter().map(|(email, status)| RawAttendee {
+            email: Some((*email).into()),
+            response_status: status.map(Into::into),
+            ..Default::default()
+        }));
+        ev
+    }
+
+    fn attendee_rows(file: &tempfile::NamedTempFile) -> Vec<String> {
+        let conn = rusqlite::Connection::open(file.path()).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT messageId FROM emails WHERE messageId LIKE 'gcal:%' ORDER BY 1")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    /// #3653: declining an invite is not meeting the owner.
+    #[tokio::test]
+    async fn declined_attendee_gets_no_row_and_no_ingest() {
+        let (store, file) = tmp_store();
+        let event = event_with_responses(
+            "e-declined",
+            &[
+                ("came@acme.example.com", Some("accepted")),
+                ("declined@acme.example.com", Some("declined")),
+            ],
+        );
+        let (ch, _dir) = wiki_channel(store, vec![event]);
+        let outcome = ch.poll_once().await.unwrap();
+        assert_eq!(outcome.fanouts, 1, "one ingest, for the person who accepted");
+        assert_eq!(
+            attendee_rows(&file),
+            vec!["gcal:e-declined:came@acme.example.com"]
+        );
+    }
+
+    #[tokio::test]
+    async fn unanswered_and_tentative_attendees_are_recorded() {
+        let (store, file) = tmp_store();
+        let event = event_with_responses(
+            "e-open",
+            &[
+                ("maybe@acme.example.com", Some("tentative")),
+                ("missing@acme.example.com", None),
+                ("unanswered@acme.example.com", Some("needsAction")),
+            ],
+        );
+        let (ch, _dir) = wiki_channel(store, vec![event]);
+        assert_eq!(ch.poll_once().await.unwrap().fanouts, 3);
+        assert_eq!(attendee_rows(&file).len(), 3);
     }
 
     // ---- #396/#397 alert pass ---------------------------------------------

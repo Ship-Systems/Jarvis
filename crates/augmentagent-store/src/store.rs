@@ -2509,7 +2509,7 @@ impl Store {
         // #57 — proactive-nudge user actions. One row per user gesture
         // (snooze a signal, dismiss it, mute a person, mute a rule). The
         // proactive runner read-throughs this before dispatch; the dashboard
-        // /relationships page writes it. `scope` is the target the action
+        // /people/signals page writes it. `scope` is the target the action
         // applies to: a signal id, a person slug, or a rule kind. NULL
         // expires_at = permanent.
         conn.execute(
@@ -2942,6 +2942,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS message_index_queue (\
                  seq        INTEGER PRIMARY KEY AUTOINCREMENT,\
                  message_id TEXT NOT NULL UNIQUE\
+             );\
+             CREATE TABLE IF NOT EXISTS message_rechunk_queue (\
+                 conversation_id TEXT PRIMARY KEY\
              );\
              CREATE TRIGGER IF NOT EXISTS trg_emails_message_index_insert AFTER INSERT ON emails \
              BEGIN INSERT OR REPLACE INTO message_index_queue(message_id) VALUES (NEW.messageId); END;\

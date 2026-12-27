@@ -24,6 +24,7 @@ import path from "path";
 import { Router, type Request, type Response } from "express";
 import { barChart, columnChart, esc, meter, SERIES_COLORS, stackedColumns } from "./charts.logic";
 import { platformLabel } from "./fragments";
+import { renderMarkdown } from "./markdown.logic";
 import {
   attributeActivity,
   BANDS,
@@ -143,6 +144,19 @@ function readPages(wikiDir: string, signature: string): Snapshot {
     pages.set(f.slice(0, -3), { slug: f.slice(0, -3), file, data: fm.data, body: fm.body });
   }
   return { signature, pages };
+}
+
+/** A link from one person page to another, relative to `people/` or the wiki root. */
+const PERSON_LINK = /^(?:\.\/|(?:\.\.\/)?people\/)?([A-Za-z0-9][A-Za-z0-9_.-]*)\.md(?:#.*)?$/;
+
+/** The page body as HTML; links to other person pages work, other relative links are text (#3665). */
+function notesHtml(page: Page, pages: Map<string, Page>): string {
+  return renderMarkdown(page.body, {
+    pageHref: (target) => {
+      const slug = PERSON_LINK.exec(target)?.[1];
+      return slug && pages.has(slug) ? `/people/${encodeURIComponent(slug)}` : null;
+    },
+  });
 }
 
 const isLive = (p: Page) => p.data.status !== "deprecated" && p.data.status !== "draft" && !p.data.redirect;
@@ -498,6 +512,8 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
       return;
     }
     html((_q, r) => {
+      const { pages } = snapshot();
+      const page = pages.get(slug);
       const colors: Record<string, string> = {};
       const labels: Record<string, string> = {};
       d.timeline.channels.forEach((c, i) => {
@@ -509,6 +525,7 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
         ...d,
         active: "",
         saved: req.query.saved === "1",
+        notes: page ? notesHtml(page, pages) : "",
         timelineChart: stackedColumns("Messages per week by channel", d.timeline.weeks, d.timeline.channels, colors, labels),
       });
     })(req, res);

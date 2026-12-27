@@ -36,5 +36,8 @@
 .brain-detail-head h2 { flex: 1; min-width: 0; font-size: 16px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brain-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; font-size: 14px; }
 .brain-detail dt { color: rgb(var(--j-faint)); } .brain-detail dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.brain-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 13px; color: rgb(var(--j-muted)); }
+.brain-legend span { display: inline-flex; align-items: center; gap: 6px; } .brain-legend b { font-weight: 600; color: rgb(var(--j-fg)); }
+.brain-legend i { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgb(var(--j-line)); }
 .brain-panel-sub { margin-top: 10px; }
 @media (prefers-reduced-motion: reduce) { #brain-now li:first-child button { animation: none; } }

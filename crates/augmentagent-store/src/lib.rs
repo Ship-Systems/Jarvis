@@ -19,12 +19,16 @@ pub mod alert_schedule;
 pub mod daemon_report;
 pub mod delivery;
 mod discord_receipts;
+// #2924 — tells a composed draft from a message.
+pub mod draft_rows;
 pub mod imessage;
 pub mod inbound_trust;
 pub mod imessage_owner;
 pub mod whatsapp_outbox;
 pub mod models;
 pub mod merge_suggestions;
+// #3661 — the one last-contact calculation.
+pub mod last_contact;
 pub mod linkedin_archive;
 pub mod loop_declared;
 pub mod notes;
@@ -60,6 +64,7 @@ pub mod surface_reply_modes;
 pub mod web_chat;
 pub mod web_notifications;
 
+pub use last_contact::{LastContact, PersonKey};
 pub use loop_declared::{DeclaredLoop, UpsertOutcome};
 pub use merge_suggestions::{MergeSuggestion, ProposeOutcome};
 
