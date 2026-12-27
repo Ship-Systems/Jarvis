@@ -26705,8 +26705,8 @@ mod identity_merge_tests {
         let (store, _t, wiki) = seeded_env();
         let target = wiki.join("people").join(format!("{TARGET}.md"));
         let mut page = std::fs::read_to_string(&target).unwrap().replace(
-            "# Centra Associates",
-            &format!("# Centra Associates {}", "of Fishtown ".repeat(80)),
+            "Centra Associates",
+            &format!("Centra Associates {}", "of Fishtown ".repeat(80)),
         );
         page = page.replace(
             "  phone:",
