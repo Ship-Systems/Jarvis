@@ -115,6 +115,27 @@ impl IngestTrigger {
     }
 }
 
+/// The tag around the reply Jarvis wrote, naming what became of it (#3685).
+/// A match without a catch-all: a new trigger has to decide.
+fn reply_block_tag(trigger: &IngestTrigger) -> &'static str {
+    match trigger {
+        IngestTrigger::Sent => "sent_reply",
+        IngestTrigger::Rejected => "rejected_draft",
+        // The owner answered in their own words; this draft was not sent.
+        IngestTrigger::GmailOwnerReplied
+        | IngestTrigger::Triaged
+        | IngestTrigger::Drafted
+        | IngestTrigger::DryRunDrafted
+        | IngestTrigger::GmailBulk
+        | IngestTrigger::VoiceMemo
+        | IngestTrigger::Meeting
+        | IngestTrigger::Journal
+        | IngestTrigger::ImessageHistory
+        | IngestTrigger::WhatsappHistory
+        | IngestTrigger::AppleNotes => "unsent_draft",
+    }
+}
+
 /// Build the user message for the ingest call.
 ///
 /// Every channel's ingest passes through here, so this is where secrets are
@@ -140,7 +161,8 @@ pub fn ingest_user_message(
     // untrusted inbound content, so neutralize boundary tags here too (#299).
     let draft_block = match draft {
         Some(d) if !d.trim().is_empty() => {
-            format!("\n\n<draft>\n{}\n</draft>", sanitize_untrusted(&mask(d)))
+            let tag = reply_block_tag(trigger);
+            format!("\n\n<{tag}>\n{}\n</{tag}>", sanitize_untrusted(&mask(d)))
         }
         _ => String::new(),
     };
@@ -863,6 +885,36 @@ mod tests {
 
     /// Identifiers are cited verbatim by the wiki, so they are never masked,
     /// even when one happens to look like a token.
+    /// #3685 — the block's own name says what became of the reply, so the
+    /// model does not have to work it out from the trigger.
+    #[test]
+    fn reply_block_says_whether_the_reply_was_sent() {
+        use IngestTrigger::*;
+        let e = email("m1");
+        for (trigger, want) in [
+            (Sent, "sent_reply"),
+            (Rejected, "rejected_draft"),
+            (Triaged, "unsent_draft"),
+            (Drafted, "unsent_draft"),
+            (DryRunDrafted, "unsent_draft"),
+            (GmailBulk, "unsent_draft"),
+            // The owner replied, but with their own words, not this draft.
+            (GmailOwnerReplied, "unsent_draft"),
+            (VoiceMemo, "unsent_draft"),
+            (Meeting, "unsent_draft"),
+            (Journal, "unsent_draft"),
+            (ImessageHistory, "unsent_draft"),
+            (WhatsappHistory, "unsent_draft"),
+            (AppleNotes, "unsent_draft"),
+        ] {
+            let msg = ingest_user_message(&e, DecisionKind::Reply, None, Some("On <it>."), &trigger);
+            let block = format!("\n\n<{want}>\nOn &lt;it&gt;.\n</{want}>\n");
+            assert!(msg.ends_with(&block), "{}: {msg}", trigger.label());
+            let none = ingest_user_message(&e, DecisionKind::Reply, None, Some("  "), &trigger);
+            assert!(!none.contains("_reply>") && !none.contains("_draft>"), "{none}");
+        }
+    }
+
     #[test]
     fn masking_never_rewrites_message_or_thread_ids() {
         let lookalike = fake_tokens().remove(4);
