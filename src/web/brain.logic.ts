@@ -78,6 +78,22 @@ export const SECTION_COLORS: Readonly<Record<string, string>> = {
 };
 export const EXTRA_COLORS: readonly string[] = [SERIES_COLORS[3], SERIES_COLORS[2]];
 
+/**
+ * "Colour by: recency" (#3645): cool to warm, coldest to newest. The renderer
+ * mutes every group colour to s 30-50%, l 62-78%, so these already sit in that
+ * range and the legend matches the map. Hues are spaced for colour-blind readers
+ * and the legend names each one.
+ */
+export const RECENCY_BANDS: ReadonlyArray<{ name: string; color: string }> = [
+  { name: "Oldest", color: "#6c80cf" },
+  { name: "Older", color: "#90cfd5" },
+  { name: "Middle", color: "#c7d8b6" },
+  { name: "Newer", color: "#d4a07d" },
+  { name: "Newest", color: "#cf6e7e" },
+];
+/** Pages with no known date: the renderer's own colour for ungrouped notes. */
+export const NO_DATE_COLOR = "#bfb7a6";
+
 /** Amber ring for stale pages: the `--j-warn` token of the dark theme the graph surface always uses. */
 export const STALE_RING = "#fbbf24";
 /** Pages with unknown freshness draw at this opacity. */

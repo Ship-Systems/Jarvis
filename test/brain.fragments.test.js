@@ -213,3 +213,71 @@ test("cardRows formats group, freshness, public tags, degree and last touch", ()
   const ghost = Object.fromEntries(B.cardRows({ id: "x", title: "x", kind: "ghost", degree: 1 }, null, now, cfg));
   assert.equal(ghost.Group, "Not created yet");
 });
+
+// --- Colour by recency (#3645) ---
+
+const DAY = 86_400_000;
+const D0 = Date.UTC(2026, 0, 3);
+const pageAt = (id, as_of_ms) => ({ id: `people/${id}.md`, title: id, group: "people", kind: "page", degree: 0, freshness: "fresh", as_of_ms });
+
+test("recency ranks pages by age, so one very old page does not flatten the rest", () => {
+  const B = helpers();
+  const old = Date.UTC(2009, 0, 1);
+  const s = B.recency([pageAt("e", D0 + 3 * DAY), pageAt("a", old), pageAt("c", D0 + DAY), pageAt("b", D0), pageAt("d", D0 + 2 * DAY)]);
+  assert.deepEqual(s.bands, [4, 0, 2, 1, 3]);
+  assert.equal(s.oldest, old);
+  assert.equal(s.newest, D0 + 3 * DAY);
+  assert.equal(s.undated, 0);
+});
+
+test("recency: one page, equal dates and two dates", () => {
+  const B = helpers();
+  assert.deepEqual(B.recency([pageAt("a", D0)]).bands, [4]);
+  // Two times on one calendar day are one date.
+  const same = B.recency([pageAt("a", D0), pageAt("b", D0 + 3_600_000), pageAt("c", D0)]);
+  assert.deepEqual(same.bands, [4, 4, 4]);
+  assert.equal(same.oldest, same.newest);
+  assert.deepEqual(B.recency([pageAt("a", D0), pageAt("b", D0 + DAY), pageAt("c", D0)]).bands, [0, 4, 0]);
+});
+
+test("recency: pages without a date are neutral, never old or new", () => {
+  const B = helpers();
+  const s = B.recency([pageAt("a", null), pageAt("b", undefined), pageAt("c", D0), { ...pageAt("d", D0), kind: "ghost" }, pageAt("e", D0 + DAY)]);
+  assert.deepEqual(s.bands, [-1, -1, 0, -1, 4]);
+  assert.equal(s.undated, 2, "ghosts are not pages");
+  const none = B.recency([pageAt("a", null)]);
+  assert.deepEqual([none.bands, none.oldest, none.newest], [[-1], null, null]);
+  assert.deepEqual(B.recency([]).bands, []);
+});
+
+test("colouring by recency changes groups only: stale rings, fade, links and edges stay", () => {
+  const B = helpers();
+  const bySection = B.toRenderer(fixture, cfg);
+  const byAge = B.toRenderer(fixture, cfg, B.recency(fixture.nodes), fixture);
+  assert.deepEqual(byAge.groups.map((g) => g.name), cfg.recency.map((b) => b.name));
+  assert.deepEqual(byAge.groups.map((g) => g.color), cfg.recency.map((b) => b.color));
+  const rest = (d) => ({ ...d, groups: 0, notes: d.notes.map((n) => ({ ...n, group: 0 })) });
+  assert.deepEqual(rest(byAge), rest(bySection));
+  fixture.nodes.forEach((n, i) => { if (!n.as_of_ms) assert.equal(byAge.notes[i].group, -1, n.id); });
+});
+
+test("filtering to stale pages does not shift the colours", () => {
+  const B = helpers();
+  const g = { nodes: [pageAt("a", D0), { ...pageAt("b", D0 + DAY), freshness: "stale" }, pageAt("c", D0 + 2 * DAY)], edges: [], groups: ["people"] };
+  const stale = B.filterGraph(g, { staleOnly: true, off: [] });
+  assert.deepEqual(B.toRenderer(stale, cfg, B.recency(g.nodes), g).notes.map((n) => n.group), [2]);
+});
+
+test("the recency legend names every colour and the oldest and newest dates", () => {
+  const B = helpers();
+  const text = (html) => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  const html = B.recencyLegend(B.recency([pageAt("a", D0), pageAt("b", D0 + DAY), pageAt("c", null)]), cfg);
+  assert.equal(text(html), "Oldest Jan 3, 2026 Older Middle Newer Newest Jan 4, 2026 No date 1 page");
+  assert.match(text(B.recencyLegend(B.recency([pageAt("a", D0)]), cfg)), /^All dated pages Jan 3, 2026$/);
+  assert.equal(text(B.recencyLegend(B.recency([pageAt("a", null)]), cfg)), "No date 1 page");
+});
+
+test("the Brain page has a place for the legend", async (t) => {
+  const get = await brainApp(t);
+  assert.match((await get("/brain", AUTH)).html, /<div id="brain-legend"[^>]*hidden/);
+});
