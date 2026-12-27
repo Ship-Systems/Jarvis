@@ -47,12 +47,8 @@ pub enum FollowUpOp {
 
 /// Told to the chat agent together with [`grants`].
 pub const PROMPT_NOTE: &str = "\n\n## Follow-up reminders\n\n\
-`augmentagent follow-up` reminds the owner to chase someone unless they reply first. Use it for \
-\"remind me about Sam in 3 days if he doesn't reply\"; use `loop` for any other schedule.\n\
-- `augmentagent follow-up add \"<person>\" --in 3d [--note \"<text>\"]` (or `--in 2w`, or `--on YYYY-MM-DD`), \
-due at 09:00 the owner's time\n\
-- `augmentagent follow-up list`, `augmentagent follow-up cancel <id>`\n\n\
-Tell the owner the name and due time it prints. If the name matches several people, ask which one; never pick.\n";
+You may run `augmentagent follow-up` in this conversation. It reminds the owner to chase someone unless they \
+reply first; use `loop` for any other schedule. Run `augmentagent guide follow-ups` before the first one.\n";
 
 /// The chat agent may run these commands only in the owner's own
 /// conversation, where it may also see conversation history.
@@ -398,7 +394,9 @@ mod tests {
         );
         // The standing chat grants must not include it by another route.
         let opts = augmentagent_channel_core::reasoner::ask_opts("/w".into(), "/r".into());
-        assert!(!opts.allowed_tools.iter().any(|t| t.contains("follow-up")));
+        // (`augmentagent guide follow-ups` only prints the manual.)
+        assert!(!opts.allowed_tools.iter().any(|t| t.contains("augmentagent follow-up")));
+        assert!(PROMPT_NOTE.contains("augmentagent guide follow-ups"));
     }
 
     #[derive(Default)]
