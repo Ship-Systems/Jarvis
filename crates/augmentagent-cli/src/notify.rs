@@ -218,6 +218,7 @@ pub const MARKERS: &[&str] = &[
     "CreateMessage::new(",
     ".post_digest(",
     ".post_flag_notice(",
+    ".post_notice_once(",
     ".post_owner_alert(",
     "DISCORD_WEBHOOK_URL",
     "impl LoopPoster for",
@@ -353,7 +354,9 @@ pub static PRODUCERS: &[Producer] = &[
     p("reasoner_latch_notice", CLI, ".post_flag_notice(", 1, BROKER, "reasoner latch engaged/cleared transitions from the daemon"),
     act(p("pr_awaiting_approval", "crates/augmentagent-cli/src/self_improve.rs", ".post_flag_notice(", 1, BROKER, "agent-coding PR awaiting approval")),
     p("heartbeat", "crates/augmentagent-heartbeat/src/runner.rs", ".post_flag_notice(", 2, BROKER, "heartbeat check-ins"),
-    p("proactive", "crates/augmentagent-proactive/src/runner.rs", ".post_flag_notice(", 1, BROKER, "proactive notices"),
+    p("proactive", "crates/augmentagent-proactive/src/runner.rs", ".post_notice_once(", 1, BROKER, "proactive notices, retried until a surface takes them (#3671)"),
+    p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_notice_once(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
+    p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_notice_once(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
     // #2255: the owner has to log in again, so this one is actionable.
     act(p("linkedin_session", "crates/augmentagent-channel-linkedin/src/session_guard.rs", ".post_flag_notice(", 1, BROKER, "LinkedIn session stopped reading, daily reminder, and reading again")),
     // -- Loops (#1292) --------------------------------------------------------
