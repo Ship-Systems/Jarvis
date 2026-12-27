@@ -80,6 +80,7 @@ import { createActivityRoutes } from "./web/activity";
 import { createDraftingFetchRoutes } from "./web/draftingFetches";
 import { createLiveRoutes } from "./web/live";
 import { createPeopleRoutes, defaultWikiDir, palettePeople } from "./web/people";
+import { createBrainHistoryRoutes } from "./web/brainHistory";
 import { createBrainRoutes } from "./web/brainPage";
 import { createSessionManager } from "./sessionProcesses";
 import { readBoxHealth } from "./boxHealth";
@@ -180,6 +181,8 @@ router.use(createLiveRoutes());
 router.use(createPeopleRoutes());
 // The Brain view of the wiki graph with live agent activity (#3097).
 router.use(createBrainRoutes());
+// A Brain page's history and sources, loaded on demand (#3646).
+router.use(createBrainHistoryRoutes());
 
 function getComposioClient(): Composio | null {
   const apiKey = getConfig("composio_api_key") || process.env.COMPOSIO_API_KEY;

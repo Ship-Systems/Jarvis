@@ -38,3 +38,14 @@
 .brain-detail dt { color: rgb(var(--j-faint)); } .brain-detail dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .brain-panel-sub { margin-top: 10px; }
 @media (prefers-reduced-motion: reduce) { #brain-now li:first-child button { animation: none; } }
+
+/* A page's history and sources (#3646). */
+.brain-more { margin-top: 10px; border-top: 1px solid rgb(var(--j-line)); padding-top: 8px; font-size: 14px; }
+.brain-more summary { cursor: pointer; min-height: 32px; overflow-wrap: anywhere; } .brain-more > summary { font-weight: 600; }
+.brain-list { margin: 0; padding: 0; list-style: none; } .brain-list li { padding: 4px 0; overflow-wrap: anywhere; }
+.brain-list time, .brain-note, .brain-list code, .brain-list .is-gone { color: rgb(var(--j-faint)); } .brain-list code { font-size: 12px; }
+.brain-list a { text-decoration: underline; text-underline-offset: 2px; } .brain-note { margin: 4px 0; font-size: 13px; }
+.brain-diff pre { margin: 4px 0 8px; padding: 10px 12px; max-height: 50vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: 13px/1.6 ui-monospace, "SF Mono", Menlo, monospace; border: 1px solid rgb(var(--j-line)); border-radius: 10px; }
+.brain-diff ins { text-decoration: underline; background: rgb(47 182 124 / .22); } .brain-diff del { text-decoration: line-through; background: rgb(239 68 68 / .2); }
+.brain-gap { color: rgb(var(--j-faint)); }
