@@ -250,6 +250,7 @@ mod autoship_role_override {
 mod doctor;
 mod env_cfg;
 mod gmail_attach;
+mod gmail_drafts;
 mod google_cmd;
 mod gateway_cmd;
 mod gdrive_query;
@@ -2793,6 +2794,21 @@ enum GmailOp {
         /// throttled account.
         #[arg(long)]
         account: Option<String>,
+    },
+    /// List drafts with the ids other commands take (#403): draftId for
+    /// `update-draft`, `send` and `delete-draft`, messageId, and threadId (`-`
+    /// for a draft that is not a reply). `gmail search in:draft` shows only
+    /// message ids.
+    ListDrafts {
+        /// Restrict to one account: its entity id (exact) or part of its email.
+        /// Every connected account by default.
+        #[arg(long)]
+        account: Option<String>,
+        /// Max drafts per account.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+        json: bool,
     },
     /// List a message's attachments (#937): index, filename, MIME type, and
     /// the attachmentId that `get-attachment` needs. Message ids come from
@@ -5715,11 +5731,14 @@ async fn main() -> Result<()> {
         Cmd::Google { ref op } => google_cmd::run(store, op.clone()).await,
         Cmd::Gmail { ref op } => match op {
             GmailOp::Guide => {
-                print!("Gmail query guide\n\nStart with `augmentagent gmail accounts --json true` when account selection is unclear, and use search to locate the source message and its thread ID. Draft with `compose --post`; include the source thread and inbound message IDs for replies. `update-draft` replaces fields you do not repeat, so re-pass recipients and attachments. Use `get-attachment --deliver` for an original attachment. Do not use send unless the owner explicitly directs it after reviewing the draft. Search for an existing draft after a timeout before retrying, and keep recipient-facing content free of private tool metadata.\n");
+                print!("Gmail query guide\n\nStart with `augmentagent gmail accounts --json true` when account selection is unclear, and use search to locate the source message and its thread ID. Draft with `compose --post`; include the source thread and inbound message IDs for replies. `update-draft` replaces fields you do not repeat, so re-pass recipients and attachments. Use `get-attachment --deliver` for an original attachment. Do not use send unless the owner explicitly directs it after reviewing the draft. Use `list-drafts` to find a draft and its draftId, also after a timeout before retrying, and keep recipient-facing content free of private tool metadata.\n");
                 Ok(())
             }
             GmailOp::Search { query, limit, full, account } => {
                 run_gmail_search(store, query.clone(), *limit, *full, account.clone()).await
+            }
+            GmailOp::ListDrafts { account, limit, json } => {
+                gmail_drafts::run_list_drafts(store, account.as_deref(), *limit, *json).await
             }
             GmailOp::RateReport { since, until, json } => {
                 run_gmail_rate_report(store, since.clone(), until.clone(), *json)
@@ -9491,6 +9510,9 @@ async fn run_gmail_update_draft(
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
     let body_str = body_for_gmail_write(read_body(body, body_file)?, &subject, inbound.as_deref())?;
     let (entity_id, email) = resolve_gmail_entity_id(&store, account)?;
+    let api_key = std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
+    let gmail = ComposioClient::new(api_key);
+    let draft_id = gmail_drafts::real_draft_id(&gmail, &entity_id, draft_id).await;
     // #500 — refuse while a send of exactly this draft is in flight: update
     // is create-replacement + DELETE-old, which would yank the draft out
     // from under the Composio send. The window is short (bounded by
@@ -9501,8 +9523,6 @@ async fn run_gmail_update_draft(
              wait for the send to finish before updating it"
         );
     }
-    let api_key = std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let gmail = ComposioClient::new(api_key);
     // Update = create replacement + delete old (#382). Keep the reply
     // threaded: use the explicit --thread-id when given, otherwise detect
     // the old draft's thread. Detection is best-effort — a lookup failure
@@ -9524,7 +9544,7 @@ async fn run_gmail_update_draft(
         ensure_subject_matches_thread(&gmail, &entity_id, t, &subject).await?;
     }
     let (attachments, attachment_review, _attachment_snapshots) = upload_attach_if_given(&gmail, attach).await?;
-    let new_id = gmail
+    let updated = gmail
         .update_draft_with_attachment(
             &entity_id,
             &draft_id,
@@ -9538,6 +9558,7 @@ async fn run_gmail_update_draft(
         )
         .await
         .context("update_draft (create replacement + delete old) via Composio failed")?;
+    let new_id = updated.id.clone();
     // #419 card-sync — any pending approval card pointing at the replaced
     // draft would otherwise Approve a deleted id. Repoint it at the new
     // draft and refresh the stored body so Revise sees the current text.
@@ -9642,7 +9663,7 @@ async fn run_gmail_update_draft(
             None => eprintln!("{}", redraw_unconfigured_warning(&repointed_ids)),
         }
     }
-    println!("draft updated: new id={new_id} (replaces {draft_id}) account={email}");
+    println!("{}", gmail_drafts::update_summary(&updated, &draft_id, &email));
     if let Some(t) = thread_id {
         println!("thread:  {t}");
     }
@@ -9865,6 +9886,7 @@ async fn run_gmail_delete_draft(
     let (entity_id, email) = resolve_gmail_entity_id(&store, account)?;
     let api_key = std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
     let gmail = ComposioClient::new(api_key);
+    let draft_id = gmail_drafts::real_draft_id(&gmail, &entity_id, draft_id).await;
     gmail
         .delete_draft(&entity_id, &draft_id)
         .await

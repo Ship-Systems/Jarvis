@@ -11,6 +11,7 @@ pub mod compose_dispatch;
 pub mod conversation;
 pub mod cooldown_log;
 mod draft_body;
+pub mod draft_list;
 pub mod gmail;
 pub mod google;
 pub mod inbound;
