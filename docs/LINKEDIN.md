@@ -249,6 +249,11 @@ augmentagent linkedin backfill --dry-run --max-pages 100
 augmentagent linkedin archive-status --category PRIMARY_INBOX
 ```
 
+`thread` also takes a `https://www.linkedin.com/messaging/thread/<id>/` link. If
+LinkedIn refuses the saved session, it says to reconnect and names the people in
+the thread from the stored archive, with their profile links and no messages; a
+thread the archive has never seen is reported as such.
+
 ### Backfill is slow on purpose
 
 Live polling reads a few pages every four hours. A history import that fires
