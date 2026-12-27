@@ -23,7 +23,7 @@ elif a[:2]==['api','user']:
 elif a[:2]==['api','graphql'] and 'query=query AutoshipViewer { viewer { login } }' in a:
  print(json.dumps({'data':{'viewer':{'login':s.get('actor','owner')}}}))
 elif a[:2]==['api','repos/owner/repo/issues/7']:
- print(json.dumps({'number':7,'state':s.get('state','open'),'html_url':'https://github.com/owner/repo/issues/7','title':'Fix arithmetic','body':'Fix addition','user':{'login':'owner'},'author_association':'OWNER'}))
+ print(json.dumps({'number':7,'state':s.get('state','open'),'html_url':'https://github.com/owner/repo/issues/7','title':'Fix arithmetic','body':'Fix addition','labels':[{'name':l} for l in s.get('labels',[])],'user':{'login':'owner'},'author_association':'OWNER'}))
 elif a[:2]==['api','repos/owner/repo/pulls/42']:
  print(json.dumps({'number':42,'node_id':'PR_42','merged':s.get('merged',True),'head':{'sha':'a'*40},'base':{'repo':{'full_name':'owner/repo'}},'merge_commit_sha':'c'*40,'merged_by':{'login':'owner'},'merged_at':datetime.datetime.now(datetime.timezone.utc).isoformat()}))
 elif a[:2]==['api','repos/owner/repo/git/commits/'+'c'*40]:
@@ -281,7 +281,7 @@ fn github_app_actor_submits_replays_and_controls_with_a_stable_principal() {
 }
 
 #[test]
-fn generated_request_id_is_recoverable_and_policy_joins_do_not_upgrade() {
+fn generated_request_id_is_recoverable_and_an_authorized_join_upgrades_to_merged() {
     let root = fixture();
     let first = body(run(root.path(), &["--until", "pr"]), 0);
     let id = first["request_id"].as_str().unwrap();
@@ -302,15 +302,29 @@ fn generated_request_id_is_recoverable_and_policy_joins_do_not_upgrade() {
         first,
         body(run(root.path(), &["--until", "pr", "--request-id", id]), 0)
     );
-    let rejected = body(run(root.path(), &["--request-id", "upgrade"]), 2);
-    assert_eq!(rejected["reason"], "authorization-upgrade-required");
-    assert_eq!(rejected["workflow_until"], "pr");
-    assert_eq!(
-        conn.query_row("SELECT COUNT(*) FROM command_job", [], |r| r
-            .get::<_, u32>(0))
-            .unwrap(),
-        1
-    );
+    // `autoship-manual` is a person's work: no upgrade, nothing recorded.
+    std::fs::write(root.path().join("scenario.json"), r#"{"labels":["autoship-manual"]}"#).unwrap();
+    let manual = body(run(root.path(), &["--request-id", "manual-upgrade"]), 2);
+    assert_eq!(manual["reason"], "autoship-manual", "{manual}");
+    assert_eq!(manual["accepted"], false);
+    // The GitHub App principal is authorized for the repo, so it may upgrade.
+    std::fs::write(root.path().join("scenario.json"), r#"{"actor":"Ship-Systems-Autoship[bot]"}"#).unwrap();
+    let upgraded = body(run(root.path(), &["--request-id", "upgrade"]), 0);
+    assert_eq!(upgraded["accepted"], true, "{upgraded}");
+    assert_eq!(upgraded["reason"], "merge-authorization-upgraded");
+    assert_eq!(upgraded["workflow_until"], "merged");
+    assert_eq!(upgraded, body(run(root.path(), &["--request-id", "upgrade"]), 0), "replay is idempotent");
+    let (until, jobs): (String, u32) = conn
+        .query_row("SELECT until_milestone,(SELECT COUNT(*) FROM command_job) FROM command_job", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((until.as_str(), jobs), ("\"merged\"", 1));
+    let receipt: (String, String, String) = conn
+        .query_row("SELECT request_id,principal,previous_principal FROM command_authority_upgrade", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    assert_eq!(receipt, ("upgrade".into(), "github:ship-systems-autoship[bot]".into(), "github:owner".into()));
+    // Downgrade stays refused: a PR request joins without lowering the ceiling.
+    let observer = body(run(root.path(), &["--until", "pr", "--request-id", "observer"]), 0);
+    assert_eq!(observer["workflow_until"], "merged");
 }
 #[test]
 fn source_less_pr_submits_and_closed_or_fork_targets_do_not_create_state() {

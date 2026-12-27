@@ -158,6 +158,12 @@ mod stale_loop;
 #[path = "self_improve_stale_loop_tests.rs"]
 mod stale_loop_tests;
 
+#[path = "self_improve_resume_noop.rs"]
+mod resume_noop;
+#[cfg(test)]
+#[path = "self_improve_resume_noop_tests.rs"]
+mod resume_noop_tests;
+
 #[path = "self_improve_provider_readiness.rs"]
 pub(crate) mod provider_readiness;
 
@@ -1215,6 +1221,10 @@ async fn pick_issue(repo_root: &Path, dry_run: bool) -> Result<Option<Issue>> {
             info!(issue=iss.number,"skip: inside a deterministic-refusal backoff (#2610)");
             continue;
         }
+        if let Some(why)=resume_noop::hold(&workflow::path(),&repository,iss.number,chrono::Utc::now().timestamp_millis()) {
+            info!(issue=iss.number,%why,"skip: its workflow has nothing for resume to do (#3519)");
+            continue;
+        }
         // An open GitHub issue can outlive its completed workflow. Do not
         // spend another selection turn on work the claim gate cannot restart.
         match owner_controls.terminal(&repository,iss.number) {
@@ -1986,6 +1996,8 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
     let mut merged = adopted.unwrap_or_else(|error| { warn!("adopted merge reconciliation failed: {error:#}"); 0 });
 
     let mut examined = 0usize;
+    // Read once, and only if a PR gets as far as its hosted CI read.
+    let mut merge_queue = gh_budget::SweepQueue::new(&gh, &gh_budget::api_repository(&repository));
     // Start where the last tick left off, so a wall of ineligible drafts at
     // the front cannot hide an eligible one behind it forever.
     let mut ordered: Vec<&serde_json::Value> = rows.iter().collect();
@@ -2076,6 +2088,12 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
         };
         if let Some(why) = sweep_local_skip(pr, ours, loop_authored, mergeable, approval.reviewed, review_mode) {
             info!("merge sweep skipped {why}");
+            continue;
+        }
+        // Ratebudget: a PR queued at this head needs no CI read; the queue
+        // runs CI itself, and the enqueue below would find it queued.
+        if merge_queue.holds(repo_root, pr, head_sha.as_deref()).await {
+            info!(pr, "merge sweep skipped: already in the merge queue at this head; no hosted CI read");
             continue;
         }
         // The two gates the fresh path computes from real state.
@@ -4512,6 +4530,10 @@ async fn find_resumable_draft(
         if held { info!(pr=candidate.pr, issue=?candidate.source_issue, "skip: draft inside a deterministic-refusal backoff"); }
         !held
     });
+    // #3519: a workflow waiting on the owner, an `--until pr` merge
+    // authorization or the merge sweep, or one whose last resume did
+    // nothing, is not handed out again until something changes.
+    resume_noop::retain_resumable(&workflow::path(), &mut adopted, now);
     // #3280: an approved head waiting on CI, or a red head already parked
     // with its one comment, is not handed out again until something changes.
     let main = resume_gate::local_main(repo_root).await;
@@ -13718,6 +13740,17 @@ impl AutoPrLoop {
                     }
                     _ => {}
                 }
+                // #3519: every resume pass records its outcome; a no-op backs
+                // the workflow off instead of being handed straight back.
+                if let Ok(report) = &outcome {
+                    if report.resumed {
+                        match workflow::canonical_repository(&self.repo_root).await {
+                            Ok(repository) => { resume_noop::settle(&self.workflow_path, &repository,
+                                stale_loop::current_issue(), report, (self.clock)().timestamp_millis()); }
+                            Err(error) => warn!("resume outcome not recorded: {error:#}"),
+                        }
+                    }
+                }
                 if let Ok(report) = &outcome {
                     if report.billed {
                         FairSched::update_persist(&self.fair_path, |fair| fair.record_billed(report.resumed));
@@ -13733,7 +13766,10 @@ impl AutoPrLoop {
                         info!(triaged,attempts_today=runs_today,"auto-PR: paid deferred turn yielded to eligible peers: {r}");
                         if triaged>=Self::MAX_TRIAGE_PER_TICK {break;}
                     }
-                    Ok(r) if r.is_idle() => break,
+                    Ok(r) if r.is_idle() => {
+                        if r.message != IDLE_MSG { info!("auto-PR held: {r}"); }
+                        break;
+                    }
                     Ok(r) if r.billed => {
                         info!(attempts_today=runs_today, merge_cap=self.daily_cap, "auto-PR: {r}");
                         break;
