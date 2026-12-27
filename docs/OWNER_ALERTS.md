@@ -126,16 +126,16 @@ with only messages at or before the newest iMessage already stored is a
 backfill, not a DM. An evaluation error is logged and skipped: a missed
 notification never delays or drops the inbound message itself.
 
-The iMessage poll, Telegram bot direct chats, WhatsApp personal chats, SocialAPI,
-LinkedIn, Instagram and Slack DMs evaluate this policy (`imessage`, `telegram`,
-`whatsapp`, `socialapi`, `linkedin`, `instagram`, `slack`), each after its own
+The iMessage poll, Telegram bot direct chats, WhatsApp personal chats, Discord,
+SocialAPI, LinkedIn, Instagram and Slack DMs evaluate this policy (`imessage`,
+`telegram`, `whatsapp`, `discord`, `socialapi`, `linkedin`, `instagram`,
+`slack`), each after its own
 allowlist, owner/control-chat and outbound checks and before triage or drafting,
 so alerts never widen who a channel reads. Senders resolve through that
 platform's wiki identities; a SocialAPI sender through those of the network the
 DM arrived on. A chat with an earlier stored message, yours or theirs, is not a
 first contact. When Instagram or SocialAPI does not say whether a thread is a
-group, it counts as 1:1; a Slack channel or group DM never does. Discord DMs are
-not wired to this policy yet.
+group, it counts as 1:1; a Slack channel or group DM never does.
 
 A qualifying message creates one **High** owner alert per platform conversation
 per rolling hour; the claim lives in SQLite, so restarting mid-hour does not
