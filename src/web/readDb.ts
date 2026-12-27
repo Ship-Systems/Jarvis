@@ -93,6 +93,15 @@ export interface WikiTouch {
   at_ms: number;
 }
 
+/** A message a wiki page cites: where it lives and when it was first seen, never its text. */
+export interface CitedMessage {
+  platform: string;
+  threadId: string | null;
+  firstSeenAt: number;
+  /** The mailbox it arrived in, when known. */
+  account: string | null;
+}
+
 interface ThreadRow extends Omit<WebThread, "pinned" | "archived"> {
   pinned: number;
   archived: number;
@@ -316,6 +325,20 @@ export class ReadDb {
         .prepare("SELECT id, path, kind, actor, at_ms FROM wiki_touches WHERE at_ms >= ? ORDER BY at_ms, id LIMIT ?")
         .all(cursor, limit) as WikiTouch[],
     );
+  }
+
+  /** The stored message a wiki page cites by id, or null when it is gone (#3646). */
+  citedMessage(messageId: string): CitedMessage | null {
+    return this.read(null, () => {
+      const row = this.db
+        .prepare(
+          `SELECT e.platform, e.threadId, e.firstSeenAt,
+                  (SELECT a.email FROM gmail_accounts a WHERE a.entityId = e.accountEntityId LIMIT 1) AS account
+           FROM emails e WHERE e.messageId = ?`,
+        )
+        .get(messageId) as CitedMessage | undefined;
+      return row ?? null;
+    });
   }
 
   /** One turn, or null (#activity). */

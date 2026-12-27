@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use augmentagent_store::draft_rows::{draft_row_sql, is_draft_row};
 use augmentagent_store::rusqlite::{params, Connection, OptionalExtension};
 use augmentagent_store::Store;
 use serde::Serialize;
@@ -69,7 +70,8 @@ pub fn load_owner(conn: &Connection) -> augmentagent_store::rusqlite::Result<Own
 }
 
 /// Queue every `emails` row with no index row or an index row from an older
-/// extractor. Optional platform filter. Returns how many ids were queued.
+/// extractor. A draft is never missing, but one an older extractor indexed is
+/// queued so the drain removes it. Optional platform filter. Returns how many ids were queued.
 /// Existing queue entries keep their position.
 ///
 /// Works through `emails` in rowid ranges of [`ENQUEUE_CHUNK`] rows, one short
@@ -87,21 +89,22 @@ pub fn enqueue_stale(
             r.get(0)
         })
     })?;
+    let sql = format!(
+        "INSERT OR IGNORE INTO message_index_queue(message_id) \
+         SELECT e.messageId FROM emails e \
+         LEFT JOIN message_index mi ON mi.message_id = e.messageId \
+         WHERE e.rowid > ?3 AND e.rowid <= ?4 \
+           AND (mi.extractor_version < ?1 OR (mi.message_id IS NULL AND NOT {draft})) \
+           AND (?2 IS NULL OR e.platform = ?2) \
+         ORDER BY e.rowid",
+        draft = draft_row_sql("e")
+    );
     let mut queued = 0usize;
     let mut start = 0i64;
     while start < max_rowid {
         let end = start + ENQUEUE_CHUNK;
         queued += store.with_conn(|c| {
-            c.execute(
-                "INSERT OR IGNORE INTO message_index_queue(message_id) \
-                 SELECT e.messageId FROM emails e \
-                 LEFT JOIN message_index mi ON mi.message_id = e.messageId \
-                 WHERE e.rowid > ?3 AND e.rowid <= ?4 \
-                   AND (mi.message_id IS NULL OR mi.extractor_version < ?1) \
-                   AND (?2 IS NULL OR e.platform = ?2) \
-                 ORDER BY e.rowid",
-                params![EXTRACTOR_VERSION, platform, start, end],
-            )
+            c.execute(&sql, params![EXTRACTOR_VERSION, platform, start, end])
         })?;
         start = end;
         if start < max_rowid && !pause.is_zero() {
@@ -231,13 +234,20 @@ fn drain_in_tx(c: &Connection, batch: usize) -> augmentagent_store::rusqlite::Re
                 })
             })
             .optional()?;
-        match row {
+        // #2924 — a draft is no message: its sender column holds the
+        // recipient. Treated like a deleted row, so one indexed by an older
+        // extractor goes too.
+        let draft = row.as_ref().is_some_and(|r| is_draft_row(&r.kind, &r.message_id));
+        match row.filter(|_| !draft) {
             None => {
                 if let Some(rowid) = rowid_of
                     .query_row([&id], |r| r.get::<_, i64>(0))
                     .optional()?
                 {
                     crate::fts::delete(c, rowid)?;
+                    if draft {
+                        drop_chunk_holding(c, rowid)?;
+                    }
                 }
                 delete_index.execute([&id])?;
                 report.removed += 1;
@@ -299,6 +309,36 @@ fn drain_in_tx(c: &Connection, batch: usize) -> augmentagent_store::rusqlite::Re
     Ok(report)
 }
 
+/// #2924 — drop the semantic-search chunk that covers an indexed draft about
+/// to be deleted, and queue the conversation so the embeddings worker chunks its
+/// other messages again. A store that never ran embeddings has no chunks.
+fn drop_chunk_holding(c: &Connection, rowid: i64) -> augmentagent_store::rusqlite::Result<()> {
+    let chunked: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_chunks')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !chunked {
+        return Ok(());
+    }
+    let dropped = c.execute(
+        "DELETE FROM message_chunks WHERE chunk_id IN ( \
+           SELECT k.chunk_id FROM message_index mi JOIN message_chunks k \
+             ON k.conversation_id = mi.conversation_id \
+            AND mi.ts_ms BETWEEN k.start_ts_ms AND k.end_ts_ms \
+            WHERE mi.rowid = ?1)",
+        [rowid],
+    )?;
+    if dropped > 0 {
+        c.execute(
+            "INSERT OR IGNORE INTO message_rechunk_queue(conversation_id) \
+             SELECT conversation_id FROM message_index WHERE rowid = ?1",
+            [rowid],
+        )?;
+    }
+    Ok(())
+}
+
 /// #1296 — name a Slack conversation from the local directory: the
 /// subscription's display name (kept current on rename) as the title, a
 /// group DM as `group`, and the workspace's name as the container. Tables
@@ -352,9 +392,12 @@ pub fn check(store: &Store) -> anyhow::Result<IndexHealth> {
             emails: c.query_row("SELECT COUNT(*) FROM emails", [], |r| r.get(0))?,
             indexed: c.query_row("SELECT COUNT(*) FROM message_index", [], |r| r.get(0))?,
             missing: c.query_row(
-                "SELECT COUNT(*) FROM emails e \
-                 LEFT JOIN message_index mi ON mi.message_id = e.messageId \
-                 WHERE mi.message_id IS NULL",
+                &format!(
+                    "SELECT COUNT(*) FROM emails e \
+                     LEFT JOIN message_index mi ON mi.message_id = e.messageId \
+                     WHERE mi.message_id IS NULL AND NOT {}",
+                    draft_row_sql("e")
+                ),
                 [],
                 |r| r.get(0),
             )?,
@@ -608,6 +651,93 @@ mod tests {
         assert_eq!(enqueue_stale(&s, None, Z).unwrap(), 2);
         drain(&s, 500, Z).unwrap();
         assert!(check(&s).unwrap().is_complete());
+    }
+
+    /// #2924 — `(id, platform, thread, kind)` of a card Jarvis drafted, as
+    /// each compose path stores it. `fromEmail` is the recipient.
+    const DRAFTS: [(&str, &str, &str, &str); 6] = [
+        ("imessage-compose:1", "imessage", "imessage:+15555550100", "compose"), // pii-ok synthetic
+        ("whatsapp-compose:1", "whatsapp", "whatsapp-history:15555550100@s.whatsapp.net", "compose"), // pii-ok synthetic
+        ("slack-compose:1", "slack", "D00000001", "compose"),
+        ("compose:socialapi:dm:conv-1", "socialapi", "conv-1", "dm"),
+        ("compose:linkedin:dm:urn:li:conv:1", "linkedin", "urn:li:conv:1", "dm"),
+        ("compose:draft-1", "gmail", "t", "dm"),
+    ];
+
+    fn add_drafts(s: &Store) {
+        for (id, platform, thread, kind) in DRAFTS {
+            let mut e = email(id, platform, "Pat <+15555550100>", thread, "s"); // pii-ok synthetic
+            e.kind = kind.into();
+            s.upsert_email(&e).unwrap();
+        }
+    }
+
+    #[test]
+    fn compose_row_is_never_indexed() {
+        let (_d, s) = store();
+        add_drafts(&s);
+        s.upsert_email(&email("real", "imessage", "+15555550100", "imessage:+15555550100", "iMessage: Pat")) // pii-ok synthetic
+            .unwrap();
+        let r = drain(&s, 100, Z).unwrap();
+        assert_eq!((r.indexed, r.remaining), (1, 0));
+        assert_eq!(one(&s, "SELECT COUNT(*) FROM message_index"), 1);
+        assert_eq!(one(&s, "SELECT COUNT(*) FROM message_fts"), 1);
+    }
+
+    #[test]
+    fn drafts_do_not_make_the_index_look_incomplete() {
+        let (_d, s) = store();
+        add_drafts(&s);
+        drain(&s, 100, Z).unwrap();
+        let h = check(&s).unwrap();
+        assert!(h.is_complete(), "{h:?}");
+        assert_eq!(enqueue_stale(&s, None, Z).unwrap(), 0);
+        assert_eq!(queue_incomplete(&s, Z).unwrap(), 0);
+    }
+
+    /// A row an older extractor indexed is stale, so a deploy removes it.
+    #[test]
+    fn already_indexed_draft_is_removed_after_version_bump() {
+        let (_d, s) = store();
+        add_drafts(&s);
+        s.with_conn(|c| {
+            c.execute_batch(
+                "DELETE FROM message_index_queue; \
+                 INSERT INTO message_index(message_id, platform, conv_kind, conversation_id, \
+                   sender_handle, from_me, ts_ms, has_attachment, extractor_version) \
+                 SELECT messageId, platform, 'dm', threadId, 'phone:+15555550100', 0, 1, 0, 3 FROM emails; \
+                 INSERT INTO message_fts(rowid, title, subject, body) \
+                 SELECT rowid, '', '', 'hello' FROM message_index;", // pii-ok synthetic
+            )
+        })
+        .unwrap();
+        assert_eq!(check(&s).unwrap().stale, DRAFTS.len() as i64);
+        assert_eq!(queue_incomplete(&s, Z).unwrap(), DRAFTS.len());
+        assert_eq!(drain(&s, 100, Z).unwrap().removed, DRAFTS.len());
+        assert_eq!(one(&s, "SELECT COUNT(*) FROM message_index"), 0);
+        assert_eq!(one(&s, "SELECT COUNT(*) FROM message_fts"), 0);
+        assert!(check(&s).unwrap().is_complete());
+    }
+
+    /// Removing the draft row must not hide a send that happened: each channel
+    /// leaves the owner's message somewhere else. LinkedIn's comes from the
+    /// archive sync, pinned in `augmentagent-channel-linkedin/tests/archive_sync.rs`.
+    #[test]
+    fn real_sends_leave_owner_evidence_that_is_not_the_draft() {
+        let (_d, s) = store();
+        add_drafts(&s);
+        let sent = |id: &str, platform: &str, thread: &str, subject: &str| {
+            s.upsert_email(&email(id, platform, "me", thread, subject)).unwrap();
+        };
+        // The iMessage sync and the WhatsApp import store the owner as "me".
+        sent("im-1", "imessage", "imessage:+15555550100", "iMessage: Pat"); // pii-ok synthetic
+        sent("wa-1", "whatsapp", "whatsapp-history:15555550100@s.whatsapp.net", "WhatsApp: Pat [me]"); // pii-ok synthetic
+        s.record_platform_self_sent_message("slack", "D00000001:1.0", Some("D00000001"), None, None).unwrap();
+        s.record_owner_message("socialapi", "conv-1", "o-1", 1_800_000_000_000, "poll").unwrap();
+        drain(&s, 100, Z).unwrap();
+        for (_, platform, thread, _) in &DRAFTS[..4] {
+            assert!(s.owner_replied_since(platform, thread, 1).unwrap(), "{platform}");
+        }
     }
 
     #[test]
