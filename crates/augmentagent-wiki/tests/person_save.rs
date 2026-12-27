@@ -127,6 +127,17 @@ fn save_is_refused_when_the_file_changed_since_it_was_read() {
     assert!(!w.page().exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_the_files_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = Wiki::new();
+    save_person_page(&w.page(), None, PAGE, false).unwrap();
+    std::fs::set_permissions(w.page(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    save_person_page(&w.page(), Some(PAGE), &format!("{PAGE}\nmore\n"), false).unwrap();
+    assert_eq!(std::fs::metadata(w.page()).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
 #[tokio::test]
 async fn a_save_waits_for_the_page_lock() {
     let w = Wiki::new();

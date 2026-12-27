@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use augmentagent_store::source_deletions::{ClaimLocation, ClaimReview, ClaimReviewStatus};
 use augmentagent_store::Store;
 
+use crate::person_save::{save_person_page_locked, SaveError};
 use crate::source_claims::{
     find_claims, remove_claim, replace_claim, text_hash, Claim, Refusal, Source,
 };
@@ -242,6 +243,15 @@ pub fn claim_text(root: &Path, review: &ClaimReview) -> Result<Option<String>> {
 /// Replace `page`, unless it no longer reads `before`.
 fn write_page(root: &Path, page: &str, before: &str, after: &str) -> Result<bool> {
     let path = root.join(page);
+    // A person page must still resolve afterwards (#3658). `decide` holds the
+    // page lock.
+    if page.starts_with("people/") {
+        return match save_person_page_locked(&path, Some(before), after, false) {
+            Ok(()) => Ok(true),
+            Err(SaveError::Changed) => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("writing {page}")),
+        };
+    }
     let tmp = path.with_extension(format!("md.{}.tmp", std::process::id()));
     let written = (|| -> Result<bool> {
         let mut file = std::fs::File::create(&tmp)?;

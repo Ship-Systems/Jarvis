@@ -134,7 +134,7 @@ fn replace(path: &Path, before: Option<&str>, after: &str) -> Result<(), SaveErr
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("md.save-{}.tmp", std::process::id()));
-    let written = write_synced(&tmp, after).and_then(|()| std::fs::rename(&tmp, path));
+    let written = write_synced(&tmp, after, path).and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -146,8 +146,12 @@ fn replace(path: &Path, before: Option<&str>, after: &str) -> Result<(), SaveErr
     }
 }
 
-fn write_synced(path: &Path, text: &str) -> io::Result<()> {
+/// `page` is the file this replaces, whose permissions carry over.
+fn write_synced(path: &Path, text: &str, page: &Path) -> io::Result<()> {
     let mut file = std::fs::File::create(path)?;
     file.write_all(text.as_bytes())?;
+    if let Ok(old) = std::fs::metadata(page) {
+        file.set_permissions(old.permissions())?;
+    }
     file.sync_all()
 }

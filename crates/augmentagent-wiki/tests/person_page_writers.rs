@@ -27,6 +27,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("augmentagent-wiki/src/person_save.rs", 2, "the checked save itself"),
     ("augmentagent-wiki/src/index.rs", 2, "index.md, derived from the pages"),
     ("augmentagent-wiki/src/layout.rs", 2, "bootstrap of index.md and log.md"),
+    ("augmentagent-wiki/src/source_review.rs", 2, "every page but person pages, which it saves checked"),
     ("augmentagent-wiki/src/bin/autoship_case.rs", 2, "a test fixture binary"),
     ("augmentagent-channel-instagram/src/bin/autoship_case.rs", 1, "a test fixture binary"),
     ("augmentagent-channel-core/src/reasoner.rs", 2, "a temporary MCP config and a provider session copy"),
