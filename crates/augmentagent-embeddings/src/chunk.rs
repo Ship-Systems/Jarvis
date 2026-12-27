@@ -353,6 +353,48 @@ pub fn conversations_of(
     Ok(out)
 }
 
+/// Re-chunk the conversations that gained index rows after `watermark` or
+/// lost one since the last call. Returns the new watermark and how many
+/// conversations were re-chunked.
+pub fn rechunk_changed(
+    store: &augmentagent_store::Store,
+    watermark: i64,
+    p: &ChunkParams,
+) -> anyhow::Result<(i64, usize)> {
+    let (max, changed) = store.with_conn(|c| {
+        let max: i64 = c.query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM message_index",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut stmt = c.prepare(
+            "SELECT conversation_id FROM message_index WHERE rowid > ?1 \
+             UNION SELECT conversation_id FROM message_rechunk_queue",
+        )?;
+        let rows: Vec<String> = stmt
+            .query_map([watermark], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok((max, rows))
+    })?;
+    for cid in &changed {
+        store.with_conn(|c| {
+            let dequeue = "DELETE FROM message_rechunk_queue WHERE conversation_id = ?1";
+            // Dequeued first, so a removal during the re-chunk is not lost;
+            // put back when it fails.
+            let queued = c.execute(dequeue, [cid])? > 0;
+            let result = chunk_conversation(c, cid, p);
+            if queued && result.is_err() {
+                c.execute(
+                    "INSERT OR IGNORE INTO message_rechunk_queue(conversation_id) VALUES (?1)",
+                    [cid],
+                )?;
+            }
+            result
+        })?;
+    }
+    Ok((max, changed.len()))
+}
+
 /// Chunk every conversation, one short transaction each, pausing between
 /// them so other writers are never starved.
 pub fn chunk_all(
@@ -777,6 +819,41 @@ mod tests {
         drain(&s, 10, Duration::ZERO).unwrap();
         let r = chunk_all(&s, &p, Duration::ZERO).unwrap();
         assert_eq!(r.removed, 1, "orphaned conversation's chunk removed");
+    }
+
+    /// #2924 — a draft an older extractor indexed leaves semantic search with
+    /// its index row: the chunk that held it goes at once, and the next pass
+    /// chunks the real messages around it again.
+    #[test]
+    fn removed_draft_leaves_no_chunk_and_its_neighbours_are_rechunked() {
+        let (_d, s) = store();
+        let p = ChunkParams::default();
+        let thread = "imessage:+15555550100";
+        put(&s, "a", thread, "me", "real one", "2026-01-01T10:00:00Z");
+        put(&s, "d", thread, "+15555550100", "drafted", "2026-01-01T10:01:00Z");
+        put(&s, "b", thread, "me", "real two", "2026-01-01T10:02:00Z");
+        put(&s, "far", thread, "me", "much later", "2026-03-01T10:00:00Z");
+        chunk_all(&s, &p, Duration::ZERO).unwrap();
+        let watermark: i64 = s
+            .with_conn(|c| c.query_row("SELECT MAX(rowid) FROM message_index", [], |r| r.get(0)))
+            .unwrap();
+        s.with_conn(|c| c.execute("UPDATE emails SET kind = 'compose' WHERE messageId = 'd'", []))
+            .unwrap();
+        drain(&s, 10, Duration::ZERO).unwrap();
+        let counts = |s: &Store| -> Vec<i64> {
+            s.with_conn(|c| {
+                c.prepare("SELECT message_count FROM message_chunks ORDER BY start_ts_ms")?
+                    .query_map([], |r| r.get(0))?
+                    .collect()
+            })
+            .unwrap()
+        };
+        assert_eq!(counts(&s), [1], "only the chunk without the draft is left");
+        let (_, touched) = rechunk_changed(&s, watermark, &p).unwrap();
+        assert_eq!(touched, 1);
+        assert_eq!(counts(&s), [2, 1]);
+        let (_, touched) = rechunk_changed(&s, watermark, &p).unwrap();
+        assert_eq!(touched, 0, "handled once");
     }
 
     #[test]

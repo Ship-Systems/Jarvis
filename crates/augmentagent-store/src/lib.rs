@@ -18,6 +18,8 @@ pub mod document_signatures;
 pub mod alert_schedule;
 pub mod daemon_report;
 pub mod delivery;
+// #2924 — tells a composed draft from a message.
+pub mod draft_rows;
 pub mod imessage;
 pub mod inbound_trust;
 pub mod imessage_owner;

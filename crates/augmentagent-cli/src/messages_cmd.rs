@@ -380,14 +380,15 @@ mod tests {
 
 fn pending_by_platform(store: &Store, platform: Option<&str>) -> Result<serde_json::Value> {
     Ok(store.with_conn(|c| {
-        let mut stmt = c.prepare(
+        let mut stmt = c.prepare(&format!(
             "SELECT e.platform, \
-                    SUM(mi.message_id IS NULL), \
+                    SUM(mi.message_id IS NULL AND NOT {}), \
                     SUM(mi.message_id IS NOT NULL AND mi.extractor_version < ?1) \
                FROM emails e LEFT JOIN message_index mi ON mi.message_id = e.messageId \
               WHERE (?2 IS NULL OR e.platform = ?2) \
               GROUP BY e.platform ORDER BY e.platform",
-        )?;
+            augmentagent_store::draft_rows::draft_row_sql("e")
+        ))?;
         let rows = stmt.query_map(
             augmentagent_store::rusqlite::params![
                 augmentagent_messages::EXTRACTOR_VERSION,
