@@ -23,6 +23,10 @@ pub struct LoopOptions {
     /// Connected account that sends those emails. `None` uses the only one.
     #[serde(default)]
     pub email_account: Option<String>,
+    /// Longest one run may take (#1266). `None` leaves only the reasoner's
+    /// own watchdog.
+    #[serde(default)]
+    pub run_timeout_secs: Option<i64>,
 }
 
 impl LoopOptions {
@@ -66,6 +70,9 @@ pub(super) fn migrate(conn: &Connection) -> StoreResult<()> {
     )?;
     if !column_exists(conn, "loop_coverage", "key")? {
         conn.execute("ALTER TABLE loop_coverage ADD COLUMN key TEXT", [])?;
+    }
+    if !column_exists(conn, "loop_options", "run_timeout_secs")? {
+        conn.execute("ALTER TABLE loop_options ADD COLUMN run_timeout_secs INTEGER", [])?;
     }
     Ok(())
 }
@@ -129,15 +136,21 @@ impl Store {
                 "loop re-report window must be positive".into(),
             ));
         }
+        if options.run_timeout_secs.is_some_and(|secs| secs <= 0) {
+            return Err(StoreError::InvalidInput("loop run timeout must be positive".into()));
+        }
         conn.execute(
-            "INSERT OR REPLACE INTO loop_options VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT OR REPLACE INTO loop_options \
+             (loop_id,quiet_when_empty,rereport_after_secs,prompt_file,email_to,email_account,run_timeout_secs) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![
                 loop_id,
                 options.quiet_when_empty,
                 options.rereport_after_secs,
                 options.prompt_file,
                 options.email_to,
-                options.email_account
+                options.email_account,
+                options.run_timeout_secs
             ],
         )?;
         Ok(())
@@ -148,7 +161,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn
             .query_row(
-                "SELECT quiet_when_empty,rereport_after_secs,prompt_file,email_to,email_account \
+                "SELECT quiet_when_empty,rereport_after_secs,prompt_file,email_to,email_account,run_timeout_secs \
                  FROM loop_options WHERE loop_id=?1",
                 params![loop_id],
                 |r| {
@@ -158,6 +171,7 @@ impl Store {
                         prompt_file: r.get(2)?,
                         email_to: r.get(3)?,
                         email_account: r.get(4)?,
+                        run_timeout_secs: r.get(5)?,
                     })
                 },
             )
@@ -300,9 +314,29 @@ mod tests {
             prompt_file: Some("scans/example.md".into()),
             email_to: Some("owner@example.com".into()),
             email_account: Some("sender@example.com".into()),
+            run_timeout_secs: Some(600),
         };
         Store::open(&path).unwrap().set_loop_options("loop", &options).unwrap();
         assert_eq!(Store::open(&path).unwrap().loop_options("loop").unwrap(), options);
+    }
+
+    /// #1266: a table written before run timeouts gains the column empty.
+    #[test]
+    fn options_from_before_run_timeouts_load_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        Store::open(&path)
+            .unwrap()
+            .with_conn(|c| {
+                c.execute_batch(
+                    "ALTER TABLE loop_options DROP COLUMN run_timeout_secs;
+                    INSERT INTO loop_options VALUES ('loop',1,NULL,NULL,NULL,NULL);",
+                )
+            })
+            .unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.loop_options("loop").unwrap(), LoopOptions { quiet_when_empty: true, ..Default::default() });
+        assert!(store.set_loop_options("loop", &LoopOptions { run_timeout_secs: Some(0), ..Default::default() }).is_err());
     }
 
     #[test]

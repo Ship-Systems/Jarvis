@@ -49,6 +49,10 @@ pub struct LoopDeliveryArgs {
     /// account is connected.
     #[arg(long, requires = "email_findings_to")]
     pub email_account: Option<String>,
+    /// Stop a run that takes longer than this (`10m`, `1h`) and count it as
+    /// a failure. Without it only the global reasoner watchdog applies.
+    #[arg(long)]
+    pub run_timeout: Option<String>,
 }
 
 /// `own_addresses` is every address the owner may be emailed at: connected
@@ -86,7 +90,14 @@ fn resolve_delivery(args: LoopDeliveryArgs, own_addresses: &[String]) -> Result<
     if email_account.is_some() && email_to.is_none() {
         return Err(anyhow!("--email-account needs --email-findings-to"));
     }
+    let run_timeout_secs = match args.run_timeout.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_interval(raw).filter(|secs| *secs > 0).ok_or_else(|| {
+            anyhow!("--run-timeout: couldn't parse `{raw}`; use e.g. `10m`, `1h`")
+        })?),
+    };
     Ok(LoopOptions {
+        run_timeout_secs,
         quiet_when_empty: args.quiet_when_empty,
         rereport_after_secs,
         prompt_file,
@@ -969,6 +980,9 @@ fn describe_options(options: &LoopOptions) -> String {
     if let Some(secs) = options.rereport_after_secs {
         parts.push(format!("rereport:{secs}s"));
     }
+    if let Some(secs) = options.run_timeout_secs {
+        parts.push(format!("timeout:{secs}s"));
+    }
     if options.quiet_when_empty {
         parts.push("quiet".into());
     }
@@ -1717,6 +1731,7 @@ mod tests {
             prompt_file: Some(" scans/criteria.md ".into()),
             email_findings_to: Some(" Owner@Example.com ".into()),
             email_account: Some("sender@example.com".into()),
+            run_timeout: Some("10m".into()),
         };
         assert_eq!(
             resolve_delivery(args, &own()).unwrap(),
@@ -1726,8 +1741,13 @@ mod tests {
                 prompt_file: Some("scans/criteria.md".into()),
                 email_to: Some("owner@example.com".into()),
                 email_account: Some("sender@example.com".into()),
+                run_timeout_secs: Some(600),
             }
         );
+        for bad in ["0m", "soon"] {
+            let args = LoopDeliveryArgs { run_timeout: Some(bad.into()), ..Default::default() };
+            assert!(resolve_delivery(args, &own()).unwrap_err().to_string().contains("--run-timeout"), "{bad}");
+        }
     }
 
     #[test]
