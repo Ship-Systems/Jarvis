@@ -18,11 +18,14 @@ use augmentagent_store::rusqlite::types::Value as SqlValue;
 use augmentagent_store::rusqlite::{params, Connection, Row};
 use serde::Serialize;
 
+use crate::eval::is_stopword;
 use crate::fts::{self, Term, BM25};
 use crate::people::{self, MatchKind, PersonMatch};
 
 pub const DEFAULT_LIMIT: usize = 20;
 pub const MAX_LIMIT: usize = 50;
+/// Page cap for relaxed results: loose matches, so a short list (#3640).
+pub const RELAXED_MAX_LIMIT: usize = 10;
 const SNIPPET_CHARS: usize = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -308,6 +311,10 @@ pub struct SearchResponse {
     pub hits: Vec<Hit>,
     pub total_estimate: i64,
     pub next_offset: Option<usize>,
+    /// No message matched every word, so these hits match only some of them
+    /// (#3640). Set only by [`search_relaxing`], and only when there are hits.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub relaxed: bool,
     /// How the query was understood, so a wrong reading is visible.
     pub interpreted_as: Query,
     /// Non-empty when a person reference matched several people: no rows are
@@ -785,13 +792,54 @@ pub fn plan(
     limit: usize,
     offset: usize,
 ) -> augmentagent_store::rusqlite::Result<PlannedQuery> {
+    plan_matching(c, q, fts::match_expr(&q.include, &q.exclude), limit, offset)
+}
+
+/// The any-word form of a query's text, or `None` when it must stay strict
+/// (#3640). Only bare words are loosened: phrases, prefixes, `has:link` and
+/// exclusions keep their meaning. Common words are dropped, since a message
+/// that shares only "the" with the query is noise. `is:latest` stays strict
+/// because its one hit is read as a fact, not as a candidate.
+fn relaxed_expr(q: &Query) -> Option<String> {
+    if q.latest {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut words = Vec::new();
+    let mut required = Vec::new();
+    for term in &q.include {
+        let Term::Word(word) = term else {
+            required.push(term.clone());
+            continue;
+        };
+        let key = word
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        if !key.is_empty() && seen.insert(key.clone()) && !is_stopword(&key) {
+            words.push(term.clone());
+        }
+    }
+    if seen.len() < 2 {
+        return None;
+    }
+    fts::any_match_expr(&words, &required, &q.exclude)
+}
+
+/// [`plan`] with the full-text expression supplied: the strict one, or the
+/// any-word one from [`relaxed_expr`]. Every other filter comes from `q`.
+fn plan_matching(
+    c: &Connection,
+    q: &Query,
+    match_expr: Option<String>,
+    limit: usize,
+    offset: usize,
+) -> augmentagent_store::rusqlite::Result<PlannedQuery> {
     let mut sql = Sql {
         filters: Vec::new(),
         params: Vec::new(),
     };
     let mut ambiguous = Vec::new();
     let mut unresolved = Vec::new();
-    let match_expr = fts::match_expr(&q.include, &q.exclude);
     if let Some(expr) = &match_expr {
         // FTS5 wants the table name on the left of MATCH; an alias is not
         // accepted there, so the joins below use `message_fts` unaliased.
@@ -951,15 +999,35 @@ fn row_to_hit(row: &Row<'_>) -> augmentagent_store::rusqlite::Result<(i64, Hit)>
     ))
 }
 
+/// Strict search: every word must match.
 pub fn search(
     c: &Connection,
     query: &str,
     limit: Option<usize>,
     offset: usize,
 ) -> anyhow::Result<SearchResponse> {
-    let q = parse(query)?;
-    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let (rows_sql, count_sql, params, ambiguous, unresolved) = plan(c, &q, limit, offset)?;
+    run(c, parse(query)?, None, limit, offset)
+}
+
+/// Run `q` with its strict text, or with `relaxed` in place of it.
+fn run(
+    c: &Connection,
+    q: Query,
+    relaxed: Option<String>,
+    limit: Option<usize>,
+    offset: usize,
+) -> anyhow::Result<SearchResponse> {
+    let is_relaxed = relaxed.is_some();
+    let max = if is_relaxed {
+        RELAXED_MAX_LIMIT
+    } else {
+        MAX_LIMIT
+    };
+    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, max);
+    let (rows_sql, count_sql, params, ambiguous, unresolved) = match relaxed {
+        Some(expr) => plan_matching(c, &q, Some(expr), limit, offset)?,
+        None => plan(c, &q, limit, offset)?,
+    };
     let archive_newest_entry = crate::archive::newest_entries(c, &q.platforms)?;
     let stale_platforms = crate::archive::stale_platforms(&archive_newest_entry, q.after);
     let linkedin_coverage=if (q.platforms.is_empty() || q.platforms.iter().any(|p|p=="linkedin")) && !q.not_platforms.iter().any(|p|p=="linkedin") {
@@ -971,6 +1039,7 @@ pub fn search(
             hits: Vec::new(),
             total_estimate: 0,
             next_offset: None,
+            relaxed: false,
             interpreted_as: q,
             ambiguous,
             unresolved,
@@ -1015,6 +1084,7 @@ pub fn search(
         hits,
         total_estimate: total,
         next_offset,
+        relaxed: is_relaxed && total > 0,
         interpreted_as: q,
         ambiguous,
         unresolved,
@@ -1022,6 +1092,33 @@ pub fn search(
         stale_platforms,
         incomplete_threads,
     })
+}
+
+/// [`search`], retried once with any of the bare words when nothing matches
+/// all of them (#3640). The retry keeps every filter, phrase and exclusion,
+/// and its hits are marked `relaxed`.
+///
+/// The first page picks the mode. A later page keeps it: pass
+/// `continue_relaxed` when the previous page was `relaxed`, so a message that
+/// arrives (or goes) between pages cannot switch result sets under an offset.
+pub fn search_relaxing(
+    c: &Connection,
+    query: &str,
+    limit: Option<usize>,
+    offset: usize,
+    continue_relaxed: bool,
+) -> anyhow::Result<SearchResponse> {
+    let q = parse(query)?;
+    let relaxed = relaxed_expr(&q);
+    if offset > 0 {
+        return run(c, q, relaxed.filter(|_| continue_relaxed), limit, offset);
+    }
+    let strict = run(c, q.clone(), None, limit, 0)?;
+    if strict.total_estimate > 0 || !strict.ambiguous.is_empty() || relaxed.is_none() {
+        return Ok(strict);
+    }
+    let retry = run(c, q, relaxed, limit, 0)?;
+    Ok(if retry.relaxed { retry } else { strict })
 }
 
 #[cfg(test)]
@@ -1953,6 +2050,270 @@ mod tests {
             let joined = plan_rows.join(" | ");
             assert!(!joined.contains("SCAN mi"), "{q}: {joined}");
         }
+    }
+
+    // ---- relaxed retry (#3640) --------------------------------------------
+
+    fn relaxing(s: &Store, q: &str) -> SearchResponse {
+        relaxing_page(s, q, None, 0, false)
+    }
+
+    fn relaxing_page(
+        s: &Store,
+        q: &str,
+        limit: Option<usize>,
+        offset: usize,
+        cont: bool,
+    ) -> SearchResponse {
+        s.with_conn(|c| Ok(search_relaxing(c, q, limit, offset, cont).unwrap()))
+            .unwrap()
+    }
+
+    fn put_note(s: &Store, id: &str, body: &str) {
+        s.upsert_email(&Email {
+            message_id: id.into(),
+            thread_id: Some(id.into()),
+            from: "pat@example.com".into(),
+            to: String::new(),
+            cc: String::new(),
+            attachments: vec![],
+            subject: "note".into(),
+            body: body.into(),
+            date: "2025-12-27T08:00:00Z".into(),
+            account_entity_id: None,
+            platform: "gmail".into(),
+            kind: "dm".into(),
+        })
+        .unwrap();
+        drain(s, 100, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn one_wrong_word_is_retried_with_any_word_and_labelled() {
+        let (_d, _w, s) = fixture();
+        let q = "launch video spreadsheet";
+        assert!(resp(&s, q).hits.is_empty(), "strict search stays strict");
+        let r = relaxing(&s, q);
+        assert!(r.relaxed);
+        let ids: Vec<_> = r.hits.iter().map(|h| h.message_id.as_str()).collect();
+        assert_eq!(ids, ["d1", "s1"], "two matching words outrank one");
+        assert_eq!(r.total_estimate, 2);
+        assert_eq!(
+            r.interpreted_as.include.len(),
+            3,
+            "the query is reported as typed"
+        );
+        assert_eq!(serde_json::to_value(&r).unwrap()["relaxed"], true);
+    }
+
+    #[test]
+    fn a_strict_match_is_never_relaxed() {
+        let (_d, _w, s) = fixture();
+        let r = relaxing(&s, "launch video");
+        assert_eq!(r.hits.len(), 1, "s1 has only `launch` and stays out");
+        assert!(!r.relaxed);
+        assert!(serde_json::to_value(&r).unwrap().get("relaxed").is_none());
+    }
+
+    #[test]
+    fn phrases_prefixes_and_single_words_are_never_relaxed() {
+        let (_d, _w, s) = fixture();
+        for q in [
+            "\"launch spreadsheet\"",
+            "\"launch video\" \"budget doc\"",
+            "launch nosuchword*",
+            "nosuchword",
+            "nosuchword nosuchword",
+            "nosuchword NOSUCHWORD",
+            "launch \"no such phrase\"",
+        ] {
+            let r = relaxing(&s, q);
+            assert!(r.hits.is_empty() && !r.relaxed, "{q}");
+        }
+        // A phrase beside bare words still has to match, whole.
+        let r = relaxing(&s, "\"launch video\" roadmap spreadsheet sent");
+        assert!(r.relaxed);
+        assert_eq!(
+            sorted_ids(&r),
+            ["d1"],
+            "s1 has `roadmap` but not the phrase"
+        );
+        assert!(relaxing(&s, "\"video launch\" sent spreadsheet")
+            .hits
+            .is_empty());
+    }
+
+    #[test]
+    fn a_punctuated_word_is_not_split_when_relaxed() {
+        let (_d, _w, s) = fixture();
+        put_note(&s, "n1", "met sam at the office");
+        put_note(&s, "n2", "write to sam@example.com about it");
+        let r = relaxing(&s, "sam@example.com xyzzy");
+        assert!(r.relaxed);
+        assert_eq!(sorted_ids(&r), ["n2"]);
+    }
+
+    #[test]
+    fn exclusions_and_structured_filters_survive_relaxing() {
+        let (_d, _w, s) = fixture();
+        let q = "launch video spreadsheet";
+        assert_eq!(sorted_ids(&relaxing(&s, &format!("{q} -roadmap"))), ["d1"]);
+        assert_eq!(
+            sorted_ids(&relaxing(&s, &format!("{q} is:channel"))),
+            ["s1"]
+        );
+        assert_eq!(
+            sorted_ids(&relaxing(&s, &format!("{q} with:\"alex kim\""))),
+            ["d1"]
+        );
+        assert_eq!(
+            sorted_ids(&relaxing(&s, &format!("{q} before:2025-12-21"))),
+            ["d1"]
+        );
+        for filter in [
+            "in:whatsapp",
+            "after:2025-12-26",
+            "thread:none",
+            "from:me",
+            "has:link",
+        ] {
+            let r = relaxing(&s, &format!("{q} {filter}"));
+            assert!(r.hits.is_empty() && !r.relaxed, "{filter}");
+        }
+    }
+
+    #[test]
+    fn nothing_found_either_way_is_a_plain_empty_result() {
+        let (_d, _w, s) = fixture();
+        let r = relaxing(&s, "xyzzy plugh");
+        assert!(r.hits.is_empty() && !r.relaxed);
+        assert_eq!((r.total_estimate, r.next_offset), (0, None));
+    }
+
+    #[test]
+    fn common_words_alone_never_make_a_relaxed_hit() {
+        let (_d, _w, s) = fixture();
+        // Every one of these words is in some message.
+        assert!(!resp(&s, "the").hits.is_empty() && !resp(&s, "you").hits.is_empty());
+        assert!(relaxing(&s, "the xyzzy you").hits.is_empty());
+        assert!(relaxing(&s, "you the for").hits.is_empty());
+        assert_eq!(sorted_ids(&relaxing(&s, "the xyzzy video")), ["d1"]);
+    }
+
+    /// "The newest match" is reported as a fact, so an any-word match would be
+    /// a wrong answer rather than a loose one.
+    #[test]
+    fn is_latest_is_never_relaxed() {
+        let (_d, _w, s) = fixture();
+        let r = relaxing(&s, "launch video spreadsheet is:latest");
+        assert!(r.hits.is_empty() && !r.relaxed);
+    }
+
+    #[test]
+    fn an_ambiguous_person_still_returns_candidates_not_relaxed_hits() {
+        let (_d, _w, s) = fixture();
+        for (offset, cont) in [(0, false), (10, true)] {
+            let r = relaxing_page(&s, "with:alex launch spreadsheet", None, offset, cont);
+            assert!(r.hits.is_empty() && !r.relaxed);
+            assert_eq!(r.ambiguous.len(), 1);
+        }
+    }
+
+    #[test]
+    fn relaxed_hits_keep_the_archive_warnings() {
+        let (_d, _w, s) = fixture();
+        with_stale_whatsapp_archive(&s);
+        s.set_archive_incomplete_threads(
+            "whatsapp",
+            &[("whatsapp-history:5555@lid".into(), Some(2))],
+        )
+        .unwrap();
+        let r = relaxing(&s, "budget spreadsheet in:whatsapp");
+        assert!(r.relaxed);
+        assert_eq!(
+            r.incomplete_threads.get("whatsapp-history:5555@lid"),
+            Some(&Some(2))
+        );
+        let r = relaxing(&s, "budget spreadsheet after:2025-12-01");
+        assert!(r.relaxed);
+        assert_eq!(r.stale_platforms, ["whatsapp"]);
+        assert_eq!(
+            relaxing(&s, "with:nobody budget spreadsheet").unresolved,
+            ["nobody"]
+        );
+    }
+
+    #[test]
+    fn relaxed_pages_are_small_and_stay_in_the_same_mode() {
+        let (_d, _w, s) = fixture();
+        for i in 0..23 {
+            put_note(&s, &format!("p{i:02}"), &format!("pelican sighting {i}"));
+        }
+        let q = "pelican spreadsheet";
+        let first = relaxing_page(&s, q, Some(50), 0, false);
+        assert!(first.relaxed);
+        assert_eq!(
+            (first.hits.len(), first.next_offset),
+            (RELAXED_MAX_LIMIT, Some(10))
+        );
+        assert_eq!(first.total_estimate, 23);
+
+        // A message matching every word arrives between pages. It must not
+        // switch the next page to the strict result set.
+        put_note(&s, "late", "pelican spreadsheet");
+        let mut seen: Vec<String> = first.hits.iter().map(|h| h.message_id.clone()).collect();
+        let mut offset = first.next_offset;
+        while let Some(at) = offset {
+            let page = relaxing_page(&s, q, Some(50), at, true);
+            assert!(page.relaxed, "page at {at} changed mode");
+            assert!(page.hits.len() <= RELAXED_MAX_LIMIT);
+            seen.extend(page.hits.iter().map(|h| h.message_id.clone()));
+            offset = page.next_offset;
+        }
+        let distinct: BTreeSet<_> = seen.iter().filter(|id| id.starts_with('p')).collect();
+        assert_eq!(distinct.len(), 23);
+    }
+
+    #[test]
+    fn a_later_strict_page_never_turns_relaxed() {
+        let (_d, _w, s) = fixture();
+        // Without the continuation flag an offset belongs to a strict search,
+        // even when its matches have since gone.
+        let r = relaxing_page(&s, "launch video spreadsheet", None, 1, false);
+        assert!(r.hits.is_empty() && !r.relaxed);
+        // The flag continues a search; it does not start one or widen a query
+        // that has nothing to relax.
+        let r = relaxing_page(&s, "launch video", None, 0, true);
+        assert_eq!((r.hits.len(), r.relaxed), (1, false));
+        assert!(!relaxing_page(&s, "\"launch video\"", None, 1, true).relaxed);
+    }
+
+    #[test]
+    fn relaxed_queries_seek_through_the_text_index() {
+        let (_d, _w, s) = fixture();
+        let q = parse_at("launch spreadsheet with:\"alex kim\"", NOW).unwrap();
+        let expr = relaxed_expr(&q);
+        assert_eq!(expr.as_deref(), Some("(\"launch\" OR \"spreadsheet\")"));
+        let rows: Vec<String> = s
+            .with_conn(|c| {
+                let (sql, _, params, _, _) = plan_matching(c, &q, expr, 10, 0)?;
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows = stmt.query_map(
+                    augmentagent_store::rusqlite::params_from_iter(params),
+                    |r| r.get::<_, String>(3),
+                )?;
+                rows.collect()
+            })
+            .unwrap();
+        let joined = rows.join(" | ");
+        assert!(
+            joined.contains("message_fts VIRTUAL TABLE INDEX"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("SCAN mi") && !joined.contains("SCAN emails"),
+            "{joined}"
+        );
     }
 
     #[test]
