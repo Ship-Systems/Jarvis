@@ -176,6 +176,24 @@ router.use(createActivityRoutes());
 router.use(createDraftingFetchRoutes());
 // A running turn's TabAgent browser, live (#3090): an SSE proxy to the bridge.
 router.use(createLiveRoutes());
+// #57/#3668 — the relationship signal list. Before the People routes, whose
+// /people/:slug would otherwise take this path.
+router.get("/people/signals", (_req, res) => {
+  const signals = listProactiveSignals(200);
+  const actions = listActiveProactiveUserActions();
+  const mutedPeople = new Set(
+    actions.filter((a) => a.action === "mute_person").map((a) => a.scope)
+  );
+  const mutedRules = new Set(
+    actions.filter((a) => a.action === "mute_rule").map((a) => a.scope)
+  );
+  res.render("relationships", {
+    signals,
+    mutedPeople: [...mutedPeople],
+    mutedRules: [...mutedRules],
+    active: "signals",
+  });
+});
 // People / CRM view and relationship stats (#2797).
 router.use(createPeopleRoutes());
 // The Brain view of the wiki graph with live agent activity (#3097).
@@ -2130,13 +2148,23 @@ router.post("/api/resume", resumeUpload.single("resume"), (req, res) => {
     child.kill("SIGKILL");
   }, 180_000);
 
-  child.on("close", (code) => {
+  // A child that cannot start emits `error` and then `close`; only the first may
+  // answer, or the second throws ERR_HTTP_HEADERS_SENT and kills the server.
+  let settled = false;
+  const settle = (): boolean => {
+    if (settled) return false;
+    settled = true;
     clearTimeout(timeout);
     try {
       fs.unlinkSync(finalPath);
     } catch {
       /* best-effort cleanup */
     }
+    return true;
+  };
+
+  child.on("close", (code) => {
+    if (!settle()) return;
 
     if (code !== 0) {
       res.status(500).json({ ok: false, code, stderr, stdout });
@@ -2155,8 +2183,8 @@ router.post("/api/resume", resumeUpload.single("resume"), (req, res) => {
   });
 
   child.on("error", (e) => {
-    clearTimeout(timeout);
-    res.status(500).json({ ok: false, error: e.message });
+    if (!settle()) return;
+    res.status(500).json({ ok: false, error: `could not start the augmentagent CLI: ${e.message}` });
   });
 });
 
@@ -2309,23 +2337,6 @@ router.get("/api/audit", (req, res) => {
   }
 });
 
-router.get("/relationships", (_req, res) => {
-  const signals = listProactiveSignals(200);
-  const actions = listActiveProactiveUserActions();
-  const mutedPeople = new Set(
-    actions.filter((a) => a.action === "mute_person").map((a) => a.scope)
-  );
-  const mutedRules = new Set(
-    actions.filter((a) => a.action === "mute_rule").map((a) => a.scope)
-  );
-  res.render("relationships", {
-    signals,
-    mutedPeople: [...mutedPeople],
-    mutedRules: [...mutedRules],
-    page: "relationships",
-  });
-});
-
 router.get("/relationships/:slug", (req, res) => {
   const slug = req.params.slug;
   const signals = listProactiveSignalsForPerson(slug);
@@ -2373,14 +2384,14 @@ router.post("/relationships/:id/snooze", (req, res) => {
   const sig = getProactiveSignal(req.params.id);
   snoozeProactiveSignal(req.params.id, days);
   if (sig) recordProactiveUserAction("snooze", sig.dedup_key, days);
-  res.redirect("/relationships");
+  res.redirect("/people/signals");
 });
 
 router.post("/relationships/:id/dismiss", (req, res) => {
   const sig = getProactiveSignal(req.params.id);
   dismissProactiveSignal(req.params.id);
   if (sig) recordProactiveUserAction("dismiss", sig.dedup_key);
-  res.redirect("/relationships");
+  res.redirect("/people/signals");
 });
 
 router.post("/relationships/person/:slug/mute", (req, res) => {
@@ -2390,7 +2401,8 @@ router.post("/relationships/person/:slug/mute", (req, res) => {
 
 router.post("/relationships/person/:slug/unmute", (req, res) => {
   clearProactiveUserAction("mute_person", req.params.slug);
-  res.redirect(`/relationships/${encodeURIComponent(req.params.slug)}`);
+  // Back to the page the button was on: the list or the person's own page.
+  res.redirect(req.body?.from === "signals" ? "/people/signals" : `/relationships/${encodeURIComponent(req.params.slug)}`);
 });
 
 router.post("/relationships/person/:slug/cadence", (req, res) => {
@@ -2404,12 +2416,12 @@ router.post("/relationships/person/:slug/cadence", (req, res) => {
 
 router.post("/relationships/rule/:kind/mute", (req, res) => {
   recordProactiveUserAction("mute_rule", req.params.kind);
-  res.redirect("/relationships");
+  res.redirect("/people/signals");
 });
 
 router.post("/relationships/rule/:kind/unmute", (req, res) => {
   clearProactiveUserAction("mute_rule", req.params.kind);
-  res.redirect("/relationships");
+  res.redirect("/people/signals");
 });
 
 export default router;

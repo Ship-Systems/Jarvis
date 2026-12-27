@@ -366,6 +366,7 @@ export interface Person {
   msgs365d: number | null;
   daysSinceLast: number | null;
   responsiveness: number | null;
+  /** null = unknown, 0 = nothing owed, else days waiting on the owner. */
   awaitingReplyDays: number | null;
   breakdown: { dm: number | null; email: number | null; groupMsgs: number | null; sharedGroups: number | null };
   channels: string[];
@@ -512,7 +513,7 @@ export function toPerson(
     msgs365d: num(s.msgs_365d),
     daysSinceLast,
     responsiveness: resp !== null && resp >= 0 && resp <= 1 ? resp : null,
-    awaitingReplyDays: unanswered !== null && unanswered > 0 ? unanswered : null,
+    awaitingReplyDays: unanswered !== null && unanswered >= 0 ? unanswered : null,
     breakdown: { dm: num(s.dm), email: num(s.email), groupMsgs: num(s.group_msgs), sharedGroups: num(s.shared_groups) },
     channels: strList(s.channels),
     tags: tagsUser ?? tagsClassifier,
@@ -566,6 +567,7 @@ export interface ExportPerson {
   msgs365d: number | null;
   daysSinceLast: number | null;
   responsiveness: number | null;
+  /** null = unknown, 0 = nothing owed, else days waiting on the owner. */
   awaitingReplyDays: number | null;
   drifting: boolean;
   breakdown: Person["breakdown"];

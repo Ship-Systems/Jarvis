@@ -13,9 +13,10 @@ Use these read-only tools to retrieve earlier conversations, past drafts, and du
   - `after:`, `before:`, and `on:` accept dates, ISO-8601 values, or relative periods such as `7d`; `has:attachment` and `has:link` select flags.
   - `sort:relevance|newest|oldest` selects ordering. A leading `-` excludes an operator or word; bare words, quoted exact phrases, and `prefix*` search message text.
   Hits include `thread_id` and `account_id` for `read_conversation_thread`. Check `interpreted_as` when results look wrong. If a response reports `ambiguous`, ask the owner which person they mean or rerun with a handle; never choose silently.
+  If no message contains every bare word, the search is retried once with any of them, under the same filters, and the response says `relaxed: true` with at most 10 hits per page. Relaxed hits match only some of your words: read them before relying on them, say that nothing matched the full request, and never treat one as a scheduled-scan match. Phrases, `prefix*`, exclusions, operators, and `is:latest` are never loosened. When paging a relaxed search, pass `relaxed: true` with `offset`.
 - **`conversation_stats`** answers counts, rankings, and “when did we last talk” without returning message text. Use `search_messages` afterward when you need the words; never page message search merely to count.
 - **`search_notes`** finds Apple Notes by title and body. Read a full note with `read_conversation_thread` using its `message_id`.
-- **`memory_search`** finds distilled facts; **`memory_recent`** lists the newest curated memories.
+- **`memory_search`** finds distilled facts containing every word you give it, as plain text (set `raw: true` only to write FTS5 syntax such as `OR` or `prefix*`); **`memory_recent`** lists the newest curated memories.
 
 Choose `search_notes` for something the owner wrote down; `search_messages` for a person, date range, platform, “the last …”, exact phrase, or conversation; `conversation_stats` for counts or rankings; `search_conversation_history` for your own past drafts and replies; and `memory_search` for a distilled fact. Use `augmentagent gmail search` for live mailbox state that has not been stored.
 

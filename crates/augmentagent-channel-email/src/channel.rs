@@ -3280,6 +3280,49 @@ fn trust_fixture_email(id: &str, from: &str, body: &str) -> Email {
         assert!(store.is_email_complete("m-bot").unwrap());
     }
 
+    /// #3650: `hi@` used to match the end of `jane.joshi@`, so a `reply`
+    /// decision for a real person became a silent skip.
+    #[tokio::test]
+    async fn reply_decision_for_a_surname_containing_a_role_word_reaches_drafting() {
+        let (store, _f) = tmp_store();
+        let gmail = Arc::new(StubGmail {
+            emails: vec![Email {
+                attachments: Vec::new(),
+                to: String::new(),
+                cc: String::new(),
+                message_id: "m-joshi".into(),
+                thread_id: Some("t-joshi".into()),
+                from: "jane.joshi@example.com".into(), // pii-ok: synthetic test fixture
+                subject: "Lunch".into(),
+                body: "Are you free on Thursday?".into(),
+                date: "2026-05-27".into(),
+                account_entity_id: Some("acc1".into()),
+                platform: "gmail".into(),
+                kind: "dm".into(),
+            }],
+        });
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"reply","reason":"asked a question"}"#,
+            "Thursday works.",
+        ]));
+        let broker = Arc::new(RecordingBroker::default());
+        let ch = GmailChannel::new(
+            store,
+            gmail,
+            reasoner,
+            broker.clone(),
+            GmailChannelConfig {
+                skill_dir: PathBuf::from("/tmp/nonexistent-skill"),
+                dry_run: false,
+                ..Default::default()
+            },
+        );
+        let out = ch.poll_once().await.unwrap();
+        assert_eq!(out.skipped, 0);
+        assert_eq!(out.awaiting_approval, 1);
+        assert_eq!(broker.posts.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn a_verification_code_email_is_skipped_without_a_model_call() {
         let (store, _f) = tmp_store();
