@@ -262,6 +262,12 @@ async fn gate_check_order_table() {
             f.email.platform = "whatsapp".into();
             f
         }, Reason::ChannelNotEnabled),
+        ("2 a bank link request always goes to the owner", {
+            let mut f = Fx::new();
+            f.email.platform = "finance-link".into();
+            f.email.kind = "bank_link".into();
+            f
+        }, Reason::ChannelNotEnabled),
         ("2 compose is not a v1 inbound", {
             let mut f = Fx::new();
             f.email.kind = "compose".into();

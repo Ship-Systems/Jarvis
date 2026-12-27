@@ -66,6 +66,9 @@ pub const EXEMPT_CARD_PATHS: &[(&str, &str, usize, Coverage)] = &[
     ("crates/augmentagent-channel-whatsapp/src/channel.rs", PA, 2, W),
     // The CLI: identity-merge cards ride serve's broker; Back to queue and
     // Recompose repost an existing card.
+    // Bank link requests: the gate holds every platform but its v1 channels,
+    // so this card always waits for the owner.
+    ("crates/augmentagent-cli/src/finance_links.rs", PA, 1, W),
     ("crates/augmentagent-cli/src/main.rs", PA, 1, W),
     ("crates/augmentagent-cli/src/main.rs", PAC, 3, REPOST),
     // #2873 — the dashboard inbox broker wraps the surfaces broker inside the
