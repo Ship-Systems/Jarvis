@@ -246,6 +246,7 @@ pub async fn run(
     findings.push(check_reasoner_gate());
     // 15. handoff journals — is the retention sweep keeping them bounded? (#1035)
     findings.push(check_handoff_journals());
+    findings.push(rejected_pages_finding(augmentagent_channel_core::page_guard::rejected_dir()));
     // 16. build VM — Codex cargo/npm/npx runner readiness (#1041)
     findings.push(check_build_vm());
     findings.push(check_command_confinement());
@@ -1659,6 +1660,20 @@ fn check_handoff_journals() -> Finding {
         handoff::daemon_kill_mode(handoff::DAEMON_UNIT))
 }
 
+/// #3659 — person pages a model edit broke, kept after the page was restored.
+/// Always informational: the wiki itself is already whole.
+fn rejected_pages_finding(dir: Option<PathBuf>) -> Finding {
+    const NAME: &str = "rejected_person_pages";
+    let Some(dir) = dir else {
+        return Finding::ok(NAME, "no HOME; state directory unknown");
+    };
+    let kept = augmentagent_channel_core::page_guard::rejected_pages(&dir).len();
+    if kept == 0 {
+        return Finding::ok(NAME, "none kept");
+    }
+    Finding::ok(NAME, format!("{kept} broken model edit(s) undone; the text is kept in {}", dir.display()))
+}
+
 fn handoff_journal_finding(report: Result<handoff::SweepReport>, grace: Duration,
     orphans: handoff::OrphanReport, kill_mode: Option<String>) -> Finding {
     const NAME: &str = "handoff_journals";
@@ -2742,6 +2757,18 @@ fn print_table(findings: &[Finding], ok: usize, warn: usize, error: usize) {
 #[cfg(test)]
 mod tests {
     /// #3274 — the finding says whether a pushed DM can be attributed.
+    #[test]
+    fn doctor_reports_rejected_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rejected-person-pages");
+        assert!(rejected_pages_finding(Some(root.clone())).message.contains("none"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("00000000000000000001-pat-doe.md"), "x").unwrap();
+        let found = rejected_pages_finding(Some(root.clone()));
+        assert!(found.message.starts_with("1 broken"), "{}", found.message);
+        assert!(found.message.contains(root.to_str().unwrap()), "{}", found.message);
+    }
+
     #[test]
     fn socialapi_finding_reports_whether_the_dm_webhook_path_is_usable() {
         let usable = super::socialapi_finding(true, 2, 1);

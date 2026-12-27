@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use anyhow::Context;
+use augmentagent_wiki::person_save::save_person_page_locked;
 use augmentagent_wiki::{
     get_or_create_person, merge_person_page, slug_from_email, with_page_lock, IdentityIndex,
     PersonPatch, WikiLayout,
@@ -57,9 +58,12 @@ pub(crate) async fn ensure_person(
         let existing = std::fs::read_to_string(&target.path).ok();
         let merged = merge_person_page(existing.as_deref(), &patch);
         if merged.changed || merged.created {
-            let staged = target.path.with_extension("md.tmp");
-            std::fs::write(&staged, &merged.content)?;
-            std::fs::rename(&staged, &target.path)?;
+            save_person_page_locked(
+                &target.path,
+                existing.as_deref(),
+                &merged.content,
+                merged.unnamed,
+            )?;
         }
         Ok(())
     })

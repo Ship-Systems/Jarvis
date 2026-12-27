@@ -34,6 +34,7 @@ use tracing::{info, warn};
 
 use crate::api::LinkedInError;
 use crate::auth::LinkedInAuth;
+use augmentagent_wiki::person_save::save_person_page;
 use augmentagent_wiki::{
     get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, PersonPatch,
     WikiLayout,
@@ -296,6 +297,8 @@ pub struct SyncReport {
     pub created: usize,
     pub updated: usize,
     pub noop: usize,
+    /// Pages left as they were because the result was not safe to save (#3658).
+    pub rejected: usize,
     pub applied: bool,
     pub diffs: Vec<ConnectionDiff>,
 }
@@ -461,6 +464,7 @@ impl<'a> ConnectionSyncer<'a> {
                 match diff.action.as_str() {
                     "create" => report.created += 1,
                     "update" => report.updated += 1,
+                    "rejected" => report.rejected += 1,
                     _ => report.noop += 1,
                 }
                 report.diffs.push(diff);
@@ -491,7 +495,7 @@ impl<'a> ConnectionSyncer<'a> {
         let existing = std::fs::read_to_string(&path).ok();
         let merged = merge_person_page(existing.as_deref(), &patch);
 
-        let action = if !merged.changed {
+        let mut action = if !merged.changed {
             "noop"
         } else if merged.created {
             "create"
@@ -500,12 +504,16 @@ impl<'a> ConnectionSyncer<'a> {
         };
 
         if self.apply && merged.changed {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| LinkedInError::Config(format!("mkdir: {e}")))?;
+            let saved =
+                save_person_page(&path, existing.as_deref(), &merged.content, merged.unnamed);
+            match saved {
+                Ok(()) => {}
+                Err(e) if e.is_page_specific() => {
+                    warn!(slug = %slug, problem = %e, "linkedin connections: page skipped");
+                    action = "rejected";
+                }
+                Err(e) => return Err(LinkedInError::Config(format!("write {slug}: {e}"))),
             }
-            std::fs::write(&path, &merged.content)
-                .map_err(|e| LinkedInError::Config(format!("write {slug}: {e}")))?;
         }
 
         Ok(ConnectionDiff {
@@ -650,6 +658,24 @@ mod tests {
         assert_eq!(r2.created, 0);
         assert_eq!(r2.noop, 1);
         assert_eq!(std::fs::read_to_string(&page).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn rejected_save_leaves_the_file_untouched_and_the_batch_goes_on() {
+        let (_d, l) = layout();
+        let path = l.people_dir().join(format!("{}.md", connection_slug(&conn("jane-3", 0))));
+        let broken = "---\nkind: person\nupdated: 2026-01-02\n- id: x\n---\n\n# Jane Doe\n";
+        std::fs::write(&path, broken).unwrap();
+        let api = FakeApi { pages: Mutex::new(vec![vec![conn("jane-3", 2), conn("jane-4", 1)]]) };
+        let s = ConnectionSyncer {
+            api: &api,
+            layout: &l,
+            today: "2026-05-18".into(),
+            apply: true,
+        };
+        let r = s.run(SyncMode::Full, 0, noop_sleep).await.unwrap();
+        assert_eq!((r.created, r.updated, r.rejected), (1, 0, 1));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
     }
 
     /// #3183: a connection whose LinkedIn id is already on a page (under

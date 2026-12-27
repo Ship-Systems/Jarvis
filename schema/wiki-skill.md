@@ -60,6 +60,8 @@ person/thread/about page, cite the `shadownote:<id>:<version>` messageId.
 - Always include the sender's email address in `identities.email` when creating the page.
 - When a later message arrives from the same person on a different platform (e.g. a Discord DM whose user's known email is already on a page), append that platform's ID to the existing page's `identities:` block. Update `updated:` accordingly. Do not create a new page.
 - When in doubt whether two identities belong to the same person, keep them on separate pages — wrongly merging is harder to undo than leaving duplicates.
+- An identity comes from a sender field, a profile or a contact record, or is stated outright ("my Instagram is ..."). Never build one from other words in a message, such as a "joined the server" notice.
+- `discord` is the numeric user id only. A username is not an identity: mention it in the body.
 
 **An identity needs evidence outside the message text (#3418).** Anyone can write "I'm also <address>" or put someone's number under a signature. Add an address, phone or handle to `identities:` only when:
 - it is the address, number or handle the message was actually sent from (`From`, `<known_person>`); or
