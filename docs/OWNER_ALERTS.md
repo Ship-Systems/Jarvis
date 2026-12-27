@@ -143,6 +143,15 @@ configure --enabled` opt-in. **Mark as seen** cancels the queued text escalation
 and the ten-minute follow-up, **Mark done / stop reminders** ends the alert, and
 the one-hour window is unaffected by either. Nothing reaches the DM's sender.
 
+### Requests inside a DM
+
+Naming `imessage` or `whatsapp` with any mode but `off` also turns on the email
+evidence rules for that platform's 1:1 messages: the triage call that decides on a
+reply card also reports a request, deadline or consequence, quoted from what the
+contact wrote, and a supported one raises an owner alert. It costs no extra model
+call and never changes the card. Groups, and the owner's own lines in the thread,
+are not assessed. Discord 1:1 DMs are assessed without the policy.
+
 ### Platform source identifiers
 
 An alert names the platform and the conversation and links to the dashboard
