@@ -64,6 +64,12 @@ impl crate::WikiQuerier {
             &auth_bin,
             self.conversation_store.as_ref().map(|store| store.db_path()),
         )?;
+        crate::finance_link_tool::configure(
+            &mut opts,
+            ctx,
+            &auth_bin,
+            self.conversation_store.as_ref().map(|store| store.db_path()),
+        )?;
         let compute_turn =
             match crate::compute_tool::attach(&mut opts, ctx, &std::env::current_exe()?).await {
                 Ok(turn) => turn,

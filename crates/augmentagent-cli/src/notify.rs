@@ -323,7 +323,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("broker_default_notice", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "ApprovalBroker default notice"),
     p("card_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 6, TRANSPORT, "Discord card builders"),
     p("heartbeat_notice_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 1, TRANSPORT, "heartbeat notice builder (#2295)"),
-    p("owner_dm_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 1, TRANSPORT, "owner-DM link button message builder (#2414)"),
+    p("owner_dm_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 2, TRANSPORT, "owner-DM link button and text message builders (#2414, #2416)"),
     p("code_mode_failure", "crates/augmentagent-channel-core/src/code_mode/failure.rs", ".post_flag_notice(", 1, BROKER, "code-mode failure notice"),
     p("engagement", "crates/augmentagent-channel-core/src/engagement.rs", ".post_digest(", 1, BROKER, "engagement digest"),
     p("engagement", "crates/augmentagent-channel-core/src/engagement.rs", ".post_flag_notice(", 2, BROKER, "engagement notices"),

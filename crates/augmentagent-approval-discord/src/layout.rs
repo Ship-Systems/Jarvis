@@ -15,6 +15,11 @@ use crate::presets::{MAX_REDRAFT_ITERATIONS, PRESETS};
 
 const MAX_EMBED_DESCRIPTION: usize = 3800;
 
+/// A plain owner DM. It can quote names from a bank, so it mentions nobody.
+pub(crate) fn owner_dm_text_message(body: &str) -> CreateMessage {
+    CreateMessage::new().content(body).allowed_mentions(serenity::all::CreateAllowedMentions::new())
+}
+
 /// Render an owner-DM link without exposing its target in message content.
 pub fn owner_dm_link_message(url: &str) -> CreateMessage {
     CreateMessage::new()
