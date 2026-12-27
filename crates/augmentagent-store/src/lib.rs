@@ -17,6 +17,7 @@ pub mod approval_history;
 pub mod triage_outcomes;
 pub mod document_signatures;
 pub mod alert_schedule;
+pub mod calendar_invitations;
 pub mod daemon_report;
 pub mod delivery;
 // #2924 — tells a composed draft from a message.
