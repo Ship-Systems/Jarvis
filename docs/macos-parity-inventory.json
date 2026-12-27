@@ -609,6 +609,20 @@
     "evidence": null
   },
   {
+    "id": "cli:discord-click-relay",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Internal: started by a stopping daemon as its own transient systemd user unit; records Discord clicks on a separate gateway session until the next daemon is connected, which answers them.",
+    "macos_target": "The same, started as a detached process group because launchd has no transient units; launchd must leave it running when it restarts the daemon.",
+    "prerequisites": [
+      "Rust CLI",
+      "Discord bot token",
+      "live daemon restart"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/pull/3765",
+    "test_plan": "Run cargo test -p augmentagent-approval-discord click_relay on native Linux and macOS, then use a harmless button during a daemon restart; record OS, architecture and result.",
+    "status": "unverified"
+  },
+  {
     "id": "cli:doc",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent doc; record its command-specific effects and authorization.",
