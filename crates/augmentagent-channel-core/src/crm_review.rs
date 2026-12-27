@@ -17,6 +17,7 @@ use std::path::Path;
 
 use augmentagent_store::rusqlite::{params, OptionalExtension};
 use augmentagent_store::Store;
+use augmentagent_wiki::person_save::save_person_page;
 use augmentagent_wiki::{
     get_or_create_person, merge_person_page, normalize_identity, IdentityIndex, PersonPatch,
     WikiLayout,
@@ -291,12 +292,10 @@ async fn review_one(
     }
 
     let target = get_or_create_person(layout, index, &patch, &slug);
-    let merged = merge_person_page(std::fs::read_to_string(&target.path).ok().as_deref(), &patch);
+    let existing = std::fs::read_to_string(&target.path).ok();
+    let merged = merge_person_page(existing.as_deref(), &patch);
     if opts.apply && merged.changed {
-        std::fs::create_dir_all(layout.people_dir())?;
-        let tmp = target.path.with_extension("md.crm-review.tmp");
-        std::fs::write(&tmp, &merged.content)?;
-        std::fs::rename(&tmp, &target.path)?;
+        save_person_page(&target.path, existing.as_deref(), &merged.content, merged.unnamed)?;
     }
     info!(slug = %target.slug, "crm review: person page created");
     report.created.push(target.slug);

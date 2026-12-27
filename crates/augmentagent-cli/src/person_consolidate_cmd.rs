@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use augmentagent_wiki::person_consolidate::consolidate_person_page;
+use augmentagent_wiki::person_save::save_person_page_locked;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PageChange {
@@ -46,13 +47,6 @@ fn pages(people: &Path, slug: Option<&str>) -> Result<Vec<(String, PathBuf)>> {
     Ok(out)
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    let tmp = path.with_extension(format!("md.consolidate.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 pub async fn consolidate_people(wiki: &Path, slug: Option<&str>, apply: bool) -> Result<ConsolidateReport> {
     let people = wiki.join("people");
     let mut report = ConsolidateReport { applied: apply, ..Default::default() };
@@ -65,15 +59,24 @@ pub async fn consolidate_people(wiki: &Path, slug: Option<&str>, apply: bool) ->
         }
         let folded = if apply {
             let p = path.clone();
-            augmentagent_wiki::with_page_lock(&path, move || async move {
+            let saved = augmentagent_wiki::with_page_lock(&path, move || async move {
                 let src = std::fs::read_to_string(&p)?;
                 let r = consolidate_person_page(&src);
                 if r.changed {
-                    write_atomic(&p, &r.content)?;
+                    if let Err(e) = save_person_page_locked(&p, Some(&src), &r.content, false) {
+                        return if e.is_page_specific() { Ok(Err(e)) } else { Err(e.into()) };
+                    }
                 }
-                Ok::<_, anyhow::Error>(r.folded)
+                Ok::<_, anyhow::Error>(Ok(r.folded))
             })
-            .await?
+            .await?;
+            match saved {
+                Ok(folded) => folded,
+                Err(e) => {
+                    tracing::warn!(slug = %slug, problem = %e, "person consolidate: page skipped");
+                    continue;
+                }
+            }
         } else {
             dry.folded
         };

@@ -22,6 +22,7 @@ pub mod locks;
 pub mod migrate;
 pub mod normalize;
 pub mod person_consolidate;
+pub mod person_save;
 pub mod reader;
 #[cfg(test)]
 mod reader_tests;

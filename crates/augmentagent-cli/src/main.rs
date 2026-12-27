@@ -11670,7 +11670,12 @@ async fn run_wiki_migrate(
                     let rendered = render_patch_lines(&filt.filtered, &today_iso)?;
                     let next = apply_patch(&body, &rendered)?;
                     if !dry_run {
-                        tokio::fs::write(&path_for_task, next.as_bytes()).await?;
+                        augmentagent_wiki::person_save::save_person_page_locked(
+                            &path_for_task,
+                            Some(&body),
+                            &next,
+                            false,
+                        )?;
                     }
                     Ok(MigrateOutcome::Migrated {
                         dropped: filt.dropped,
@@ -11995,9 +12000,20 @@ async fn wiki_sync_pull_reconciled(dir: &std::path::Path) -> Result<(bool, Strin
             &rebased,
         );
         if result.changed {
-            std::fs::write(&path, result.content)
-                .with_context(|| format!("write reconciled wiki page {}", path.display()))?;
-            changed += 1;
+            let saved = augmentagent_wiki::person_save::save_person_page(
+                &path,
+                Some(&rebased),
+                &result.content,
+                false,
+            );
+            match saved {
+                Ok(()) => changed += 1,
+                Err(e) if e.is_page_specific() => eprintln!("[wiki sync] {rel}: {e}"),
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("write reconciled wiki page {}", path.display()))
+                }
+            }
         }
     }
     if changed != 0 {
@@ -19764,8 +19780,13 @@ fn execute_person_merge(
             merged.left_behind.join(", "),
         );
         if merged.changed || bumped {
-            replace_page(&into_path, &content)
-                .with_context(|| format!("writing {}", into_path.display()))?;
+            augmentagent_wiki::person_save::save_person_page(
+                &into_path,
+                Some(&target_src),
+                &content,
+                false,
+            )
+            .with_context(|| format!("writing {}", into_path.display()))?;
         }
         repointed = store.repoint_phone_identity(from, into)?;
         std::fs::remove_file(&from_path)
@@ -19812,24 +19833,6 @@ fn execute_person_merge(
             left_behind: merged.left_behind,
         },
     })
-}
-
-/// Replace a page so a crash leaves the old text or the new, never part of
-/// one, and the new text is on disk before the caller deletes its source.
-fn replace_page(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!("md.merge-{}.tmp", std::process::id()));
-    let written = std::fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written?;
-    match path.parent() {
-        Some(dir) => std::fs::File::open(dir)?.sync_all(),
-        None => Ok(()),
-    }
 }
 
 /// #968 — why the pair matched: the identity values both pages carry, labelled
@@ -20834,6 +20837,7 @@ async fn run_backfill_signatures(
     // page for such senders; existing pages are still updated so we don't
     // silently lose data the human may have curated.
     let mut skipped_non_human = 0usize;
+    let mut rejected = 0usize;
     // De-dupe per sender within a run (latest sig wins; merge is fill-blanks
     // so order is immaterial, but skip redundant LLM calls).
     let mut seen_senders: std::collections::BTreeSet<String> =
@@ -20887,16 +20891,27 @@ async fn run_backfill_signatures(
             noop += 1;
             continue;
         }
+        if apply {
+            let saved = augmentagent_wiki::person_save::save_person_page(
+                &path,
+                existing.as_deref(),
+                &merged.content,
+                merged.unnamed,
+            );
+            match saved {
+                Ok(()) => {}
+                Err(e) if e.is_page_specific() => {
+                    warn!(page = ?path.file_stem(), problem = %e, "signature backfill: page skipped");
+                    rejected += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         if merged.created {
             created += 1;
         } else {
             updated += 1;
-        }
-        if apply {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, &merged.content)?;
         }
     }
 
@@ -20906,6 +20921,7 @@ async fn run_backfill_signatures(
         "created": created,
         "updated": updated,
         "noop": noop,
+        "rejected": rejected,
         "skipped_non_human": skipped_non_human,
         "deferred_low_confidence": digest_lines.len(),
         "applied": apply,

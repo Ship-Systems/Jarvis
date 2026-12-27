@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use augmentagent_store::Store;
+use augmentagent_wiki::person_save::save_person_page_locked;
 use augmentagent_wiki::tags::{self, PageTags, RomanticSignals, TagFinding};
 use augmentagent_wiki::{IdentityIndex, WikiLayout};
 use serde::{Deserialize, Serialize};
@@ -365,12 +366,6 @@ pub fn classifier_opts() -> ReasonerOpts {
     )
 }
 
-fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("md.crm-tags.tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)
-}
-
 /// One full run: select, classify, validate, merge (when `opts.apply`).
 pub async fn run(
     store: &Store,
@@ -415,15 +410,24 @@ pub async fn run(
         if opts.apply {
             let path = c.path.clone();
             let today = today.to_string();
-            augmentagent_wiki::with_page_lock(&c.path, move || async move {
+            let saved = augmentagent_wiki::with_page_lock(&c.path, move || async move {
                 // Re-read under the lock: an ingest may have edited the page.
                 let fresh = std::fs::read_to_string(&path)?;
                 if let Some(next) = tags::apply_findings(&fresh, &findings, &today) {
-                    write_atomic(&path, &next)?;
+                    return Ok(save_person_page_locked(&path, Some(&fresh), &next, false));
                 }
-                anyhow::Ok(())
+                Ok(Ok(()))
             })
             .await?;
+            match saved {
+                Ok(()) => {}
+                Err(e) if e.is_page_specific() => {
+                    warn!(slug = %c.slug, problem = %e, "crm tags: page skipped");
+                    report.failed += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         info!(slug = %c.slug, public_tags_added = ?added, "crm tags: classified");
         if !added.is_empty() {
