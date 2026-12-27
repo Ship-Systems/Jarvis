@@ -112,21 +112,23 @@ impl PersonPatch {
 
 /// The form an identity is written to a page in (#3183): its normalized
 /// value ([`normalize_identity`]) when the platform has one, so phones are
-/// E.164 and emails lowercase. A phone, email or iMessage handle that does
-/// not normalize (a short code, garbage) is dropped rather than stored as a
-/// lookup key. WhatsApp JIDs are kept verbatim, because the channel matches
-/// senders by JID; the index still sees `<n>@s.whatsapp.net` as a phone.
-/// Platforms without a normalizer (`address`) keep their trimmed value.
+/// E.164 and emails lowercase. An id that does not normalize (a short code, a
+/// word where Discord has numbers) is dropped rather than stored as a lookup
+/// key, and so is anything with a space in it: that is text from a message,
+/// not a handle (#3296). WhatsApp JIDs are kept verbatim, because the channel
+/// matches senders by JID; the index still sees `<n>@s.whatsapp.net` as a
+/// phone. `address` is free text and keeps its trimmed value.
 pub fn stored_identity(platform: &str, id: &str) -> Option<String> {
     let id = id.trim();
-    if id.is_empty() {
-        return None;
-    }
-    match (platform, normalize_identity(platform, id)) {
-        ("whatsapp", _) => Some(id.to_string()),
-        (_, Some(key)) => Some(key.value),
-        ("phone" | "email" | "imessage", None) => None,
-        _ => Some(id.to_string()),
+    match platform {
+        "address" => (!id.is_empty()).then(|| id.to_string()),
+        "whatsapp" => {
+            (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| id.to_string())
+        }
+        _ => {
+            let key = normalize_identity(platform, id)?;
+            (!key.value.contains(char::is_whitespace)).then_some(key.value)
+        }
     }
 }
 
