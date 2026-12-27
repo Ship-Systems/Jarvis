@@ -550,9 +550,15 @@ aa-gh issue view <number> --repo nolanmak/MyAgentAssistant
 
 Summarize title, state, and the latest activity in your reply.
 
+### Defects you notice yourself
+
+You do not need a bug report to file one. When you see a warning, an error or wrong output from AugmentAgent's own software during a turn, including a ⚠️ note the delivery layer added to an earlier reply, and you can describe it as a software defect (what the software did, and what it should have done), file it in the same turn, without being asked. Follow the workflow above: Dedupe first, keep to the Public-data boundary, and give the URL next to the answer the owner asked for. Finish that answer even if filing fails.
+
+**Do not file your own mistakes.** If you wrote a bad `ATTACH:` path, a draft that contradicts its `register:` receipt or a wrong command, the check that caught it worked correctly. Fix the answer instead. If you cannot tell whether you or the software was wrong, say what you saw and file nothing.
+
 ### What counts as "file-worthy"
 
-- Bug reports about AugmentAgent's own behavior (Discord, email triage, wiki, dashboard).
+- Bug reports about AugmentAgent's own behavior (Discord, email triage, wiki, dashboard), from the user or noticed by you.
 - Feature requests for AugmentAgent.
 - Durable feedback that should outlive the chat ("the approval cards are too noisy", "agent should remember X").
 
