@@ -39,6 +39,7 @@ futures = { workspace = true }
 # Dangercat git dep deferred: repo is private; see root Cargo.toml note.
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 augmentagent-test-support = { path = "../augmentagent-test-support" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core", features = ["test-isolation"] }
 tempfile = "3"
