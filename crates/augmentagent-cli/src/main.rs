@@ -3551,6 +3551,20 @@ enum WikiOp {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Report which `people/` pages are not people (#3050). Dry run only.
+    ///
+    /// Proposes organizations to move, one-way senders to deprecate and pages
+    /// named only by a number. A page is kept when the owner ever wrote to
+    /// them, or when there is any doubt. Prints counts; the names go to
+    /// `--out`, a new private file outside the wiki.
+    PeopleAudit {
+        /// Where to write the page list. It must not exist yet.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write the list as JSON instead of Markdown.
+        #[arg(long, requires = "out")]
+        json: bool,
+    },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// navigator with separate catalogs for the core wiki directories.
     Index {
@@ -5683,6 +5697,7 @@ async fn main() -> Result<()> {
                 include_memory,
             } => run_wiki_graph(&cli, Arc::clone(&store), *json, *include_memory),
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
+            WikiOp::PeopleAudit { out, json } => run_wiki_people_audit(&cli, &store, out.as_deref(), *json),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Recall { .. } => unreachable!("handled before database initialization"),
@@ -11374,6 +11389,59 @@ fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<(
     section("Stale hubs", report.stale_hubs.iter().map(|h| format!("{} ({} edges)", h.id, h.degree)).collect());
     section("Isolated clusters", report.isolated_clusters.iter().map(|c| c.join(", ")).collect());
     Ok(())
+}
+
+fn run_wiki_people_audit(cli: &Cli, store: &Store, out: Option<&Path>, json: bool) -> Result<()> {
+    let wiki_root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki people-audit")?;
+    let report = augmentagent_channel_core::people_audit::audit(store, &wiki_root)?;
+    if let Some(out) = out {
+        let body = if json { serde_json::to_string_pretty(&report)? } else { report.markdown() };
+        write_private_report(&wiki_root, out, &body)?;
+    }
+    println!("{}", report.summary());
+    Ok(())
+}
+
+/// A new 0600 file outside the wiki, which is synced to a remote.
+fn write_private_report(wiki_root: &Path, out: &Path, body: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = parent.canonicalize().with_context(|| format!("no directory {}", parent.display()))?;
+    anyhow::ensure!(!parent.starts_with(wiki_root.canonicalize()?), "write the report outside the wiki: it lists names and the wiki is synced");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .with_context(|| format!("create {}", out.display()))?;
+    file.write_all(body.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod people_audit_command_tests {
+    use super::*;
+
+    #[test]
+    fn the_report_file_is_new_private_and_outside_the_wiki() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path().join("wiki");
+        std::fs::create_dir_all(wiki.join("people")).unwrap();
+        assert!(write_private_report(&wiki, &wiki.join("people/report.md"), "x").is_err());
+        let out = dir.path().join("report.md");
+        write_private_report(&wiki, &out, "x").unwrap();
+        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(write_private_report(&wiki, &out, "y").is_err(), "never overwrites");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "x");
+    }
+
+    #[test]
+    fn json_needs_a_file_so_names_are_never_printed() {
+        assert!(Cli::try_parse_from(["augmentagent", "wiki", "people-audit"]).is_ok());
+        assert!(Cli::try_parse_from(["augmentagent", "wiki", "people-audit", "--json"]).is_err());
+    }
 }
 
 fn run_wiki_index(cli: &Cli, store: Arc<Store>, rebuild: bool) -> Result<()> {
