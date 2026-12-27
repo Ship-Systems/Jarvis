@@ -580,6 +580,9 @@ pub fn start(
         cwd.display().to_string(),
         commands,
         Some(crate::web_attachments::upload_dir(&path)),
+        augmentagent_docs::signing::state_root()
+            .ok()
+            .map(|state| crate::web_attachments::Signing { wiki_root: wiki.clone(), state }),
     );
     let surface = Arc::new(WebSurface::with_viewer(store, runner, actions, conversations));
     tracing::info!(socket = %path.display(), "Jarvis Dashboard web surface listening");
