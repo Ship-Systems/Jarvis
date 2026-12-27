@@ -248,7 +248,9 @@ CPUQuota=${AUGMENTAGENT_UNIT_CPU_QUOTA:-400%}
 Restart=on-failure
 RestartSec=10
 # A stop finishes the owner's running requests first (STOP_TIMEOUT_SECS in
-# scripts/lib/service-restart.sh).
+# scripts/lib/service-restart.sh). KillMode=mixed: only the daemon is told to
+# stop, not the model process that is writing the answer.
+KillMode=mixed
 TimeoutStopSec=2400
 # #902 — die alone: a fan-out is killed inside this cgroup, not by the
 # kernel's global OOM killer picking off the desktop session.
