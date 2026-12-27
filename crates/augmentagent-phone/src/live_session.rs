@@ -226,7 +226,7 @@ impl LiveSession {
             "delegation":{"type":"client","acknowledgement_delay_ms":800}}});
         if self.greet {
             event["session"]["input"] = json!([{"role":"developer","content":[{
-                "type":"input_text","text":"Greet the caller now in English with one brief friendly sentence, then ask what they need. Use their saved first name only if it is present in the approved profile context. Do not recite profile details or wait for the caller to speak first."
+                "type":"input_text","text":"Greet the caller now in English with one brief friendly sentence, then ask what they need; when the session instructions carry an agenda for this call, open with its first item instead of asking. Use their saved first name only if it is present in the approved profile context. Do not recite profile details or wait for the caller to speak first."
             }]}]);
         }
         self.instructions.clear();
