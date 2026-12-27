@@ -799,3 +799,22 @@ async fn discarding_a_reserved_control_requires_its_exact_finished_operation_rec
         "the retired command never replays"
     );
 }
+
+/// #2417: `-#` is Discord subtext. On a phone it is noise, and it is the
+/// leading dash that made every relayed answer fail to send.
+#[test]
+fn discord_subtext_markers_never_reach_the_phone() {
+    let store = Store::open(":memory:").unwrap();
+    let rev = store
+        .bind_imessage_owner("owner-chat", "owner@example.invalid", false, 0)
+        .unwrap()
+        .revision;
+    let relayed = "-# answering a relayed message\nthe answer\n-# a footer\n- a list item\n#1 -# stays";
+    assert_eq!(store.enqueue_imessage_owner_output(rev, "relay", relayed, None, 1).unwrap(), 1);
+    // Mirroring the same Discord message again is still a no-op.
+    assert_eq!(store.enqueue_imessage_owner_output(rev, "relay", relayed, None, 2).unwrap(), 0);
+    let sent = store.claim_imessage_outbox().unwrap().unwrap().body;
+    assert_eq!(sent, "answering a relayed message\nthe answer\na footer\n- a list item\n#1 -# stays");
+    // Nothing but markers is still refused rather than sent blank.
+    assert!(store.enqueue_imessage_owner_output(rev, "blank", "-# \n", None, 3).is_err());
+}
