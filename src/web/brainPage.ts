@@ -3,7 +3,7 @@
 // wiki_changed on /api/web/events. Mount behind requireAuth.
 
 import { Router } from "express";
-import { EDGE_STYLES, EXTRA_COLORS, SECTION_COLORS, STALE_RING, UNKNOWN_FADE } from "./brain.logic";
+import { EDGE_STYLES, EXTRA_COLORS, REVIEW_RING, SECTION_COLORS, STALE_RING, UNKNOWN_FADE } from "./brain.logic";
 import { OWNER_ONLY_TAGS } from "./people.logic";
 
 const MAX_FOCUS_CHARS = 300;
@@ -15,6 +15,7 @@ export function brainPageConfig() {
     extraColors: EXTRA_COLORS,
     edgeStyles: EDGE_STYLES,
     staleRing: STALE_RING,
+    reviewRing: REVIEW_RING,
     unknownFade: UNKNOWN_FADE,
     ownerOnlyTags: OWNER_ONLY_TAGS,
   };

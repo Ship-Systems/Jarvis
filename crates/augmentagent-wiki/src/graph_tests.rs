@@ -246,3 +246,16 @@ fn memory_nodes_have_no_values() {
         assert!(graph.note_evidence(dir.path(), "phone/calls/link.md").is_empty());
     }
 }
+
+#[test]
+fn pages_waiting_for_a_source_review_are_marked() {
+    let dir = fixture();
+    let mut graph = build(dir.path());
+    let pages = [("people/ada.md", 1), ("about/not-in-graph.md", 2)];
+    graph.mark_review_pending(&pages.iter().map(|&(p, n)| (p.to_string(), n)).collect());
+    let json = serde_json::to_value(&graph).unwrap();
+    let marked: Vec<&serde_json::Value> =
+        json["nodes"].as_array().unwrap().iter().filter(|n| n.get("review_pending").is_some()).collect();
+    assert_eq!(marked.len(), 1, "unmarked pages carry no field: {marked:?}");
+    assert_eq!((marked[0]["id"].as_str(), marked[0]["review_pending"].as_bool()), (Some("people/ada.md"), Some(true)));
+}

@@ -49,6 +49,7 @@ mod surface;
 mod presets;
 // #1289 — outcome copy and cross-surface card sync shared with Slack.
 pub mod outcome;
+pub mod source_review;
 pub mod sync;
 // #501 — deterministic send-time parsing. Public module: the event handler's
 // select/modal arms resolve here, and `augmentagent-channel-core` re-exports
@@ -431,6 +432,16 @@ pub trait ApprovalBroker: Send + Sync {
         notice: &autonomy::TrustNotice,
     ) -> Result<(), ApprovalError> {
         self.post_digest("Trusted contacts changed", &notice.text()).await
+    }
+
+    /// #3643 — wiki claims whose source was deleted, for the owner to keep,
+    /// edit or remove. The default posts the text as a digest (no buttons;
+    /// `augmentagent wiki reviews` still works).
+    async fn post_source_review(
+        &self,
+        notice: &source_review::SourceReviewNotice,
+    ) -> Result<(), ApprovalError> {
+        self.post_digest(source_review::TITLE, &notice.text()).await
     }
 }
 

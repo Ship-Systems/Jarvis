@@ -48,6 +48,8 @@ pub mod slack_contact;
 pub mod address_book;
 // #1296 — live/poll reconciliation ledger for subscribed Slack messages.
 pub mod slack_ingest;
+// #3643 — explicit source deletions and the wiki claims that cite them.
+pub mod source_deletions;
 mod store;
 pub mod surface;
 // #1292 — reset, cancel-all and loop pause/resume behind owner commands.

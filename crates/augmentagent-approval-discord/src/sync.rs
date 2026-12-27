@@ -316,6 +316,18 @@ impl ApprovalBroker for MultiSurfaceBroker {
         any_ok("trust notice", results).map(|_| ())
     }
 
+    async fn post_source_review(
+        &self,
+        notice: &crate::source_review::SourceReviewNotice,
+    ) -> Result<(), ApprovalError> {
+        let mut results = Vec::new();
+        for (name, broker) in &self.surfaces {
+            if !broker.is_available() || !broker.can_post_notices() {continue;}
+            results.push((*name, broker.post_source_review(notice).await));
+        }
+        any_ok("wiki source review", results).map(|_| ())
+    }
+
     async fn note_compose_activity(&self, action_id: &str, email: &Email) -> Result<(), ApprovalError> {
         let mut results = Vec::new();
         for (name, broker) in &self.surfaces {
@@ -670,6 +682,37 @@ mod tests {
         );
         assert_eq!(discord.posted.lock().unwrap().clone(), vec!["a1", "a2"]);
         assert_eq!(slack.posted.lock().unwrap().clone(), vec!["a1", "a2"]);
+        assert_eq!(slack.flags.lock().unwrap().len(), 1);
+    }
+
+    /// #3643: a surface with buttons gets the card, not the text fallback.
+    #[tokio::test]
+    async fn a_source_review_reaches_each_surface_in_its_own_form() {
+        #[derive(Default)]
+        struct Buttons(std::sync::Mutex<usize>);
+        #[async_trait]
+        impl ApprovalBroker for Buttons {
+            async fn post_approval(&self, _: &str, _: &Email, _: &str) -> Result<(), ApprovalError> {
+                Ok(())
+            }
+            async fn post_flag_notice(&self, _: &Email, _: &str) -> Result<(), ApprovalError> {
+                panic!("the text fallback went to a surface with buttons")
+            }
+            async fn post_source_review(
+                &self,
+                _: &crate::source_review::SourceReviewNotice,
+            ) -> Result<(), ApprovalError> {
+                *self.0.lock().unwrap() += 1;
+                Ok(())
+            }
+        }
+        let (discord, slack) = (Arc::new(Buttons::default()), Arc::new(PostRecorder::default()));
+        let broker = MultiSurfaceBroker::new(vec![
+            ("discord", discord.clone() as Arc<dyn ApprovalBroker>),
+            ("slack", slack.clone() as Arc<dyn ApprovalBroker>),
+        ]);
+        broker.post_source_review(&Default::default()).await.unwrap();
+        assert_eq!(*discord.0.lock().unwrap(), 1);
         assert_eq!(slack.flags.lock().unwrap().len(), 1);
     }
 

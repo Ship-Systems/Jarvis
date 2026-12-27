@@ -3025,6 +3025,7 @@ impl Store {
         )?;
 
         crate::merge_suggestions::migrate(conn)?;
+        crate::source_deletions::migrate(conn)?;
 
         Ok(())
     }

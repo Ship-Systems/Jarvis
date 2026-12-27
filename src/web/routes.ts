@@ -226,10 +226,14 @@ export function webReadDb(): ReadDb {
   return defaultReadDb;
 }
 
+function defaultBrainGraph(): BrainGraphCache {
+  return webBrainGraph(() => webReadDb().sourceReviewStamp());
+}
+
 /** The process-wide change watcher; started on first use and never stopped. */
 export function webWatcher(): ChangeWatcher {
   if (!defaultWatcher) {
-    const brain = webBrainGraph();
+    const brain = defaultBrainGraph();
     defaultWatcher = new ChangeWatcher(webReadDb(), { wikiKey: () => brain.key() });
     defaultWatcher.setMaxListeners(0);
     defaultWatcher.start();
@@ -288,7 +292,7 @@ function streamEvents(watcher: ChangeWatcher, heartbeatMs: number, req: Request,
 export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
   const db = opts.readDb ?? webReadDb;
   const watcher = opts.watcher ?? webWatcher;
-  const brain = opts.brainGraph ?? webBrainGraph;
+  const brain = opts.brainGraph ?? defaultBrainGraph;
   const heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
   const id = (req: Request) => String(req.params.id);
   const router = Router();

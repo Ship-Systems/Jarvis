@@ -1233,6 +1233,38 @@ impl EventHandler for Handler {
                     followup(&ctx, &comp, &text).await;
                     return;
                 }
+                // #3643 — keep, view/edit or remove a wiki claim whose source
+                // was deleted: owner-only.
+                if comp.data.custom_id.starts_with(crate::source_review::CUSTOM_ID_PREFIX) {
+                    use crate::source_review::{edit_modal, handle_control, Control};
+                    if !is_authorized(self.state.allowed_user_id, comp.user.id) {
+                        ack_ephemeral(&ctx, &comp, "Only the configured owner can review wiki claims.").await;
+                        return;
+                    }
+                    let (Some(control), Some(store)) = (Control::parse(&comp.data.custom_id), self.state.store.as_ref()) else {
+                        ack_ephemeral(&ctx, &comp, "This wiki review cannot be decided here.").await;
+                        return;
+                    };
+                    let root = self.state.wiki_root.as_deref();
+                    if let Control::Edit(id) = control {
+                        match edit_modal(store, root, id) {
+                            Ok(modal) => {
+                                if let Err(e) = owner_component_response(&ctx, &comp, CreateInteractionResponse::Modal(modal)).await {
+                                    warn!("failed to open wiki claim editor: {e}");
+                                }
+                            }
+                            Err(why) => ack_ephemeral(&ctx, &comp, &why).await,
+                        }
+                        return;
+                    }
+                    if let Err(e) = defer_ephemeral(&ctx, &comp).await {
+                        warn!("failed to defer wiki review: {e}");
+                        return;
+                    }
+                    let text = handle_control(store, root, &control, None).await;
+                    followup(&ctx, &comp, &text).await;
+                    return;
+                }
                 let Some(cid) = CustomId::parse(&comp.data.custom_id) else {
                     debug!("unrecognized custom_id: {}", comp.data.custom_id);
                     return;
@@ -1859,6 +1891,36 @@ impl EventHandler for Handler {
                 }
             }
             Interaction::Modal(modal) => {
+                // #3643 — an edited wiki claim.
+                if modal.data.custom_id.starts_with(crate::source_review::CUSTOM_ID_PREFIX) {
+                    let reply = |text: &str| CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new().content(text).ephemeral(true));
+                    if !is_authorized(self.state.allowed_user_id, modal.user.id) {
+                        let _ = owner_modal_response(&ctx, &modal, reply("Not authorized.")).await;
+                        return;
+                    }
+                    let (Some(control), Some(store)) = (
+                        crate::source_review::Control::parse(&modal.data.custom_id),
+                        self.state.store.as_ref(),
+                    ) else {
+                        let _ = owner_modal_response(&ctx, &modal, reply("This wiki review cannot be decided here.")).await;
+                        return;
+                    };
+                    let defer = CreateInteractionResponse::Defer(
+                        CreateInteractionResponseMessage::new().ephemeral(true));
+                    if let Err(e) = owner_modal_response(&ctx, &modal, defer).await {
+                        warn!("failed to defer wiki claim edit: {e}");
+                        return;
+                    }
+                    let text = extract_feedback(&modal.data.components);
+                    let text = crate::source_review::handle_control(
+                        store, self.state.wiki_root.as_deref(), &control, text).await;
+                    let followup = CreateInteractionResponseFollowup::new().content(text).ephemeral(true);
+                    if let Err(e) = owner_modal_followup(&ctx, &modal, followup).await {
+                        warn!("failed to answer wiki claim edit: {e}");
+                    }
+                    return;
+                }
                 let Some(cid) = CustomId::parse(&modal.data.custom_id) else {
                     return;
                 };
