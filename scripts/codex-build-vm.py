@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import shutil
 import shlex
@@ -49,6 +50,45 @@ class ExecutionFailed(Unavailable):
 
 class CleanupUnverified(Unavailable):
     """Controller could not prove descendant cleanup after execution."""
+
+
+# gVisor serves every host-backed guest file through sandbox-side processes
+# that run under THIS process's RLIMIT_NOFILE, so the whole sandbox (and the
+# guest's own nofile) shares one host budget. A parallel cargo build maps
+# hundreds of rmeta/rlib files: at the old 4096 unit default guests died with
+# EMFILE before writing outcome.json, which surfaced as a supervisor failure.
+# Five guests of 1000 files each failed at 4096 and passed at 65536.
+MIN_SANDBOX_NOFILE = 16384
+# The soft limit sought when the hard limit is unlimited (setrlimit refuses an
+# infinite soft limit on macOS); also the worker unit's LimitNOFILE default.
+SANDBOX_NOFILE_TARGET = 65536
+
+
+class FdLimitTooLow(Unavailable):
+    """The host open-file limit cannot feed a gVisor build; raise LimitNOFILE."""
+    limit = None
+    minimum = MIN_SANDBOX_NOFILE
+
+
+def ensure_nofile_limit(minimum=MIN_SANDBOX_NOFILE):
+    """Raise the soft RLIMIT_NOFILE to the hard limit; refuse if still below `minimum`.
+
+    The launched sandbox inherits the raised limit. Returns the effective soft limit.
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = max(soft, SANDBOX_NOFILE_TARGET) if hard == resource.RLIM_INFINITY else hard
+    if soft != target:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (ValueError, OSError):
+            pass  # Judge the limit that is actually in force.
+        else:
+            soft = target
+    if soft != resource.RLIM_INFINITY and soft < minimum:
+        error = FdLimitTooLow(f'host open-file limit {soft} is below the {minimum} a gVisor build needs')
+        error.limit, error.minimum = soft, minimum
+        raise error
+    return soft
 
 
 @contextmanager
@@ -521,6 +561,8 @@ def run(runtime, workspace, argv, environment, timeout=120, node_modules=None, n
             raise Unavailable('cleanup receipt requires a fresh controller-private path')
     config = runtime.config
     gvisor = sandbox.version(config) == sandbox.GVISOR
+    if gvisor:
+        ensure_nofile_limit()  # Before any sandbox state exists; QEMU guests have their own kernel.
     with command_directory(prefix='jarvis-build-vm-', dir=scratch_dir) as temporary:
         private = Path(temporary)
         control = private / 'control'; control.mkdir(mode=0o700)

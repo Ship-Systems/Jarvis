@@ -10,6 +10,9 @@ name: Targeted checks
 # See scripts/ci-targeted.py.
 
 on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
   pull_request:
 
 permissions:
@@ -29,7 +32,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # The planner diffs against the merge base, as GitHub path filters do.
@@ -47,7 +50,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: ''
       - name: Plan which crates this change can affect
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id targeted/targeted/3 --input-base \"${{ github.event.pull_request.base.sha }}\" --input-head \"${{ github.event.pull_request.head.sha }}\""
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id targeted/targeted/3 --input-base \"${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}\" --input-head \"${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}\""
       # Same prerequisites the full suites give these crates' tests: Deno for
       # Code Mode, the pinned PDF runtime and fonts for document rendering,
       # and disk headroom for the snapshot tests.
@@ -61,7 +64,7 @@ jobs:
       - name: Provision the pinned PDF runtime
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id targeted/targeted/7"
       # The WhatsApp channel's real-sidecar contract test skips without it.
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.1'
           cache-dependency-path: sidecars/wa-sidecar/go.sum
@@ -76,4 +79,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id targeted/targeted/11 --input-base \"${{ github.event.pull_request.base.sha }}\" --input-head \"${{ github.event.pull_request.head.sha }}\""
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id targeted/targeted/11 --input-base \"${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}\" --input-head \"${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}\""

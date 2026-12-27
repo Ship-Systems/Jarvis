@@ -83,16 +83,30 @@ fn slug_is_name(slug: &str) -> bool {
     has_letters && !id_prefix && !slug.ends_with("_at_contact")
 }
 
+fn automated_email_handle(handle: &str) -> bool {
+    let Some(address) = handle.strip_prefix("email:") else {
+        return false;
+    };
+    let Some((local, _)) = address.split_once('@') else {
+        return false;
+    };
+    matches!(local, "notifications" | "noreply" | "no-reply")
+}
+
 fn identity_handles(ids: &Identities) -> Vec<String> {
     let mut out = Vec::new();
+    for v in &ids.email {
+        if let Some(h) = handles::identity("email", v) {
+            if !automated_email_handle(&h) {
+                out.push(h);
+            }
+        }
+    }
     let mut push = |platform: &str, v: &str| {
         if let Some(h) = handles::identity(platform, v) {
             out.push(h);
         }
     };
-    for v in &ids.email {
-        push("email", v);
-    }
     for v in &ids.phone {
         push("phone", v);
     }
@@ -614,6 +628,95 @@ mod tests {
         )
         .unwrap();
         w
+    }
+
+    #[test]
+    fn automated_email_identities_stay_unresolved_in_search_and_person_stats() {
+        let (_d, s) = store();
+        let w = tempfile::tempdir().unwrap();
+        page(
+            w.path(),
+            "jane-example",
+            "identities:\n  email: [\"notifications@example.com\", \"NoReply@example.com\", \"NO-REPLY@example.com\", \"jane@example.com\", \"noreply-team@example.com\"]\n  discord: \"500\"\n",
+            "",
+        );
+
+        for (address, excluded) in [
+            ("notifications@example.com", true),
+            ("NOTIFICATIONS@example.com", true),
+            ("noreply@example.com", true),
+            ("NoReply@example.com", true),
+            ("no-reply@example.com", true),
+            ("NO-REPLY@example.com", true),
+            ("noreply-team@example.com", false),
+        ] {
+            let handle = handles::identity("email", address).unwrap();
+            assert_eq!(automated_email_handle(&handle), excluded, "{address}");
+        }
+
+        let snap = snapshot(w.path()).unwrap();
+        for address in [
+            "notifications@example.com",
+            "noreply@example.com",
+            "no-reply@example.com",
+        ] {
+            assert!(
+                !snap.handles.contains_key(&format!("email:{address}")),
+                "{address} must not be claimed by a person"
+            );
+        }
+        assert_eq!(snap.handles["email:jane@example.com"], "jane-example");
+        assert_eq!(
+            snap.handles["email:noreply-team@example.com"],
+            "jane-example"
+        );
+        assert_eq!(snap.handles["discord:500"], "jane-example");
+
+        resolve_people(&s, w.path()).unwrap();
+        for (id, from) in [
+            ("notification", "Build Bot <notifications@example.com>"),
+            ("notification-merge", "Merge Bot <notifications@example.com>"),
+            ("noreply", "CI Service <NOREPLY@example.com>"),
+            ("no-reply", "Review Robot <no-reply@example.com>"),
+        ] {
+            s.upsert_email(&email(id, "gmail", from, id, "Automated update", "dm"))
+                .unwrap();
+        }
+        crate::index::drain(&s, 100, std::time::Duration::ZERO).unwrap();
+
+        s.with_conn(|c| {
+            for address in [
+                "notifications@example.com",
+                "noreply@example.com",
+                "no-reply@example.com",
+            ] {
+                let resolved = resolve_person(c, address)?;
+                assert!(!resolved[0].resolved, "{address} must remain unresolved");
+            }
+
+            let search = crate::query::search(c, "from:jane-example", Some(10), 0).unwrap();
+            assert!(search.hits.is_empty());
+
+            let stats = crate::stats::stats(c, &crate::stats::StatsRequest {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                stats
+                    .rows
+                    .iter()
+                    .map(|row| (row.key.as_str(), row.unresolved, row.messages))
+                    .collect::<Vec<_>>(),
+                [
+                    ("email:notifications@example.com", true, 2),
+                    ("email:no-reply@example.com", true, 1),
+                    ("email:noreply@example.com", true, 1),
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

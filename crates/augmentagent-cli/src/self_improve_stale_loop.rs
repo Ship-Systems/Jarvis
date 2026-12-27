@@ -160,6 +160,10 @@ pub(super) struct Entry {
     pub until_ms: i64,
     pub fingerprint: String,
     pub reason: String,
+    /// #2642: the reason this issue was last parked for. A park comments
+    /// once; later refusals for the same reason only back off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_for: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -209,10 +213,19 @@ impl Backoff {
         entry.reason = known.map_or_else(|| truncate(error_text, 300), |refusal| (*refusal).to_string());
         let wait = BASE_BACKOFF_MS.saturating_mul(1_i64 << (entry.count - 1).min(16)).min(MAX_BACKOFF_MS);
         entry.until_ms = now_ms.saturating_add(wait);
-        if entry.count >= PARK_AFTER {
+        if entry.count >= PARK_AFTER && entry.parked_for.as_ref() != Some(&entry.reason) {
+            entry.parked_for = Some(entry.reason.clone());
             return Decision::Park { reason: entry.reason.clone(), count: entry.count };
         }
         Decision::BackOff { until_ms: entry.until_ms, count: entry.count }
+    }
+
+    /// A park whose comment or label did not land is retried on the next
+    /// refusal instead of being remembered as reported.
+    pub(super) fn unpark(&mut self, issue: u64) {
+        if let Some(entry) = self.issues.get_mut(&issue) {
+            entry.parked_for = None;
+        }
     }
 
     /// Progress (a billed outcome) forgets the issue's refusals.
@@ -265,9 +278,12 @@ pub(super) fn holds(issue: u64, now_ms: i64) -> bool {
 
 /// The loop's handling of a failed tick attributed to `issue`. Errors that
 /// are holds rather than refusals (another PR claims the issue) are not
-/// counted: they clear on their own.
+/// counted: they clear on their own. Neither is a host-wide execution
+/// readiness block (#2642: expired provider credentials): it says nothing
+/// about the issue, and the worker already backs off globally for it
+/// (`preflight_retry`).
 pub(super) async fn record_failed_tick(repo_root: &Path, store: &Path, issue: u64, error: &anyhow::Error, now_ms: i64) {
-    if issue == 0 || error.downcast_ref::<linked_claims::Hold>().is_some() {
+    if issue == 0 || error.downcast_ref::<linked_claims::Hold>().is_some() || preflight_retry::is_blocked(error) {
         return;
     }
     let text = format!("{error:#}");
@@ -288,7 +304,12 @@ pub(super) async fn record_failed_tick(repo_root: &Path, store: &Path, issue: u6
                 its criteria), then put it back in the pool.");
             match label_gave_up(repo_root, issue, GIVE_UP_REPEATED_REFUSAL, true, None, GaveUpNote::Detailed(&detail)).await {
                 Ok(()) => warn!(issue, count, %reason, "repeated refusal; issue parked for its owner"),
-                Err(error) => warn!(issue, "repeated refusal; parking failed, backoff still holds: {error:#}"),
+                Err(error) => {
+                    warn!(issue, "repeated refusal; parking failed, backoff still holds: {error:#}");
+                    if let Err(error) = update(store, |state| state.unpark(issue)) {
+                        warn!(issue, "failed park not reset: {error:#}");
+                    }
+                }
             }
         }
     }

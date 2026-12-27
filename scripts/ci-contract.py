@@ -72,8 +72,11 @@ def resolve(value,context):
         return str(context[key])
     return re.sub(r'\$\{\{\s*(.*?)\s*\}\}',replace,value)
 
+# macOS legs skip merge-queue groups (main's push run covers macOS). The local
+# controller and the pull request runs it mirrors are never merge groups.
+MERGE_QUEUE_SKIP="github.event_name != 'merge_group'"
 def condition(value,osname):
-    if value is None or value in ('always()','success()'):return True
+    if value is None or value in ('always()','success()',MERGE_QUEUE_SKIP):return True
     if value=="runner.os == 'Linux'":return osname=='linux'
     if value=="runner.os == 'macOS'":return osname=='darwin'
     raise ValueError('unresolved job/step condition '+str(value))

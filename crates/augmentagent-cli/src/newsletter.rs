@@ -20,6 +20,22 @@ const ACCOUNT: &str = augmentagent_auth::DEFAULT_ACCOUNT;
 /// The audience-approval / release / delivery-status endpoints require a
 /// distinct editorial credential; the research token cannot reach them.
 const EDITORIAL_ACCOUNT: &str = "editorial";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(75);
+
+#[derive(Debug)]
+pub(crate) struct NewsletterError {
+    pub(crate) code: &'static str,
+    pub(crate) http_status: Option<u16>,
+}
+
+impl std::fmt::Display for NewsletterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "NewsletterBuddy {} error", self.code)
+    }
+}
+
+impl std::error::Error for NewsletterError {}
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -214,6 +230,12 @@ pub enum Command {
         newsletter_id: String,
         #[arg(long)]
         brief_revision: u32,
+        /// Research run that supplied the draft evidence.
+        #[arg(long)]
+        run_id: String,
+        /// Generate with failed or cancelled browser research disclosed in the draft.
+        #[arg(long)]
+        allow_partial: bool,
     },
     /// Save a cited proposal written by the current Jarvis reasoner.
     DraftSubmit {
@@ -221,6 +243,12 @@ pub enum Command {
         newsletter_id: String,
         #[arg(long)]
         brief_revision: u32,
+        /// Research run that supplied the draft evidence.
+        #[arg(long)]
+        run_id: String,
+        /// Save with failed or cancelled browser research disclosed in the draft.
+        #[arg(long)]
+        allow_partial: bool,
         #[arg(long)]
         proposal_json: String,
     },
@@ -280,6 +308,115 @@ fn browser_task_operation(
     format!("browser-task:{digest:x}")
 }
 
+fn generate_operation(newsletter_id: &str, brief_revision: u32, run_id: &str) -> String {
+    format!("draft:{newsletter_id}:{brief_revision}:{run_id}")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResearchReadiness {
+    Ready,
+    Pending(usize),
+    Partial { failed: Vec<String>, cancelled: Vec<String> },
+}
+
+fn worker_task_readiness(response: &Value) -> Result<ResearchReadiness> {
+    if let Some(status) = response.get("status").and_then(Value::as_str) {
+        match status {
+            "ready" => return Ok(ResearchReadiness::Ready),
+            "pending" => {
+                let pending = response.get("pending").and_then(Value::as_u64)
+                    .context("research readiness response is missing pending task count")?;
+                return Ok(ResearchReadiness::Pending(usize::try_from(pending)
+                    .context("research readiness pending task count is too large")?));
+            }
+            "partial" => {
+                let ids = |name: &str| -> Result<Vec<String>> {
+                    response.get(name).and_then(Value::as_array)
+                        .context("research readiness response is missing task IDs")?
+                        .iter().map(|id| id.as_str().map(str::to_owned)
+                            .context("research readiness response has an invalid task ID"))
+                        .collect()
+                };
+                return Ok(ResearchReadiness::Partial { failed: ids("failed")?, cancelled: ids("cancelled")? });
+            }
+            _ => bail!("research readiness response has an invalid status"),
+        }
+    }
+
+    let tasks = response.as_array().or_else(|| response.get("tasks").and_then(Value::as_array))
+        .or_else(|| response.get("workerTasks").and_then(Value::as_array))
+        .context("research readiness response is missing browser tasks")?;
+    let mut pending = 0;
+    let mut failed = Vec::new();
+    let mut cancelled = Vec::new();
+    for task in tasks {
+        let id = task.get("id").and_then(Value::as_str)
+            .context("research readiness response has an invalid task ID")?;
+        match task.get("status").and_then(Value::as_str)
+            .context("research readiness response has an invalid task status")? {
+            "completed" | "succeeded" | "success" => {}
+            "failed" => failed.push(id.to_owned()),
+            "cancelled" => cancelled.push(id.to_owned()),
+            "queued" | "running" | "pending" => pending += 1,
+            _ => bail!("research readiness response has an invalid task status"),
+        }
+    }
+    if pending > 0 { Ok(ResearchReadiness::Pending(pending)) }
+    else if failed.is_empty() && cancelled.is_empty() { Ok(ResearchReadiness::Ready) }
+    else { Ok(ResearchReadiness::Partial { failed, cancelled }) }
+}
+
+#[cfg(test)]
+fn draft_body(
+    brief_revision: u32,
+    proposal: Option<Value>,
+    run_id: &str,
+    allow_partial: bool,
+    readiness: &ResearchReadiness,
+) -> Result<Value> {
+    check_readiness(unchecked_draft_body(brief_revision, proposal), run_id, allow_partial, readiness)
+}
+
+fn unchecked_draft_body(brief_revision: u32, proposal: Option<Value>) -> Value {
+    let mut body = json!({"briefRevision": brief_revision});
+    if let Some(proposal) = proposal { body["proposal"] = proposal; }
+    body
+}
+
+/// Refuse a draft over unfinished research, and disclose accepted gaps in `body`.
+fn check_readiness(
+    mut body: Value,
+    run_id: &str,
+    allow_partial: bool,
+    readiness: &ResearchReadiness,
+) -> Result<Value> {
+    match readiness {
+        ResearchReadiness::Ready => {}
+        ResearchReadiness::Pending(pending) => bail!(
+            "research run {run_id} is not ready: {pending} browser task(s) still pending"
+        ),
+        ResearchReadiness::Partial { failed, cancelled } if !allow_partial => bail!(
+            "research run {run_id} has partial results: failed browser tasks: {}; cancelled browser tasks: {}",
+            failed.join(", "), cancelled.join(", ")
+        ),
+        ResearchReadiness::Partial { failed, cancelled } => {
+            body["partialResearch"] = json!({"failed": failed, "cancelled": cancelled});
+        }
+    }
+    Ok(body)
+}
+
+async fn draft_research_readiness(api: &Api, newsletter_id: &str, run_id: &str) -> Result<ResearchReadiness> {
+    let response = api.call(
+        Method::GET,
+        &format!("v1/newsletters/{newsletter_id}/research-runs/{run_id}/worker-tasks"),
+        None,
+        None,
+    ).await?;
+    worker_task_readiness(&response)
+}
+
+/// Subcommands the reasoner may run. `approve` and `release` are owner-only.
 pub const AGENT_COMMANDS: &[&str] = &[
     "create", "brief", "research", "run", "cancel", "browser-task", "browser-tasks",
     "browser-task-get", "browser-task-cancel", "evidence", "feedback", "feedback-list",
@@ -287,12 +424,16 @@ pub const AGENT_COMMANDS: &[&str] = &[
     "schedule-run", "generate", "draft-submit", "draft", "deliveries",
 ];
 
+/// Approval, release and delivery status need the editorial credential; the
+/// research token cannot reach those endpoints.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Credential {
     Research,
     Editorial,
 }
 
+/// The primary service request of one command.
+#[derive(Debug)]
 pub struct ApiRequest {
     pub method: Method,
     pub path: String,
@@ -301,57 +442,199 @@ pub struct ApiRequest {
     pub credential: Credential,
 }
 
-fn key_for(event_id: Option<&str>, operation: &str) -> Result<String> {
+fn read(method: Method, path: String) -> ApiRequest {
+    ApiRequest { method, path, body: None, idempotency_key: None, credential: Credential::Research }
+}
+
+/// A change needs a trusted event ID; the same event and `operation` always
+/// give the same key, so a repeated command cannot act twice.
+fn write(
+    method: Method,
+    path: String,
+    body: Value,
+    event_id: Option<&str>,
+    operation: &str,
+) -> Result<ApiRequest> {
     let event_id = event_id.context("NewsletterBuddy requires a trusted Discord request ID")?;
     if !trusted_request_id(event_id) {
         bail!("NewsletterBuddy request ID is invalid");
     }
-    Ok(request_key(event_id, operation))
+    Ok(ApiRequest {
+        method,
+        path,
+        body: Some(body),
+        idempotency_key: Some(request_key(event_id, operation)),
+        credential: Credential::Research,
+    })
 }
 
-fn request(method: Method, path: String, body: Option<Value>, event_id: Option<&str>, operation: Option<String>, credential: Credential) -> Result<ApiRequest> {
-    let idempotency_key = if method == Method::POST || method == Method::PUT {
-        Some(key_for(event_id, &operation.context("missing idempotency operation")?)?)
-    } else {
-        None
-    };
-    Ok(ApiRequest { method, path, body, idempotency_key, credential })
-}
-
+/// The request `command` makes, without making it. Pure, so the checked-in
+/// contract (`tests/fixtures/newsletter_contract_v1.json`) can be tested.
 pub fn request_for(command: &Command, event_id: Option<&str>) -> Result<ApiRequest> {
-    let research = Credential::Research;
-    let editorial = Credential::Editorial;
-    match command {
-        Command::Configure => bail!("configure does not make a NewsletterBuddy API request"),
-        Command::Create { name } => request(Method::POST, "v1/newsletters".into(), Some(json!({"name": name})), event_id, Some("create".into()), research),
-        Command::Brief { newsletter_id, prompt, topic, feed_urls, bluesky_profiles, browser_urls, browser_fallback, freshness_days, undated_policy } => {
-            let id = uuid(newsletter_id)?;
-            request(Method::POST, format!("v1/newsletters/{id}/briefs"), Some(brief_body(prompt, topic, feed_urls, bluesky_profiles, browser_urls, *browser_fallback, *freshness_days, undated_policy.as_deref())), event_id, Some(format!("brief:{id}")), research)
+    let desk = |id: &str| -> Result<String> { Ok(format!("v1/newsletters/{}", uuid(id)?)) };
+    let mut request = match command {
+        Command::Configure | Command::ContextSet { .. } | Command::ContextGet => {
+            bail!("this command makes no NewsletterBuddy request")
         }
-        Command::Research { newsletter_id, brief_revision } => { let id=uuid(newsletter_id)?; request(Method::POST, format!("v1/newsletters/{id}/research-runs"), Some(json!({"briefRevision":brief_revision})), event_id, Some(format!("research:{id}:{brief_revision}")), research) }
-        Command::Run { newsletter_id, run_id } => { let id=uuid(newsletter_id)?; let run=uuid(run_id)?; request(Method::GET, format!("v1/newsletters/{id}/research-runs/{run}"), None, event_id, None, research) }
-        Command::Cancel { newsletter_id, run_id } => { let id=uuid(newsletter_id)?; let run=uuid(run_id)?; request(Method::DELETE, format!("v1/newsletters/{id}/research-runs/{run}"), None, event_id, None, research) }
-        Command::BrowserTask { newsletter_id, run_id, url, scroll } => { let id=uuid(newsletter_id)?; let run=uuid(run_id)?; let body=browser_task_body(url,*scroll)?; let operation=browser_task_operation(id,run,body["task"]["startUrl"].as_str().context("invalid browser task URL")?,*scroll); request(Method::POST, format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"), Some(body), event_id, Some(operation), research) }
-        Command::BrowserTasks { newsletter_id, run_id } => { let id=uuid(newsletter_id)?; let run=uuid(run_id)?; request(Method::GET, format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),None,event_id,None,research) }
-        Command::BrowserTaskGet { newsletter_id, task_id } => { let id=uuid(newsletter_id)?; let task=uuid(task_id)?; request(Method::GET,format!("v1/newsletters/{id}/worker-tasks/{task}"),None,event_id,None,research) }
-        Command::BrowserTaskCancel { newsletter_id, task_id } => { let id=uuid(newsletter_id)?; let task=uuid(task_id)?; request(Method::DELETE,format!("v1/newsletters/{id}/worker-tasks/{task}"),None,event_id,None,research) }
-        Command::Evidence { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/evidence"),None,event_id,None,research) }
-        Command::Feedback { newsletter_id,candidate_id,label,reason,note,supersedes_event_id } => { let id=uuid(newsletter_id)?; let candidate=uuid(candidate_id)?; let supersedes=supersedes_event_id.as_deref().map(uuid).transpose()?; request(Method::POST,format!("v1/newsletters/{id}/feedback"),Some(feedback_body(candidate,label,reason,note.as_deref(),supersedes)),event_id,Some(format!("feedback:{id}:{candidate}")),research) }
-        Command::FeedbackList { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/feedback"),None,event_id,None,research) }
-        Command::Rank { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/rank"),None,event_id,None,research) }
-        Command::RankReset { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::POST,format!("v1/newsletters/{id}/rank/reset"),Some(json!({})),event_id,Some(format!("rank-reset:{id}")),research) }
-        Command::ScheduleCreate { newsletter_id,brief_revision,kind,local_time,timezone } => { let (local_time,timezone)=schedule_time(local_time,timezone)?; let id=uuid(newsletter_id)?; request(Method::POST,format!("v1/newsletters/{id}/schedules"),Some(json!({"briefRevision":brief_revision,"kind":kind,"schedulerOwner":"jarvis","localTime":local_time,"timezone":timezone})),event_id,Some(schedule_create_operation(id,*brief_revision,kind)),research) }
-        Command::ScheduleList { newsletter_id } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/schedules"),None,event_id,None,research) }
-        Command::ScheduleGet { newsletter_id,schedule_id } => { let id=uuid(newsletter_id)?; let schedule=uuid(schedule_id)?; request(Method::GET,format!("v1/newsletters/{id}/schedules/{schedule}"),None,event_id,None,research) }
-        Command::ScheduleEdit { newsletter_id,schedule_id,expected_version,local_time,timezone,status } => { let (local_time,timezone)=schedule_time(local_time,timezone)?; let id=uuid(newsletter_id)?; let schedule=uuid(schedule_id)?; request(Method::PUT,format!("v1/newsletters/{id}/schedules/{schedule}"),Some(json!({"expectedVersion":expected_version,"localTime":local_time,"timezone":timezone,"status":status})),event_id,Some(format!("schedule-edit:{schedule}")),research) }
-        Command::ScheduleRun { newsletter_id,schedule_id } => { let id=uuid(newsletter_id)?; let schedule=uuid(schedule_id)?; request(Method::POST,format!("v1/newsletters/{id}/schedules/{schedule}/occurrences"),Some(json!({})),event_id,Some(format!("occurrence:{schedule}")),research) }
-        Command::Generate { newsletter_id,brief_revision } => { let id=uuid(newsletter_id)?; request(Method::POST,format!("v1/newsletters/{id}/drafts/generate"),Some(json!({"briefRevision":brief_revision})),event_id,Some(format!("draft:{id}:{brief_revision}")),research) }
-        Command::DraftSubmit { newsletter_id,brief_revision,proposal_json } => { let id=uuid(newsletter_id)?; let proposal=validated_proposal(proposal_json)?; request(Method::POST,format!("v1/newsletters/{id}/drafts"),Some(json!({"briefRevision":brief_revision,"proposal":proposal})),event_id,Some(format!("draft-submit:{id}:{brief_revision}")),research) }
-        Command::Draft { newsletter_id,revision } => { let id=uuid(newsletter_id)?; request(Method::GET,format!("v1/newsletters/{id}/drafts/{revision}"),None,event_id,None,research) }
-        Command::Approve { newsletter_id,draft_revision,channel } => { let id=uuid(newsletter_id)?; request(Method::POST,format!("v1/newsletters/{id}/approvals"),Some(json!({"draftRevision":draft_revision,"channel":channel})),event_id,Some(format!("approve:{id}:{draft_revision}:{channel}")),editorial) }
-        Command::Release { newsletter_id,approval_id } => { let id=uuid(newsletter_id)?; let approval=uuid(approval_id)?; request(Method::POST,format!("v1/newsletters/{id}/approvals/{approval}/release"),Some(json!({})),event_id,Some(format!("release:{id}:{approval}")),editorial) }
-        Command::Deliveries { newsletter_id,approval_id } => { let id=uuid(newsletter_id)?; let approval=uuid(approval_id)?; request(Method::GET,format!("v1/newsletters/{id}/approvals/{approval}/deliveries"),None,event_id,None,editorial) }
+        Command::Create { name } => {
+            write(Method::POST, "v1/newsletters".into(), json!({"name": name}), event_id, "create")?
+        }
+        Command::Brief {
+            newsletter_id, prompt, topic, feed_urls, bluesky_profiles, browser_urls,
+            browser_fallback, freshness_days, undated_policy,
+        } => write(
+            Method::POST,
+            format!("{}/briefs", desk(newsletter_id)?),
+            brief_body(
+                prompt, topic, feed_urls, bluesky_profiles, browser_urls,
+                *browser_fallback, *freshness_days, undated_policy.as_deref(),
+            ),
+            event_id,
+            &format!("brief:{newsletter_id}"),
+        )?,
+        Command::Research { newsletter_id, brief_revision } => write(
+            Method::POST,
+            format!("{}/research-runs", desk(newsletter_id)?),
+            json!({"briefRevision": brief_revision}),
+            event_id,
+            &format!("research:{newsletter_id}:{brief_revision}"),
+        )?,
+        Command::Run { newsletter_id, run_id } => {
+            read(Method::GET, format!("{}/research-runs/{}", desk(newsletter_id)?, uuid(run_id)?))
+        }
+        Command::Cancel { newsletter_id, run_id } => {
+            read(Method::DELETE, format!("{}/research-runs/{}", desk(newsletter_id)?, uuid(run_id)?))
+        }
+        Command::BrowserTask { newsletter_id, run_id, url, scroll, require_chrome, existing_session } => {
+            let path = format!("{}/research-runs/{}/worker-tasks", desk(newsletter_id)?, uuid(run_id)?);
+            let body = browser_task_body(url, *scroll, *require_chrome, *existing_session)?;
+            // The normalized URL, so two spellings of one page share a key.
+            let operation = browser_task_operation(
+                newsletter_id,
+                run_id,
+                body["task"]["startUrl"].as_str().context("invalid browser task URL")?,
+                *scroll,
+                *require_chrome,
+                *existing_session,
+            );
+            write(Method::POST, path, body, event_id, &operation)?
+        }
+        Command::BrowserTasks { newsletter_id, run_id } => read(
+            Method::GET,
+            format!("{}/research-runs/{}/worker-tasks", desk(newsletter_id)?, uuid(run_id)?),
+        ),
+        Command::BrowserTaskGet { newsletter_id, task_id } => {
+            read(Method::GET, format!("{}/worker-tasks/{}", desk(newsletter_id)?, uuid(task_id)?))
+        }
+        Command::BrowserTaskCancel { newsletter_id, task_id } => {
+            read(Method::DELETE, format!("{}/worker-tasks/{}", desk(newsletter_id)?, uuid(task_id)?))
+        }
+        Command::Evidence { newsletter_id } => {
+            read(Method::GET, format!("{}/evidence", desk(newsletter_id)?))
+        }
+        Command::Feedback { newsletter_id, candidate_id, label, reason, note, supersedes_event_id } => {
+            let candidate = uuid(candidate_id)?;
+            let supersedes = supersedes_event_id.as_deref().map(uuid).transpose()?;
+            write(
+                Method::POST,
+                format!("{}/feedback", desk(newsletter_id)?),
+                feedback_body(candidate, label, reason, note.as_deref(), supersedes),
+                event_id,
+                &format!("feedback:{newsletter_id}:{candidate}"),
+            )?
+        }
+        Command::FeedbackList { newsletter_id } => {
+            read(Method::GET, format!("{}/feedback", desk(newsletter_id)?))
+        }
+        Command::Rank { newsletter_id } => {
+            read(Method::GET, format!("{}/rank", desk(newsletter_id)?))
+        }
+        Command::RankReset { newsletter_id } => write(
+            Method::POST,
+            format!("{}/rank/reset", desk(newsletter_id)?),
+            json!({}),
+            event_id,
+            &format!("rank-reset:{newsletter_id}"),
+        )?,
+        Command::ScheduleCreate { newsletter_id, brief_revision, kind, local_time, timezone } => {
+            let (local_time, timezone) = schedule_time(local_time, timezone)?;
+            write(
+                Method::POST,
+                format!("{}/schedules", desk(newsletter_id)?),
+                json!({ "briefRevision": brief_revision, "kind": kind, "schedulerOwner": "jarvis",
+                    "localTime": local_time, "timezone": timezone }),
+                event_id,
+                &schedule_create_operation(newsletter_id, *brief_revision, kind),
+            )?
+        }
+        Command::ScheduleList { newsletter_id } => {
+            read(Method::GET, format!("{}/schedules", desk(newsletter_id)?))
+        }
+        Command::ScheduleGet { newsletter_id, schedule_id } => {
+            read(Method::GET, format!("{}/schedules/{}", desk(newsletter_id)?, uuid(schedule_id)?))
+        }
+        Command::ScheduleEdit { newsletter_id, schedule_id, expected_version, local_time, timezone, status } => {
+            let (local_time, timezone) = schedule_time(local_time, timezone)?;
+            write(
+                Method::PUT,
+                format!("{}/schedules/{}", desk(newsletter_id)?, uuid(schedule_id)?),
+                json!({ "expectedVersion": expected_version, "localTime": local_time,
+                    "timezone": timezone, "status": status }),
+                event_id,
+                &format!("schedule-edit:{schedule_id}"),
+            )?
+        }
+        Command::ScheduleRun { newsletter_id, schedule_id } => write(
+            Method::POST,
+            format!("{}/schedules/{}/occurrences", desk(newsletter_id)?, uuid(schedule_id)?),
+            json!({}),
+            event_id,
+            &format!("occurrence:{schedule_id}"),
+        )?,
+        // `run` checks the research behind both draft commands before sending.
+        Command::Generate { newsletter_id, brief_revision, run_id, .. } => write(
+            Method::POST,
+            format!("{}/drafts/generate", desk(newsletter_id)?),
+            unchecked_draft_body(*brief_revision, None),
+            event_id,
+            &generate_operation(newsletter_id, *brief_revision, uuid(run_id)?),
+        )?,
+        Command::DraftSubmit { newsletter_id, brief_revision, run_id, proposal_json, .. } => write(
+            Method::POST,
+            format!("{}/drafts", desk(newsletter_id)?),
+            unchecked_draft_body(*brief_revision, Some(validated_proposal(proposal_json)?)),
+            event_id,
+            &format!("draft-submit:{newsletter_id}:{brief_revision}:{}", uuid(run_id)?),
+        )?,
+        Command::Draft { newsletter_id, revision } => {
+            read(Method::GET, format!("{}/drafts/{revision}", desk(newsletter_id)?))
+        }
+        Command::Approve { newsletter_id, draft_revision, channel } => write(
+            Method::POST,
+            format!("{}/approvals", desk(newsletter_id)?),
+            json!({"draftRevision": draft_revision, "channel": channel}),
+            event_id,
+            &format!("approve:{newsletter_id}:{draft_revision}:{channel}"),
+        )?,
+        Command::Release { newsletter_id, approval_id } => write(
+            Method::POST,
+            format!("{}/approvals/{}/release", desk(newsletter_id)?, uuid(approval_id)?),
+            json!({}),
+            event_id,
+            &format!("release:{newsletter_id}:{approval_id}"),
+        )?,
+        Command::Deliveries { newsletter_id, approval_id } => read(
+            Method::GET,
+            format!("{}/approvals/{}/deliveries", desk(newsletter_id)?, uuid(approval_id)?),
+        ),
+    };
+    if matches!(
+        command,
+        Command::Approve { .. } | Command::Release { .. } | Command::Deliveries { .. }
+    ) {
+        request.credential = Credential::Editorial;
     }
+    Ok(request)
 }
 
 pub fn trusted_request_id(value: &str) -> bool {
@@ -781,7 +1064,7 @@ fn readiness_task(task: &Value) -> Value {
     })
 }
 
-fn research_readiness(run: &Value, tasks: &Value) -> Readiness {
+fn run_readiness(run: &Value, tasks: &Value) -> Readiness {
     let evidence_ingested = run
         .get("evidenceIngested")
         .and_then(Value::as_bool)
@@ -845,6 +1128,8 @@ struct Api {
     base: Url,
     token: String,
     client: Client,
+    #[cfg(test)]
+    timeouts: (Duration, Duration),
 }
 
 /// Load a NewsletterBuddy bearer token: an explicit private file
@@ -890,15 +1175,40 @@ impl Api {
             &std::env::var("NEWSLETTERBUDDY_URL")
                 .context("NEWSLETTERBUDDY_URL is not configured")?,
         )?;
+        Self::with_production_timeouts(base, token)
+    }
+
+    fn with_production_timeouts(base: Url, token: String) -> Result<Self> {
+        Self::with_timeouts(base, token, CONNECT_TIMEOUT, TOTAL_TIMEOUT)
+    }
+
+    fn with_timeouts(
+        base: Url,
+        token: String,
+        connect_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Self> {
         Ok(Self {
             base,
             token,
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(75))
+                .connect_timeout(connect_timeout)
+                .timeout(total_timeout)
                 .build()?,
+            #[cfg(test)]
+            timeouts: (connect_timeout, total_timeout),
         })
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        base: Url,
+        token: String,
+        connect_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Self> {
+        Self::with_timeouts(base, token, connect_timeout, total_timeout)
     }
 
     async fn call(
@@ -912,6 +1222,7 @@ impl Api {
             .base
             .join(path)
             .context("invalid NewsletterBuddy API path")?;
+        let is_delete = method == Method::DELETE;
         let mut request = self.client.request(method, url).bearer_auth(&self.token);
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key);
@@ -919,27 +1230,208 @@ impl Api {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request
-            .send()
-            .await
-            .context("NewsletterBuddy unavailable; check NEWSLETTERBUDDY_URL and the server")?;
+        let response = request.send().await.map_err(|error| {
+            let code = if error.is_timeout() {
+                "timeout"
+            } else {
+                "unavailable"
+            };
+            NewsletterError {
+                code,
+                http_status: None,
+            }
+        })?;
         let status = response.status();
+        let http_error = |code: &'static str| NewsletterError {
+            code,
+            http_status: Some(status.as_u16()),
+        };
+        if status.is_redirection() {
+            return Err(http_error("redirect_refused").into());
+        }
+        if let Some(code) = match status.as_u16() {
+            401 => Some("unauthorized"),
+            403 => Some("forbidden"),
+            404 => Some("not_found"),
+            409 => Some("conflict"),
+            429 => Some("rate_limited"),
+            500..=599 => Some("server_error"),
+            _ => None,
+        } {
+            return Err(http_error(code).into());
+        }
         if status == reqwest::StatusCode::NO_CONTENT {
-            return Ok(json!({"cancelled": true}));
+            return if is_delete {
+                Ok(json!({"cancelled": true}))
+            } else {
+                Err(http_error("unexpected_empty_response").into())
+            };
         }
-        let value: Value = response
-            .json()
-            .await
-            .context("NewsletterBuddy returned non-JSON data")?;
         if !status.is_success() {
-            let code = value
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            bail!("NewsletterBuddy HTTP {}: {}", status.as_u16(), code);
+            return Err(http_error("http_error").into());
         }
-        Ok(value)
+        let bytes = response.bytes().await.map_err(|error| NewsletterError {
+            code: if error.is_timeout() {
+                "timeout"
+            } else {
+                "unavailable"
+            },
+            http_status: Some(status.as_u16()),
+        })?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            NewsletterError {
+                code: "invalid_json",
+                http_status: Some(status.as_u16()),
+            }
+            .into()
+        })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "class", rename_all = "snake_case")]
+enum CaptureClass {
+    Verified,
+    Unverified { missing: Vec<String> },
+    Failed,
+}
+
+fn non_empty_field(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+}
+
+fn artifact_hashes(capture: &Value) -> Vec<String> {
+    let mut hashes = capture
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|artifact| artifact.get("sha256").and_then(Value::as_str))
+        .filter(|hash| !hash.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    hashes.sort();
+    hashes.dedup();
+    hashes
+}
+
+fn classify_capture(capture: &Value) -> CaptureClass {
+    if matches!(
+        capture.get("status").and_then(Value::as_str),
+        Some("failed" | "failure")
+    ) {
+        return CaptureClass::Failed;
+    }
+
+    let mut missing = Vec::new();
+    if !non_empty_field(capture.get("taskId")) {
+        missing.push("taskId".to_owned());
+    }
+    if !non_empty_field(capture.get("sourceUrl")) {
+        missing.push("sourceUrl".to_owned());
+    }
+    if !capture
+        .get("retrievedAt")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty() && chrono::DateTime::parse_from_rfc3339(value).is_ok())
+    {
+        missing.push("retrievedAt".to_owned());
+    }
+    if !non_empty_field(capture.pointer("/worker/os")) {
+        missing.push("worker.os".to_owned());
+    }
+    if !non_empty_field(capture.pointer("/worker/backend")) {
+        missing.push("worker.backend".to_owned());
+    }
+    if artifact_hashes(capture).is_empty() {
+        missing.push("artifacts[].sha256".to_owned());
+    }
+
+    if missing.is_empty() {
+        CaptureClass::Verified
+    } else {
+        CaptureClass::Unverified { missing }
+    }
+}
+
+fn dedupe_captures(captures: &[Value]) -> Vec<Value> {
+    let mut deduplicated = Vec::new();
+    let mut positions: BTreeMap<_, usize> = BTreeMap::new();
+
+    for capture in captures {
+        let source_url = capture.get("sourceUrl").and_then(Value::as_str).filter(|url| !url.is_empty());
+        let hashes = artifact_hashes(capture);
+        let Some(source_url) = source_url.filter(|_| !hashes.is_empty()) else {
+            deduplicated.push(capture.clone());
+            continue;
+        };
+        let key = (source_url.to_owned(), hashes);
+        if let Some(&position) = positions.get(&key) {
+            if let Some(task_id) = capture.get("taskId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                if let Some(object) = deduplicated[position].as_object_mut() {
+                    let task_ids = object
+                        .entry("taskIds")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                        .expect("deduplicated capture task IDs");
+                    if !task_ids.iter().any(|id| id.as_str() == Some(task_id)) {
+                        task_ids.push(json!(task_id));
+                        task_ids.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut capture = capture.clone();
+        if let Some(task_id) = capture.get("taskId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned) {
+            if let Some(object) = capture.as_object_mut() {
+                object.insert("taskIds".to_owned(), json!([task_id]));
+            }
+        }
+        positions.insert(key, deduplicated.len());
+        deduplicated.push(capture);
+    }
+    deduplicated
+}
+
+fn research_readiness(captures: &[Value]) -> Value {
+    json!({
+        "ingestedEvidence": captures
+            .iter()
+            .filter(|capture| classify_capture(capture) == CaptureClass::Verified)
+            .count()
+    })
+}
+
+fn annotated_captures(captures: &[Value]) -> Vec<Value> {
+    dedupe_captures(captures)
+        .into_iter()
+        .map(|mut capture| {
+            let class = serde_json::to_value(classify_capture(&capture))
+                .expect("capture class serializes");
+            if let Some(object) = capture.as_object_mut() {
+                object.insert("captureClass".to_owned(), class);
+            }
+            capture
+        })
+        .collect()
+}
+
+fn displayed_captures(mut response: Value) -> Value {
+    if let Some(captures) = response.as_array() {
+        return Value::Array(annotated_captures(captures));
+    }
+    for field in ["captures", "tasks", "evidence", "items"] {
+        let Some(captures) = response.get(field).and_then(Value::as_array) else {
+            continue;
+        };
+        response[field] = Value::Array(annotated_captures(captures));
+        return response;
+    }
+    response
 }
 
 fn citation_check(draft: &Value, evidence: &Value) -> Value {
@@ -1081,46 +1573,6 @@ fn is_sensitive_worker_url(value: &str) -> bool {
 pub async fn run(command: &Command) -> Result<()> {
     if matches!(command, Command::Configure) {
         let mut token = String::new();
-        io::stdin().take(4096).read_to_string(&mut token)
-            .context("read NewsletterBuddy token from stdin")?;
-        let token = token.trim();
-        if token.is_empty() {
-            bail!("NewsletterBuddy token cannot be empty");
-        }
-        augmentagent_auth::Auth::put(PLATFORM, ACCOUNT, token.as_bytes())
-            .context("store NewsletterBuddy token in OS credential store")?;
-        println!("NewsletterBuddy token stored for this host");
-        return Ok(());
-    }
-
-    let event_id = std::env::var("NEWSLETTERBUDDY_REQUEST_ID").ok();
-    let request = request_for(command, event_id.as_deref())?;
-    let api = match request.credential {
-        Credential::Research => Api::from_local_config()?,
-        Credential::Editorial => Api::from_editorial_config()?,
-    };
-    let result = api.call(
-        request.method,
-        &request.path,
-        request.body,
-        request.idempotency_key.as_deref(),
-    ).await?;
-    let result = if let Command::Draft { newsletter_id, .. } = command {
-        let id = uuid(newsletter_id)?;
-        let evidence = api.call(Method::GET, &format!("v1/newsletters/{id}/evidence"), None, None).await?;
-        let check = citation_check(&result, &evidence);
-        json!({"draft": result, "citationCheck": check})
-    } else {
-        result
-    };
-    println!("{}", serde_json::to_string_pretty(&result)?);
-    Ok(())
-}
-
-#[cfg(any())]
-async fn legacy_run(command: &Command) -> Result<()> {
-    if matches!(command, Command::Configure) {
-        let mut token = String::new();
         io::stdin()
             .take(4096)
             .read_to_string(&mut token)
@@ -1169,416 +1621,44 @@ async fn legacy_run(command: &Command) -> Result<()> {
         }
         _ => {}
     }
-    // Approval, release and delivery status need the editorial credential; the
-    // research token cannot reach those endpoints.
-    let api = if matches!(
-        command,
-        Command::Approve { .. } | Command::Release { .. } | Command::Deliveries { .. }
-    ) {
-        Api::from_editorial_config()?
-    } else {
-        Api::from_local_config()?
+    let event_id = std::env::var("NEWSLETTERBUDDY_REQUEST_ID").ok();
+    let mut request = request_for(command, event_id.as_deref())?;
+    let api = match request.credential {
+        Credential::Research => Api::from_local_config()?,
+        Credential::Editorial => Api::from_editorial_config()?,
     };
+    if let Command::Generate { newsletter_id, run_id, allow_partial, .. }
+    | Command::DraftSubmit { newsletter_id, run_id, allow_partial, .. } = command
+    {
+        let readiness = draft_research_readiness(&api, newsletter_id, run_id).await?;
+        let body = request.body.take().unwrap_or_default();
+        request.body = Some(check_readiness(body, run_id, *allow_partial, &readiness)?);
+    }
+    let response = api
+        .call(request.method, &request.path, request.body, request.idempotency_key.as_deref())
+        .await?;
+    // Commands that report on more than the primary response.
     let mut result = match command {
-        Command::Configure | Command::ContextSet { .. } | Command::ContextGet => unreachable!(),
-        Command::Create { name } => {
-            let key = event_request_key("create")?;
-            api.call(
-                Method::POST,
-                "v1/newsletters",
-                Some(json!({"name": name})),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::Brief {
-            newsletter_id,
-            prompt,
-            topic,
-            feed_urls,
-            bluesky_profiles,
-            browser_urls,
-            browser_fallback,
-            freshness_days,
-            undated_policy,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let key = event_request_key(&format!("brief:{id}"))?;
-            api.call(
-                Method::POST,
-                &format!("v1/newsletters/{id}/briefs"),
-                Some(brief_body(
-                    prompt,
-                    topic,
-                    feed_urls,
-                    bluesky_profiles,
-                    browser_urls,
-                    *browser_fallback,
-                    *freshness_days,
-                    undated_policy.as_deref(),
-                )),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::Research {
-            newsletter_id,
-            brief_revision,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let key = event_request_key(&format!("research:{id}:{brief_revision}"))?;
-            api.call(
-                Method::POST,
-                &format!("v1/newsletters/{id}/research-runs"),
-                Some(json!({"briefRevision": brief_revision})),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::Run {
-            newsletter_id,
-            run_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let run = uuid(run_id)?;
-            let run_result = api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/research-runs/{run}"),
-                None,
-                None,
-            )
-            .await?;
-            let tasks = api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),
-                None,
-                None,
-            )
-            .await?;
+        Command::Run { newsletter_id, run_id } => {
+            let tasks = Command::BrowserTasks {
+                newsletter_id: newsletter_id.clone(),
+                run_id: run_id.clone(),
+            };
+            let tasks = api.call(Method::GET, &request_for(&tasks, None)?.path, None, None).await?;
             json!({
-                "readiness": research_readiness(&run_result, &tasks),
-                "run": run_result,
+                "readiness": run_readiness(&response, &tasks),
+                "run": response,
                 "tasks": tasks,
             })
         }
-        Command::Cancel {
-            newsletter_id,
-            run_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let run = uuid(run_id)?;
-            api.call(
-                Method::DELETE,
-                &format!("v1/newsletters/{id}/research-runs/{run}"),
-                None,
-                None,
-            )
-            .await?
+        Command::Draft { newsletter_id, .. } => {
+            let evidence = Command::Evidence { newsletter_id: newsletter_id.clone() };
+            let evidence = api.call(Method::GET, &request_for(&evidence, None)?.path, None, None).await?;
+            let check = citation_check(&response, &evidence);
+            json!({"draft": response, "citationCheck": check})
         }
-        Command::BrowserTask {
-            newsletter_id,
-            run_id,
-            url,
-            scroll,
-            require_chrome,
-            existing_session,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let run = uuid(run_id)?;
-            let body = browser_task_body(url, *scroll, *require_chrome, *existing_session)?;
-            let normalized_url = body["task"]["startUrl"]
-                .as_str()
-                .context("invalid browser task URL")?;
-            let key = event_request_key(&browser_task_operation(
-                id,
-                run,
-                normalized_url,
-                *scroll,
-                *require_chrome,
-                *existing_session,
-            ))?;
-            api.call(
-                Method::POST,
-                &format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),
-                Some(body),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::BrowserTasks {
-            newsletter_id,
-            run_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let run = uuid(run_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/research-runs/{run}/worker-tasks"),
-                None,
-                None,
-            )
-            .await?
-        }
-        Command::BrowserTaskGet {
-            newsletter_id,
-            task_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let task = uuid(task_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/worker-tasks/{task}"),
-                None,
-                None,
-            )
-            .await?
-        }
-        Command::BrowserTaskCancel {
-            newsletter_id,
-            task_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let task = uuid(task_id)?;
-            api.call(
-                Method::DELETE,
-                &format!("v1/newsletters/{id}/worker-tasks/{task}"),
-                None,
-                None,
-            )
-            .await?
-        }
-        Command::Evidence { newsletter_id } => {
-            let id = uuid(newsletter_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/evidence"),
-                None,
-                None,
-            )
-            .await?
-        }
-        Command::Feedback {
-            newsletter_id,
-            candidate_id,
-            label,
-            reason,
-            note,
-            supersedes_event_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let candidate = uuid(candidate_id)?;
-            let supersedes = supersedes_event_id.as_deref().map(uuid).transpose()?;
-            let key = event_request_key(&format!("feedback:{id}:{candidate}"))?;
-            api.call(
-                Method::POST,
-                &format!("v1/newsletters/{id}/feedback"),
-                Some(feedback_body(
-                    candidate,
-                    label,
-                    reason,
-                    note.as_deref(),
-                    supersedes,
-                )),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::FeedbackList { newsletter_id } => {
-            let id = uuid(newsletter_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/feedback"),
-                None,
-                None,
-            )
-            .await?
-        }
-        Command::Rank { newsletter_id } => {
-            let id = uuid(newsletter_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/rank"),
-                None,
-                None,
-            )
-            .await?
-        }
-        Command::RankReset { newsletter_id } => {
-            let id = uuid(newsletter_id)?;
-            let key = event_request_key(&format!("rank-reset:{id}"))?;
-            api.call(
-                Method::POST,
-                &format!("v1/newsletters/{id}/rank/reset"),
-                Some(json!({})),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::ScheduleCreate {
-            newsletter_id,
-            brief_revision,
-            kind,
-            local_time,
-            timezone,
-        } => {
-            let (local_time, timezone) = schedule_time(local_time, timezone)?;
-            let id = uuid(newsletter_id)?;
-            let key = event_request_key(&schedule_create_operation(id, *brief_revision, kind))?;
-            api.call(Method::POST, &format!("v1/newsletters/{id}/schedules"),
-                Some(json!({ "briefRevision": brief_revision, "kind": kind, "schedulerOwner": "jarvis",
-                    "localTime": local_time, "timezone": timezone })), Some(&key)).await?
-        }
-        Command::ScheduleList { newsletter_id } => {
-            let id = uuid(newsletter_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/schedules"),
-                None,
-                None,
-            )
-            .await?
-        }
-        Command::ScheduleGet {
-            newsletter_id,
-            schedule_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let schedule = uuid(schedule_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/schedules/{schedule}"),
-                None,
-                None,
-            )
-            .await?
-        }
-        Command::ScheduleEdit {
-            newsletter_id,
-            schedule_id,
-            expected_version,
-            local_time,
-            timezone,
-            status,
-        } => {
-            let (local_time, timezone) = schedule_time(local_time, timezone)?;
-            let id = uuid(newsletter_id)?;
-            let schedule = uuid(schedule_id)?;
-            let key = event_request_key(&format!("schedule-edit:{schedule}"))?;
-            api.call(
-                Method::PUT,
-                &format!("v1/newsletters/{id}/schedules/{schedule}"),
-                Some(
-                    json!({ "expectedVersion": expected_version, "localTime": local_time,
-                    "timezone": timezone, "status": status }),
-                ),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::ScheduleRun {
-            newsletter_id,
-            schedule_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let schedule = uuid(schedule_id)?;
-            let key = event_request_key(&format!("occurrence:{schedule}"))?;
-            api.call(
-                Method::POST,
-                &format!("v1/newsletters/{id}/schedules/{schedule}/occurrences"),
-                Some(json!({})),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::Generate {
-            newsletter_id,
-            brief_revision,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let key = event_request_key(&format!("draft:{id}:{brief_revision}"))?;
-            api.call(
-                Method::POST,
-                &format!("v1/newsletters/{id}/drafts/generate"),
-                Some(json!({"briefRevision": brief_revision})),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::DraftSubmit { newsletter_id, brief_revision, proposal_json } => {
-            let id = uuid(newsletter_id)?;
-            let proposal = validated_proposal(proposal_json)?;
-            let key = event_request_key(&format!("draft-submit:{id}:{brief_revision}"))?;
-            api.call(Method::POST, &format!("v1/newsletters/{id}/drafts"),
-                Some(json!({"briefRevision": brief_revision, "proposal": proposal})), Some(&key)).await?
-        }
-        Command::Draft {
-            newsletter_id,
-            revision,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let draft = api
-                .call(
-                    Method::GET,
-                    &format!("v1/newsletters/{id}/drafts/{revision}"),
-                    None,
-                    None,
-                )
-                .await?;
-            let evidence = api
-                .call(
-                    Method::GET,
-                    &format!("v1/newsletters/{id}/evidence"),
-                    None,
-                    None,
-                )
-                .await?;
-            let check = citation_check(&draft, &evidence);
-            json!({"draft": draft, "citationCheck": check})
-        }
-        Command::Approve {
-            newsletter_id,
-            draft_revision,
-            channel,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let key = event_request_key(&format!("approve:{id}:{draft_revision}:{channel}"))?;
-            api.call(
-                Method::POST,
-                &format!("v1/newsletters/{id}/approvals"),
-                Some(json!({"draftRevision": draft_revision, "channel": channel})),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::Release {
-            newsletter_id,
-            approval_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let approval = uuid(approval_id)?;
-            let key = event_request_key(&format!("release:{id}:{approval}"))?;
-            api.call(
-                Method::POST,
-                &format!("v1/newsletters/{id}/approvals/{approval}/release"),
-                Some(json!({})),
-                Some(&key),
-            )
-            .await?
-        }
-        Command::Deliveries {
-            newsletter_id,
-            approval_id,
-        } => {
-            let id = uuid(newsletter_id)?;
-            let approval = uuid(approval_id)?;
-            api.call(
-                Method::GET,
-                &format!("v1/newsletters/{id}/approvals/{approval}/deliveries"),
-                None,
-                None,
-            )
-            .await?
-        }
+        Command::BrowserTasks { .. } | Command::Evidence { .. } => displayed_captures(response),
+        _ => response,
     };
     if matches!(
         command,
@@ -1597,7 +1677,248 @@ async fn legacy_run(command: &Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_missing_provenance_is_unverified_with_missing_fields() {
+        let capture = json!({
+            "taskId": "task-a",
+            "sourceUrl": "https://news.example/article",
+            "retrievedAt": "2026-01-02T03:04:05Z",
+            "worker": { "os": "linux" }
+        });
+
+        assert_eq!(
+            classify_capture(&capture),
+            CaptureClass::Unverified {
+                missing: vec!["worker.backend".into(), "artifacts[].sha256".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn capture_requires_valid_retrieval_provenance() {
+        let mut capture = verified_capture("task-a", "https://news.example/article");
+        capture["retrievedAt"] = json!("not-a-timestamp");
+
+        assert_eq!(
+            classify_capture(&capture),
+            CaptureClass::Unverified {
+                missing: vec!["retrievedAt".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn duplicate_captures_collapse_and_keep_task_ids() {
+        let captures = vec![
+            json!({"taskId": "task-a", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "first"}, {"sha256": "second"}]}),
+            json!({"taskId": "task-b", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "second"}, {"sha256": "first"}, {"sha256": "first"}]}),
+        ];
+
+        let deduplicated = dedupe_captures(&captures);
+
+        assert_eq!(deduplicated.len(), 1);
+        assert_eq!(deduplicated[0]["taskIds"], json!(["task-a", "task-b"]));
+    }
+
+    #[test]
+    fn duplicate_capture_task_ids_are_deterministic() {
+        let captures = vec![
+            json!({"taskId": "task-b", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "artifact"}]}),
+            json!({"taskId": "task-a", "sourceUrl": "https://news.example/article", "artifacts": [{"sha256": "artifact"}]}),
+        ];
+
+        let deduplicated = dedupe_captures(&captures);
+
+        assert_eq!(deduplicated[0]["taskIds"], json!(["task-a", "task-b"]));
+    }
+
+    #[test]
+    fn readiness_ignores_unverified_captures() {
+        let captures = vec![
+            verified_capture("task-a", "https://news.example/verified"),
+            json!({"taskId": "task-b", "sourceUrl": "https://news.example/incomplete"}),
+            json!({"status": "failed", "taskId": "task-c"}),
+        ];
+
+        assert_eq!(research_readiness(&captures), json!({"ingestedEvidence": 1}));
+    }
+
+    #[test]
+    fn displayed_capture_arrays_are_classified_and_deduplicated() {
+        let response = displayed_captures(json!({"captures": [
+            verified_capture("task-a", "https://news.example/article"),
+            verified_capture("task-b", "https://news.example/article"),
+            json!({"status": "failed", "taskId": "task-c"})
+        ]}));
+
+        assert_eq!(response["captures"].as_array().unwrap().len(), 2);
+        assert_eq!(response["captures"][0]["taskIds"], json!(["task-a", "task-b"]));
+        assert_eq!(response["captures"][0]["captureClass"]["class"], "verified");
+        assert_eq!(response["captures"][1]["captureClass"]["class"], "failed");
+    }
+
+    fn verified_capture(task_id: &str, source_url: &str) -> Value {
+        json!({
+            "taskId": task_id,
+            "sourceUrl": source_url,
+            "retrievedAt": "2026-01-02T03:04:05Z",
+            "worker": {"os": "linux", "backend": "browser"},
+            "artifacts": [{"sha256": "artifact"}]
+        })
+    }
+
     use super::*;
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert!(count > 0);
+            bytes.extend_from_slice(&buffer[..count]);
+            if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                return;
+            }
+        }
+    }
+
+    fn test_api(address: std::net::SocketAddr, timeout: Duration) -> Api {
+        Api::for_test(
+            validated_url(&format!("http://{address}")).unwrap(),
+            "test-token".into(),
+            timeout,
+            timeout,
+        )
+        .unwrap()
+    }
+
+    fn newsletter_error(error: anyhow::Error) -> NewsletterError {
+        error.downcast::<NewsletterError>().unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_failures_map_to_stable_codes_with_one_attempt() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use tokio::io::AsyncWriteExt;
+
+        let cases = [
+            (401, "unauthorized"),
+            (403, "forbidden"),
+            (404, "not_found"),
+            (409, "conflict"),
+            (422, "http_error"),
+            (429, "rate_limited"),
+            (500, "server_error"),
+            (204, "unexpected_empty_response"),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let responder = tokio::spawn(async move {
+            for (status, _) in cases {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut socket).await;
+                let body = if status == 500 { "<html>bad gateway</html>" } else { "{}" };
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let api = test_api(address, Duration::from_secs(1));
+        for (status, code) in cases {
+            let error = newsletter_error(api.call(Method::POST, "test", None, None).await.unwrap_err());
+            assert_eq!(error.code, code);
+            assert_eq!(error.http_status, Some(status));
+        }
+        assert_eq!(
+            api.call(Method::DELETE, "test", None, None).await.unwrap(),
+            json!({"cancelled": true})
+        );
+        responder.await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), cases.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn transport_failures_map_to_unavailable_and_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_address = closed.local_addr().unwrap();
+        drop(closed);
+        let error = newsletter_error(test_api(closed_address, Duration::from_millis(200))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(error.http_status, None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stalled = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let error = newsletter_error(test_api(address, Duration::from_millis(200))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "timeout");
+        stalled.await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json").await.unwrap();
+        });
+        let error = newsletter_error(test_api(address, Duration::from_secs(1))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "invalid_json");
+        assert_eq!(error.http_status, Some(200));
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_to_other_origin_is_refused_without_forwarding_bearer() {
+        use tokio::io::AsyncWriteExt;
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_address = origin.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_address}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let error = newsletter_error(test_api(origin_address, Duration::from_secs(1))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "redirect_refused");
+        assert_eq!(error.http_status, Some(307));
+        responder.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(200), target.accept()).await.is_err());
+    }
+
+    #[test]
+    fn production_timeout_configuration_uses_named_bounds() {
+        let api = Api::with_production_timeouts(
+            validated_url("http://127.0.0.1:1").unwrap(),
+            "test-token".into(),
+        )
+        .unwrap();
+
+        assert_eq!(api.timeouts, (CONNECT_TIMEOUT, TOTAL_TIMEOUT));
+        assert_eq!(
+            (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
+            (Duration::from_secs(10), Duration::from_secs(75))
+        );
+    }
 
     fn contract_command(name: &str) -> Command {
         let id = || "123e4567-e89b-12d3-a456-426614174000".to_owned();
@@ -1607,7 +1928,7 @@ mod tests {
             "research" => Command::Research { newsletter_id:id(), brief_revision:1 },
             "run" => Command::Run { newsletter_id:id(), run_id:id() },
             "cancel" => Command::Cancel { newsletter_id:id(), run_id:id() },
-            "browser-task" => Command::BrowserTask { newsletter_id:id(), run_id:id(), url:"https://news.example.com/a".into(), scroll:0 },
+            "browser-task" => Command::BrowserTask { newsletter_id:id(), run_id:id(), url:"https://news.example.com/a".into(), scroll:0, require_chrome:false, existing_session:false },
             "browser-tasks" => Command::BrowserTasks { newsletter_id:id(), run_id:id() },
             "browser-task-get" => Command::BrowserTaskGet { newsletter_id:id(), task_id:id() },
             "browser-task-cancel" => Command::BrowserTaskCancel { newsletter_id:id(), task_id:id() },
@@ -1621,8 +1942,8 @@ mod tests {
             "schedule-get" => Command::ScheduleGet { newsletter_id:id(), schedule_id:id() },
             "schedule-edit" => Command::ScheduleEdit { newsletter_id:id(), schedule_id:id(), expected_version:1, local_time:"07:00".into(), timezone:"UTC".into(), status:"active".into() },
             "schedule-run" => Command::ScheduleRun { newsletter_id:id(), schedule_id:id() },
-            "generate" => Command::Generate { newsletter_id:id(), brief_revision:1 },
-            "draft-submit" => Command::DraftSubmit { newsletter_id:id(), brief_revision:1, proposal_json:format!(r#"{"subject":"s","intro":"i","items":[{"headline":"h","summary":"s","evidenceIds":["{}"]}]}"#, id()) },
+            "generate" => Command::Generate { newsletter_id:id(), brief_revision:1, run_id:id(), allow_partial:false },
+            "draft-submit" => Command::DraftSubmit { newsletter_id:id(), brief_revision:1, run_id:id(), allow_partial:false, proposal_json:json!({"subject":"s","intro":"i","items":[{"headline":"h","summary":"s","evidenceIds":[id()]}]}).to_string() },
             "draft" => Command::Draft { newsletter_id:id(), revision:1 },
             "approve" => Command::Approve { newsletter_id:id(), draft_revision:1, channel:"email".into() },
             "release" => Command::Release { newsletter_id:id(), approval_id:id() },
@@ -1640,7 +1961,7 @@ mod tests {
             let request = request_for(&contract_command(command), Some("123:456")).unwrap();
             let expected_path = row["path"].as_str().unwrap()
                 .replace("{newsletter_id}", id).replace("{run_id}", id).replace("{task_id}", id)
-                .replace("{schedule_id}", id).replace("{approval_id}", id);
+                .replace("{schedule_id}", id).replace("{approval_id}", id).replace("{revision}", "1");
             assert_eq!(request.method.as_str(), row["method"].as_str().unwrap());
             assert_eq!(request.path, expected_path);
             let credential = match row["credential"].as_str() {
@@ -1678,11 +1999,36 @@ mod tests {
         assert_ne!(request_for(&research, Some("123:456")).unwrap().idempotency_key, request_for(&other, Some("123:456")).unwrap().idempotency_key);
         assert_ne!(request_for(&research, Some("123:456")).unwrap().idempotency_key, request_for(&research, Some("123:457")).unwrap().idempotency_key);
         assert_ne!(request_for(&research, Some("123:456")).unwrap().idempotency_key, request_for(&contract_command("feedback"), Some("123:456")).unwrap().idempotency_key);
-        let upper = Command::BrowserTask { newsletter_id:"123e4567-e89b-12d3-a456-426614174000".into(), run_id:"123e4567-e89b-12d3-a456-426614174000".into(), url:"HTTPS://News.Example.com/a".into(), scroll:0 };
-        let lower = Command::BrowserTask { newsletter_id:"123e4567-e89b-12d3-a456-426614174000".into(), run_id:"123e4567-e89b-12d3-a456-426614174000".into(), url:"https://news.example.com/a".into(), scroll:0 };
-        let different = Command::BrowserTask { newsletter_id:"123e4567-e89b-12d3-a456-426614174000".into(), run_id:"123e4567-e89b-12d3-a456-426614174000".into(), url:"https://news.example.com/b".into(), scroll:0 };
+        let upper = Command::BrowserTask { newsletter_id:"123e4567-e89b-12d3-a456-426614174000".into(), run_id:"123e4567-e89b-12d3-a456-426614174000".into(), url:"HTTPS://News.Example.com/a".into(), scroll:0, require_chrome:false, existing_session:false };
+        let lower = Command::BrowserTask { newsletter_id:"123e4567-e89b-12d3-a456-426614174000".into(), run_id:"123e4567-e89b-12d3-a456-426614174000".into(), url:"https://news.example.com/a".into(), scroll:0, require_chrome:false, existing_session:false };
+        let different = Command::BrowserTask { newsletter_id:"123e4567-e89b-12d3-a456-426614174000".into(), run_id:"123e4567-e89b-12d3-a456-426614174000".into(), url:"https://news.example.com/b".into(), scroll:0, require_chrome:false, existing_session:false };
         assert_eq!(request_for(&upper, Some("123:456")).unwrap().idempotency_key, request_for(&lower, Some("123:456")).unwrap().idempotency_key);
         assert_ne!(request_for(&lower, Some("123:456")).unwrap().idempotency_key, request_for(&different, Some("123:456")).unwrap().idempotency_key);
+    }
+
+    /// Pinned on the code before the contract: a changed operation name would
+    /// let a repeated command act twice across an upgrade.
+    #[test]
+    fn idempotency_operations_are_unchanged() {
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        for (command, operation) in [
+            ("create", "create".to_owned()),
+            ("brief", format!("brief:{id}")),
+            ("research", format!("research:{id}:1")),
+            ("feedback", format!("feedback:{id}:{id}")),
+            ("rank-reset", format!("rank-reset:{id}")),
+            ("schedule-create", schedule_create_operation(id, 1, "research")),
+            ("schedule-edit", format!("schedule-edit:{id}")),
+            ("schedule-run", format!("occurrence:{id}")),
+            ("generate", generate_operation(id, 1, id)),
+            ("draft-submit", format!("draft-submit:{id}:1:{id}")),
+            ("approve", format!("approve:{id}:1:email")),
+            ("release", format!("release:{id}:{id}")),
+            ("browser-task", browser_task_operation(id, id, "https://news.example.com/a", 0, false, false)),
+        ] {
+            let request = request_for(&contract_command(command), Some("123:456")).unwrap();
+            assert_eq!(request.idempotency_key, Some(request_key("123:456", &operation)), "{command}");
+        }
     }
 
     #[test]
@@ -1691,7 +2037,7 @@ mod tests {
         let tasks = json!({"tasks": [{"id": "browser-1", "status": "queued"}]});
 
         assert_eq!(
-            research_readiness(&run, &tasks),
+            run_readiness(&run, &tasks),
             Readiness::Pending {
                 waiting: vec![json!({"id": "browser-1", "status": "queued"})],
             }
@@ -1703,9 +2049,9 @@ mod tests {
         let run = json!({"status": "completed", "evidenceIngested": true});
         let tasks = json!({"tasks": [{"id": "browser-1", "status": "completed"}]});
 
-        assert_eq!(research_readiness(&run, &tasks), Readiness::Ready);
+        assert_eq!(run_readiness(&run, &tasks), Readiness::Ready);
         assert_eq!(
-            research_readiness(&json!({"status": "completed"}), &tasks),
+            run_readiness(&json!({"status": "completed"}), &tasks),
             Readiness::Pending { waiting: vec![] }
         );
     }
@@ -1719,29 +2065,92 @@ mod tests {
         ]});
 
         assert_eq!(
-            research_readiness(&run, &terminal),
+            run_readiness(&run, &terminal),
             Readiness::Partial {
                 failed: vec![json!({"id": "browser-1", "status": "failed"})],
                 cancelled: vec![json!({"id": "browser-2", "status": "cancelled"})],
             }
         );
         assert_eq!(
-            research_readiness(&run, &json!([{"id": "browser-3", "status": "mystery"}])),
+            run_readiness(&run, &json!([{"id": "browser-3", "status": "mystery"}])),
             Readiness::Pending {
                 waiting: vec![json!({"id": "browser-3", "status": "mystery"})],
             }
         );
         assert_eq!(
-            research_readiness(&run, &json!({"tasks": [{"id": "browser-4"}]})),
+            run_readiness(&run, &json!({"tasks": [{"id": "browser-4"}]})),
             Readiness::Pending {
                 waiting: vec![json!({"id": "browser-4", "status": null})],
             }
         );
         assert_eq!(
-            research_readiness(&run, &json!({"tasks": {}})),
+            run_readiness(&run, &json!({"tasks": {}})),
             Readiness::Pending {
                 waiting: vec![json!({"id": null, "status": null})],
             }
+        );
+    }
+
+    #[test]
+    fn generate_refuses_while_research_pending() {
+        let run_id = "123e4567-e89b-12d3-a456-426614174001";
+        let readiness = worker_task_readiness(&json!({
+            "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174002", "status": "running"}]
+        })).unwrap();
+
+        let error = draft_body(2, None, run_id, false, &readiness).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("research run {run_id} is not ready: 1 browser task(s) still pending")
+        );
+    }
+
+    #[test]
+    fn generate_partial_requires_flag_and_discloses_failures() {
+        let readiness = worker_task_readiness(&json!({
+            "tasks": [
+                {"id": "123e4567-e89b-12d3-a456-426614174002", "status": "failed"},
+                {"id": "123e4567-e89b-12d3-a456-426614174003", "status": "cancelled"}
+            ]
+        })).unwrap();
+
+        let error = draft_body(2, None, "123e4567-e89b-12d3-a456-426614174001", false, &readiness)
+            .unwrap_err();
+        assert!(error.to_string().contains("123e4567-e89b-12d3-a456-426614174002"));
+        assert!(error.to_string().contains("123e4567-e89b-12d3-a456-426614174003"));
+
+        let body = draft_body(2, None, "123e4567-e89b-12d3-a456-426614174001", true, &readiness)
+            .unwrap();
+        assert_eq!(body["partialResearch"]["failed"], json!(["123e4567-e89b-12d3-a456-426614174002"]));
+        assert_eq!(body["partialResearch"]["cancelled"], json!(["123e4567-e89b-12d3-a456-426614174003"]));
+    }
+
+    #[test]
+    fn draft_submit_refuses_pending_and_discloses_allowed_partial_research() {
+        let run_id = "123e4567-e89b-12d3-a456-426614174001";
+        let pending = worker_task_readiness(&json!({
+            "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174002", "status": "queued"}]
+        })).unwrap();
+        assert!(draft_body(2, Some(json!({"subject": "Synthetic"})), run_id, false, &pending)
+            .unwrap_err().to_string().contains("1 browser task(s) still pending"));
+
+        let partial = worker_task_readiness(&json!({
+            "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174003", "status": "cancelled"}]
+        })).unwrap();
+        let body = draft_body(2, Some(json!({"subject": "Synthetic"})), run_id, true, &partial)
+            .unwrap();
+        assert_eq!(body["partialResearch"], json!({
+            "failed": [], "cancelled": ["123e4567-e89b-12d3-a456-426614174003"]
+        }));
+    }
+
+    #[test]
+    fn generate_request_key_includes_run_id() {
+        let newsletter_id = "123e4567-e89b-12d3-a456-426614174000";
+        assert_ne!(
+            request_key("123:456", &generate_operation(newsletter_id, 2, "123e4567-e89b-12d3-a456-426614174001")),
+            request_key("123:456", &generate_operation(newsletter_id, 2, "123e4567-e89b-12d3-a456-426614174002")),
         );
     }
 
@@ -2081,6 +2490,7 @@ mod tests {
             base: validated_url(&format!("http://{address}")).unwrap(),
             token: "test-secret".into(),
             client: Client::new(),
+            timeouts: (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
         };
 
         let task = api.call(Method::GET, "v1/tasks/synthetic", None, None).await.unwrap();
@@ -2224,6 +2634,7 @@ mod tests {
             base: validated_url(&format!("http://{address}")).unwrap(),
             token: "test-secret".into(),
             client: Client::new(),
+            timeouts: (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
         };
         let value = api
             .call(

@@ -122,6 +122,21 @@ pub(crate) async fn validate_command(repo: &Path, request: &Request) -> Result<(
     resolve(repo, request).await.map(|_| ())
 }
 
+/// Does the target, or the PR its workflow opened, carry `autoship-manual`?
+/// Read before raising a PR-only ceiling; an unreadable label set fails closed.
+pub(crate) async fn manual_hold(repo: &Path, request: &Request, pr: Option<u64>) -> Result<bool> {
+    let request = request.normalized()?;
+    let api = gh_budget::api_repository(&request.repository);
+    let target = match request.target { Target::Issue(n) | Target::Pr(n) => n };
+    for number in std::iter::once(target).chain(pr.filter(|&pr| pr != target)) {
+        let raw = read(repo, &["api", &format!("repos/{api}/issues/{number}")]).await?;
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        anyhow::ensure!(value["number"].as_u64() == Some(number), "target identity differs");
+        if has_label(&value, MANUAL_ENGINEERING_LABEL) { return Ok(true); }
+    }
+    Ok(false)
+}
+
 /// Resume is a control request for the deployed worker, not native execution
 /// by the operator's terminal. Every productive dispatch still passes the full
 /// execution preflight inside that worker, including provider/resource gates.

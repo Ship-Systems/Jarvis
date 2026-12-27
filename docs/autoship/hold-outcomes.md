@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Native hold outcomes (#1706)
 
 Activity status and runtime events classify native checkpoint reason/action codes

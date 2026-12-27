@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Persisted activity observation wake (#1706)
 
 Ordinary registered workflows can suspend their inactivity clock while waiting

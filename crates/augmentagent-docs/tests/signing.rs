@@ -271,7 +271,9 @@ async fn benign_view_actions_and_forms_sign_but_scripts_launch_and_xfa_are_refus
         ("fit-view", fit_view.into(), true),
         ("plain-form", plain_form.into(), true),
         ("both", format!("{fit_view}\n{plain_form}"), true),
-        ("doc-js", "w.add_js('app.alert(1)')".into(), false),
+        // Document-level JavaScript (the /Names /JavaScript tree), built by hand:
+        // pypdf 7 removed PdfWriter.add_js.
+        ("doc-js", "w._root_object[NameObject('/Names')] = DictionaryObject({NameObject('/JavaScript'): DictionaryObject({NameObject('/Names'): ArrayObject([TextStringObject('js'), w._add_object(DictionaryObject({NameObject('/S'): NameObject('/JavaScript'), NameObject('/JS'): TextStringObject('app.alert(1)')}))])})})".into(), false),
         ("open-js", "w._root_object[NameObject('/OpenAction')] = DictionaryObject({NameObject('/S'): NameObject('/JavaScript'), NameObject('/JS'): TextStringObject('x')})".into(), false),
         ("open-launch", "w._root_object[NameObject('/OpenAction')] = DictionaryObject({NameObject('/S'): NameObject('/Launch'), NameObject('/F'): TextStringObject('calc')})".into(), false),
         ("chained-js", "w._root_object[NameObject('/OpenAction')] = DictionaryObject({NameObject('/S'): NameObject('/GoTo'), NameObject('/D'): ArrayObject([w.pages[0].indirect_reference, NameObject('/Fit')]), NameObject('/Next'): DictionaryObject({NameObject('/S'): NameObject('/JavaScript'), NameObject('/JS'): TextStringObject('x')})})".into(), false),

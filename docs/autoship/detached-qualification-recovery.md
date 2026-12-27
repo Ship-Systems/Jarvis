@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Detached retained checkout recovery (#2046)
 
 This amendment closes the normal resume producer to free qualification recovery

@@ -326,3 +326,64 @@ async fn chat_turns_get_the_wiki_primer_for_the_current_message_only() {
     assert_eq!(outcomes, vec![Some("ok".to_string()), Some("ok".to_string())]);
     assert!(rows.iter().all(|r| r.metric.primer_chars.unwrap_or(0) > 0 && r.metric.primer_ms.is_some()));
 }
+
+/// Full-mode owner turns (#3491) take their own path (`answer_full`). They
+/// must still get the #3407 primer and #404 deferred filing, or neither
+/// feature reaches most owner chats.
+#[tokio::test]
+async fn full_mode_turns_get_the_primer_and_deferred_filing() {
+    use crate::QueryHandler;
+    let Ok(root) = std::env::var("FULL_MODE_FEATURES_TEST_ROOT") else {
+        let d = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "chat_turn_metrics_tests::full_mode_turns_get_the_primer_and_deferred_filing", "--nocapture"])
+            .env("FULL_MODE_FEATURES_TEST_ROOT", d.path())
+            .env("AUGMENTAGENT_FULL_MODE", "on")
+            .env("AUGMENTAGENT_CHAT_PRIMER", "on")
+            .env("AUGMENTAGENT_DEFERRED_FILING", "on")
+            .env("DISCORD_QUERY_CHANNEL_ID", "2")
+            .env("AUGMENTAGENT_MODEL_SELECTION_CONFIG", d.path().join("selection.json"))
+            .env("AUGMENTAGENT_MODEL_ROUTER_CONFIG", d.path().join("router.json"))
+            .env("AUGMENTAGENT_STATE_DIR", d.path().join("state"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let wiki = root.join("wiki");
+    for (path, body) in [
+        ("projects/harbor.md", "# Harbor Migration\n\nOwner: [Ben Ito](../people/ben-ito.md).\n"),
+        ("people/ben-ito.md", "# Ben Ito\n\nCutover scheduled for June 9.\n"),
+    ] {
+        let file = wiki.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+    }
+    let store = Arc::new(Store::open(root.join("db")).unwrap());
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![(ProviderKind::Claude, Arc::new(Prompts(Arc::clone(&prompts))))],
+        CooldownLatch::at(root.join("cooldowns.json")),
+    ));
+    let q = crate::wiki_querier(reasoner, wiki, root.clone(), store.clone(), true);
+    let followup = augmentagent_approval_discord::interaction::ReplyFollowup::default();
+    followup
+        .scope(augmentagent_approval_discord::interaction::full_mode_turn(
+            true,
+            q.answer_turn(&ctx("2:1", true), "", "When is the Harbor migration cutover?"),
+        ))
+        .await
+        .unwrap();
+    let first = prompts.lock().unwrap()[0].clone();
+    assert!(first.contains("<wiki_context>") && first.contains("projects/harbor"), "{first}");
+    assert!(first.contains("<turn_rules>"), "{first}");
+    // Filing waits for delivery, then runs as its own call.
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+    followup.complete(true);
+    assert!(eventually(|| prompts.lock().unwrap().len() == 2).await, "filing call started after delivery");
+    assert!(prompts.lock().unwrap()[1].contains("durable-facts filing pass"));
+    let rows = store.chat_turn_metrics(0, None).unwrap();
+    assert_eq!(rows[0].metric.primer_outcome.as_deref(), Some("ok"));
+}

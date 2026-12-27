@@ -5,7 +5,7 @@ bundle and renders a parametrized vertical (1080×1920) video from JSON props.
 The Rust daemon talks to it via NDJSON over
 `${XDG_RUNTIME_DIR}/augmentagent/renderer.sock` when set, otherwise
 `/tmp/augmentagent-<uid>/renderer.sock` on macOS — the **same wire envelope** as
-the browser sidecar (`sidecars/browser/sidecar.py`).
+the retired browser sidecar (#75 §6).
 
 Phase 0 of the content-rendering roadmap (see `docs/REMOTION.md`). Foundation
 crate: `crates/augmentagent-renderer-client`.

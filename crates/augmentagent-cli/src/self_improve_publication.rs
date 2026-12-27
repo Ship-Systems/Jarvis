@@ -299,6 +299,28 @@ async fn reconcile_one(repo:&Path,repository:&str,store:&mut crate::autoship_wor
                     guard.transition(crate::autoship_workflow::Stage::Held,"automatic_pr_routing_held","retry_automatic_pr_routing",now+300_000).await?;
                     guard.finish()?;return Ok(());
                 }
+                if format!("{error:#}").contains("No commits between") {
+                    let paused=store.owner_control(id)?.is_some_and(|control|control.paused);
+                    let checked=already_on_main(&mut Transport {root:&request.worktree,guard:&guard,issue:request.issue,automatic:request.automatic},&request,paused).await;
+                    match checked {
+                        Ok(Some(reason))=>{
+                            for operation in guard.pending_operations()?.into_iter().filter(|operation|operation.kind==OperationKind::CreatePr) {
+                                guard.observe_remote(&operation,&format!("github-no-diff:{}",request.head),None)?;
+                            }
+                            guard.forget_publication()?;
+                            guard.transition(crate::autoship_workflow::Stage::Retired,reason,"complete",now).await?;
+                            guard.finish()?;
+                            info!(workflow=%id,"branch has no commits beyond main; publication retired");
+                            return Ok(());
+                        }
+                        Ok(None)=>{}
+                        Err(check)=>warn!(workflow=%id,"no-diff publication check inconclusive: {check:#}"),
+                    }
+                }
+                if snapshot.checkpoint.stage==crate::autoship_workflow::Stage::Publish
+                    && now.saturating_sub(snapshot.progress_at_ms)>=PUBLICATION_HOLD_LIFETIME_MS {
+                    return abandon_publication(repo,guard,id,&request,&error,now).await;
+                }
                 guard.transition(crate::autoship_workflow::Stage::Publish,"remote_publication_unconfirmed","await_publication_reconcile",now+60_000).await?;
                 warn!(workflow=%id,"publication reconciliation deferred: {error:#}");
             }
@@ -306,6 +328,61 @@ async fn reconcile_one(repo:&Path,repository:&str,store:&mut crate::autoship_wor
         guard.finish()?;
     Ok(())
 }
+const ALREADY_ON_MAIN:&str="<!-- autoship:already-on-main -->";
+/// #2626/#2640/#3238: GitHub refuses a PR whose head has "No commits between
+/// main and <branch>". Only a compare proving the retained tip is contained
+/// in main ends publication: the source issue is closed with one comment, or
+/// an epic, `autoship-manual` or owner-paused issue gets one comment and
+/// stays open. Returns the retirement reason; `None` keeps the backoff.
+async fn already_on_main(github:&mut impl Github,request:&PendingPublication,paused:bool)->Result<Option<&'static str>> {
+    let (repository,branch,head,issue)=(&request.repository,&request.branch,&request.head,request.issue.to_string());
+    let compare:serde_json::Value=serde_json::from_str(&github.call(&["api",&format!("repos/{repository}/compare/main...{head}")]).await?)?;
+    if compare["ahead_by"].as_u64()!=Some(0) || !matches!(compare["status"].as_str(),Some("behind"|"identical")) {return Ok(None);}
+    let row:serde_json::Value=serde_json::from_str(&github.call(&["issue","view",&issue,"--repo",repository,"--json","state,labels,title,comments"]).await?)?;
+    let open=row["state"].as_str().context("missing source issue state")?=="OPEN";
+    let hold=if paused {Some("owner-paused")} else if has_label(&row,MANUAL_ENGINEERING_LABEL) {Some("labelled autoship-manual")}
+        else if epics::is_epic(&row) {Some("an epic")} else {None};
+    let noted=row["comments"].as_array().context("missing source issue comments")?.iter()
+        .any(|comment|comment["body"].as_str().is_some_and(|body|body.contains(ALREADY_ON_MAIN)));
+    let fact=format!("the change for this issue is already on main (branch {branch} has no commits beyond main). Its commit {head} is in main.");
+    match (open,hold) {
+        (true,None)=>{
+            let comment=format!("Closing: {fact}\n\n{ALREADY_ON_MAIN}");
+            let mut args=vec!["issue","close",&issue,"--repo",repository];
+            if !noted {args.extend(["--comment",&comment]);}
+            github.call(&args).await?;
+        }
+        (true,Some(why)) if !noted=>{
+            github.call(&["issue","comment",&issue,"--repo",repository,"--body",
+                &format!("Autoship stopped publishing: {fact} Leaving the issue open because it is {why}.\n\n{ALREADY_ON_MAIN}")]).await?;
+        }
+        _=>{}
+    }
+    Ok(Some(if open && hold.is_some() {"already_on_main"} else {"target_closed"}))
+}
+/// A retained publication that has made no meaningful progress for this long
+/// is not waiting on GitHub visibility (that backoff caps at one hour) or a
+/// transient outage. It is stuck: a create GitHub keeps refusing, or a branch
+/// that no longer exists (404).
+const PUBLICATION_HOLD_LIFETIME_MS:i64=24*60*60*1000;
+
+/// Give the stuck publication up exactly once: drop the retained intent (so
+/// no tick retries it), send the unchanged candidate back to re-verification,
+/// which re-reads the real remote, and leave one comment for the owner.
+async fn abandon_publication(repo:&Path,mut guard:workflow::WorkflowGuard,id:&str,request:&PendingPublication,error:&anyhow::Error,now:i64)->Result<()> {
+    guard.forget_publication()?;
+    guard.transition(crate::autoship_workflow::Stage::Reconcile,"publication_abandoned","reverify_candidate",now).await?;
+    guard.finish()?;
+    warn!(workflow=%id,"publication gave up after a day without progress; candidate returned to re-verification: {error:#}");
+    let body=format!("Auto-PR gave up publishing `{}` at `{}`: no pull request was confirmed for over a day. \
+        The verified candidate goes back to re-verification instead of retrying every tick. Last error:\n```\n{}\n```",
+        request.branch,request.head,truncate(&format!("{error:#}"),1000));
+    if let Err(comment)=backoff_comment(repo,request.issue,&body).await {
+        warn!(workflow=%id,"publication give-up comment failed: {comment:#}");
+    }
+    Ok(())
+}
+
 pub(super) async fn pending_issue(repo:&Path,issue:u64)->Result<bool> {
     let Some(store)=crate::autoship_workflow::WorkflowStore::open_read_only(&workflow::path())? else {return Ok(false)};
     if !store.has_any_pending_publications()? {return Ok(false);}
@@ -917,6 +994,9 @@ pub(super) struct MergeRouting {
     pub source_issue:Option<u64>,
 }
 
+// Production enqueues in the merge queue instead (#3566); the direct merge
+// stays for receipt reconciliation and its tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn merge_exact(
     root: &Path,
     repository: &str,
@@ -1676,6 +1756,124 @@ else:sys.exit(2)
         std::fs::write(root.join("executed"),"ok").unwrap();
     }
 
+    /// #2626/#2640/#3238 — the retained branch tip was already on main, so
+    /// every create failed "No commits between main and agent-fix/issue-N"
+    /// and free reconciliation retried it hundreds of times (#2640-style
+    /// rows sat in the visibility backoff between attempts). Once GitHub's
+    /// compare proves the tip is contained in main, the issue is closed with
+    /// one comment and the intent retired; an epic or `autoship-manual`
+    /// issue keeps its state and gets one comment. An unproven or real diff
+    /// keeps the existing backoff. Limitation: a row inside its visibility
+    /// backoff is only recognised on its next create attempt (at most 1h).
+    #[tokio::test]
+    async fn no_commits_beyond_main_retires_publication_once() {
+        const CHILD:&str="AUTOSHIP_NO_DIFF_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in ["close","epic","manual","ahead","unknown"] {
+            let root=augmentagent_test_support::canonical_tempdir("autoship-no-diff-").unwrap();let gh=root.path().join("gh.py");
+            augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/env python3
+import json,os,pathlib,sys
+root=pathlib.Path(os.environ['AUTOSHIP_NO_DIFF_FIXTURE']);a=sys.argv[1:];mode=os.environ['AUTOSHIP_NO_DIFF_MODE']
+def add(name,line):
+    with (root/name).open('a') as f:f.write(line+'\n')
+def read(name):return (root/name).read_text().splitlines() if (root/name).exists() else []
+head=(root/'head').read_text();closed=(root/'closed').exists()
+labels=[{'name':'epic'}] if mode=='epic' else [{'name':'autoship-manual'}] if mode=='manual' else []
+issue=dict(number=1,state='closed' if closed else 'open',labels=labels,title='Fix widget')
+if a[:2]==['repo','view']: print('owner/repo')
+elif a[:2]==['issue','view']: print(json.dumps(dict(state='CLOSED' if closed else 'OPEN',labels=labels,title='Fix widget',comments=[dict(body=b) for b in read('comments')])))
+elif a[:2]==['issue','close']:
+    add('closes','close');(root/'closed').write_text('yes');add('comments',a[a.index('--comment')+1].replace('\n',' '))
+elif a[:2]==['issue','comment']: add('comments',a[a.index('--body')+1].replace('\n',' '))
+elif a[:1]==['api'] and '/compare/' in a[1]:
+    assert a[1]=='repos/owner/repo/compare/main...'+head,a
+    if mode=='unknown':sys.exit(1)
+    ahead=1 if mode=='ahead' else 0
+    print(json.dumps(dict(status='diverged' if ahead else 'behind',ahead_by=ahead,behind_by=3,merge_base_commit=dict(sha=head),files=[{}]*ahead)))
+elif a[:1]==['api'] and a[1].endswith('/issues/1'): print(json.dumps(issue))
+elif a[:1]==['api']: print(json.dumps({'object':{'sha':head}}))
+elif a[:2]==['pr','view']: sys.exit(1)
+elif a[:2]==['pr','create']:
+    add('attempts','create')
+    print('pull request create failed: GraphQL: No commits between main and agent-fix/issue-1 (createPullRequest)',file=sys.stderr);sys.exit(1)
+elif a[:2]==['pr','list']: print('[]')
+else:sys.exit(2)
+"#).unwrap();
+            std::fs::set_permissions(&gh,std::fs::Permissions::from_mode(0o700)).unwrap();
+            let out=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","self_improve::publication::tests::no_commits_beyond_main_retires_publication_once","--nocapture"])
+                .env(CHILD,root.path()).env("AUTOSHIP_NO_DIFF_MODE",mode).env("GH_BIN",gh).env("XDG_STATE_HOME",root.path().join("state"))
+                .env("AUGMENTAGENT_AUTOPR_WORKFLOW_DB",root.path().join("state/workflow.db"))
+                .output().unwrap();
+            assert!(out.status.success(),"{mode}\n{}\n{}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+            assert!(root.path().join("executed").exists(),"{mode}");
+            }
+            return;
+        }
+        let root=PathBuf::from(std::env::var_os(CHILD).unwrap());let mode=std::env::var("AUTOSHIP_NO_DIFF_MODE").unwrap();
+        let lines=|name:&str|std::fs::read_to_string(root.join(name)).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+        let repo=root.join("repo");std::fs::create_dir(&repo).unwrap();
+        for args in [vec!["init","-q"],vec!["config","user.name","Fixture"],vec!["config","user.email","fixture@example.invalid"]] {
+            assert!(run("git",&args,&repo).await.unwrap().0);
+        }
+        std::fs::write(repo.join("source"),"already merged").unwrap();
+        assert!(run("git",&["add","source"],&repo).await.unwrap().0);
+        assert!(run("git",&["commit","-qm","candidate"],&repo).await.unwrap().0);
+        let head=run("git",&["rev-parse","HEAD"],&repo).await.unwrap().1.trim().to_owned();
+        assert!(run("git",&["update-ref","refs/remotes/origin/main",&head],&repo).await.unwrap().0);
+        std::fs::write(root.join("head"),&head).unwrap();
+        let worktree=root.join("retained-worker");let branch="agent-fix/issue-1";
+        assert!(run("git",&["worktree","add","-q","-b",branch,worktree.to_str().unwrap(),&head],&repo).await.unwrap().0);
+        let mut guard=workflow::WorkflowGuard::acquire(workflow::Start {repo_root:&repo,worktree:&worktree,repository:"owner/repo",source_issue:Some(1),pr:None,branch,contract:"contract",environment:"fixture"}).await.unwrap().unwrap();
+        let error=publish(&guard,&worktree,branch,&head,1,&["pr","create","--head",branch,"--base","main"],mode!="manual").await.unwrap_err();
+        assert!(format!("{error:#}").contains("No commits between main and agent-fix/issue-1"),"{error:#}");
+        guard.transition(crate::autoship_workflow::Stage::Publish,"remote_publication_unconfirmed","await_publication_reconcile",0).await.unwrap();
+        let id=guard.id().to_owned();guard.finish().unwrap();
+        let expire=|backoff:bool|{
+            let db=rusqlite::Connection::open(workflow::path()).unwrap();
+            db.execute("UPDATE workflow SET checkpoint=json_set(checkpoint,'$.next.eligible_at_ms',0)",[]).unwrap();
+            if backoff {db.execute("UPDATE publication_dispatch SET dispatched_at=dispatched_at-3600001",[]).unwrap();}
+        };
+        // Inside the visibility backoff no create is dispatched (#2640 rows).
+        expire(false);reconcile_pending(&repo,false).await.unwrap();
+        assert_eq!(lines("attempts").len(),1);
+        expire(true);reconcile_pending(&repo,false).await.unwrap();
+        assert_eq!(lines("attempts").len(),2,"backoff expiry retries the create once");
+        let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+        let snapshot=store.snapshot(&id).unwrap().unwrap();
+        let comments=lines("comments");
+        match mode.as_str() {
+            "close"=>{
+                assert_eq!(lines("closes").len(),1);
+                assert_eq!(comments.len(),1,"{comments:?}");
+                assert!(comments[0].starts_with("Closing: the change for this issue is already on main (branch agent-fix/issue-1 has no commits beyond main)"),"{comments:?}");
+                assert!(comments[0].contains(&head),"{comments:?}");
+                assert_eq!((snapshot.checkpoint.stage,snapshot.checkpoint.next.reason.as_str()),(crate::autoship_workflow::Stage::Retired,"target_closed"));
+            }
+            "epic"|"manual"=>{
+                assert!(lines("closes").is_empty(),"{mode} issue auto-closed");
+                assert_eq!(comments.len(),1,"{comments:?}");
+                assert!(comments[0].contains("already on main") && !comments[0].starts_with("Closing"),"{comments:?}");
+                assert_eq!((snapshot.checkpoint.stage,snapshot.checkpoint.next.reason.as_str()),(crate::autoship_workflow::Stage::Retired,"already_on_main"));
+            }
+            _=>{
+                assert!(lines("closes").is_empty() && comments.is_empty(),"{mode}: unproven no-diff acted: {comments:?}");
+                assert!(store.has_pending_publication(&id).unwrap(),"{mode}: intent dropped without proof");
+                assert_eq!((snapshot.checkpoint.stage,snapshot.checkpoint.next.reason.as_str()),(crate::autoship_workflow::Stage::Publish,"remote_publication_unconfirmed"));
+                std::fs::write(root.join("executed"),"ok").unwrap();
+                return;
+            }
+        }
+        assert!(!store.has_pending_publication(&id).unwrap(),"publication intent kept retrying");
+        assert!(store.pending_operations(&id).unwrap().is_empty(),"CreatePr intent left unresolved");
+        // Idempotent: later ticks neither create nor comment again.
+        expire(true);reconcile_pending(&repo,false).await.unwrap();
+        expire(true);reconcile_pending(&repo,false).await.unwrap();
+        assert_eq!(lines("attempts").len(),2);
+        assert_eq!(lines("comments").len(),1);
+        std::fs::write(root.join("executed"),"ok").unwrap();
+    }
+
     /// #2279 — a built, verified candidate whose push failed for an
     /// infrastructure/identity reason (here: an unavailable destination) keeps
     /// its publication request. Once the cause is fixed, free reconciliation
@@ -1913,6 +2111,95 @@ else:sys.exit(2)
                 .is_err()
         );
         assert_eq!(gh.creates, 0);
+    }
+
+    /// Production shape: nolanmak/jarvis#2391, #2673, #2745 (create keeps
+    /// failing, so the capped visibility backoff re-arms every hour forever)
+    /// and #2616 (its branch is gone, so every pass reads a 404). A retained
+    /// publication that has made no progress for a day is given up once,
+    /// with one issue comment, and the candidate goes back to re-verification
+    /// instead of being retried on every tick.
+    #[tokio::test]
+    async fn unconfirmed_publication_gives_up_once_after_its_lifetime() {
+        const CHILD:&str="AUTOSHIP_PUBLICATION_LIFETIME_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in ["create-fails","branch-missing"] {
+            let root=augmentagent_test_support::canonical_tempdir("autoship-publication-lifetime-").unwrap();let gh=root.path().join("gh.py");
+            augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/env python3
+import json,os,pathlib,sys
+root=pathlib.Path(os.environ['AUTOSHIP_PUBLICATION_LIFETIME_FIXTURE']);a=sys.argv[1:]
+mode=os.environ['AUTOSHIP_PUBLICATION_LIFETIME_MODE']
+if a[:2]==['repo','view']: print('owner/repo')
+elif a[:2]==['issue','view']: print(json.dumps({'state':'OPEN'}))
+elif a[:2]==['issue','comment']:
+    with (root/'comments').open('a') as f:f.write(json.dumps(a)+'\n')
+elif a[:1]==['api'] and a[1].endswith('/issues/1'): print(json.dumps(dict(number=1,state='open',labels=[])))
+elif a[:1]==['api'] and '/git/ref/heads/' in a[1]:
+    if mode=='branch-missing': print('gh: Not Found (HTTP 404)',file=sys.stderr);sys.exit(1)
+    print(json.dumps({'object':{'sha':(root/'head').read_text()}}))
+elif a[:2]==['pr','create']:
+    with (root/'creates').open('a') as f:f.write('create\n')
+    print('GraphQL: was submitted too quickly (createPullRequest)',file=sys.stderr);sys.exit(1)
+elif a[:2]==['pr','list']: print('[]')
+else:sys.exit(2)
+"#).unwrap();
+            std::fs::set_permissions(&gh,std::fs::Permissions::from_mode(0o700)).unwrap();
+            let out=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","self_improve::publication::tests::unconfirmed_publication_gives_up_once_after_its_lifetime","--nocapture"])
+                .env(CHILD,root.path()).env("AUTOSHIP_PUBLICATION_LIFETIME_MODE",mode).env("GH_BIN",gh).env("XDG_STATE_HOME",root.path().join("state"))
+                .env("AUGMENTAGENT_AUTOPR_WORKFLOW_DB",root.path().join("state/workflow.db"))
+                .output().unwrap();
+            assert!(out.status.success(),"{mode}\n{}\n{}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+            assert!(root.path().join("executed").exists());
+            }
+            return;
+        }
+        let root=PathBuf::from(std::env::var_os(CHILD).unwrap());let repo=root.join("repo");std::fs::create_dir(&repo).unwrap();
+        for args in [vec!["init","-q"],vec!["config","user.name","Fixture"],vec!["config","user.email","fixture@example.invalid"]] {
+            assert!(run("git",&args,&repo).await.unwrap().0);
+        }
+        std::fs::write(repo.join("source"),"candidate").unwrap();
+        assert!(run("git",&["add","source"],&repo).await.unwrap().0);
+        assert!(run("git",&["commit","-qm","candidate"],&repo).await.unwrap().0);
+        let head=run("git",&["rev-parse","HEAD"],&repo).await.unwrap().1.trim().to_owned();
+        assert!(run("git",&["update-ref","refs/remotes/origin/main",&head],&repo).await.unwrap().0);
+        std::fs::write(root.join("head"),&head).unwrap();
+        let worktree=root.join("retained-worker");
+        assert!(run("git",&["worktree","add","-b","agent-fix/issue-1",worktree.to_str().unwrap(),&head],&repo).await.unwrap().0);
+        let mut guard=workflow::WorkflowGuard::acquire(workflow::Start {repo_root:&repo,worktree:&worktree,repository:"owner/repo",source_issue:Some(1),pr:None,branch:"agent-fix/issue-1",contract:"contract",environment:"fixture"}).await.unwrap().unwrap();
+        assert!(publish(&guard,&worktree,"agent-fix/issue-1",&head,1,&["pr","create","--head","agent-fix/issue-1","--base","main"],true).await.is_err());
+        guard.transition(crate::autoship_workflow::Stage::Publish,"remote_publication_unconfirmed","await_publication_reconcile",0).await.unwrap();
+        let id=guard.id().to_owned();guard.finish().unwrap();
+        let db=||rusqlite::Connection::open(workflow::path()).unwrap();
+        let due=||{db().execute("UPDATE workflow SET checkpoint=json_set(checkpoint,'$.next.eligible_at_ms',0)",[]).unwrap();};
+        let lines=|name:&str|std::fs::read_to_string(root.join(name)).unwrap_or_default().lines().count();
+        // Inside its lifetime a failed publication keeps its intent and retries.
+        due();
+        reconcile_pending(&repo,false).await.unwrap();
+        let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+        assert!(store.has_pending_publication(&id).unwrap(),"a fresh failure must keep its retained intent");
+        assert_eq!(lines("comments"),0);
+        // A day later with no progress (only re-armed backoffs or 404s), the
+        // hold has outlived any visibility or transient explanation.
+        db().execute("UPDATE workflow SET progress_at=progress_at-25*3600*1000",[]).unwrap();
+        db().execute("UPDATE publication_dispatch SET dispatched_at=dispatched_at-2*3600*1000",[]).unwrap();
+        due();
+        reconcile_pending(&repo,false).await.unwrap();
+        assert!(!store.has_pending_publication(&id).unwrap(),"an expired publication hold must be released");
+        let after=store.snapshot(&id).unwrap().unwrap();
+        assert_eq!((after.checkpoint.stage,after.checkpoint.next.reason.as_str(),after.checkpoint.next.action.as_str()),
+            (crate::autoship_workflow::Stage::Reconcile,"publication_abandoned","reverify_candidate"));
+        assert_eq!(after.checkpoint.binding.head,head,"giving up publication keeps the verified candidate");
+        assert_eq!(lines("comments"),1,"exactly one owner-visible comment");
+        assert!(std::fs::read_to_string(root.join("comments")).unwrap().contains("publication"));
+        // Later ticks neither retry the abandoned publication nor comment again.
+        let creates=lines("creates");
+        due();
+        reconcile_pending(&repo,false).await.unwrap();
+        reconcile_pending(&repo,false).await.unwrap();
+        assert_eq!(lines("creates"),creates);
+        assert_eq!(lines("comments"),1);
+        std::fs::write(root.join("executed"),"ok").unwrap();
     }
 }
 

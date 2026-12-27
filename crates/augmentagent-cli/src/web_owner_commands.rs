@@ -9,9 +9,20 @@ use augmentagent_approval_discord::{
     parse_journal_command, web_crm_reply, JournalCmd, JournalOps, JOURNAL_NOT_CONFIGURED,
     JOURNAL_USAGE,
 };
+use augmentagent_store::yolo_threads::ThreadMark;
 use augmentagent_store::Store;
 
 use crate::web_turn_runner::WebCommand;
+
+/// `!autoship` from a login that is not the verified owner (no Cloudflare
+/// Access identity, #3491). Nothing is started or queued.
+pub const AUTOSHIP_NEEDS_VERIFIED_OWNER: &str =
+    "Autoship needs the verified owner login (Cloudflare Access). Nothing was started.";
+/// `!autoship` from the verified owner. Autoship workflows acknowledge and
+/// report progress only in the owner's Discord DM today; there is no app
+/// delivery path yet, so the command is not started here.
+pub const AUTOSHIP_OWNER_USE_DISCORD: &str =
+    "Autoship can't report progress to the app yet, so it wasn't started here. Send the same command in your Jarvis Discord DM.";
 
 /// Shown when `!journal done` finds nothing earlier in the thread.
 pub const JOURNAL_NO_HISTORY: &str = "I couldn't read any recent conversation to compose from — \
@@ -21,6 +32,7 @@ pub struct WebOwnerCommands {
     store: Arc<Store>,
     wiki_root: Option<PathBuf>,
     journal: Option<Arc<dyn JournalOps>>,
+    yolo_facts: fn() -> crate::yolo_command::Facts,
 }
 
 impl WebOwnerCommands {
@@ -29,7 +41,42 @@ impl WebOwnerCommands {
         wiki_root: Option<PathBuf>,
         journal: Option<Arc<dyn JournalOps>>,
     ) -> Self {
-        Self { store, wiki_root, journal }
+        Self { store, wiki_root, journal, yolo_facts: crate::yolo_turn::facts }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_yolo_facts(
+        store: Arc<Store>,
+        facts: fn() -> crate::yolo_command::Facts,
+    ) -> Self {
+        Self { store, wiki_root: None, journal: None, yolo_facts: facts }
+    }
+
+    fn yolo(&self, thread_id: &str, text: &str) -> Option<String> {
+        let mark = self
+            .store
+            .web_thread(thread_id)
+            .ok()
+            .filter(|thread| thread.title == "Yolo")
+            .map_or(ThreadMark::No, |_| ThreadMark::Yes);
+        let cx = augmentagent_approval_discord::owner_text::OwnerCommandCtx {
+            guild_id: None,
+            channel_id: 0,
+            message_id: 0,
+            is_dm: true,
+            is_query_channel: true,
+            query_channel_id: None,
+        };
+        match crate::yolo_command::run(text, &cx, mark, &(self.yolo_facts)())? {
+            augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply) => Some(reply),
+            augmentagent_approval_discord::owner_text::OwnerCommandOutcome::OpenYoloThread { intro } => {
+                match self.store.web_create_thread(Some("Yolo")) {
+                    Ok(thread) => Some(format!("Opened isolated yolo thread `{}`.\n{intro}", thread.id)),
+                    Err(_) => Some("Yolo thread creation is unavailable.".to_string()),
+                }
+            }
+            _ => Some("Yolo command is unavailable.".to_string()),
+        }
     }
 
     async fn journal(&self, thread_id: &str, text: &str, cmd: JournalCmd) -> String {
@@ -72,7 +119,20 @@ impl WebOwnerCommands {
 #[async_trait::async_trait]
 impl WebCommand for WebOwnerCommands {
     async fn reply(&self, thread_id: &str, text: &str) -> Option<String> {
+        self.reply_as(thread_id, text, false).await
+    }
+
+    async fn reply_as(&self, thread_id: &str, text: &str, verified_owner: bool) -> Option<String> {
         let trimmed = text.trim();
+        if let Some(reply) = self.yolo(thread_id, trimmed) {
+            return Some(reply);
+        }
+        if augmentagent_approval_discord::autoship::recognizes(trimmed) {
+            return Some(
+                if verified_owner { AUTOSHIP_OWNER_USE_DISCORD } else { AUTOSHIP_NEEDS_VERIFIED_OWNER }
+                    .to_string(),
+            );
+        }
         if let Some(cmd) = parse_journal_command(trimmed) {
             return Some(self.journal(thread_id, text, cmd).await);
         }

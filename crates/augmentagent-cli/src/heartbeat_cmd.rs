@@ -17,6 +17,32 @@ use augmentagent_store::Store;
 use clap::Subcommand;
 use serde::Serialize;
 
+/// Discord control bridge. It deliberately repeats the CLI's unique-ref
+/// resolution before changing state, so stale or ambiguous buttons are safe.
+pub struct DiscordHeartbeatActions {
+    store: Arc<Store>,
+}
+
+impl DiscordHeartbeatActions {
+    pub fn new(store: Arc<Store>) -> Self { Self { store } }
+}
+
+#[async_trait::async_trait]
+impl augmentagent_approval_discord::HeartbeatActionHandler for DiscordHeartbeatActions {
+    async fn act(&self, item_ref: &str, action: augmentagent_approval_discord::HeartbeatAction) -> bool {
+        let Ok(item) = one_item(&self.store, item_ref) else { return false; };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (state, until) = match action {
+            augmentagent_approval_discord::HeartbeatAction::Done => (item_state::DONE, None),
+            augmentagent_approval_discord::HeartbeatAction::SnoozeDays(days) => (
+                item_state::SNOOZED,
+                Some(now_ms + i64::from(days) * 24 * 60 * 60 * 1000),
+            ),
+        };
+        self.store.set_item_state(&item.item_key, state, until, now_ms).unwrap_or(false)
+    }
+}
+
 #[derive(Debug, Clone, Subcommand)]
 pub enum HeartbeatOp {
     /// Run one sweep now through the normal gates.

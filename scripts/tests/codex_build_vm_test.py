@@ -13,6 +13,80 @@ vm = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(vm)
 
 
+class FakeNofile:
+    """A stand-in for the `resource` module's RLIMIT_NOFILE calls."""
+    RLIMIT_NOFILE = 7
+    RLIM_INFINITY = -1
+
+    def __init__(self, soft, hard, refuse=None):
+        self.soft, self.hard, self.refuse, self.calls = soft, hard, refuse, []
+
+    def getrlimit(self, which):
+        assert which == self.RLIMIT_NOFILE
+        return self.soft, self.hard
+
+    def setrlimit(self, which, limits):
+        assert which == self.RLIMIT_NOFILE
+        self.calls.append(limits)
+        if self.refuse:
+            raise self.refuse
+        self.soft, self.hard = limits
+
+
+class NofileLimitTests(unittest.TestCase):
+    """gVisor's host-side gofer serves every guest file under the host RLIMIT_NOFILE."""
+
+    def check(self, limits):
+        with patch.object(vm, 'resource', limits):
+            return vm.ensure_nofile_limit()
+
+    def test_minimum_is_documented_and_above_the_old_unit_default(self):
+        self.assertGreaterEqual(vm.MIN_SANDBOX_NOFILE, 16384)
+        self.assertTrue(issubclass(vm.FdLimitTooLow, vm.Unavailable))
+
+    def test_soft_limit_is_raised_to_the_hard_limit(self):
+        limits = FakeNofile(1024, 65536)
+        self.assertEqual(self.check(limits), 65536)
+        self.assertEqual(limits.calls, [(65536, 65536)])
+
+    def test_already_raised_limit_is_left_alone(self):
+        limits = FakeNofile(65536, 65536)
+        self.assertEqual(self.check(limits), 65536)
+        self.assertEqual(limits.calls, [])
+
+    def test_hard_limit_at_the_minimum_is_enough(self):
+        limits = FakeNofile(1024, vm.MIN_SANDBOX_NOFILE)
+        self.assertEqual(self.check(limits), vm.MIN_SANDBOX_NOFILE)
+
+    def test_hard_limit_below_the_minimum_fails_fast_with_both_numbers(self):
+        for soft, hard in [(4096, 4096), (1024, 4096), (1024, vm.MIN_SANDBOX_NOFILE - 1)]:
+            with self.subTest(soft=soft, hard=hard):
+                limits = FakeNofile(soft, hard)
+                with self.assertRaises(vm.FdLimitTooLow) as raised:
+                    self.check(limits)
+                self.assertIn(str(hard), str(raised.exception))
+                self.assertIn(str(vm.MIN_SANDBOX_NOFILE), str(raised.exception))
+                self.assertEqual(raised.exception.limit, hard)
+
+    def test_unlimited_hard_limit_raises_the_soft_limit_to_a_finite_target(self):
+        # macOS reports RLIM_INFINITY yet refuses an infinite soft limit.
+        limits = FakeNofile(256, FakeNofile.RLIM_INFINITY)
+        self.assertEqual(self.check(limits), vm.SANDBOX_NOFILE_TARGET)
+        self.assertEqual(limits.calls, [(vm.SANDBOX_NOFILE_TARGET, FakeNofile.RLIM_INFINITY)])
+        self.assertGreaterEqual(vm.SANDBOX_NOFILE_TARGET, vm.MIN_SANDBOX_NOFILE)
+        refused = FakeNofile(256, FakeNofile.RLIM_INFINITY, refuse=ValueError('not allowed'))
+        with self.assertRaises(vm.FdLimitTooLow):
+            self.check(refused)
+
+    def test_refused_raise_falls_back_to_the_current_soft_limit(self):
+        limits = FakeNofile(4096, 65536, refuse=OSError('EPERM'))
+        with self.assertRaises(vm.FdLimitTooLow) as raised:
+            self.check(limits)
+        self.assertIn('4096', str(raised.exception))
+        limits = FakeNofile(32768, 65536, refuse=OSError('EPERM'))
+        self.assertEqual(self.check(limits), 32768)
+
+
 class SnapshotValidationTests(unittest.TestCase):
     def test_internal_build_hard_links_can_reach_the_vm_boundary_unchanged(self):
         class BoundaryReached(Exception): pass
@@ -196,6 +270,13 @@ class BuildScratchPlacementTests(unittest.TestCase):
                 with self.assertRaises(vm.CleanupUnverified):vm.run(runtime,workspace,['true'],{},scratch_dir=str(scratch))
             self.assertTrue(seen['control'].is_dir(),'unverified cleanup deleted private VM control state')
             self.assertTrue((seen['control']/'initrd.gz').is_file(),'retained directory lost its running VM resources')
+
+    def test_qemu_path_ignores_the_gvisor_open_file_floor(self):
+        limits = FakeNofile(1024, 1024)
+        with patch.object(vm, 'resource', limits):
+            error = self.deadline_fixture('all-descendants-reaped\n', 143)
+        self.assertIsInstance(error, vm.CommandTimedOut)
+        self.assertEqual(limits.calls, [], 'the QEMU path changed the open-file limit')
 
     def test_optional_storage_does_not_skip_subreaper_cleanup(self):
         error=self.deadline_fixture('all-descendants-reaped\n',143,with_storage=False)
@@ -516,12 +597,15 @@ class GvisorStartTests(unittest.TestCase):
                                     (vm.sandbox, 'LAUNCHER_CONFIG', str(launcher_config)),
                                     (vm.sandbox, 'CONFIG_OWNER', os.getuid())]:
             patcher = patch.object(target, name, value); patcher.start(); self.addCleanup(patcher.stop)
+        self.limits = FakeNofile(65536, 65536)
+        patcher = patch.object(vm, 'resource', self.limits); patcher.start(); self.addCleanup(patcher.stop)
 
     def run_build(self, proof=True, outcome_mode=0o644):
         from unittest.mock import Mock
         seen = {}
         def launch(argv, **kwargs):
             seen['argv'], seen['kwargs'] = argv, kwargs
+            seen['launch_soft'] = self.limits.soft
             sandbox_dir, bundle = Path(argv[7]), Path(argv[8])
             seen['config'] = json.loads((bundle / 'config.json').read_text())
             seen['job'] = json.loads((bundle / 'rootfs/job.json').read_text())
@@ -559,6 +643,22 @@ class GvisorStartTests(unittest.TestCase):
             image = self.root / 'cache.img'; image.write_bytes(b''); image.chmod(0o600)
             with patch.object(vm.subprocess, 'run', side_effect=certificate):
                 vm.run(self.runtime, self.workspace, ['true'], {}, scratch_dir=str(self.scratch), build_cache=str(image))
+
+    def test_low_open_file_limit_fails_fast_before_the_sandbox_starts(self):
+        """The gVisor gofer shares the host RLIMIT_NOFILE; 4096 made guests die with EMFILE."""
+        self.limits.soft = self.limits.hard = 4096
+        seen = self.run_build()
+        self.assertIsInstance(seen['error'], vm.FdLimitTooLow)
+        self.assertNotIsInstance(seen['error'], vm.ExecutionFailed)
+        self.assertNotIn('argv', seen, 'the sandbox launched under a starving open-file limit')
+        self.assertIn('4096', str(seen['error'])); self.assertIn(str(vm.MIN_SANDBOX_NOFILE), str(seen['error']))
+
+    def test_soft_open_file_limit_is_raised_to_the_hard_limit_before_launch(self):
+        self.limits.soft, self.limits.hard = 1024, 65536
+        seen = self.run_build()
+        self.assertEqual(seen['result'], {'exit_code': 0, 'stdout': 'ok', 'stderr': ''})
+        self.assertEqual(self.limits.calls, [(65536, 65536)])
+        self.assertEqual(seen['launch_soft'], 65536, 'the sandbox inherited the low soft limit')
 
     def test_missing_sandbox_proof_raises_cleanup_unverified(self):
         seen = self.run_build(proof=False)

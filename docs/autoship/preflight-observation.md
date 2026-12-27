@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Pre-workflow readiness observations (#1706)
 
 The automatic worker can fail native execution readiness before it has selected
