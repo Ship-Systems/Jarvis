@@ -235,6 +235,7 @@ pub async fn run(
     findings.push(check_embeddings_provider());
     // 12. calendar — configured (Composio + gmail entities) but unscheduled? (#376)
     findings.push(check_calendar_scheduled(&store));
+    findings.extend(outbound_observer_findings(&store, chrono::Utc::now().timestamp_millis()));
     // 13. reasoner chain — configured providers + the model each tier runs (#658)
     findings.push(check_reasoner_chain());
     findings.push(check_gemini_cwd_env());
@@ -1141,6 +1142,54 @@ fn check_embeddings_provider() -> Finding {
             },
         ),
     }
+}
+
+const OUTBOUND_OBSERVER_STALE_MS: i64 = 60 * 60 * 1000;
+
+/// #2673 — the outbound observer is the only thing that notices a reply the
+/// owner sent themselves. While it fails, every staleness rule reads "no
+/// reply yet", so say which account is blind and since when.
+fn outbound_observer_findings(store: &Store, now_ms: i64) -> Vec<Finding> {
+    const NAME: &str = "outbound_observer";
+    let accounts = match store.get_active_gmail_accounts() {
+        Ok(accounts) => accounts,
+        Err(e) => return vec![Finding::warn(NAME, format!("could not read the Gmail accounts: {e}"), None)],
+    };
+    if accounts.is_empty() {
+        return vec![Finding::ok(NAME, "no active Gmail accounts — skipped")];
+    }
+    let total = accounts.len();
+    let unhealthy: Vec<Finding> = accounts
+        .into_iter()
+        .filter_map(|account| {
+            let who = if account.email.is_empty() { &account.entity_id } else { &account.email };
+            let health = match store.outbound_observer_health(&account.entity_id) {
+                Ok(health) => health,
+                Err(e) => return Some(Finding::warn(NAME, format!("{who}: could not read observer health: {e}"), None)),
+            };
+            let last_ok = health.as_ref().and_then(|h| h.last_ok_ms);
+            let failures = health.as_ref().map_or(0, |h| h.consecutive_failures);
+            let fresh = last_ok.is_some_and(|at| now_ms - at <= OUTBOUND_OBSERVER_STALE_MS);
+            if fresh && failures < augmentagent_store::outbound_observer_health::FAILING_AFTER {
+                return None;
+            }
+            let last_ok = last_ok
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map_or_else(|| "never".to_string(), |at| at.format("%Y-%m-%d %H:%M UTC").to_string());
+            Some(Finding::warn(
+                NAME,
+                format!(
+                    "{who}: replies the owner sends directly are not being detected \
+                     ({failures} failed polls in a row; last success: {last_ok})"
+                ),
+                Some("check that `augmentagent serve` is running and this account is still connected"),
+            ))
+        })
+        .collect();
+    if unhealthy.is_empty() {
+        return vec![Finding::ok(NAME, format!("sent mail read within the last hour on {total} account(s)"))];
+    }
+    unhealthy
 }
 
 /// #376 — the calendar channel is deliberately not spawned by `serve`; an
@@ -4103,5 +4152,29 @@ mod tests {
         )));
         assert_eq!(err[0].severity, Severity::Error);
         assert!(err[0].suggested_cmd.is_some());
+    }
+
+    #[test]
+    fn outbound_observer_warns_after_three_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data.db")).unwrap();
+        let severity = |now| outbound_observer_findings(&store, now)[0].severity;
+        assert_eq!(severity(0), Severity::Ok, "no accounts");
+        let account = store.upsert_google_gmail_account("observer@example.com").unwrap();
+        assert_eq!(severity(0), Severity::Warn, "never polled");
+
+        let at = 1_798_300_000_000;
+        store.record_outbound_poll_ok(&account, at).unwrap();
+        assert_eq!(severity(at + 1), Severity::Ok);
+        assert_eq!(severity(at + OUTBOUND_OBSERVER_STALE_MS + 1), Severity::Warn, "stale");
+        for n in 1..=3 {
+            assert_eq!(severity(at + n), Severity::Ok, "{n}");
+            store.record_outbound_poll_failure(&account, "unavailable", at + n).unwrap();
+        }
+        let findings = outbound_observer_findings(&store, at + 4);
+        assert_eq!((findings.len(), findings[0].severity), (1, Severity::Warn));
+        let message = &findings[0].message;
+        assert!(message.contains("observer@example.com") && message.contains("3 failed polls in a row"), "{message}");
+        assert!(message.contains("last success: 2026-12-26 "), "{message}");
     }
 }

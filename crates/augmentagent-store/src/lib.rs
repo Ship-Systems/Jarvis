@@ -27,6 +27,7 @@ pub mod merge_suggestions;
 pub mod linkedin_archive;
 pub mod loop_declared;
 pub mod notes;
+pub mod outbound_observer_health;
 pub mod owner;
 // #2284 — cross-channel "has the owner replied?" signal.
 pub mod owner_reply;
