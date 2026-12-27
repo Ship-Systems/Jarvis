@@ -719,8 +719,16 @@ impl GoogleGmail {
     }
 
     /// [`Self::search`] that also says whether the limit cut the list short.
-    pub async fn unread(&self, email: &str, query: &str, max_total: u32) -> Result<crate::gmail::UnreadFetch, GmailError> {
-        let (ids, more_remained) = self.list_ids(email, query, max_total).await?;
+    /// Ids `known` recognises are listed but not downloaded.
+    pub async fn unread(
+        &self,
+        email: &str,
+        query: &str,
+        max_total: u32,
+        known: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<crate::gmail::UnreadFetch, GmailError> {
+        let (mut ids, more_remained) = self.list_ids(email, query, max_total).await?;
+        ids.retain(|id| !known(id));
         let hits = self.fetch_messages(email, &ids).await?;
         Ok(crate::gmail::UnreadFetch {
             messages: hits.into_iter().map(|h| h.email).collect(),
@@ -2073,9 +2081,22 @@ mod tests {
     async fn catch_up_fetches_every_unread_message() {
         let fake = mailbox(250).await;
         let g = client_with_token(&fake, Some(stored(MAILBOX)));
-        let got = g.unread(MAILBOX, "is:unread", 1_000).await.unwrap();
+        let got = g.unread(MAILBOX, "is:unread", 1_000, &|_| false).await.unwrap();
         assert_eq!(got.messages.len(), 250);
         assert!(!got.more_remained);
+    }
+
+    /// A poll looks back an hour, so most of what it lists is already handled.
+    #[tokio::test]
+    async fn handled_mail_is_listed_but_not_downloaded() {
+        let fake = mailbox(120).await;
+        let g = client_with_token(&fake, Some(stored(MAILBOX)));
+        let before = fake.count();
+        let got = g.unread(MAILBOX, "is:unread", 1_000, &|id| id != "m0007").await.unwrap();
+        let ids: Vec<_> = got.messages.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, ["m0007"]);
+        // Two list pages, one message, and at most one token refresh.
+        assert!(fake.count() - before <= 4, "{} requests", fake.count() - before);
     }
 
     #[tokio::test]
@@ -2083,7 +2104,7 @@ mod tests {
         for (limit, more) in [(100, true), (120, false), (500, false)] {
             let fake = mailbox(120).await;
             let g = client_with_token(&fake, Some(stored(MAILBOX)));
-            let got = g.unread(MAILBOX, "is:unread", limit).await.unwrap();
+            let got = g.unread(MAILBOX, "is:unread", limit, &|_| false).await.unwrap();
             assert_eq!((got.messages.len(), got.more_remained), (120.min(limit as usize), more), "limit {limit}");
         }
     }

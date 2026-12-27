@@ -117,7 +117,10 @@ impl<G: GmailApi + 'static> InboundSource for GmailInbound<G> {
             // triages what was left waiting).
             let fetched = self
                 .gmail
-                .fetch_unread_since(&account.entity_id, since_ms, limit)
+                .fetch_new_unread_since(&account.entity_id, since_ms, limit, &|id| {
+                    // Unsure means fetch it: a repeat is dropped later.
+                    self.store.is_email_complete(id).unwrap_or(false)
+                })
                 .await;
             self.cooldowns.observe(&account.entity_id, &fetched);
             let cooling_down = matches!(&fetched, Err(e) if is_cooldown(e));
@@ -386,6 +389,20 @@ mod tests {
         GmailInbound::new(store, Arc::clone(&gmail), 100).fetch_new().await.unwrap();
         let limits = gmail.limits.lock().unwrap().clone();
         assert_eq!(limits, [("caught-up".to_string(), 1_000), ("new".to_string(), 100)]);
+    }
+
+    /// Handled mail is not offered again; mail stored but never triaged is.
+    #[tokio::test]
+    async fn a_repeat_poll_offers_only_unhandled_mail() {
+        let (store, _f) = mk_store(&["ent-1"]);
+        let gmail = Arc::new(CursorGmail::default());
+        gmail.answer.lock().unwrap().messages = ["done", "waiting"].map(|id| mk_email(id, "ent-1")).to_vec();
+        let inbound = GmailInbound::new(Arc::clone(&store), gmail, 100);
+        assert_eq!(inbound.fetch_new().await.unwrap().len(), 2);
+        store.mark_email_processed("done", augmentagent_store::TriageResult::Skip).unwrap();
+        let again = inbound.fetch_new().await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert!(format!("{:?}", again[0]).contains("waiting"));
     }
 
     /// The daemon may stop at any point after the fetch; the mail is already stored.
