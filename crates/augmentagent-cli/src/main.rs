@@ -29,6 +29,7 @@ mod yolo_isolation_tests;
 #[cfg(test)]
 mod yolo_acceptance_tests;
 mod composio_auth_tool;
+mod outlook_cmd;
 mod calendar_rsvp;
 mod calendar_reschedule;
 mod calendar_repeat;
@@ -514,6 +515,12 @@ enum Cmd {
     TelegramBot {
         #[command(subcommand)]
         op: TelegramBotOp,
+    },
+    /// Connect an Outlook mailbox (#2640). The daemon reads it only when
+    /// `AUGMENTAGENT_OUTLOOK_ACCOUNT` names a connected account.
+    Outlook {
+        #[command(subcommand)]
+        op: outlook_cmd::Op,
     },
     /// WhatsApp channel via whatsmeow Go sidecar (#74). All ops are stubs in
     /// foundation/swarm-v1; impls land in the whatsapp feature PR.
@@ -5144,6 +5151,10 @@ async fn main() -> Result<()> {
                 ),
                 Err(e) => warn!("discord history disabled: {e:#}"),
             }
+            if let Some(outlook) = outlook_cmd::runner(&store, build_reasoner(), Arc::clone(&broker), cli.wiki_dir.clone()) {
+                let sd = shutdown.clone();
+                track(&mut tasks, tokio::spawn(async move { outlook.run(sd).await }));
+            }
             if let Some(dc) = discord_ch {
                 let sd = shutdown.clone();
                 track(&mut tasks, tokio::spawn(async move { dc.run(sd).await }));
@@ -6079,6 +6090,7 @@ async fn main() -> Result<()> {
         // ----- wave-A foundation stubs --------------------------------
         // Each arm calls unimplemented! pointing at the relevant issue so
         // feature PRs know exactly which arm to fill.
+        Cmd::Outlook { ref op } => outlook_cmd::run(op).await,
         Cmd::TelegramBot { ref op } => match op {
             TelegramBotOp::Login { token } => {
                 run_telegram_bot_login(store, token.clone()).await
@@ -17077,6 +17089,9 @@ impl ReplyApprover {
         if action.email.platform == "telegram" {
             return self.approve_telegram(action_id, action).await;
         }
+        if action.email.platform == "outlook" {
+            return outlook_cmd::approve(&self.store, action_id, &action).await;
+        }
         if action.email.platform == "github" {
             return self.approve_github(action_id, action).await;
         }
@@ -17566,7 +17581,8 @@ impl ReplyApprover {
         if action.email.platform == "slack" {
             return self.skip_slack(action_id, action);
         }
-        if action.email.platform == "telegram" {
+        // Outlook has nothing in the mailbox to delete before Approve.
+        if matches!(action.email.platform.as_str(), "telegram" | "outlook") {
             return self.skip_telegram(action_id, action);
         }
         if action.email.platform == "github" {
@@ -17651,7 +17667,7 @@ impl ReplyApprover {
         if action.email.platform == "slack" {
             return self.revise_slack(action_id, feedback, action).await;
         }
-        if action.email.platform == "telegram" {
+        if matches!(action.email.platform.as_str(), "telegram" | "outlook") {
             return self
                 .revise_without_server_draft(action_id, feedback, action)
                 .await;
