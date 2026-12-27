@@ -323,6 +323,35 @@ mod tests {
         (d, l, store)
     }
 
+    /// The merge refuses a stub holding anything it cannot carry, so a card
+    /// with every field this sync writes has to stay mergeable.
+    #[tokio::test]
+    async fn a_synced_contact_stub_merges_without_loss() {
+        let (_d, l, s) = env();
+        let full = VCard {
+            address: Some("1 Main St, Apt #2, Anytown".into()),
+            organization: Some("Acme: Labs".into()),
+            title: Some("Engineer".into()),
+            birthday: Some("1990-01-02".into()),
+            phones: vec!["(415) 555-2671".into(), "(415) 555-2672".into()],
+            ..card("Jane Doe", "", "")
+        };
+        let src = FakeSource { cards: vec![full], token: None };
+        let syncer = ContactsSyncer {
+            source: &src,
+            layout: &l,
+            store: &s,
+            today: "2026-05-18".into(),
+            apply: true,
+        };
+        syncer.run("acc1").await.unwrap();
+        let stub = std::fs::read_to_string(l.people_dir().join("jane_doe_at_contact.md")).unwrap();
+        let target = "---\nkind: person\nidentities:\n  phone: [\"+14155552671\"]\n---\n\n# Jane\n";
+        let merged = augmentagent_wiki::crm::merge_stub_into(target, &stub, "jane_doe_at_contact");
+        assert!(merged.left_behind.is_empty(), "{:?}\n{stub}", merged.left_behind);
+        assert!(merged.content.contains("- **Birthday:** 1990-01-02"), "{}", merged.content);
+    }
+
     #[tokio::test]
     async fn dry_run_writes_nothing_but_reports() {
         let (_d, l, s) = env();
