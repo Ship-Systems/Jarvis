@@ -336,6 +336,8 @@ pub(crate) async fn auto_accept_pass(
             .await
         {
             Ok(events) => listed.push((i, events)),
+            // The poll that ran just before already logged this once.
+            Err(CalendarError::MissingComposioKey) => {}
             Err(e) => warn!(account = %acct.email, "calendar auto-accept: list failed, account skipped: {e}"),
         }
     }

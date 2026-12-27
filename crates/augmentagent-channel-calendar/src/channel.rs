@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use augmentagent_channel_core::decision::DecisionKind;
-use augmentagent_channel_core::ingest::{spawn_ingest, IngestTrigger};
+use augmentagent_channel_core::ingest::{spawn_ingest_on, IngestPool, IngestTrigger};
 use augmentagent_channel_core::Reasoner;
 use augmentagent_store::{Email, Store, TriageResult};
 
@@ -97,6 +97,8 @@ pub struct CalendarChannel<C: CalendarApi, R: Reasoner> {
     /// Operator alert transport (#396/#397). `None` disables live alert
     /// delivery; dry-run still prints would-send lines.
     alert_sink: Option<Arc<dyn AlertSink>>,
+    /// Pool the person-page ingests run on.
+    ingest_pool: Arc<IngestPool>,
 }
 
 impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
@@ -139,7 +141,14 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
             wiki_schema,
             forbidden_warned: tokio::sync::Mutex::new(Default::default()),
             alert_sink: None,
+            ingest_pool: IngestPool::global(),
         }
+    }
+
+    /// Run ingests on `pool` instead of the process-wide one.
+    pub fn with_ingest_pool(mut self, pool: Arc<IngestPool>) -> Self {
+        self.ingest_pool = pool;
+        self
     }
 
     /// Attach an operator alert transport (#396/#397). Without one, live
@@ -169,16 +178,9 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
 
     pub async fn poll_once(&self) -> anyhow::Result<PollOutcome> {
         let mut outcome = PollOutcome::default();
-        // #1573 — `google:<address>` entities are connected through the
-        // operator's own OAuth client and have no Composio connection to
-        // call Calendar with. They are skipped here (not errored per tick)
-        // until the direct Calendar client reuses that grant.
-        let accounts: Vec<_> = self
-            .store
-            .get_active_gmail_accounts()?
-            .into_iter()
-            .filter(|a| !a.entity_id.starts_with("google:"))
-            .collect();
+        // Every active account, however it is connected: the client routes
+        // `google:<address>` entities straight to Google (#3652).
+        let accounts = self.store.get_active_gmail_accounts()?;
         outcome.accounts_polled = accounts.len();
         if accounts.is_empty() {
             warn!("no active gmail accounts; calendar polling skipped");
@@ -189,6 +191,7 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
         let time_min = now - chrono::Duration::hours(HOT_LOOKBACK_HOURS);
         let time_max = now + chrono::Duration::hours(HOT_LOOKAHEAD_HOURS);
 
+        let mut missing_key_logged = false;
         for account in accounts {
             match self
                 .gcal
@@ -253,10 +256,16 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
                     if warned.insert(account.entity_id.clone()) {
                         warn!(
                             account = %account.entity_id,
-                            "calendar 403 — re-consent calendar.readonly scope: {message}"
+                            "no calendar access — reconnect this account to grant it: {message}"
                         );
                     }
                     outcome.forbidden_accounts += 1;
+                }
+                Err(e @ CalendarError::MissingComposioKey) => {
+                    outcome.errors += 1;
+                    if !std::mem::replace(&mut missing_key_logged, true) {
+                        error!("calendar accounts on Composio were not polled: {e}");
+                    }
                 }
                 Err(e) => {
                     outcome.errors += 1;
@@ -438,6 +447,9 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
             .filter(|a| !a.is_self)
             .filter(|a| !a.is_resource)
             .filter(|a| !a.email.eq_ignore_ascii_case(my_email))
+            // #3653: someone who declined was not met. No answer, or
+            // "tentative", still counts.
+            .filter(|a| a.response_status.as_deref() != Some("declined"))
             .collect();
 
         // Always upsert the per-event dedup row first. We use a stable
@@ -480,7 +492,8 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
             // shape so a partial-fanout retry can complete missing
             // attendees without re-firing ingest for those already done.
             self.store.upsert_email(&synthetic)?;
-            spawn_ingest(
+            spawn_ingest_on(
+                Arc::clone(&self.ingest_pool),
                 Arc::clone(&self.reasoner),
                 root.clone(),
                 schema.clone(),
@@ -823,6 +836,85 @@ mod tests {
         assert_eq!(email.platform, "gcal");
         assert_eq!(email.kind, "meeting");
         assert!(email.message_id.starts_with("gcal:e1:"));
+    }
+
+    /// A channel with a wiki, so events fan out to attendee rows and ingests.
+    fn wiki_channel(
+        store: Arc<Store>,
+        events: Vec<CalendarEvent>,
+    ) -> (CalendarChannel<StubApi, StubReasoner>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = dir.path().join("schema.md");
+        std::fs::write(&schema, "schema").unwrap();
+        let ch = CalendarChannel::new(
+            store,
+            Arc::new(StubApi { events }),
+            Arc::new(StubReasoner),
+            CalendarChannelConfig {
+                dry_run: false,
+                wiki_root: Some(dir.path().join("wiki")),
+                wiki_schema_path: Some(schema),
+                ..Default::default()
+            },
+        );
+        (ch, dir)
+    }
+
+    fn event_with_responses(id: &str, responses: &[(&str, Option<&str>)]) -> CalendarEvent {
+        let mut ev = standard_event(id);
+        let list = ev.attendees.as_mut().unwrap();
+        list.truncate(1); // the owner
+        list.extend(responses.iter().map(|(email, status)| RawAttendee {
+            email: Some((*email).into()),
+            response_status: status.map(Into::into),
+            ..Default::default()
+        }));
+        ev
+    }
+
+    fn attendee_rows(file: &tempfile::NamedTempFile) -> Vec<String> {
+        let conn = rusqlite::Connection::open(file.path()).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT messageId FROM emails WHERE messageId LIKE 'gcal:%' ORDER BY 1")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    /// #3653: declining an invite is not meeting the owner.
+    #[tokio::test]
+    async fn declined_attendee_gets_no_row_and_no_ingest() {
+        let (store, file) = tmp_store();
+        let event = event_with_responses(
+            "e-declined",
+            &[
+                ("came@acme.example.com", Some("accepted")),
+                ("declined@acme.example.com", Some("declined")),
+            ],
+        );
+        let (ch, _dir) = wiki_channel(store, vec![event]);
+        let outcome = ch.poll_once().await.unwrap();
+        assert_eq!(outcome.fanouts, 1, "one ingest, for the person who accepted");
+        assert_eq!(
+            attendee_rows(&file),
+            vec!["gcal:e-declined:came@acme.example.com"]
+        );
+    }
+
+    #[tokio::test]
+    async fn unanswered_and_tentative_attendees_are_recorded() {
+        let (store, file) = tmp_store();
+        let event = event_with_responses(
+            "e-open",
+            &[
+                ("maybe@acme.example.com", Some("tentative")),
+                ("missing@acme.example.com", None),
+                ("unanswered@acme.example.com", Some("needsAction")),
+            ],
+        );
+        let (ch, _dir) = wiki_channel(store, vec![event]);
+        assert_eq!(ch.poll_once().await.unwrap().fanouts, 3);
+        assert_eq!(attendee_rows(&file).len(), 3);
     }
 
     // ---- #396/#397 alert pass ---------------------------------------------
