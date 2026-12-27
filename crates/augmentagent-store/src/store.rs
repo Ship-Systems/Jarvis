@@ -1799,6 +1799,7 @@ impl Store {
         loop_memory::migrate(conn)?;
         loop_options::migrate(conn)?;
         wiki_touches::migrate(conn)?;
+        crate::ingest_jobs::migrate(conn)?;
         crm_strength::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
         // migrate cleanly with `None` (run forever until manually stopped).
