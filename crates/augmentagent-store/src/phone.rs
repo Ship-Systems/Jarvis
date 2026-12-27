@@ -473,13 +473,14 @@ impl Store {
         transaction(self, |tx| {
             let call = call_by_id(tx, id)?;
             if call.owner != owner { return Err(PhoneError::NotFound); }
-            let (cleanup_attempts, usage_attempts, final_usage_recorded) = tx.query_row(
+            let (cleanup_attempts, usage_attempts, final_usage_recorded, summary_exhausted) = tx.query_row(
                 "SELECT COALESCE((SELECT attempts FROM phone_cleanup WHERE call_id=?1),0),
                  COALESCE((SELECT attempts FROM phone_usage_reconciliation WHERE call_id=?1),0),
-                 EXISTS(SELECT 1 FROM phone_call_usage WHERE call_id=?1)",
-                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                 EXISTS(SELECT 1 FROM phone_call_usage WHERE call_id=?1),
+                 EXISTS(SELECT 1 FROM phone_call_summary_jobs WHERE call_id=?1 AND state='pending' AND attempts>=3)",
+                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
             Ok(PhoneMaintenanceStatus { provider_sid_known: call.provider_sid.is_some(),
-                cleanup_attempts, usage_attempts, final_usage_recorded })
+                cleanup_attempts, usage_attempts, final_usage_recorded, summary_exhausted })
         })
     }
     /// For the provider adapter only; never serialize this into a tool receipt.
@@ -966,6 +967,9 @@ pub struct PhoneMaintenanceStatus {
     pub cleanup_attempts: i64,
     pub usage_attempts: i64,
     pub final_usage_recorded: bool,
+    /// The post-call summary was never written and its last attempt has been
+    /// issued (#1580): what was said on the call will not reach the wiki.
+    pub summary_exhausted: bool,
 }
 
 /// Which model layer answered the turn (#1546 adds the fast layer).
