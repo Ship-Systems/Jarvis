@@ -82,7 +82,7 @@ pub(crate) fn migrate(c: &Connection) -> StoreResult<()> {
         prepare_first_ms INTEGER NOT NULL DEFAULT 3600000,prepare_last_ms INTEGER NOT NULL DEFAULT 900000,
         max_notices INTEGER NOT NULL DEFAULT 6);
         INSERT OR IGNORE INTO owner_alert_schedule_policy(singleton) VALUES(1);")?;
-    Ok(())
+    crate::alert_stats::migrate(c)
 }
 
 fn details(c: &Connection, id: &str) -> rusqlite::Result<Option<AlertDetails>> {

@@ -198,6 +198,22 @@ or measure phone delivery, and cannot recover emails no longer retained. Delete
 the private input after use. Record only the report on the issue; the owner can
 then enable `AUGMENTAGENT_ALERT_EMAIL_GATES` and/or choose digest times.
 
+## Statistics
+
+```sh
+augmentagent imessage alerts stats --days 7
+augmentagent imessage alerts stats --days 30 --json
+```
+
+One row per local day (`AUGMENTAGENT_ALERT_TIMEZONE`) and source: messages
+assessed, alerts by urgency, how many were texted, cancelled, seen, done or
+expired, and how many messages were declined and why. Reasons are fixed
+categories (`no_request`, `unsupported_evidence`, `not_urgent`,
+`deadline_passed`, `muted_sender`), never model prose. Alert columns count alerts
+created that day with their current state. A message assessed twice counts on the
+later day. Assessments made before this was recorded show as having no recorded
+outcome. Output has counts only: no text, senders or message IDs.
+
 ## Controls and recovery
 
 Seen is not done: **Mark as seen** only records that you read the alert, while
