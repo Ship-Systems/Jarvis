@@ -217,7 +217,10 @@ test("legacy days_since_last is still read; responsiveness and unanswered_days m
   assert.equal(p.responsiveness, 0.4);
   assert.equal(p.awaitingReplyDays, 6);
   assert.deepEqual(p.breakdown, { dm: 10, email: 2, groupMsgs: 5, sharedGroups: 1 });
-  assert.equal(person({ strength: { score: 50, unanswered_days: 0 } }).awaitingReplyDays, null);
+  // #3666: zero is "nothing owed"; only a missing or invalid value is unknown.
+  assert.equal(person({ strength: { score: 50, unanswered_days: 0 } }).awaitingReplyDays, 0);
+  assert.equal(person({ strength: { score: 50 } }).awaitingReplyDays, null);
+  assert.equal(person({ strength: { score: 50, unanswered_days: -1 } }).awaitingReplyDays, null);
 });
 
 test("strength bands", () => {
@@ -632,6 +635,39 @@ test("the owner-authenticated HTML views do show romantic", async (t) => {
   assert.match(page, /83%/);
   for (const label of ["DMs", "Email", "Group messages", "Shared groups"]) assert.ok(page.includes(label), label);
   assert.match((await call("GET", "/people/blake-rivers")).text, /awaiting reply 12 d/);
+});
+
+// Frontmatter mirrors only these five strength keys (crm_strength.rs).
+const MIRRORED = ["strength:", "  score: 61", "  computed: 2026-06-20", "  msgs_365d: 90", "  days_since_last: 4", "  channels: [email]"];
+
+async function replyStatus(t, extra) {
+  const slug = "emery-vale";
+  writePage(slug, ["kind: person", `key: ${slug}`, "name: Emery Vale", ...MIRRORED, ...extra]);
+  t.after(() => fs.rmSync(path.join(peopleDir, `${slug}.md`)));
+  const { call } = await startApp(t);
+  const page = (await call("GET", `/people/${slug}`)).text;
+  const row = (await call("GET", "/people?q=emery")).text;
+  assert.match(row, /Emery Vale/);
+  return { status: /Awaiting your reply<\/dt><dd>([^<]*)<\/dd>/.exec(page)[1], page, row };
+}
+
+test("missing reply status shows unknown", async (t) => {
+  const { status, page, row } = await replyStatus(t, []);
+  assert.equal(status, "unknown");
+  assert.ok(!page.includes("awaiting reply") && !row.includes("awaiting reply"), "no badge");
+});
+
+test("zero shows no", async (t) => {
+  const { status, page, row } = await replyStatus(t, ["  unanswered_days: 0"]);
+  assert.equal(status, "no");
+  assert.ok(!page.includes("awaiting reply") && !row.includes("awaiting reply"), "no badge");
+});
+
+test("positive shows days and the badge", async (t) => {
+  const { status, page, row } = await replyStatus(t, ["  unanswered_days: 3"]);
+  assert.equal(status, "3 d");
+  assert.match(page, /awaiting reply 3 d/);
+  assert.match(row, /awaiting reply 3 d/);
 });
 
 test("GET /people supports the table and kanban views", async (t) => {
