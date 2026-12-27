@@ -625,7 +625,7 @@ pub fn reconcile_rebased_page(base: Option<&str>, daemon: &str, rebased: &str) -
     let identities = merge_person_page(Some(rebased), &patch);
 
     let sources_of = |page: &str| {
-        split_frontmatter(page).map_or_else(Vec::new, |(fm, _)| page_sources::entries(fm))
+        split_frontmatter(page).map_or_else(Vec::new, |(fm, _)| crate::page_sources::entries(fm))
     };
     let mut known: Vec<String> = base.map(sources_of).unwrap_or_default().into_iter()
         .chain(sources_of(&identities.content))
@@ -639,7 +639,7 @@ pub fn reconcile_rebased_page(base: Option<&str>, daemon: &str, rebased: &str) -
     });
     let content = match split_frontmatter(&identities.content) {
         Some((fm, close_off)) if !fresh_sources.is_empty() => {
-            match page_sources::extend(fm, &fresh_sources) {
+            match crate::page_sources::extend(fm, &fresh_sources) {
                 Some(fm) => format!("---\n{fm}{}", &identities.content[close_off..]),
                 None => identities.content.clone(),
             }
