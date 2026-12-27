@@ -905,6 +905,15 @@ impl FallbackReasoner {
                 tracing::debug!(provider = name, %until, "provider latched; skipping");
                 continue;
             }
+            // #668 — last check before the provider is really called.
+            if let Some(until) =
+                if routed { None } else { crate::provider_budget::charge(&self.latch, entry.kind, Utc::now()) }
+            {
+                skipped_latched += 1;
+                soonest_reset = Some(soonest_reset.map_or(until, |s| s.min(until)));
+                diagnostics.push(format!("{name}: skipped (daily call budget used)"));
+                continue;
+            }
             let mut resumed_message = match &opts.handoff_path {
                 Some(path) => crate::handoff::resume_message(path, user_message)?,
                 None => user_message.to_string(),
@@ -1895,6 +1904,29 @@ mod tests {
             full_mode: false,
             caller: None,
         }
+    }
+
+    /// #668 — a long primary outage must not spend without limit on a
+    /// provider that bills per call.
+    #[tokio::test]
+    async fn a_fallback_past_its_daily_budget_is_not_called() {
+        let _env = test_env_lock();
+        std::env::set_var(crate::provider_budget::DAILY_CALLS_ENV, "gemini=2");
+        let dir = tempfile::tempdir().unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        let (claude, gemini) = (Scripted::err(rate_limited), Scripted::ok("served"));
+        let chain = FallbackReasoner::for_tests(
+            vec![(ProviderKind::Claude, claude), (ProviderKind::Gemini, gemini.clone())],
+            latch.clone(),
+        );
+        let mut answers = Vec::new();
+        for _ in 0..4 {
+            answers.push(chain.call(&text_only_opts(), "hi").await.is_ok());
+        }
+        std::env::remove_var(crate::provider_budget::DAILY_CALLS_ENV);
+        assert_eq!(answers, [true, true, false, false]);
+        assert_eq!(gemini.calls.load(Ordering::SeqCst), 2);
+        assert!(latch.latched_until("gemini").is_some());
     }
 
     fn rate_limited() -> anyhow::Error {
