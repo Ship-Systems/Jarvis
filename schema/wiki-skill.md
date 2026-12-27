@@ -238,7 +238,7 @@ tags: [friend, coworker]
 tags_user: [friend]
 
 # One entry per classifier tag: the source/message ids (as in `sources:`, or
-# `wiki:people/<slug>.md` for the page itself) that support it. Ids only, never
+# `wiki:<path>.md` for a wiki page) that support it. Ids only, never
 # message text. A classifier tag without evidence is not written.
 tag_evidence:
   friend: ["imessage:+15555550100:batch:123"]
