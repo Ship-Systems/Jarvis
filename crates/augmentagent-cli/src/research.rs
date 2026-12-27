@@ -442,6 +442,7 @@ async fn fetch_arxiv(cfg: &ResearchConfig, cutoff: DateTime<Utc>) -> Result<Vec<
 fn parse_arxiv_atom(xml: &str) -> Vec<Paper> {
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
+    use quick_xml::XmlVersion;
 
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -455,7 +456,7 @@ fn parse_arxiv_atom(xml: &str) -> Vec<Paper> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = e.name().as_ref().to_string();
                 if tag == "entry" {
                     in_entry = true;
                     cur = Paper::default();
@@ -464,7 +465,7 @@ fn parse_arxiv_atom(xml: &str) -> Vec<Paper> {
             }
             Ok(Event::Text(e)) => {
                 if in_entry {
-                    let txt = e.xml_content().unwrap_or_default().to_string();
+                    let txt = e.xml_content(XmlVersion::Implicit1_0).to_string();
                     match cur_tag.as_str() {
                         "id" => cur.id.push_str(&txt),
                         "title" => cur.title.push_str(&txt),
@@ -475,7 +476,7 @@ fn parse_arxiv_atom(xml: &str) -> Vec<Paper> {
                 }
             }
             Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = e.name().as_ref().to_string();
                 if tag == "entry" {
                     in_entry = false;
                     // The raw <id> is an abs URL; keep it and derive the
