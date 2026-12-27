@@ -39,10 +39,7 @@
         <button type="submit" name="verb" value="schedule" class="j-btn-text j-btn-solid">Set</button>
       </div>
     </div>
-    <details class="j-conv" id="conv-<%= a.id %>" hx-preserve>
-      <summary>Show conversation</summary>
-      <div class="j-conv-log" hx-get="/web/approvals/<%= id %>/conversation" hx-trigger="toggle from:closest details once" hx-swap="innerHTML"><p class="j-conv-note">Loading…</p></div>
-    </details>
+    <%- include('approval-conversation', { a, id }) %>
   </form>
 <% }) %>
 <% if (scheduled.length) { %>
@@ -63,6 +60,7 @@
         <button type="submit" name="verb" value="back_to_queue" class="j-btn-text">Back to queue</button>
         <button type="submit" name="verb" value="cancel_schedule" class="j-btn-text j-btn-danger">Cancel</button>
       </div>
+      <%- include('approval-conversation', { a, id }) %>
     </form>
   <% }) %>
   </section>

@@ -21,7 +21,7 @@
   <script src="<%= (locals.asset || String)('/web.js') %>" defer></script>
   <script src="<%= (locals.asset || String)('/web-live.js') %>" defer></script>
 </head>
-<body class="j-body" hx-ext="sse" sse-connect="/api/web/events" data-thread="<%= thread ? thread.id : '' %>" data-pane="<%= pane %>" data-rail="<%= pane === 'approvals' ? 'open' : 'auto' %>">
+<body class="j-body" hx-ext="sse" sse-connect="/api/web/events" data-thread="<%= thread ? thread.id : '' %>" data-pane="<%= pane %>"<% if (openAction) { %> data-open-action="<%= openAction %>" data-open-view="<%= openView %>"<% } %> data-rail="<%= pane === 'approvals' ? 'open' : 'auto' %>">
   <div id="sse-bus" hidden hx-trigger="sse:changed"></div>
   <div class="j-app">
     <aside class="j-pane j-sidebar" data-pane-name="threads" aria-label="Threads">
@@ -89,7 +89,7 @@
       <header class="j-head"><div class="j-head-title"><h1>Approvals <%- include('approvals-count', { id: 'approvals-count-head', count: actions.length, oob: false }) %></h1></div>
         <button type="button" class="j-btn j-rail-toggle" data-action="toggle-rail" aria-label="Hide approvals" title="Hide approvals">×</button></header>
       <div class="j-scroll">
-        <div id="approval-outcomes" class="j-outcomes"></div>
+        <div id="approval-outcomes" class="j-outcomes"><% if (alreadyHandled) { %><%- include('approval-outcome', { o: { kind: 'already_handled', summary: 'Already handled. This card is no longer waiting for you.' } }) %><% } %></div>
         <%- include('alerts', locals) %>
         <%- include('approvals', { ...locals, oob: false, outcome: null }) %>
       </div>
