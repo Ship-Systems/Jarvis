@@ -7477,6 +7477,22 @@ mod message_tool_wiring {
             "the ask schema must direct message searches to their command guide"
         );
     }
+
+    /// #119 — the Tone section used to read "professional, concise" on every
+    /// page. Ask for habits that were seen, and only once they were seen twice.
+    #[test]
+    fn ingest_schema_asks_for_cited_tone_habits() {
+        let schema = include_str!("../../../schema/wiki-skill.md");
+        for rule in [
+            "greeting and sign-off",
+            "whether they mostly ask or mostly tell",
+            "how directly they disagree",
+            "Record a habit only once two of their own messages show it, and cite both",
+            "Do not guess at personality or mood",
+        ] {
+            assert!(schema.contains(rule), "wiki-skill.md lost {rule:?}");
+        }
+    }
 }
 
 #[cfg(test)]
