@@ -238,6 +238,7 @@ pub async fn run(
     // 13. reasoner chain — configured providers + the model each tier runs (#658)
     findings.push(check_reasoner_chain());
     findings.push(check_gemini_cwd_env());
+    findings.push(check_wiki_injection_files());
     findings.extend(check_reasoner_workloads());
     // 14. reasoner CLI gate — is the daemon's #898 gate wedged? (#954)
     findings.push(check_reasoner_gate());
@@ -1288,6 +1289,57 @@ fn stray_env_files(start: &Path) -> Vec<PathBuf> {
     }
 
     files
+}
+
+/// #1078 — a file agent CLIs load as instructions has no business in the
+/// wiki. The write guards and `wiki sync` refuse new ones; this finds one that
+/// got there another way (a hand edit, a restored backup).
+fn check_wiki_injection_files() -> Finding {
+    match std::env::var_os("WIKI_ROOT").map(PathBuf::from) {
+        Some(root) => wiki_injection_finding(&root),
+        None => Finding::ok("wiki_injection_files", "WIKI_ROOT is not set — skipped"),
+    }
+}
+
+fn wiki_injection_finding(root: &Path) -> Finding {
+    const NAME: &str = "wiki_injection_files";
+    let mut found = Vec::new();
+    if let Err(e) = collect_injection_files(root, &mut found) {
+        return Finding::warn(NAME, format!("could not scan the wiki: {e}"), None);
+    }
+    if found.is_empty() {
+        return Finding::ok(NAME, "no agent instruction files in the wiki");
+    }
+    found.sort();
+    let listed: Vec<String> =
+        found.iter().map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string()).collect();
+    Finding::warn(
+        NAME,
+        format!("agent CLIs would load these wiki files as instructions: {}", listed.join(", ")),
+        Some("review these files, then delete them from the wiki"),
+    )
+}
+
+/// Paths with a protected name, matched on any component like the write
+/// guards. A protected directory is listed once, not walked. Links are not
+/// followed.
+fn collect_injection_files(dir: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let protected = augmentagent_channel_core::codex_tools::PROTECTED_INJECTION_NAMES
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+        if protected {
+            found.push(entry.path());
+        } else if entry.file_type()?.is_dir() {
+            collect_injection_files(&entry.path(), found)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_gemini_cwd_env() -> Finding {
@@ -2616,6 +2668,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let finding = gemini_cwd_env_finding("gemini", dir.path());
         assert_eq!(finding.severity, Severity::Ok);
+    }
+
+    #[test]
+    fn wiki_injection_check_names_planted_files_and_ignores_lookalikes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path();
+        for sub in ["people", ".git", "projects"] {
+            std::fs::create_dir_all(wiki.join(sub)).unwrap();
+        }
+        for page in ["index.md", "people/claude-shannon.md", "projects/agents.md.md", ".git/CLAUDE.md"] {
+            std::fs::write(wiki.join(page), "# page\n").unwrap();
+        }
+        assert_eq!(wiki_injection_finding(wiki).severity, Severity::Ok);
+
+        std::fs::create_dir_all(wiki.join("people/.claude")).unwrap();
+        std::fs::write(wiki.join("people/.claude/settings.json"), "{}").unwrap();
+        std::fs::write(wiki.join("projects/claude.md"), "synthetic-unread-content").unwrap();
+        std::fs::write(wiki.join(".mcp.json"), "{}").unwrap();
+        let finding = wiki_injection_finding(wiki);
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(
+            finding.message.ends_with(": .mcp.json, people/.claude, projects/claude.md"),
+            "{}",
+            finding.message
+        );
+        assert!(!finding.message.contains("synthetic-unread-content"));
+    }
+
+    #[test]
+    fn wiki_injection_check_warns_when_the_wiki_cannot_be_read() {
+        let finding = wiki_injection_finding(Path::new("/nonexistent-wiki-root"));
+        assert_eq!(finding.severity, Severity::Warn);
     }
 
     #[test]

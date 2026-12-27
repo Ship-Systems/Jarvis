@@ -1298,7 +1298,8 @@ fn tool_scope_args(opts: &ReasonerOpts) -> Vec<String> {
     // through their coordinator, never through ambient CLI tools/MCP.
     if crate::providers::classify(opts) == crate::providers::CapabilityClass::TextOnly {
         return vec!["--tools".into(), "".into(), "--strict-mcp-config".into(),
-            "--mcp-config".into(), r#"{"mcpServers":{}}"#.into(), "--disable-slash-commands".into()];
+            "--mcp-config".into(), r#"{"mcpServers":{}}"#.into(),
+            "--setting-sources".into(), "".into(), "--disable-slash-commands".into()];
     }
     // #2287 — `--allowedTools` only grants permission; Claude Code still
     // loads every built-in tool, plus the host's own skills, slash commands
@@ -6339,10 +6340,10 @@ echo "{{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"reviewed\"}
         opts.allowed_tools = vec!["Read".into(), "Skill".into()];
         assert_eq!(tool_scope_args(&opts), ["--tools", "Read,Skill"]);
 
-        // Text-only calls keep their existing argv.
+        // Text-only calls load no host settings or memory files either (#1078).
         opts.allowed_tools.clear();
         assert_eq!(tool_scope_args(&opts), ["--tools", "", "--strict-mcp-config", "--mcp-config",
-            r#"{"mcpServers":{}}"#, "--disable-slash-commands"]);
+            r#"{"mcpServers":{}}"#, "--setting-sources", "", "--disable-slash-commands"]);
     }
 
     /// #2332 — a call with no `Read` can still open the images its prompt

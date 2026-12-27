@@ -162,3 +162,29 @@ by a PreToolUse hook and the compose commands if an agent tries to send or
 save them. The owner reviews and overrides with `augmentagent inbound …`.
 Design and decisions: [INBOUND-TRUST.md](INBOUND-TRUST.md).
 
+## Instruction files in the wiki
+
+Daemon calls run with the wiki as their working directory, so a `CLAUDE.md`,
+`CLAUDE.local.md`, `.claude/`, `.mcp.json` or `AGENTS.md` planted there could
+steer every later call (#1078). The names are defined once, in
+`codex_tools::PROTECTED_INJECTION_NAMES`:
+
+- the wiki write guards and the Codex tool bridge refuse to create or edit them;
+- `augmentagent wiki sync` refuses to commit them;
+- `augmentagent doctor` (`wiki_injection_files`) lists any that exist.
+
+**Setting sources.** Daemon Claude calls also pass `--setting-sources ""`, except
+presets that grant the `Skill` tool (it needs the host's skills) and owner full
+mode. This is defence in depth and saves tokens; it is not the boundary, because
+what the CLI loads can change between versions. A probe with Claude Code 2.1.358
+(2026-12-27, `-p`, no tools, a scratch directory with a planted 700-line
+`CLAUDE.md` and another in its parent) measured the prompt size:
+
+| flags | prompt tokens | what loaded |
+|---|---|---|
+| default | 4,985 | the user-level `~/.claude` memory and settings |
+| `--setting-sources ""` | 3,879 | neither |
+
+The planted files were loaded in neither run, because the directory was not one
+the CLI had been told to trust. An earlier version did load them, so treat a
+trusted working directory as loading its `CLAUDE.md` unless the flag is set.
