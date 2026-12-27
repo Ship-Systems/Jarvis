@@ -2492,6 +2492,41 @@ mod tests {
         assert_eq!(claude.count() + codex.count(), 0);
     }
 
+    /// #664 — Claude's guards (wiki scope, read-only SocialAPI) are PreToolUse
+    /// hooks. Gemini and Cerebras have no port of them that is proven to fail
+    /// closed, so a preset that relies on one is refused rather than failed
+    /// over without its guard. Before allowing a provider here, port the
+    /// guards and pass the escape probes of #664.
+    #[tokio::test]
+    async fn a_provider_without_a_ported_guard_never_serves_a_guarded_preset() {
+        let _env = test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = || std::path::PathBuf::from(dir.path());
+        std::env::set_var("AUGMENTAGENT_SOCIALAPI_MCP_READONLY", "1");
+        let socialapi = crate::reasoner::socialapi_draft_opts("s".into(), Some(root()));
+        std::env::remove_var("AUGMENTAGENT_SOCIALAPI_MCP_READONLY");
+        for (name, opts) in [
+            ("ask", crate::reasoner::ask_opts(root(), root())),
+            ("ingest", crate::reasoner::ingest_opts("s".into(), root())),
+            ("resume", crate::reasoner::resume_opts(root())),
+            ("socialapi", socialapi),
+        ] {
+            assert!(opts.settings_json.is_some(), "{name} carries its guard as a hook");
+            let latch = latch_in(&dir);
+            latch.latch("claude", Utc::now() + chrono::Duration::minutes(5), "synthetic quota");
+            let (gemini, cerebras) = (Scripted::ok("unguarded"), Scripted::ok("unguarded"));
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, Scripted::ok("must not spawn") as Arc<dyn Reasoner>),
+                (ProviderKind::Gemini, gemini.clone()), (ProviderKind::Cerebras, cerebras.clone()),
+            ], latch);
+            let error = chain.call(&opts, "synthetic turn").await.unwrap_err().to_string();
+            for provider in ["gemini", "cerebras"] {
+                assert!(error.contains(&format!("{provider}: skipped (")) && error.contains("unsupported"), "{name}: {error}");
+            }
+            assert_eq!(gemini.count() + cerebras.count(), 0, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn exhausted_chain_explains_cooldown_and_capability_exclusion() {
         let dir = tempfile::tempdir().unwrap();
