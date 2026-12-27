@@ -42,7 +42,7 @@ pub struct Update {
 }
 
 /// A Telegram `Message` object. We carry only the slice the channel reads;
-/// extra fields like `entities`, `photo`, `document`, etc. are dropped on
+/// extra fields like `entities`, `document`, etc. are dropped on
 /// deserialize.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Message {
@@ -64,6 +64,9 @@ pub struct Message {
     /// surfaced so the channel can decide whether to skip or queue.
     #[serde(default)]
     pub voice: Option<Voice>,
+    /// The same photo in several sizes, smallest first (#2332).
+    #[serde(default)]
+    pub photo: Vec<PhotoSize>,
     /// `message_id` of the message this is a reply to (Telegram's quoted
     /// reply primitive).
     #[serde(default)]
@@ -82,6 +85,16 @@ impl Message {
             .as_deref()
             .or(self.caption.as_deref())
             .unwrap_or("")
+    }
+
+    /// What is stored and shown to the models: the text or caption, plus a
+    /// marker when a photo came with it, so a photo alone is still a message.
+    pub fn body_with_media(&self) -> String {
+        match (self.body_text(), self.photo.is_empty()) {
+            (text, true) => text.to_string(),
+            ("", false) => "[photo]".to_string(),
+            (caption, false) => format!("{caption}\n[photo]"),
+        }
     }
 
     /// Effective `reply_to_message_id`, preferring the explicit field but
@@ -187,7 +200,19 @@ pub struct Voice {
     pub file_size: Option<i64>,
 }
 
-/// `getFile` response payload — used by #66 to download voice memos.
+/// One rendition of a photo. Telegram re-encodes every photo as JPEG.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PhotoSize {
+    pub file_id: String,
+    #[serde(default)]
+    pub width: i64,
+    #[serde(default)]
+    pub height: i64,
+    #[serde(default)]
+    pub file_size: Option<i64>,
+}
+
+/// `getFile` response payload: photos, and voice memos (#66).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct File {
     pub file_id: String,
