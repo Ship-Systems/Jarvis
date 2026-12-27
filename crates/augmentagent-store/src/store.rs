@@ -1998,6 +1998,12 @@ impl Store {
                 ON proactive_signals(dedup_key, created_at_ms)",
             [],
         )?;
+        // #3677 — nothing raises these any more, so none may stay on the list.
+        conn.execute(
+            "UPDATE proactive_signals SET status = 'dismissed'
+              WHERE kind = 'stale_commitment' AND status <> 'dismissed'",
+            [],
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_proactive_signals_person \
                 ON proactive_signals(person_slug)",

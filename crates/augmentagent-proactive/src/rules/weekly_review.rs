@@ -59,7 +59,7 @@ impl ScheduledScan for WeeklyReviewScan {
             Urgency::Low,             // digest-only, never a card
             "Weekly relationship review",
             "Your end-of-week network check-in. Open the dashboard to triage \
-             stale contacts, overdue commitments, and upcoming events in one \
+             stale contacts and upcoming events in one \
              pass — see `/people/signals`.",
             dedup,
         )

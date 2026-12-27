@@ -68,6 +68,7 @@ impl Urgency {
 #[serde(rename_all = "snake_case")]
 pub enum SignalKind {
     StaleContact,
+    /// Retired by #3677; kept so old rows load.
     StaleCommitment,
     EventReminder,
     /// #2798 — weekly roll-up of strong contacts gone quiet.

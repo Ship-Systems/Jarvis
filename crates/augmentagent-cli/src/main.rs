@@ -690,7 +690,7 @@ enum Cmd {
         #[command(subcommand)]
         op: follow_up_cmd::FollowUpOp,
     },
-    /// Proactive CRM scanner (#81): stale-contact / stale-commitment /
+    /// Proactive CRM scanner (#81): stale-contact /
     /// event-reminder rules over wiki + sqlite. All ops stubs in
     /// foundation/swarm-v1.
     Proactive {
