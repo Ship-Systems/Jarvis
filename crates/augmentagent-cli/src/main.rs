@@ -12830,6 +12830,7 @@ async fn run_reasoner_selftest(prompt: &str, profile: Option<&str>, tool_probe: 
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: None,
     };
     let probe = if tool_probe {
         let kind = selected.ok_or_else(|| anyhow::anyhow!("--tool-probe requires --profile"))?;
