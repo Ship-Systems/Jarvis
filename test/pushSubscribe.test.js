@@ -86,3 +86,28 @@ test("push subscribe persists, rejects malformed", async () => {
     s.close();
   }
 });
+
+test("a device chooses what it is told about, and keeps the choice when it subscribes again", async () => {
+  const server = await start();
+  const port = server.address().port;
+  try {
+    const sub = { endpoint: "https://push.example/kinds", keys: { p256dh: "p", auth: "a" } };
+    const find = () => listPushSubscriptions().find((s) => s.endpoint === sub.endpoint);
+    assert.strictEqual((await post(port, "/api/push/subscribe", sub)).status, 201);
+    assert.strictEqual(find().kinds, undefined, "everything until the owner chooses");
+    const kinds = async (body) => { const r = await post(port, "/api/push/kinds", body); return { status: r.status, json: JSON.parse(r.body) }; };
+    assert.deepStrictEqual(await kinds({ endpoint: sub.endpoint }), { status: 200, json: { kinds: ["approvals", "alerts", "notices"] } });
+    assert.deepStrictEqual((await kinds({ endpoint: sub.endpoint, kinds: ["alerts"] })).json, { kinds: ["alerts"] });
+    assert.deepStrictEqual(find().kinds, ["alerts"]);
+    await post(port, "/api/push/subscribe", sub);
+    assert.deepStrictEqual(find().kinds, ["alerts"]);
+    assert.deepStrictEqual((await kinds({ endpoint: sub.endpoint, kinds: [] })).json, { kinds: [] }, "nothing is a choice too");
+    // Unknown kinds, wrong shapes and unknown devices change nothing.
+    for (const bad of [["alerts", "spam"], "alerts", [1]]) assert.strictEqual((await kinds({ endpoint: sub.endpoint, kinds: bad })).status, 400);
+    assert.strictEqual((await kinds({ endpoint: "https://push.example/other", kinds: ["alerts"] })).status, 404);
+    assert.strictEqual((await kinds({})).status, 400);
+    assert.deepStrictEqual(find().kinds, []);
+  } finally {
+    server.close();
+  }
+});

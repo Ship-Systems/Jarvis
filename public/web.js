@@ -925,6 +925,42 @@
     for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
     return out;
   }
+  // #2879: what this device is told about. The server keeps the choice.
+  async function pushKinds(endpoint, kinds) {
+    var res = await fetch("/api/push/kinds", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(kinds ? { endpoint: endpoint, kinds: kinds } : { endpoint: endpoint }),
+    });
+    if (!res.ok) throw new Error("kinds " + res.status);
+    return (await res.json()).kinds;
+  }
+  var pushDevice = { endpoint: "", kinds: [] };
+  function pushBoxes(dialog) { return Array.from(dialog.querySelectorAll('input[name="push-kind"]')); }
+  function showPushKinds(dialog, kinds) {
+    pushDevice.kinds = kinds;
+    pushBoxes(dialog).forEach(function (b) { b.checked = kinds.indexOf(b.value) >= 0; });
+  }
+  async function choosePushKinds(endpoint) {
+    var dialog = document.getElementById("push-dialog");
+    if (!dialog || !endpoint) return;
+    pushDevice.endpoint = endpoint;
+    try {
+      showPushKinds(dialog, await pushKinds(endpoint));
+    } catch (err) { return; } // notifications are on either way
+    dialog.showModal();
+  }
+  var pushDialog = document.getElementById("push-dialog");
+  if (pushDialog) pushDialog.addEventListener("change", async function () {
+    var wanted = pushBoxes(pushDialog).filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+    try {
+      pushDevice.kinds = await pushKinds(pushDevice.endpoint, wanted);
+    } catch (err) {
+      showPushKinds(pushDialog, pushDevice.kinds);
+      toast("Jarvis couldn’t save that. Try again.");
+    }
+  });
   async function enablePush() {
     if (!navigator.serviceWorker || !window.PushManager || !window.Notification) {
       return toast("This browser can’t show notifications. On iPhone, add Jarvis to your Home Screen and open it from there.");
@@ -948,6 +984,7 @@
       });
       if (!res.ok) throw new Error("subscribe " + res.status);
       toast("Notifications are on for this device.");
+      await choosePushKinds(sub.endpoint);
     } catch (err) {
       toast("Jarvis couldn’t turn on notifications. Try again.");
     }

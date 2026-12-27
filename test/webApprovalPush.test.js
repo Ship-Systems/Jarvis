@@ -18,11 +18,11 @@ const row = (over = {}) => ({
   ...over,
 });
 
-test("a pending card becomes a notification that opens the app's approvals pane", () => {
+test("a pending card becomes a notification that opens that card", () => {
   const p = push.approvalPayload(row());
   assert.equal(p.title, "Approve: iMessage: Charlotte");
   assert.equal(p.body, "Yes Axel! Thank you Charlotte.");
-  assert.equal(p.url, "/?pane=approvals");
+  assert.equal(p.url, "/?pane=approvals&action=a1");
   assert.equal(p.tag, "approval-a1");
   assert.equal(p.actionId, "a1");
 });
@@ -102,7 +102,7 @@ test("ReadDb lists only pending cards after a cursor, with their platform", () =
   }
 });
 
-test("the service worker opens the approvals pane from an approval push", async () => {
+test("the service worker opens the exact card from an approval push", async () => {
   const vm = require("node:vm");
   const listeners = {};
   const shown = [];
@@ -122,5 +122,5 @@ test("the service worker opens the approvals pane from an approval push", async 
   await fire("push", { data: { json: () => push.approvalPayload(row()) } });
   assert.equal(shown[0].title, "Approve: iMessage: Charlotte");
   await fire("notificationclick", { notification: { data: shown[0].data, close: () => {} } });
-  assert.deepEqual(opened, ["/?pane=approvals"]);
+  assert.deepEqual(opened, ["/?pane=approvals&action=a1"]);
 });

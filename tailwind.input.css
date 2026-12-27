@@ -196,6 +196,7 @@
   /* Dialogs: palette and rename */
   .j-dialog { margin: 0 auto; margin-top: max(12px, env(safe-area-inset-top)); width: min(620px, calc(100vw - 24px)); padding: 0;
     border-radius: 16px; background: rgb(var(--j-panel)); color: rgb(var(--j-fg)); box-shadow: var(--j-shadow); }
+  .j-check { display: flex; align-items: center; gap: 10px; min-height: 44px; } .j-check input { width: 20px; height: 20px; accent-color: rgb(var(--j-accent)); }
   .j-dialog[open] { animation: j-pop .14s ease-out; }
   .j-dialog::backdrop { background: rgb(0 0 0 / .45); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); }
   .j-palette .j-search { margin: 10px; }
