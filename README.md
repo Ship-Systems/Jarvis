@@ -406,6 +406,17 @@ unit independently. Routine deploys go through this auto-updater — don't
 restart units by hand for ordinary pulls, and don't deploy from a feature
 branch.
 
+**What a restart means for your requests.** On SIGTERM the daemon keeps
+serving until nothing you asked for is running (a chat turn, a button, a phone
+call), then stops; the next process is up about a second later. A dashboard
+message sent in between waits for it, a phone webhook queues in the systemd
+socket, and a Discord message is read back and answered when the new process
+connects (up to an hour back, each message once). Two limits: a Discord
+*button* clicked in that second shows "This interaction failed" and needs a
+second click, and a request still running after about 35 minutes is cut off
+and reported. `scripts/tests/restart-smoke.py` restarts a real daemon under
+load to check this.
+
 ## Configuration
 
 Runtime secrets and integration tokens live in environment variables

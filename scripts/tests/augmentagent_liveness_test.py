@@ -6,7 +6,7 @@ SCRIPT = pathlib.Path(__file__).resolve().parents[1] / 'augmentagent-liveness.sh
 
 
 class LivenessTests(unittest.TestCase):
-    def run_check(self, *, active=True, up_for=3600, log_age=1200, has_log=True):
+    def run_check(self, *, active=True, up_for=3600, log_age=1200, has_log=True, wedged=False):
         with tempfile.TemporaryDirectory() as tmp:
             base = pathlib.Path(tmp)
             calls = base / 'calls'
@@ -18,6 +18,8 @@ echo "$@" >> "{calls}"
 case "$*" in
   *is-active*) {'exit 0' if active else 'exit 3'} ;;
   *ActiveEnterTimestampMonotonic*) echo {started_us} ;;
+  *MainPID*) if [ -e "{base}/restarted" ] && [ {int(wedged)} = 0 ]; then echo 222; else echo 111; fi ;;
+  *restart*) touch "{base}/restarted" ;;
 esac
 ''')
             (bin_dir / 'systemctl').chmod(0o755)
@@ -30,13 +32,19 @@ esac
             script = SCRIPT.read_text().replace('/proc/uptime', str(proc))
             runner = base / 'liveness.sh'; runner.write_text(script); runner.chmod(0o755)
             env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
-                       AUGMENTAGENT_LIVENESS_LOG=str(log), AUGMENTAGENT_LIVENESS_NOW=str(now))
+                       AUGMENTAGENT_LIVENESS_STOP_GRACE_SECS='1', AUGMENTAGENT_LIVENESS_LOG=str(log), AUGMENTAGENT_LIVENESS_NOW=str(now))
             done = subprocess.run(['bash', str(runner)], env=env, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             return calls.read_text() if calls.exists() else ''
 
     def test_restarts_an_active_daemon_whose_log_went_silent(self):
-        self.assertIn('restart augmentagent.service', self.run_check())
+        calls = self.run_check()
+        self.assertIn('restart --no-block augmentagent.service', calls)
+        self.assertNotIn('kill', calls)
+
+    def test_kills_a_daemon_too_wedged_to_stop(self):
+        # The unit's 40-minute stop timeout is for finishing owner requests.
+        self.assertIn('--signal=SIGKILL augmentagent.service', self.run_check(wedged=True))
 
     def test_leaves_a_daemon_that_is_still_logging(self):
         self.assertNotIn('restart', self.run_check(log_age=60))

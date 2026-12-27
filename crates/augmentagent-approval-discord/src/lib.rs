@@ -17,11 +17,13 @@ pub mod conversation;
 pub mod conversation_card;
 pub mod interaction;
 pub mod owner_text;
+pub mod owner_work;
 #[cfg(test)]
 mod yolo_isolation_tests;
 pub mod voice_bridge;
 pub mod voice_tool;
 mod broker;
+mod catch_up;
 mod crm_cmd;
 mod custom_id;
 mod event_handler;

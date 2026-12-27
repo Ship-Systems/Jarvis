@@ -125,6 +125,8 @@ pub struct WebTurnRunner {
     uploads: Option<PathBuf>,
     /// Where attached documents are kept for signing; `None` keeps none.
     signing: Option<web_attachments::Signing>,
+    /// A deploy waits for the turns counted here.
+    pub(crate) work: augmentagent_approval_discord::owner_work::OwnerWork,
 }
 
 impl WebTurnRunner {
@@ -175,6 +177,7 @@ impl WebTurnRunner {
             cancels: Mutex::default(),
             uploads,
             signing,
+            work: augmentagent_approval_discord::owner_work::owner_work().clone(),
         })
     }
 
@@ -199,6 +202,9 @@ impl WebTurnRunner {
         attachment_ids: &[String],
         full_mode: bool,
     ) -> WebChatResult<WebSubmitted> {
+        let Some(work) = self.work.admit() else {
+            return Err(augmentagent_store::web_chat::WebChatError::Restarting);
+        };
         if !attachment_ids.is_empty() {
             if let Ok(turn) = self.store.web_turn(turn_id) {
                 if turn.thread_id != thread_id {
@@ -217,6 +223,7 @@ impl WebTurnRunner {
             let (thread_id, turn_id, text) =
                 (thread_id.to_string(), turn_id.to_string(), text.to_string());
             tokio::spawn(async move {
+                let _work = work;
                 runner
                     .run(&thread_id, &turn_id, &text, attachments, token, full_mode)
                     .await

@@ -419,6 +419,19 @@ impl Store {
         Ok(())
     }
 
+    /// Whether an owner turn claimed since `since_ms`, on any surface, is
+    /// still being answered. Earlier rows belong to a process that is gone.
+    pub fn owner_turn_pending_since(&self, since_ms: i64) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM surface_native_turns
+                 WHERE status = 'pending' AND created_at_ms >= ?1)",
+                [since_ms],
+                |row| row.get(0),
+            )
+        })
+    }
+
     /// Where a claimed turn stands, `None` when it was never claimed.
     pub fn surface_turn_state(
         &self,
@@ -1175,6 +1188,7 @@ impl Store {
         crate::chat_metrics::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
         crate::web_chat::migrate(conn)?;
+        crate::discord_receipts::migrate(conn)?;
         // #2873 — the dashboard notifications inbox.
         crate::web_notifications::migrate(conn)?;
         // #1287 — live listener health reported by interactive surfaces.
