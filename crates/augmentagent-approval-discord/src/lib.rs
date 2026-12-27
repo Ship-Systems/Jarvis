@@ -18,6 +18,7 @@ pub mod conversation_card;
 pub mod interaction;
 pub mod owner_text;
 pub mod owner_work;
+pub mod turn_queue;
 #[cfg(test)]
 mod yolo_isolation_tests;
 pub mod voice_bridge;
