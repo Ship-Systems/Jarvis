@@ -292,3 +292,76 @@ async fn linkedin_backfill_indexing_is_bounded_and_cancellable() {
         }
     }
 }
+
+// ---- #2503 thread links ---------------------------------------------------
+
+const ME: &str = "urn:li:fsd_profile:ME";
+const LINK: &str = "https://www.linkedin.com/messaging/thread/2-synthetic%3D%3D/?filter=unread";
+const URN: &str = "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-synthetic==)";
+
+fn archive() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.db")).unwrap();
+    store.with_conn(|c| {
+        for (account, conversation, urn, name) in [
+            (ME, URN, ME, "Owner"),
+            (ME, URN, "urn:li:fsd_profile:PEER", "Synthetic Person"),
+            (ME, "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-other)", "urn:li:fsd_profile:X", "Somebody Else"),
+            ("urn:li:fsd_profile:OLD", "urn:li:msg_conversation:(urn:li:fsd_profile:OLD,2-synthetic==)", "urn:li:fsd_profile:Y", "Other Account"),
+        ] {
+            c.execute("INSERT INTO linkedin_archive_participants(account,conversation,urn,name,observed_at_ms) VALUES(?1,?2,?3,?4,1)",
+                [account, conversation, urn, name])?;
+        }
+        Ok(())
+    }).unwrap();
+    (dir, store)
+}
+
+#[tokio::test]
+async fn a_thread_link_is_read_by_its_conversation_urn() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).respond_with(wiremock::ResponseTemplate::new(401)).mount(&server).await;
+    let reader = augmentagent_channel_linkedin::archive::ArchiveReader::for_test(support::auth(), server.uri()).unwrap();
+    let live = linkedin_archive::thread_output(&reader, LINK, None, 1, true).await;
+    let asked = server.received_requests().await.unwrap()[0].url.to_string();
+    let asked = asked.replace("%3A", ":").replace("%28", "(").replace("%2C", ",").replace("%3D", "=");
+    assert!(asked.contains(&format!("urn:li:msg_conversation:({},2-synthetic==", reader.mailbox())), "{asked}");
+    for other in ["https://example.test/messaging/thread/2-x/", "https://www.linkedin.com/in/person/"] {
+        let error = linkedin_archive::thread_output(&reader, other, None, 1, true).await.unwrap_err().to_string();
+        assert!(error.contains("not a LinkedIn messaging thread link"), "{error}");
+    }
+
+    // The refused session falls back to the names the archive already has.
+    let (_dir, store) = archive();
+    let out = linkedin_archive::thread_or_archive(&store, Some(ME), LINK, true, live).unwrap();
+    let out: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((out["source"].as_str(), out["complete"].as_bool()), (Some("archive"), Some(false)));
+    assert_eq!(out["conversation"]["urn"], URN);
+    let people = out["conversation"]["participants"].as_array().unwrap();
+    assert_eq!(people.len(), 2, "only this thread in this account: {people:?}");
+    assert_eq!((people[1]["name"].as_str(), people[1]["profile_url"].as_str()),
+        (Some("Synthetic Person"), Some("https://www.linkedin.com/in/PEER")));
+}
+
+#[test]
+fn a_refused_session_says_to_reconnect_and_whether_the_archive_knows_the_thread() {
+    use augmentagent_channel_linkedin::archive::ArchiveError;
+    let (_dir, store) = archive();
+    for refused in [ArchiveError::Auth, ArchiveError::Redirect] {
+        let text = linkedin_archive::thread_or_archive(&store, Some(ME), URN, false, Err(refused.into())).unwrap();
+        assert!(text.contains("linkedin login") && text.contains("Synthetic Person"), "{text}");
+        assert!(!text.contains("Owner") && !text.contains("Somebody") && !text.contains("Other Account"), "{text}");
+    }
+    for unknown in ["https://www.linkedin.com/messaging/thread/2-unknown/", "https://www.linkedin.com/messaging/thread/synthetic==/"] {
+        let error = linkedin_archive::thread_or_archive(&store, Some(ME), unknown, true, Err(ArchiveError::Redirect.into()))
+            .unwrap_err().to_string();
+        assert!(error.contains("linkedin login") && error.contains("does not have this thread"), "{error}");
+    }
+    // No saved session at all.
+    let none = linkedin_archive::thread_or_archive(&store, None, LINK, false, Err(anyhow::anyhow!("no credentials"))).unwrap();
+    assert!(none.contains("no credentials"), "{none}");
+    // Anything else is not a session problem, and success is untouched.
+    let error = linkedin_archive::thread_or_archive(&store, Some(ME), LINK, true, Err(ArchiveError::Timeout.into())).unwrap_err();
+    assert_eq!(error.to_string(), ArchiveError::Timeout.to_string());
+    assert_eq!(linkedin_archive::thread_or_archive(&store, Some(ME), LINK, true, Ok("live".into())).unwrap(), "live");
+}

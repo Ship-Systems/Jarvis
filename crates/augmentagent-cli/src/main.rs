@@ -193,6 +193,7 @@ mod imessage_owner;
 mod whatsapp_owner;
 mod imessage_compose;
 mod whatsapp_compose;
+mod whatsapp_cli;
 mod owner_alerts;
 mod latch_notices;
 mod autopr_eval;
@@ -3121,8 +3122,10 @@ enum LinkedinOp {
         #[arg(long, default_value_t = 10)]
         max_pages: usize,
     },
-    /// Read paginated live history, including group and owner messages.
+    /// Read paginated live history, including group and owner messages. With an
+    /// expired session, says who the thread is with from the stored archive.
     Thread {
+        /// Conversation URN, or a linkedin.com/messaging/thread/<id>/ link.
         conversation_urn: String,
         #[arg(long)]
         cursor: Option<String>,
@@ -5934,7 +5937,15 @@ async fn main() -> Result<()> {
                 let (broker, _) = build_broker(&cli, Arc::clone(&store), !apply).await?;
                 run_linkedin_connections_sync(&cli, store, broker, *apply, *full).await
             }
-            op @ (LinkedinOp::RecentDms { .. } | LinkedinOp::Thread { .. }) => {
+            op @ LinkedinOp::Thread { conversation_urn, json, .. } => {
+                let (account, live) = match linkedin_archive::reader() {
+                    Ok(reader) => (Some(reader.mailbox().to_string()), dispatch_linkedin_read(op, &reader).await),
+                    Err(error) => (None, Err(error)),
+                };
+                print!("{}", linkedin_archive::thread_or_archive(&store, account.as_deref(), conversation_urn, *json, live)?);
+                Ok(())
+            }
+            op @ LinkedinOp::RecentDms { .. } => {
                 let reader = linkedin_archive::reader()?;
                 print!("{}", dispatch_linkedin_read(op, &reader).await?);
                 Ok(())
@@ -6172,25 +6183,14 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Whatsapp { op } => match op {
-            WhatsappOp::Login { .. }
-            | WhatsappOp::Status { .. }
-            | WhatsappOp::Devices { .. }
-            | WhatsappOp::Unlink { .. }
-            | WhatsappOp::ListChats { .. }
-            | WhatsappOp::Subscribe { .. }
-            | WhatsappOp::Subscriptions { .. }
-            | WhatsappOp::Unsubscribe { .. }
-            | WhatsappOp::AllowOutbound { .. }
-            | WhatsappOp::DenyOutbound { .. }
-            | WhatsappOp::AllowInbound { .. }
-            | WhatsappOp::DenyInbound { .. }
-            | WhatsappOp::PollOnce { .. } => {
-                unimplemented!("see issue #74 (whatsapp feature PR)")
-            }
             WhatsappOp::Compose(args) => {
                 whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
             }
             WhatsappOp::Outbox { op } => whatsapp_history::outbox_command(&store, &op),
+            op => {
+                println!("{}", whatsapp_cli::run(&store, &op)?);
+                Ok(())
+            }
         },
         Cmd::Journal { op } => match op {
             JournalOp::PollOnce { dry_run } => {
@@ -27700,6 +27700,9 @@ pub(crate) mod test_support {
         }
     }
 }
+
+#[cfg(test)]
+mod whatsapp_cli_tests;
 
 #[cfg(test)]
 mod whatsapp_approval_tests;
