@@ -334,21 +334,15 @@ apply_update() {
   # registered job. The setup scripts use pinned dependency locks. A failed
   # build or restart withholds the stamp so the next updater tick can retry.
   local sidecar need label unit installed
-  for sidecar in browser renderer fetch wa-sidecar; do
+  for sidecar in renderer fetch wa-sidecar; do
     case "$sidecar" in
-      browser) need="${NEEDS_BROWSER_REBUILD:-0}" ;;
       renderer) need="${NEEDS_RENDERER_REBUILD:-0}" ;;
       fetch) need="${NEEDS_FETCH_REBUILD:-0}" ;;
       wa-sidecar) need="${NEEDS_WA_SIDECAR_REBUILD:-0}" ;;
     esac
     [ "$need" -eq 1 ] || continue
-    if [ "$sidecar" = browser ]; then
-      label="com.nolanmak.augmentagent.browser-sidecar"
-      unit="augmentagent-browser-sidecar.service"
-    else
-      label="com.nolanmak.augmentagent.$sidecar"
-      unit="augmentagent-$sidecar.service"
-    fi
+    label="com.nolanmak.augmentagent.$sidecar"
+    unit="augmentagent-$sidecar.service"
     installed=false
     if [ "$(uname -s)" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/$label.plist" ]; then
       installed=true
@@ -362,12 +356,6 @@ apply_update() {
       return 1
     fi
     if [ "$(uname -s)" = Darwin ]; then
-      if [ "$sidecar" = browser ] && [ "${NEEDS_BROWSER_REINSTALL:-0}" -eq 1 ]; then
-        if ! "$REPO_ROOT/target/release/augmentagent" install browser-sidecar >> "$LOG" 2>&1; then
-          log "browser LaunchAgent refresh failed; withholding build stamp"
-          return 1
-        fi
-      fi
       if ! restart_agent "$label"; then RESTART_FAILURES=$((RESTART_FAILURES + 1)); fi
     elif ! restart_unit "$unit"; then
       RESTART_FAILURES=$((RESTART_FAILURES + 1))
@@ -551,8 +539,6 @@ if [ "$LOCAL" = "$REMOTE" ]; then
   NEEDS_RENDERER_REBUILD=1
   NEEDS_FETCH_REBUILD=1
   NEEDS_WA_SIDECAR_REBUILD=1
-  NEEDS_BROWSER_REBUILD=1
-  NEEDS_BROWSER_REINSTALL=1
   apply_update "$LOCAL"
   exit 0
 fi
@@ -608,8 +594,6 @@ if ! git merge-base --is-ancestor "$LOCAL" "$REMOTE"; then
     NEEDS_RENDERER_REBUILD=1
     NEEDS_FETCH_REBUILD=1
     NEEDS_WA_SIDECAR_REBUILD=1
-    NEEDS_BROWSER_REBUILD=1
-    NEEDS_BROWSER_REINSTALL=1
     apply_update "$LOCAL"
     exit 0
   fi
@@ -635,14 +619,6 @@ NEEDS_COMPUTER_REBUILD=0
 NEEDS_RENDERER_REBUILD=0
 NEEDS_FETCH_REBUILD=0
 NEEDS_WA_SIDECAR_REBUILD=0
-NEEDS_BROWSER_REBUILD=0
-NEEDS_BROWSER_REINSTALL=0
-if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(sidecars/browser/|scripts/start-sidecar\.py$|crates/augmentagent-browser-client/src/lib\.rs$|crates/augmentagent-cli/src/installers\.rs$)'; then
-  NEEDS_BROWSER_REBUILD=1
-fi
-if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(scripts/start-sidecar\.py$|crates/augmentagent-browser-client/src/lib\.rs$|crates/augmentagent-cli/src/installers\.rs$)'; then
-  NEEDS_BROWSER_REINSTALL=1
-fi
 if printf '%s\n' "$CHANGED_FILES" | grep -qE '^(sidecars/renderer/|scripts/start-sidecar\.py$)'; then
   NEEDS_RENDERER_REBUILD=1
 fi

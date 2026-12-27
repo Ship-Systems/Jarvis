@@ -18,7 +18,6 @@
 //!   augmentagent-tone-refresh.timer          -- tone-mirror refresh schedule
 //!   augmentagent-crm-tags.service            -- CRM contact tags oneshot (#2793)
 //!   augmentagent-crm-tags.timer              -- CRM contact tags nightly schedule
-//!   augmentagent-browser-sidecar.service     -- headless-browser sidecar
 //!   augmentagent-tenant-<name>.service       -- per-tenant daemon (multi-tenant)
 //!
 //! `--unit all` resolves dynamically via
@@ -69,7 +68,7 @@ impl ServiceOp {
 ///
 /// `unit` is the user-facing alias. `all` expands to every installed
 /// `augmentagent*` unit; bare friendly names (`daemon`, `dashboard`, `updater`,
-/// `digest`, `wiki-sync`, `finance-sync`, `tone-refresh`, `crm-tags`, `browser-sidecar`, `tenant:<name>`) are mapped to
+/// `digest`, `wiki-sync`, `finance-sync`, `tone-refresh`, `crm-tags`, `tenant:<name>`) are mapped to
 /// the concrete service/timer pair. Anything containing a `.` is forwarded
 /// verbatim so power users can target a specific unit file.
 pub async fn run_service(op: ServiceOp, unit: &str, json: bool) -> Result<()> {
@@ -81,7 +80,7 @@ pub async fn run_service(op: ServiceOp, unit: &str, json: bool) -> Result<()> {
         anyhow::bail!(
             "no augmentagent units matched `--unit {unit}` (try `--unit all` or \
              one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, crm-tags, \
-             browser-sidecar, tenant:<name>)"
+             tenant:<name>)"
         );
     }
 
@@ -170,7 +169,6 @@ fn resolve_alias(unit: &str) -> Vec<String> {
             "augmentagent-crm-tags.timer".into(),
             "augmentagent-crm-tags.service".into(),
         ],
-        "browser-sidecar" | "browser" => vec!["augmentagent-browser-sidecar.service".into()],
         // Bare `augmentagent-foo` → `augmentagent-foo.service` (best-effort).
         other if other.starts_with("augmentagent-") || other.starts_with("augmentagent.") => {
             vec![format!("{other}.service")]
@@ -292,7 +290,7 @@ mod launchd {
             anyhow::bail!(
                 "no augmentagent launchd agents matched `--unit {unit}` (try `--unit all` or \
                  one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, crm-tags, \
-                 crm-score, browser-sidecar, tenant:<name>)"
+                 crm-score, tenant:<name>)"
             );
         }
         if matches!(op, ServiceOp::Status) {
@@ -593,10 +591,18 @@ mod tests {
     }
 
     #[test]
+    fn browser_sidecar_alias_is_retired() {
+        // The Playwright browser sidecar is gone: browser work goes through
+        // TabAgent in the owner's Chrome, which Jarvis never starts or stops.
+        assert!(resolve_alias("browser-sidecar").is_empty());
+        assert!(resolve_alias("browser").is_empty());
+    }
+
+    #[test]
     fn alias_passthrough_with_extension() {
         assert_eq!(
-            resolve_alias("augmentagent-browser-sidecar.service"),
-            vec!["augmentagent-browser-sidecar.service"]
+            resolve_alias("augmentagent-renderer.service"),
+            vec!["augmentagent-renderer.service"]
         );
         // Even non-augmentagent units pass through; the user asked for it.
         assert_eq!(resolve_alias("nginx.service"), vec!["nginx.service"]);

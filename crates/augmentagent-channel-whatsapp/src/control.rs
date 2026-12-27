@@ -57,7 +57,9 @@ use augmentagent_store::{
 use augmentagent_store::approval_cards::{
     ActionRefMatch, ApprovalCardPointer, ApprovalCardState, MIN_ACTION_REF_LEN,
 };
+use augmentagent_store::schedule_notices::{ScheduleNotice, ScheduleNoticeState};
 use sha2::{Digest, Sha256};
+use augmentagent_phone::Clock;
 
 use crate::api::WaClient;
 use crate::channel::control_enabled;
@@ -322,6 +324,8 @@ pub struct WhatsappControlSurface {
     config: WhatsappControlConfig,
     action_handler: Option<Arc<dyn ApprovalActionHandler>>,
     query_handler: Option<Arc<dyn QueryHandler>>,
+    /// Wiki root for `ATTACH:` files in answers; none means text only.
+    answer_wiki_root: Option<std::path::PathBuf>,
     turns: TurnScheduler,
     phone: Option<Arc<crate::phone::PhoneControl>>,
     linked_owner: Option<crate::Jid>,
@@ -343,8 +347,16 @@ impl WhatsappControlSurface {
             query_handler,
             turns: TurnScheduler::default(),
             phone: None,
+            answer_wiki_root: None,
             linked_owner: None,
         }
+    }
+
+    /// Let answers attach files from `wiki_root` (`ATTACH:` markers), sent
+    /// as uploads after the text.
+    pub fn with_answer_files(mut self, wiki_root: std::path::PathBuf) -> Self {
+        self.answer_wiki_root = Some(wiki_root);
+        self
     }
 
     /// Install phone commands using the authenticated linked-device identity.
@@ -537,7 +549,114 @@ impl WhatsappControlSurface {
         for action_id in &action_ids {
             self.redraw_own(action_id, "reconcile").await;
         }
-        action_ids.len()
+        action_ids.len() + self.reconcile_schedule_notices().await
+    }
+
+    /// The control chat as a notice conversation (same identity the card
+    /// pointers use).
+    fn notice_conversation(&self) -> Option<SurfaceConversationRef> {
+        let account = SurfaceAccountRef::new(Self::platform(), "control").ok()?;
+        SurfaceConversationRef::new(account, self.config.control_chat_jid.clone(), None).ok()
+    }
+
+    /// The newest card shown for `action_id` in the control chat, which the
+    /// notice quotes so the owner sees which draft is scheduled.
+    fn draft_card_message(&self, action_id: &str) -> Option<String> {
+        self.store
+            .approval_cards_for_action(&Self::platform(), action_id)
+            .ok()?
+            .into_iter()
+            .filter(|card| {
+                card.state != ApprovalCardState::Replaced
+                    && card.message.conversation().conversation_id() == self.config.control_chat_jid
+            })
+            .max_by_key(|card| card.posted_at_ms)
+            .map(|card| card.message.message_id().to_string())
+    }
+
+    /// One keyed send to the control chat. The delivery key makes a retried
+    /// post idempotent at the sidecar; `reply_to` quotes an earlier message.
+    async fn send_keyed(&self, key: &str, text: &str, reply_to: Option<&str>) -> Result<String, ApprovalError> {
+        let jid = self.config.control_chat_jid.clone();
+        self.check_send_gate(&jid).map_err(ApprovalError::Discord)?;
+        let sent = match reply_to {
+            Some(quoted) => self.client.send_text_reply(&jid, &jid, key, text, quoted).await,
+            None => self.client.send_text_with_key(&jid, &jid, key, text).await,
+        };
+        let id = sent.map_err(|e| ApprovalError::Discord(format!("wa send_text: {e}")))?;
+        if id.trim().is_empty() {
+            return Err(ApprovalError::Discord("wa send_text returned an empty message ID".into()));
+        }
+        Ok(id)
+    }
+
+    /// Post the notice `notice` owes and record its pointer. A failure leaves
+    /// it owed for the next sweep.
+    async fn post_owed_notice(&self, notice: &ScheduleNotice) -> Result<(), ApprovalError> {
+        let text = render_scheduled_notice(&notice.action_id, &notice.to_display, &notice.sends_at_local);
+        let key = format!(
+            "notice:{}:{}",
+            notice.action_id,
+            &Self::draft_digest(&notice.sends_at_local)[..16]
+        );
+        let quoted = self.draft_card_message(&notice.action_id);
+        let message_id = self.send_keyed(&key, &text, quoted.as_deref()).await?;
+        self.store
+            .mark_schedule_notice_posted(&notice.conversation, &notice.action_id, &message_id)
+            .map_err(|e| ApprovalError::Discord(format!("wa scheduled notice record: {e}")))
+    }
+
+    /// Post owed notices and tell the owner, once, when a scheduled action
+    /// left `scheduled`. Returns how many notices changed.
+    pub async fn reconcile_schedule_notices(&self) -> usize {
+        let open = match self.store.open_schedule_notices(&Self::platform()) {
+            Ok(open) => open,
+            Err(e) => {
+                warn!("whatsapp scheduled notices: could not read notices: {e}");
+                return 0;
+            }
+        };
+        let mut changed = 0;
+        for open in open {
+            let notice = open.notice;
+            if notice.conversation.conversation_id() != self.config.control_chat_jid {
+                continue;
+            }
+            let status = open.action_status.unwrap_or_else(|| "gone".into());
+            match (notice.state, status.as_str()) {
+                (ScheduleNoticeState::Pending, "scheduled") => match self.post_owed_notice(&notice).await {
+                    Ok(()) => changed += 1,
+                    Err(e) => warn!(action_id = %notice.action_id, "whatsapp scheduled notice still owed: {e}"),
+                },
+                // Never posted and no longer scheduled: there is nothing to
+                // correct in the chat.
+                (ScheduleNoticeState::Pending, _) => {
+                    if let Err(e) = self.store.mark_schedule_notice_shown(
+                        &notice.conversation, &notice.action_id, &status, ScheduleNoticeState::Settled,
+                    ) {
+                        warn!(action_id = %notice.action_id, "whatsapp scheduled notice: could not settle: {e}");
+                    }
+                }
+                // `sending` is in flight: wait for where it lands.
+                (_, "sending") | (ScheduleNoticeState::Live, "scheduled") | (ScheduleNoticeState::Settled, _) => {}
+                (ScheduleNoticeState::Live, _) => {
+                    let key = format!("notice-status:{}:{status}", notice.action_id);
+                    let text = render_schedule_status(&notice.action_id, &status);
+                    match self.send_keyed(&key, &text, notice.message_id.as_deref()).await {
+                        Ok(_) => {
+                            changed += 1;
+                            if let Err(e) = self.store.mark_schedule_notice_shown(
+                                &notice.conversation, &notice.action_id, &status, ScheduleNoticeState::Settled,
+                            ) {
+                                warn!(action_id = %notice.action_id, "whatsapp scheduled notice: could not mark status: {e}");
+                            }
+                        }
+                        Err(e) => warn!(action_id = %notice.action_id, "whatsapp scheduled notice update failed: {e}"),
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Handle one inbound message from the control chat. No-op (returns
@@ -918,12 +1037,27 @@ impl WhatsappControlSurface {
                             if !answer.is_empty() { answer.push_str("\n\n"); }
                             answer.push_str(footer);
                         }
-                        for chunk in chunk_for_whatsapp(&answer) {
-                            if !self.binding_is_current(binding_revision) { break; }
-                            if let Err(e) = self.send_admitted_to_control(binding_revision, &chunk).await {
-                                warn!("control: query answer send failed: {e}");
-                                break;
-                            }
+                        // Every part is queued before the first send, so a
+                        // restart resumes the rest without a new model turn.
+                        if !self.binding_is_current(binding_revision) {
+                            prepared.cleanup().await;
+                            return Ok(true);
+                        }
+                        let (text, files) = augmentagent_approval_discord::prepare_answer_files(
+                            &answer, self.answer_wiki_root.as_deref(),
+                        ).await;
+                        let parts = chunk_for_whatsapp(&text)
+                            .into_iter()
+                            .map(crate::answer_outbox::AnswerPart::Text)
+                            .chain(files.into_iter().map(|file| crate::answer_outbox::AnswerPart::File {
+                                mime_type: mime_for(&file.name).into(),
+                                name: file.name,
+                                bytes: file.bytes,
+                            }));
+                        if let Err(e) = self.enqueue_answer(msg, parts) {
+                            warn!("control: query answer queue failed: {e}");
+                        } else if let Err(e) = self.drain_answers(msg).await {
+                            warn!("control: query answer delivery remains pending: {e}");
                         }
                     }
                     Err(e) => {
@@ -936,6 +1070,38 @@ impl WhatsappControlSurface {
                 Ok(true)
             }
         }
+    }
+
+    fn answer_conversation(&self, msg: &WaMessage) -> anyhow::Result<SurfaceConversationRef> {
+        let number = msg.chat.user();
+        anyhow::ensure!(!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()), "invalid WhatsApp control chat");
+        let account = SurfaceAccountRef::new(SurfacePlatform::new("whatsapp")?, format!("device:{number}"))?;
+        Ok(SurfaceConversationRef::new(account, msg.chat.bare(), None)?)
+    }
+
+    fn enqueue_answer(
+        &self,
+        msg: &WaMessage,
+        parts: impl IntoIterator<Item = crate::answer_outbox::AnswerPart>,
+    ) -> anyhow::Result<()> {
+        self.check_send_gate(&msg.chat.bare()).map_err(anyhow::Error::msg)?;
+        crate::answer_outbox::enqueue_answer(
+            &self.store,
+            &self.answer_conversation(msg)?,
+            &msg.stable_id(),
+            parts,
+            Some(msg.id.as_str()).filter(|id| !id.is_empty()),
+            augmentagent_phone::SystemClock.now_ms(),
+        )
+    }
+
+    async fn drain_answers(&self, msg: &WaMessage) -> anyhow::Result<()> {
+        let conversation = self.answer_conversation(msg)?;
+        let transport = crate::answer_outbox::WhatsappTransport::new(self.client.clone(), self.store.clone());
+        while crate::answer_outbox::deliver_next(
+            &self.store, conversation.account(), &transport, augmentagent_phone::SystemClock.now_ms(),
+        ).await? {}
+        Ok(())
     }
 
     async fn resolve_card(
@@ -1130,6 +1296,28 @@ impl ApprovalBroker for WhatsappControlSurface {
         self.post_card(None, action_id, email, draft).await
     }
 
+    /// Records the notice before sending, so a failed post is repaired by
+    /// the next reconcile. The pointer lives in the notice table, not in the
+    /// action's Discord notice columns, so `None` is returned.
+    async fn post_scheduled_notice(
+        &self,
+        action_id: &str,
+        _email: &Email,
+        sends_at_local: &str,
+        _sends_at_ms: i64,
+        to_display: &str,
+    ) -> Result<Option<(u64, u64)>, ApprovalError> {
+        let conversation = self.notice_conversation()
+            .ok_or_else(|| ApprovalError::Discord("wa scheduled notice: invalid control chat".into()))?;
+        let notice = self.store
+            .arm_schedule_notice(&conversation, action_id, sends_at_local, to_display)
+            .map_err(|e| ApprovalError::Discord(format!("wa scheduled notice record: {e}")))?;
+        if notice.state == ScheduleNoticeState::Pending {
+            self.post_owed_notice(&notice).await?;
+        }
+        Ok(None)
+    }
+
     async fn post_flag_notice(
         &self,
         email: &Email,
@@ -1152,6 +1340,7 @@ impl ApprovalCardSurface for WhatsappControlSurface {
 
     async fn redraw_cards(&self, action_id: &str, origin: &str) {
         self.redraw_own(action_id, origin).await;
+        self.reconcile_schedule_notices().await;
     }
 }
 
@@ -1215,6 +1404,29 @@ pub fn chunk_for_whatsapp(s: &str) -> Vec<String> {
     out
 }
 
+fn render_scheduled_notice(action_id: &str, to_display: &str, sends_at_local: &str) -> String {
+    let reference: String = action_id.chars().take(6).collect();
+    format!(
+        "*Scheduled send* — to {}\nSends {}.\n\
+         sendnow {reference} · requeue {reference} · cancel {reference} · reschedule {reference} <when>",
+        truncate(to_display, 120),
+        truncate(sends_at_local, 120),
+    )
+}
+
+fn render_schedule_status(action_id: &str, status: &str) -> String {
+    let reference: String = action_id.chars().take(6).collect();
+    let outcome = match status {
+        "sent" => "sent",
+        "pending" => "back in the queue, not scheduled",
+        "rejected" => "cancelled, nothing was sent",
+        "error" => "failed to send",
+        "gone" => "no longer exists",
+        other => other,
+    };
+    format!("> *Scheduled send status* — #{reference}: {outcome}.")
+}
+
 fn format_refs(action_ids: &[String]) -> String {
     action_ids.iter().map(|id| format!("#{}", id.chars().take(6).collect::<String>()))
         .collect::<Vec<_>>().join(", ")
@@ -1230,6 +1442,21 @@ fn render_card(email: &Email, draft: &str, action_id: &str) -> String {
         email.body,
         action_id.chars().take(6).collect::<String>()
     )
+}
+
+/// The MIME type a file part is sent as: images as images, PDFs and text
+/// by type, anything else as a generic document.
+fn mime_for(name: &str) -> &'static str {
+    match name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("pdf") => "application/pdf",
+        Some("md" | "txt") => "text/plain",
+        Some("csv") => "text/csv",
+        _ => "application/octet-stream",
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {

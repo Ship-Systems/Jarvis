@@ -15,8 +15,9 @@ class ContractTests(unittest.TestCase):
    self.assertEqual(done.returncode,0,done.stderr)
    rows=[json.loads(line) for line in calls.read_text().splitlines()]
    self.assertEqual(len(rows),2,rows)
-   self.assertTrue(all(row[:3]==['test','-p','augmentagent-cli'] for row in rows))
-   self.assertIn('--bin',rows[0]);self.assertIn('--test-threads=1',rows[0])
+   self.assertEqual(rows[0][:4],['nextest','run','-p','augmentagent-cli'])
+   self.assertIn('--bin',rows[0]);self.assertNotIn('--test-threads=1',rows[0])
+   self.assertEqual(rows[1][:3],['test','-p','augmentagent-cli'])
    self.assertEqual({rows[1][i+1] for i,a in enumerate(rows[1]) if a=='--test'},
                     {'autoship_commands_cli','autoship_resolution_cli','autoship_submit_cli','env_key_snapshot_cli'})
  def fixture(self,root,body='printf ok',matrix=None):
@@ -374,12 +375,12 @@ class ContractTests(unittest.TestCase):
     self.assertIn('github.ref',policy['group'],where)
     groups.add((source.name if 'github.workflow' in policy['group'] else '')+policy['group']);seen[where]=job.get('needs')
   self.assertEqual(set(seen),{'macos.yml:channels-macos','macos.yml:platform-macos','rust.yml:macos-check','rust-cache.yml:warm',
-   'dashboard-sessions.yml:sessions-macos','model-router.yml:installer-macos','browser-sidecar.yml:synthetic-page-macos','computer-use.yml:browser-macos'})
+   'dashboard-sessions.yml:sessions-macos','model-router.yml:installer-macos','computer-use.yml:browser-macos'})
   # One group per workflow-level policy and one per batched job: no two
   # different macOS jobs replace each other's waiting run.
-  self.assertEqual(len(groups),7)
+  self.assertEqual(len(groups),6)
   self.assertEqual({k:v for k,v in seen.items() if v},{'dashboard-sessions.yml:sessions-macos':['sessions'],'model-router.yml:installer-macos':['installer','mac-paths'],
-   'browser-sidecar.yml:synthetic-page-macos':['synthetic-page'],'computer-use.yml:browser-macos':['browser']})
+   'computer-use.yml:browser-macos':['browser']})
   # A new macOS job cannot enter a contract workflow unbatched.
   with tempfile.TemporaryDirectory() as d:
    root=Path(d);shutil.copytree(ROOT/'.github/workflows',root/'.github/workflows');(root/'scripts').mkdir()
@@ -387,13 +388,13 @@ class ContractTests(unittest.TestCase):
    target=root/'.github/workflows/privacy.yml';target.write_text(target.read_text().rstrip()+'\n  extra-macos:\n    runs-on: macos-latest\n    steps:\n      - run: "true"\n')
    with self.assertRaisesRegex(ValueError,'macOS batching policy'):sync.generate(root)
 
-class RetiringBrowserSidecar(unittest.TestCase):
- def test_browser_sidecar_is_not_pr_validation(self):
-  # #3513 deletes the workflow; ci-targeted unions the base contract, so the
-  # base must stop requiring it first or that PR waits forever.
-  c=json.loads((ROOT/'scripts/ci-contract.json').read_text())
-  self.assertEqual(c['workflows']['.github/workflows/browser-sidecar.yml']['role'],'excluded')
-  self.assertFalse([k for k in c['commands'] if k.startswith('browser-sidecar/')])
+class RetiredBrowserStack(unittest.TestCase):
+ def test_ci_no_longer_builds_the_playwright_browser_sidecar(self):
+  # Retired: browser work goes through TabAgent in the owner's Chrome.
+  self.assertFalse((ROOT/'.github/workflows/browser-sidecar.yml').exists())
+  raw=(ROOT/'scripts/ci-contract.json').read_text()
+  for needle in ('sidecars/browser','augmentagent-browser-client','browser-sidecar/'):
+   self.assertNotIn(needle,raw,needle)
 
 def load_sync(name):
  syncspec=importlib.util.spec_from_file_location(name,ROOT/'scripts/ci-contract-sync.py');sync=importlib.util.module_from_spec(syncspec);syncspec.loader.exec_module(sync)

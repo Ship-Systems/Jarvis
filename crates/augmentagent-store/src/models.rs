@@ -35,6 +35,63 @@ pub struct Email {
     pub kind: String,
 }
 
+impl Email {
+    /// The transport sender identifier for channels whose sender is persisted
+    /// outside the usual display-name field.
+    pub fn channel_sender(&self) -> Option<(&'static str, String)> {
+        match self.platform.as_str() {
+            "whatsapp" => self
+                .from
+                .strip_suffix('>')
+                .and_then(|from| from.rsplit_once("<whatsapp:"))
+                .map(|(_, jid)| ("whatsapp", jid.to_string())),
+            "imessage" => self
+                .thread_id
+                .as_deref()
+                .and_then(|thread_id| thread_id.strip_prefix("imessage:"))
+                .map(|identifier| ("imessage", identifier.to_string())),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn email(platform: &str, from: &str, thread_id: Option<&str>) -> Email {
+        Email {
+            message_id: "message".into(),
+            thread_id: thread_id.map(str::to_string),
+            from: from.into(),
+            to: String::new(),
+            cc: String::new(),
+            attachments: Vec::new(),
+            subject: String::new(),
+            body: String::new(),
+            date: String::new(),
+            account_entity_id: None,
+            platform: platform.into(),
+            kind: "dm".into(),
+        }
+    }
+
+    #[test]
+    fn channel_sender_parses_whatsapp_from_and_imessage_thread() {
+        assert_eq!(
+            email("whatsapp", "Sender <whatsapp:15551234567:12@s.whatsapp.net>", None)
+                .channel_sender(),
+            Some(("whatsapp", "15551234567:12@s.whatsapp.net".into()))
+        );
+        assert_eq!(
+            email("imessage", "Display name", Some("imessage:+15551234567"))
+                .channel_sender(),
+            Some(("imessage", "+15551234567".into()))
+        );
+        assert_eq!(email("gmail", "person@example.com", None).channel_sender(), None);
+    }
+}
+
 /// #1721 — whether a stored chat row's conversation is a group or a 1:1, as
 /// the source adapter positively stated it. A row an adapter could not
 /// classify carries no value, and the teammate-coverage rule (#1700) then

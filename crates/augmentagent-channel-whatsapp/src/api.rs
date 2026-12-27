@@ -1,7 +1,7 @@
 //! JSON-RPC client over a Unix domain socket talking to the whatsmeow Go
 //! sidecar (`augmentagent-wa-sidecar`).
 //!
-//! ## Wire protocol (mirrors `sidecars/browser/sidecar.py` §6 NDJSON/UDS)
+//! ## Wire protocol (the NDJSON/UDS protocol of the retired browser sidecar, #75 §6)
 //!
 //! The sidecar listens on `${XDG_RUNTIME_DIR}/augmentagent/wa.sock`. Two
 //! frame families share the single connection, one JSON object per line

@@ -1289,6 +1289,8 @@ async fn full_mode_turns_keep_the_owner_tool_surface_and_tag_the_browser_run() {
         "newsletter tools match the normal turn");
     assert_eq!(env(web_full, "TABAGENT_RUN_ID").as_deref(), Some("web:turn"),
         "the dashboard live view finds the run by this tag");
+    assert_eq!(env(web_full, "AUGMENTAGENT_ORIGIN_SESSION").as_deref(), Some("web:thread:turn"),
+        "a card the web turn creates is linked back to that turn");
     assert_eq!(env(full, "TABAGENT_RUN_ID").as_deref(), Some("discord:10"),
         "the Discord live status and turn page find the run by its message id (#3091)");
 }

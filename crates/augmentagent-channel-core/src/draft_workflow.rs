@@ -6,7 +6,10 @@ use crate::{
     draft_evidence::{self, EvidenceOutcome, StepKind},
     Reasoner,
 };
-use augmentagent_store::{Email, Store};
+use anyhow::Context;
+use augmentagent_store::{ActionStatus, Email, Store};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::Path;
@@ -292,15 +295,20 @@ async fn prepare_at(
     // Every messaging drafter passes through here, so this is the one place
     // that reads links for all channels.
     // Inbound trust D13/G2: Jarvis opens links only from senders ranked
-    // bulk or above on the classified platforms.
+    // bulk or above on the classified platforms, and (#2761) only from a
+    // sender that is a KnownContact in the address book.
     let may_fetch = !augmentagent_trust::classified(&email.platform)
         || augmentagent_trust::gate::level_of(store, &email.platform, &email.message_id)
             >= augmentagent_trust::Level::Bulk;
-    context.linked_pages = if may_fetch {
-        crate::link_context::prompt_block(&email.body).await
-    } else {
-        String::new()
-    };
+    if let Some((channel, sender)) = email.channel_sender().filter(|_| may_fetch) {
+        if let crate::known_contact::ContactStatus::Known(contact) =
+            crate::known_contact::known_contact(channel, &sender, store)
+        {
+            context.linked_pages = crate::link_context::read(&contact, &email.body, &email.message_id)
+                .await
+                .excerpt_block;
+        }
+    }
     if context.enabled {
         context.receipt_id = store.save_draft_context_receipt(
             &email.message_id,
@@ -408,9 +416,31 @@ pub enum EditResponse {
     Revised(String),
     /// The instruction refers to something the model was not given.
     NeedsContext(String),
+    /// One guarded calendar-event write to stage for approval.
+    ProposeEvent(ProposedEvent),
+}
+
+/// The machine payload the staged card carries. `approve_gcal` parses that
+/// body as `augmentagent_channel_calendar::EventDraft`, which this crate
+/// cannot name (calendar depends on channel-core, not the other way round),
+/// so the field names and types here are that type's one-off subset — its
+/// `recurrence`/`time_zone` default when absent. `channel-calendar`'s
+/// `tests/revise_proposal_payload.rs` fails if the two ever drift apart.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposedEvent {
+    pub summary: String,
+    pub start_datetime: String,
+    pub duration_minutes: i64,
+    pub attendees: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub create_meeting_room: bool,
 }
 
 const NEEDS_CONTEXT: &str = "NEEDS_CONTEXT:";
+const PROPOSE_EVENT: &str = "PROPOSE_EVENT:";
 
 /// Plain text, like every other draft call: a JSON wrapper would make the
 /// model escape the whole draft and gain nothing. Only a first line that
@@ -431,6 +461,13 @@ pub fn parse_edit_response(raw: &str) -> anyhow::Result<EditResponse> {
         anyhow::ensure!(!need.is_empty(), "NEEDS_CONTEXT without a need");
         return Ok(EditResponse::NeedsContext(need.to_string()));
     }
+    if first.len() >= PROPOSE_EVENT.len()
+        && first[..PROPOSE_EVENT.len()].eq_ignore_ascii_case(PROPOSE_EVENT)
+    {
+        let payload = first[PROPOSE_EVENT.len()..].trim();
+        anyhow::ensure!(!payload.is_empty(), "PROPOSE_EVENT without a payload");
+        return Ok(EditResponse::ProposeEvent(serde_json::from_str(payload)?));
+    }
     let bare = trimmed.trim_matches('`').trim();
     anyhow::ensure!(!bare.is_empty(), "Revised draft is empty");
     Ok(EditResponse::Revised(trimmed.to_string()))
@@ -440,6 +477,7 @@ const EDIT_CONTRACT: &str = "How to apply this revision:\n\
 - Make the smallest change that satisfies the latest instruction. Keep every sentence the owner did not ask to change word-for-word; \"remove that line\" removes that line and nothing else.\n\
 - Facts the owner states in an instruction are authoritative; use them as written.\n\
 - The conversation and previously verified sources above are all the context you have. If the instruction needs information that is in none of them (for example \"include the meeting link\" when no link appears), do not guess and do not write a draft: reply with exactly one line `NEEDS_CONTEXT: <what to look up>`.\n\
+- Only when the latest owner instruction explicitly asks to create or schedule a meeting, reply with exactly one line `PROPOSE_EVENT: <json>` instead of a draft. The JSON has summary, start_datetime, duration_minutes, attendees, optional description, and optional create_meeting_room. This is the only write you may request.\n\
 - Otherwise reply with only the revised message text.";
 
 /// Sources the original draft's evidence check actually read, re-read now so
@@ -790,6 +828,32 @@ async fn revise_inner(
                 ),
             ))
         }
+        Some(EditResponse::ProposeEvent(proposal)) => {
+            let staged_id = stage_event_proposal(store, email, feedback, &proposal)?;
+            if enabled {
+                let mut record = receipt(
+                    &seed,
+                    &empty_evidence(),
+                    StageTimings {
+                        baseline_ms: seed_ms,
+                        recovery_ms: rehydrate_ms + edit_ms,
+                    },
+                );
+                merge(&mut record, extra("staged", None));
+                merge(&mut record, json!({"staged_writes": [staged_id.clone()]}));
+                let id = store.save_draft_context_receipt(&email.message_id, &record)?;
+                anyhow::ensure!(
+                    store.attach_draft_context_receipt(&id, action_id)?,
+                    "Could not attach revision evidence receipt"
+                );
+            }
+            // The write is staged, but this revision produced no new draft
+            // text, and the draft is the only value this seam can return. The
+            // caller surfaces the message on the card it was revising.
+            anyhow::bail!(
+                "no revised draft: calendar event proposal staged for approval as action {staged_id}; approve it, then Revise again to add its link"
+            )
+        }
         Some(EditResponse::NeedsContext(need)) => {
             let request = json!({"operation":"revise","previous_draft":previous,"prior_owner_instructions":prior_feedback,"latest_owner_instruction":feedback,"needed_information":need}).to_string();
             let (draft, evidence_ms, redraft_ms, mode) = needs_context_redraft(
@@ -853,6 +917,172 @@ async fn revise_inner(
             );
             Ok(draft)
         }
+    }
+}
+
+fn stage_event_proposal(
+    store: &Store,
+    email: &Email,
+    feedback: &str,
+    proposal: &ProposedEvent,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(email.platform == "gmail", "proposal guard: card platform must be gmail");
+    let instruction = feedback.to_ascii_lowercase();
+    anyhow::ensure!(
+        (instruction.contains("create") || instruction.contains("schedule"))
+            && (instruction.contains("meeting") || instruction.contains("call") || instruction.contains("event")),
+        "proposal guard: latest instruction must explicitly create or schedule a meeting"
+    );
+    let entity_id = email
+        .account_entity_id
+        .as_deref()
+        .context("proposal guard: email account_entity_id is required")?;
+    let account = store
+        .get_active_gmail_accounts()?
+        .into_iter()
+        .find(|account| account.entity_id == entity_id)
+        .context("proposal guard: no matching active Gmail account")?;
+    let start = DateTime::parse_from_rfc3339(&proposal.start_datetime)
+        .context("proposal guard: start_datetime must be RFC3339 with offset")?
+        .with_timezone(&Utc);
+    let now = Utc::now();
+    anyhow::ensure!(
+        start >= now - ChronoDuration::minutes(5) && start <= now + ChronoDuration::days(90),
+        "proposal guard: start_datetime must be between five minutes ago and 90 days from now"
+    );
+    anyhow::ensure!(
+        (5..=480).contains(&proposal.duration_minutes),
+        "proposal guard: duration_minutes must be between 5 and 480"
+    );
+    anyhow::ensure!(
+        !proposal.summary.trim().is_empty() && proposal.summary.chars().count() <= 200,
+        "proposal guard: summary must be non-empty and at most 200 characters"
+    );
+    anyhow::ensure!(
+        proposal.description.as_ref().is_none_or(|value| value.chars().count() <= 2000),
+        "proposal guard: description must be at most 2000 characters"
+    );
+    anyhow::ensure!(proposal.attendees.len() <= 10, "proposal guard: at most 10 attendees");
+    let thread_addresses = [email.from.as_str(), email.to.as_str(), email.cc.as_str()]
+        .into_iter()
+        .flat_map(|field| field.split(','))
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+    for attendee in &proposal.attendees {
+        anyhow::ensure!(is_bare_address(attendee), "proposal guard: attendee is not a bare address");
+        anyhow::ensure!(
+            thread_addresses.iter().any(|address| address == &attendee.to_ascii_lowercase()),
+            "proposal guard: attendee is not present on the card email"
+        );
+    }
+
+    let payload = serde_json::to_string(proposal)?;
+    let message_id = format!("gcal-create:{}", uuid::Uuid::new_v4());
+    let inbound = Email {
+        attachments: Vec::new(),
+        to: String::new(),
+        cc: String::new(),
+        message_id: message_id.clone(),
+        thread_id: None,
+        from: account.email.clone(),
+        subject: format!("Create event: {}", proposal.summary),
+        body: payload.clone(),
+        date: proposal.start_datetime.clone(),
+        account_entity_id: Some(account.entity_id),
+        platform: "gcal".into(),
+        kind: "create_event".into(),
+    };
+    let attendees = if proposal.attendees.is_empty() {
+        "(none)".to_string()
+    } else {
+        proposal.attendees.join(", ")
+    };
+    let human = format!(
+        "Create calendar event (invites go out on Approve):\n• title:     {}\n• when:      {}\n• attendees: {}\n• meet room: {}\n• account:   {}\n",
+        proposal.summary,
+        proposal.start_datetime,
+        attendees,
+        if proposal.create_meeting_room { "yes" } else { "no" },
+        inbound.from,
+    );
+    store.upsert_email(&inbound)?;
+    store
+        .log_action(
+            &message_id,
+            None,
+            &inbound.from,
+            &inbound.subject,
+            Some(&payload),
+            Some(&human),
+            ActionStatus::Pending,
+        )
+        .map_err(Into::into)
+}
+
+fn is_bare_address(address: &str) -> bool {
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !local.contains(char::is_whitespace)
+        && !domain.contains(char::is_whitespace)
+        && !domain.contains('@')
+        && domain.contains('.')
+}
+
+fn append_revision_sources(draft: String, facts: &[crate::draft_evidence::GroundedFact]) -> String {
+    let sources: Vec<String> = facts
+        .iter()
+        .filter_map(|fact| {
+            let ids: Vec<_> = fact
+                .source_ids
+                .iter()
+                .map(|id| id.replace(['\n', '\r'], " ").trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            let text = fact.text.replace(['\n', '\r'], " ").trim().to_string();
+            (!ids.is_empty() && !text.is_empty()).then(|| {
+                format!("{} — {}", ids.join(", "), text.chars().take(240).collect::<String>())
+            })
+        })
+        .take(5)
+        .collect();
+    if sources.is_empty() {
+        return draft;
+    }
+    let (plain, needs) = augmentagent_approval_discord::split_needs_input(&draft);
+    // A revision prompt can include the prior draft, including its card-only
+    // source marker. Replace that marker with the evidence for this revision
+    // so the card cannot render stale sources as part of the reply.
+    let (plain, _) = augmentagent_approval_discord::split_sources(&plain);
+    let marked = augmentagent_approval_discord::append_sources_marker(&plain, &sources);
+    let asks: Vec<_> = needs.into_iter().map(|need| (need.kind, need.text)).collect();
+    augmentagent_approval_discord::append_needs_input_marker(&marked, &asks)
+}
+
+#[cfg(test)]
+mod revision_sources_tests {
+    use super::*;
+    use crate::draft_evidence::GroundedFact;
+
+    #[test]
+    fn revision_sources_replace_prior_card_metadata_and_are_not_sent() {
+        let previous = "Hello.\n\n<!--aa:sources\ncalendar:old — old meeting time\n-->";
+        let draft = append_revision_sources(
+            previous.to_string(),
+            &[GroundedFact {
+                text: "join URL for Tue 10:00 sync".to_string(),
+                source_ids: vec!["calendar:abc123".to_string()],
+            }],
+        );
+
+        let (reply, sources) = augmentagent_approval_discord::split_sources(&draft);
+        assert_eq!(reply, "Hello.");
+        assert_eq!(sources, ["calendar:abc123 — join URL for Tue 10:00 sync"]);
+        assert_eq!(augmentagent_approval_discord::strip_assumes_for_send(&draft), "Hello.");
     }
 }
 
@@ -933,15 +1163,18 @@ async fn needs_context_redraft(
         "Could not attach revision evidence receipt"
     );
     Ok((
-        guard_unsourced_revision(
-            context.guard_draft(raw.trim()),
-            &revision_source_texts(
-                previous,
-                email,
-                &context.seed,
-                &context.evidence,
-                reused_sources,
+        append_revision_sources(
+            guard_unsourced_revision(
+                context.guard_draft(raw.trim()),
+                &revision_source_texts(
+                    previous,
+                    email,
+                    &context.seed,
+                    &context.evidence,
+                    reused_sources,
+                ),
             ),
+            &context.evidence.facts,
         ),
         evidence_ms,
         redraft_ms,
@@ -1001,15 +1234,18 @@ async fn full_redraft(
         "Could not attach revision evidence receipt"
     );
     Ok((
-        guard_unsourced_revision(
-            context.guard_draft(raw.trim()),
-            &revision_source_texts(
-                previous,
-                email,
-                &context.seed,
-                &context.evidence,
-                reused_sources,
+        append_revision_sources(
+            guard_unsourced_revision(
+                context.guard_draft(raw.trim()),
+                &revision_source_texts(
+                    previous,
+                    email,
+                    &context.seed,
+                    &context.evidence,
+                    reused_sources,
+                ),
             ),
+            &context.evidence.facts,
         ),
         evidence_ms,
         redraft_ms,

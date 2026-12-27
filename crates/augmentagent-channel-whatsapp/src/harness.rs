@@ -74,12 +74,14 @@ impl WhatsappTurn {
 pub type ProviderSelection =
     Arc<dyn Fn(&SurfaceConversationRef) -> anyhow::Result<Option<ProviderKind>> + Send + Sync>;
 
+/// The conversation's stored selection (`model set` from WhatsApp writes it
+/// under the conversation's storage key), falling back to the daemon default.
 pub fn default_selection() -> ProviderSelection {
-    Arc::new(|_| {
+    Arc::new(|conversation| {
         augmentagent_channel_core::model_selection::SelectionStore::new(
             augmentagent_channel_core::model_selection::config_path(),
         )
-        .selected(None)
+        .selected(Some(&conversation.storage_key()))
     })
 }
 

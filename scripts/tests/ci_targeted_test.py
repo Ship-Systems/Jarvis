@@ -121,18 +121,60 @@ class Wait(unittest.TestCase):
         self.assertNotIn('.github/workflows/privacy.yml', targeted.required_jobs([head], plan, ci))
         self.assertIn('.github/workflows/privacy.yml', targeted.required_jobs([head, CONTRACT], plan, ci))
 
+    def test_a_workflow_the_pr_deletes_is_not_awaited(self):
+        # A workflow file the PR deletes can never run, so waiting on it
+        # would fail every PR that retires a workflow. Only that workflow is
+        # dropped: the base contract still binds every other one.
+        head = json.loads(json.dumps(CONTRACT))
+        del head['workflows']['.github/workflows/privacy.yml']
+        plan = {'mode': 'targeted', 'changed': ['.github/workflows/privacy.yml']}
+        gone = {'.github/workflows/privacy.yml'}
+        required = targeted.required_jobs([head, CONTRACT], plan, ci, deleted=gone)
+        self.assertNotIn('.github/workflows/privacy.yml', required)
+        self.assertIn('.github/workflows/privacy.yml', targeted.required_jobs([head, CONTRACT], plan, ci))
+
+    def test_deleted_workflows_are_only_workflow_files_missing_from_the_head(self):
+        changed = ['.github/workflows/retired.yml', '.github/workflows/privacy.yml', 'scripts/retired.py']
+        self.assertEqual(targeted.deleted_workflows(changed, ROOT), {'.github/workflows/retired.yml'})
+
     def test_empty_diff_requires_only_unfiltered_workflows(self):
         required = targeted.required_jobs([CONTRACT], {'mode': 'none', 'changed': []}, ci)
         self.assertIn('.github/workflows/privacy.yml', required)
         self.assertNotIn('.github/workflows/rust.yml', required)
         self.assertNotIn('.github/workflows/apple-notes.yml', required)
 
-    def test_cli_runs_binary_tests_single_threaded_like_the_suites(self):
+    def test_cli_binary_tests_run_in_parallel_under_nextest_like_the_suites(self):
+        # Each nextest test is its own process, so tests that touch process
+        # state (env, cwd) no longer need --test-threads=1.
         commands = targeted.test_commands(['augmentagent-cli', 'augmentagent-store'])
         self.assertEqual(commands[0][-2:], ['-p', 'augmentagent-store'])
-        self.assertIn(['--bins', '--', '--test-threads=1'], [c[-3:] for c in commands])
+        self.assertIn(['cargo', 'nextest', 'run', '--locked', '--no-fail-fast', '-p', 'augmentagent-cli', '--bin', 'augmentagent'], commands)
+        self.assertFalse(any('--test-threads=1' in c for c in commands))
         self.assertIn(['--test', '*'], [c[-2:] for c in commands])
         self.assertEqual(targeted.test_commands([]), [])
+
+    def test_nextest_never_lists_a_harness_free_binary(self):
+        # nextest lists tests by running each selected binary with
+        # `--list --format terse`. A `harness = false` binary (autoship_case,
+        # autoship_sync_log_rotation) just runs its main() and prints its
+        # observation, so nextest fails to parse the list and the whole run
+        # errors (#3561 broke targeted this way). Select the CLI's test
+        # binaries by name, the same ones rust.yml's cli job runs.
+        import tomllib
+        manifest = tomllib.loads((ROOT / 'crates/augmentagent-cli/Cargo.toml').read_text())
+        harness_free = {b['name'] for b in manifest.get('bin', []) if b.get('harness', True) is False}
+        self.assertIn('autoship_case', harness_free)
+        every_bin = {b['name'] for b in manifest.get('bin', [])}
+        for command in targeted.test_commands(['augmentagent-cli']):
+            if command[1] != 'nextest':
+                continue
+            self.assertNotIn('--bins', command, command)
+            selected = {command[i + 1] for i, a in enumerate(command) if a == '--bin'}
+            self.assertTrue(selected, command)
+            self.assertEqual(selected & harness_free, set(), command)
+            self.assertLessEqual(selected, every_bin, command)
+        suite = CONTRACT['commands']['rust/cli/7']['body']
+        self.assertIn('cargo nextest run -p augmentagent-cli --bin augmentagent ', suite)
 
     def test_verdict_uses_latest_attempt_and_fails_closed(self):
         expected = {'w.yml': {'a', 'b'}}

@@ -73,7 +73,6 @@ augmentagent-approval-discord = { path = "../augmentagent-approval-discord" }
 augmentagent-auth = { path = "../augmentagent-auth" }
 augmentagent-ccat = { path = "../augmentagent-ccat" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }
-augmentagent-browser-client = { path = "../augmentagent-browser-client" }
 augmentagent-renderer-client = { path = "../augmentagent-renderer-client" }
 augmentagent-proactive = { path = "../augmentagent-proactive" }
 augmentagent-heartbeat = { path = "../augmentagent-heartbeat" }

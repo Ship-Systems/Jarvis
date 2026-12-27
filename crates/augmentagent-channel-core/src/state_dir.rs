@@ -122,6 +122,8 @@ fn channel_core_state_paths() -> Vec<PathBuf> {
 /// `AUGMENTAGENT_TOOL_AUDIT_LOG` points there. Returns the isolated dir.
 #[doc(hidden)]
 pub fn isolate_for_tests() -> PathBuf {
+    #[cfg(test)]
+    let _env = crate::test_env::test_env_lock();
     static ISOLATED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     ISOLATED
         .get_or_init(|| {

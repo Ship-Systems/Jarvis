@@ -123,11 +123,14 @@ async fn owner_query_is_a_durable_turn_and_redelivery_replays_without_rerunning(
     assert_eq!(state.status, SurfaceTurnStatus::Complete);
 
     // The same message delivered again (sidecar replay after a restart) is
-    // answered from the turn record, not run a second time.
+    // not run a second time. Its answer parts are already in the durable
+    // answer outbox (#2728) under this message's id, so nothing new is sent:
+    // neither a second answer nor a "the answer was lost" notice, which
+    // would be false.
+    let sent_before = replies.lock().unwrap().len();
     assert!(surface.handle_control_message(&message).await.unwrap());
     assert_eq!(query.0.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        replies.lock().unwrap().last().map(String::as_str),
-        Some(FINISHED_BEFORE_RESTART_REPLY)
-    );
+    let replies = replies.lock().unwrap();
+    assert_eq!(replies.len(), sent_before, "{replies:?}");
+    assert!(!replies.iter().any(|text| text == FINISHED_BEFORE_RESTART_REPLY));
 }

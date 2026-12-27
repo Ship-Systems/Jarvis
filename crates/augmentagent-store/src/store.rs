@@ -1170,6 +1170,7 @@ impl Store {
         // #2284 — owner messages for channels that never index them.
         crate::owner_reply::migrate(conn)?;
         crate::phone::migrate(conn)?;
+        crate::address_book::migrate(conn)?;
         // #3406 — per-call timing for chat turns.
         crate::chat_metrics::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
@@ -1180,6 +1181,7 @@ impl Store {
         crate::surface_health::migrate(conn)?;
         // #1289 — approval-card pointers per surface.
         crate::approval_cards::migrate(conn)?;
+        crate::schedule_notices::migrate(conn)?;
         crate::imessage_owner::migrate(conn)?;
         crate::approval_history::migrate(conn)?;
         crate::document_signatures::migrate(conn)?;
@@ -2363,6 +2365,23 @@ impl Store {
             [],
         )?;
 
+        // Dashboard approval links: which web chat turn created a card, so the
+        // session shows it with a link to the approvals rail. Written by the
+        // card-creating process when it runs inside a web turn
+        // (`AUGMENTAGENT_ORIGIN_SESSION=web:<thread>:<turn>`).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS action_origins (\
+                 action_id  TEXT PRIMARY KEY,\
+                 session    TEXT NOT NULL,\
+                 created_at INTEGER NOT NULL\
+             )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_action_origins_session ON action_origins(session)",
+            [],
+        )?;
+
         // #2608 — threads whose bundle exporter says the source store is
         // missing messages it counted (disappearing-message chats). Replaced
         // wholesale per platform on every poll, so a chat that catches up
@@ -2973,6 +2992,7 @@ impl Store {
         crate::owner_alerts::migrate(conn)?;
         crate::alert_schedule::migrate(conn)?;
         crate::slack_contact::migrate(conn)?;
+        crate::address_book::migrate(conn)?;
         // #1296 — one record per Slack message across live/poll/catch-up.
         crate::slack_ingest::migrate(conn)?;
         conn.execute_batch(include_str!("linkedin_archive.sql"))?;
@@ -3636,6 +3656,7 @@ impl Store {
                 nz(bcc),
             ],
         )?;
+        record_action_origin(&tx, &id, now)?;
         crate::triage_calibration::attach(&tx,&id,message_id)?;
         tx.commit()?;
         Ok(id)
@@ -3708,6 +3729,7 @@ impl Store {
                 trace_json_param,
             ],
         )?;
+        record_action_origin(&tx, &id, now)?;
         crate::triage_calibration::attach(&tx,&id,message_id)?;
         tx.commit()?;
         Ok(id)
@@ -5085,6 +5107,7 @@ impl Store {
         // evidence receipts the owner linked to the cards it just superseded
         // move with it instead of being stranded on a dead card.
         crate::draft_context_receipts::reassign(&tx, &superseded, &id)?;
+        record_action_origin(&tx, &id, now)?;
         tx.commit()?;
         Ok((id,superseded))
     }
@@ -7032,9 +7055,12 @@ impl Store {
     ///
     /// This is the gold-standard signal: the user's voice corrected on top of
     /// the model's draft. Called from the email channel adapter right after
-    /// `send_draft` succeeds. Source is `user_edit`, weight=1.5 to bias the
-    /// summarizer toward these over backfilled history. No-op (Ok) if the
-    /// action doesn't exist or is missing `draftBody`.
+    /// `send_draft` succeeds. Source is `user_edit`, weight=1.5. No-op (Ok) if
+    /// the action doesn't exist, is missing `draftBody`, or was not shown to be
+    /// reworded by the owner ([`Self::sent_text_is_owner_wording`]). Such a
+    /// draft gets no row rather than an `approved_clean` one: the summarizer
+    /// and the refresh counts read neither source nor weight, so any row would
+    /// teach the profile Jarvis's own prose as the owner's.
     pub fn record_user_edit_as_tone_example(&self, action_id: &str) -> StoreResult<Option<String>> {
         let row: Option<(
             Option<String>,
@@ -7113,6 +7139,9 @@ impl Store {
         if recipient_email.is_empty() || recipient_domain.is_empty() {
             return Ok(None);
         }
+        if !self.sent_text_is_owner_wording(action_id, &message_id, &body)? {
+            return Ok(None);
+        }
         let sent_at_ms = received_at_ms.unwrap_or_else(now_millis);
         let id = self.insert_tone_example(
             "user_edit",
@@ -7127,6 +7156,50 @@ impl Store {
             1.5,
         )?;
         Ok(Some(id))
+    }
+
+    /// Whether `sent` can be called the owner's own wording.
+    ///
+    /// The draft Jarvis started from survives only in `draft_revisions`
+    /// (written on the first recorded Revise); every other write replaces
+    /// `actions.draftBody` in place. So a reply counts only when that history
+    /// exists and `sent` matches none of its versions: a Revise is Jarvis
+    /// rewriting on instruction, not the owner's words. Some surfaces revise
+    /// without recording the versions; the approval ledger sees all of them,
+    /// and a revise missing from the history means no claim.
+    ///
+    /// A `compose:` card answers no inbound, so there is no auto-drafted reply
+    /// to compare with. Until Jarvis revises it, its text counts as the owner's,
+    /// even though chat may have drafted it: the row does not say who did.
+    fn sent_text_is_owner_wording(
+        &self,
+        action_id: &str,
+        message_id: &str,
+        sent: &str,
+    ) -> StoreResult<bool> {
+        let versions = self.list_revisions_for_action(action_id)?;
+        let recorded = versions
+            .iter()
+            .filter(|v| v.feedback_text.is_some())
+            .count() as i64;
+        let revised: i64 = self.with_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM approval_history \
+                  WHERE action_id = ?1 AND verb = 'revise' AND outcome = 'revised'",
+                params![action_id],
+                |r| r.get(0),
+            )
+        })?;
+        if revised > recorded {
+            return Ok(false);
+        }
+        if versions.is_empty() {
+            return Ok(message_id.starts_with("compose:"));
+        }
+        let sent = comparable_draft(sent);
+        Ok(versions
+            .iter()
+            .all(|v| comparable_draft(&v.draft_body) != sent))
     }
 
     /// Pull the most-recent N example bodies for a scope, oldest→newest.
@@ -9574,6 +9647,37 @@ fn row_to_tone_profile(r: &rusqlite::Row) -> rusqlite::Result<ToneProfile> {
     })
 }
 
+/// A draft reduced to the words its author chose, for telling an edit from
+/// what code does to a body: credential masking, `<!--aa:…-->` card markers,
+/// line endings, spacing, quoted replies and signature blocks. The quote and
+/// signature rules follow `clean_sent_body` in the email crate, which this
+/// crate cannot depend on.
+fn comparable_draft(body: &str) -> String {
+    let mut text = redact::mask(body).replace("\r\n", "\n");
+    while let Some(open) = text.find("<!--aa:") {
+        let end = text[open..]
+            .find("-->")
+            .map_or(text.len(), |close| open + close + 3);
+        text.replace_range(open..end, " ");
+    }
+    if let Some(quote) = text
+        .find("\nOn ")
+        .filter(|at| text[*at..].contains(" wrote:"))
+    {
+        text.truncate(quote);
+    }
+    for trailer in ["\n-- \n", "\nSent from my "] {
+        if let Some(at) = text.find(trailer) {
+            text.truncate(at);
+        }
+    }
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('>'))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn row_to_tone_example(r: &rusqlite::Row) -> rusqlite::Result<ToneExample> {
     Ok(ToneExample {
         id: r.get(0)?,
@@ -11355,10 +11459,19 @@ mod tests {
                 "Alex <alex@startup.example.com>",
                 "Re: launch",
                 Some("inbound body"),
-                Some("This is the post-edit draft the user actually sent."),
+                Some("Jarvis draft one."),
                 ActionStatus::Pending,
             )
             .unwrap();
+        // The draft was revised once, then its text was replaced directly:
+        // what went out is none of the versions Jarvis wrote.
+        s.record_revision_triple(&action_id, "Jarvis draft one.", "shorter", "Jarvis two.")
+            .unwrap();
+        s.set_action_draft_body(
+            &action_id,
+            "This is the post-edit draft the user actually sent.",
+        )
+        .unwrap();
         s.update_action_status(&action_id, ActionStatus::Sent, None, None)
             .unwrap();
 
@@ -11375,6 +11488,196 @@ mod tests {
             recents[0].body,
             "This is the post-edit draft the user actually sent."
         );
+    }
+
+    /// A sent reply card: `first` is Jarvis's draft, each `(feedback, text)` a
+    /// recorded Revise, `sent` the row's text at send time.
+    fn sent_card(
+        s: &Store,
+        message_id: &str,
+        first: &str,
+        revises: &[(&str, &str)],
+        sent: &str,
+    ) -> String {
+        s.upsert_email(&sample_email(message_id)).unwrap();
+        let id = s
+            .log_action(
+                message_id,
+                None,
+                "a@b.example.com",
+                "subj",
+                None,
+                Some(first),
+                ActionStatus::Pending,
+            )
+            .unwrap();
+        let mut previous = first;
+        for (feedback, text) in revises {
+            s.record_revision_triple(&id, previous, feedback, text)
+                .unwrap();
+            previous = text;
+        }
+        s.set_action_draft_body(&id, sent).unwrap();
+        s.update_action_status(&id, ActionStatus::Sent, None, None)
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn an_unedited_sent_draft_is_not_an_owner_edit() {
+        let (s, _f) = fresh_store();
+        let id = sent_card(
+            &s,
+            "m-plain",
+            "Tuesday works for me.",
+            &[],
+            "Tuesday works for me.",
+        );
+        assert!(s.record_user_edit_as_tone_example(&id).unwrap().is_none());
+        // The consumers read neither source nor weight, so an unchanged draft
+        // must leave no row at all, under any label.
+        assert_eq!(
+            s.count_tone_examples("global", "*", Some("acc")).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_draft_jarvis_rewrote_on_instruction_is_not_an_owner_edit() {
+        let (s, _f) = fresh_store();
+        let revises = [
+            ("shorter", "Tuesday works."),
+            ("warmer", "Tuesday works, thanks!"),
+        ];
+        let last = sent_card(
+            &s,
+            "m-rev",
+            "Tuesday would work for me.",
+            &revises,
+            "Tuesday works, thanks!",
+        );
+        assert!(s.record_user_edit_as_tone_example(&last).unwrap().is_none());
+        // Going back to an earlier version is still Jarvis's wording.
+        let first = sent_card(
+            &s,
+            "m-back",
+            "Tuesday would work for me.",
+            &revises,
+            "Tuesday would work for me.",
+        );
+        assert!(s
+            .record_user_edit_as_tone_example(&first)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn additions_made_by_code_are_not_an_owner_edit() {
+        let (s, _f) = fresh_store();
+        let draft = "Tuesday works.\n\nSee you then.";
+        for (i, sent) in [
+            "Tuesday works.\r\n\r\nSee you then.\r\n",
+            "  Tuesday  works. \n\n\nSee you then.",
+            "Tuesday works.\n\nSee you then.\n\n-- \nSam Example\nExample Co",
+            "Tuesday works.\n\nSee you then.\n\nOn Mon, Apr 1, 2026 at 9:00 AM, X wrote:\n> ping",
+            "Tuesday works.\n\nSee you then.\n\n<!--aa:assumes\nTuesday is free\n-->",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = sent_card(
+                &s,
+                &format!("m-norm-{i}"),
+                "First.",
+                &[("again", draft)],
+                sent,
+            );
+            assert!(
+                s.record_user_edit_as_tone_example(&id).unwrap().is_none(),
+                "{sent:?}"
+            );
+        }
+        let id = sent_card(
+            &s,
+            "m-norm-real",
+            "First.",
+            &[("again", draft)],
+            "Wednesday works.\n\nSee you then.",
+        );
+        assert!(
+            s.record_user_edit_as_tone_example(&id).unwrap().is_some(),
+            "one changed word is an edit"
+        );
+    }
+
+    #[test]
+    fn credential_masking_on_revise_is_not_an_owner_edit() {
+        // Revise stores the masked text on the card but the raw text in the
+        // revision row.
+        let (s, _f) = fresh_store();
+        let token = ["gh", "p_", &"a1B2".repeat(9)].concat();
+        let raw = format!("Use {token} to sign in.");
+        let masked = redact::mask(&raw).to_string();
+        assert_ne!(raw, masked, "fixture must be something the mask catches");
+        let id = sent_card(&s, "m-mask", "First.", &[("add the token", &raw)], &masked);
+        assert!(s.record_user_edit_as_tone_example(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_revise_without_a_recorded_version_is_not_claimed_as_an_edit() {
+        // iMessage and WhatsApp free-form revises, and the web revise verb,
+        // reach the approval ledger but record no revision row, so the
+        // unmatched text may be Jarvis's own rewrite.
+        let (s, _f) = fresh_store();
+        let id = sent_card(
+            &s,
+            "m-ledger",
+            "One.",
+            &[("shorter", "Two.")],
+            "Three, from an unrecorded revise.",
+        );
+        for n in 0..2 {
+            let ctx = crate::approval_history::DecisionContext {
+                surface: "whatsapp".into(),
+                interaction_id: format!("i{n}"),
+                ..Default::default()
+            };
+            let seq = s
+                .begin_approval(&id, &ctx, "revise", "r", "gmail:dm", "s")
+                .unwrap()
+                .unwrap();
+            s.finish_approval(seq, "revised", "").unwrap();
+        }
+        assert!(s.record_user_edit_as_tone_example(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_replaced_draft_whose_original_was_not_kept_is_not_claimed_as_an_edit() {
+        // Known limitation: `gmail update-draft` overwrites draftBody without
+        // keeping the text it replaced. With no revision row there is no
+        // original to compare, so a genuine owner rewording here is missed.
+        let (s, _f) = fresh_store();
+        let id = sent_card(
+            &s,
+            "m-lost",
+            "Jarvis wrote this.",
+            &[],
+            "The owner may have written this.",
+        );
+        assert!(s.record_user_edit_as_tone_example(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_compose_card_jarvis_revised_is_not_an_owner_edit() {
+        let (s, _f) = fresh_store();
+        let id = sent_card(
+            &s,
+            "compose:r9",
+            "Hi, Tuesday?",
+            &[("add a thanks", "Hi, Tuesday? Thanks!")],
+            "Hi, Tuesday? Thanks!",
+        );
+        assert!(s.record_user_edit_as_tone_example(&id).unwrap().is_none());
     }
 
     #[test]
@@ -13850,4 +14153,25 @@ fn close_discord_turn_interrupted(
         params![guild_id, channel_id, turn_id, SurfaceTurnResolution::Interrupted.as_str(), now],
     )?;
     Ok(true)
+}
+
+/// The web chat turn this process is running for, when a dashboard turn
+/// spawned it: `web:<thread>:<turn>`. Anything else is ignored.
+pub fn origin_session_from_env() -> Option<String> {
+    std::env::var("AUGMENTAGENT_ORIGIN_SESSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| v.starts_with("web:") && v.len() <= 200 && v.split(':').count() == 3)
+}
+
+/// Link a newly created card to the web turn that created it, in the same
+/// transaction as the insert. A no-op outside a web turn.
+fn record_action_origin(conn: &rusqlite::Connection, action_id: &str, now: i64) -> rusqlite::Result<()> {
+    if let Some(session) = origin_session_from_env() {
+        conn.execute(
+            "INSERT OR IGNORE INTO action_origins (action_id, session, created_at) VALUES (?1, ?2, ?3)",
+            params![action_id, session, now],
+        )?;
+    }
+    Ok(())
 }

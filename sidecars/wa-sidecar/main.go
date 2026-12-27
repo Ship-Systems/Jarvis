@@ -3,7 +3,7 @@
 // Owns the whatsmeow linked-device session: QR pairing, persisted Noise
 // store, and the long-lived WhatsApp websocket. Fronts it to the Rust daemon
 // via NDJSON over a Unix-domain socket — same wire shape as
-// sidecars/browser/sidecar.py (#75 §6), adapted for WhatsApp.
+// the retired browser sidecar (#75 §6), adapted for WhatsApp.
 //
 // Wire protocol — see crates/augmentagent-channel-whatsapp/src/api.rs:
 //

@@ -12,7 +12,6 @@ EXCLUDED={'autonomous-code-scanner.yml':'scheduled autonomous scanner and issue 
           'issue-to-pr.yml':'issue-driven implementation and publication, not PR validation',
           'claude-pr-review.yml':'optional comment-only external review',
           'rust-cache.yml':'main-branch Rust dependency cache warming, not PR validation',
-          'browser-sidecar.yml':'retired Playwright browser sidecar, removed by #3513; no longer PR validation',
           'gvisor-conformance.yml':'main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation'}
 
 # Base and head of the change under test: the pull request's, or in the merge

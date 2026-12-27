@@ -850,7 +850,9 @@ fn ensure_idle_target(target: &Path) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn ensure_idle_paths(paths: &[PathBuf]) -> Result<()> {
-    let procs = crate::disk::build_procs().context("cannot prove build target is idle")?;
+    // Another uid's unreadable build is set aside only when these paths are
+    // provably private to this uid (see `disk::foreign_unwritable`).
+    let procs = crate::disk::build_procs_for(paths).context("cannot prove build target is idle")?;
     let resolve = |p: &Path| std::fs::canonicalize(p).ok();
     for path in paths {
         let Some(canonical) = resolve(path) else { continue; };

@@ -2,8 +2,7 @@
 //!
 //! The daemon ships as systemd user units on Linux and as launchd agents on
 //! macOS. Every CLI surface that manages or probes those jobs (`service`,
-//! `status`, `logs`, `install browser-sidecar`, `browser start|stop|status`,
-//! the daemon-running pre-flights) asks this module which manager the host
+//! `status`, `logs`, the daemon-running pre-flights) asks this module which manager the host
 //! has, and names jobs by their systemd unit name everywhere else. On macOS
 //! that name is mapped to the launchd label the `scripts/install-*.sh`
 //! installers already write (`com.nolanmak.augmentagent…`).
@@ -55,7 +54,7 @@ pub const LABEL_PREFIX: &str = "com.nolanmak.augmentagent";
 /// Map a systemd unit name to the launchd label the installers use for the
 /// same job. A `.timer` and its `.service` map to one label (launchd folds
 /// the schedule into the job). `None` for units with no macOS counterpart
-/// (Xvfb: macOS has a real display) or that are not ours.
+/// or that are not ours.
 pub fn launchd_label(unit: &str) -> Option<String> {
     let base = unit
         .strip_suffix(".service")
@@ -65,7 +64,6 @@ pub fn launchd_label(unit: &str) -> Option<String> {
         "augmentagent" => Some(LABEL_PREFIX.to_string()),
         "augmentagent-dashboard" => Some(format!("{LABEL_PREFIX}-dashboard")),
         "augmentagent-update" => Some(format!("{LABEL_PREFIX}.updater")),
-        "augmentagent-xvfb" => None,
         other => other
             .strip_prefix("augmentagent-")
             .filter(|rest| !rest.is_empty())
@@ -434,7 +432,7 @@ mod tests {
             ("augmentagent-calendar.timer", "com.nolanmak.augmentagent.calendar"),
             ("augmentagent-research.timer", "com.nolanmak.augmentagent.research"),
             ("augmentagent-wix-sync.timer", "com.nolanmak.augmentagent.wix-sync"),
-            ("augmentagent-browser-sidecar.service", "com.nolanmak.augmentagent.browser-sidecar"),
+            ("augmentagent-renderer.service", "com.nolanmak.augmentagent.renderer"),
             ("augmentagent-tenant-acme.service", "com.nolanmak.augmentagent.tenant-acme"),
         ] {
             assert_eq!(launchd_label(unit).as_deref(), Some(label), "{unit}");
@@ -443,7 +441,6 @@ mod tests {
 
     #[test]
     fn units_without_a_macos_job_have_no_label() {
-        assert_eq!(launchd_label("augmentagent-xvfb.service"), None);
         assert_eq!(launchd_label("nginx.service"), None);
         assert_eq!(launchd_label("augmentagent-"), None);
     }

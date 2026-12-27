@@ -70,6 +70,7 @@ otherwise.
 | Variable | Default | Notes |
 |---|---|---|
 | `AUGMENTAGENT_HEARTBEAT_ENABLED` | off | `1`, `true`, `yes` or `on` |
+| `AUGMENTAGENT_HEARTBEAT_DISCORD_CONTROLS` | off | Opt in to Discord Done, Snooze 3d, and Snooze 1w buttons. The default keeps the existing plain notice and CLI controls. |
 | `AUGMENTAGENT_HEARTBEAT_SWEEP_AT` | `09:00` | Local time of the daily sweep, `HH:MM` in the heartbeat zone |
 | `AUGMENTAGENT_HEARTBEAT_MAX_ITEMS` | `5` | Items on one sweep notice at most |
 | `AUGMENTAGENT_HEARTBEAT_ACTIVE_HOURS` | all day | `HH:MM-HH:MM`, start inclusive, end exclusive, `24:00` allowed; `22:00-06:00` crosses midnight; equal start and end means never. A sweep that falls due outside the window waits for it to open. |

@@ -11,6 +11,7 @@ pub mod email_guards;
 pub mod conversation_context;
 pub mod draft_context_receipts;
 pub mod approval_cards;
+pub mod schedule_notices;
 pub mod approval_history;
 pub mod triage_outcomes;
 pub mod document_signatures;
@@ -44,6 +45,7 @@ pub mod rework_threads;
 pub mod yolo_threads;
 // #1290 — Slack contact send targets and the per-action send ledger.
 pub mod slack_contact;
+pub mod address_book;
 // #1296 — live/poll reconciliation ledger for subscribed Slack messages.
 pub mod slack_ingest;
 mod store;

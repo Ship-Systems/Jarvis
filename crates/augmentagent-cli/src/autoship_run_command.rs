@@ -154,6 +154,21 @@ pub(crate) async fn submit(repo: &Path, path: &Path, args: &RunArgs) -> (i32, Va
             "requested_until":request.until,"reason":"target-validated","execution_readiness":"unverified"}),
         );
     }
+    // `autoship-manual` is a person's work: never raise its ceiling to merged.
+    let upgrade = match WorkflowStore::open_read_only(path) {
+        Ok(Some(store)) => store.merge_upgrade_target(&request),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    match upgrade {
+        Ok(Some((_, pr))) => match crate::self_improve::targeted::manual_hold(repo, &request, pr).await {
+            Ok(false) => {}
+            Ok(true) => return failure(2, "autoship-manual", "the target is labelled autoship-manual; merge authority cannot be raised"),
+            Err(e) => return failure(4, "target-labels-unavailable", e),
+        },
+        Ok(None) => {}
+        Err(e) => return failure(4, "workflow-state-unavailable", e),
+    }
     let mut store = match WorkflowStore::open(path) {
         Ok(s) => s,
         Err(e) => return failure(4, "workflow-state-unavailable", e),

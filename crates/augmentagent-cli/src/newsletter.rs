@@ -20,6 +20,22 @@ const ACCOUNT: &str = augmentagent_auth::DEFAULT_ACCOUNT;
 /// The audience-approval / release / delivery-status endpoints require a
 /// distinct editorial credential; the research token cannot reach them.
 const EDITORIAL_ACCOUNT: &str = "editorial";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(75);
+
+#[derive(Debug)]
+pub(crate) struct NewsletterError {
+    pub(crate) code: &'static str,
+    pub(crate) http_status: Option<u16>,
+}
+
+impl std::fmt::Display for NewsletterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "NewsletterBuddy {} error", self.code)
+    }
+}
+
+impl std::error::Error for NewsletterError {}
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -214,6 +230,12 @@ pub enum Command {
         newsletter_id: String,
         #[arg(long)]
         brief_revision: u32,
+        /// Research run that supplied the draft evidence.
+        #[arg(long)]
+        run_id: String,
+        /// Generate with failed or cancelled browser research disclosed in the draft.
+        #[arg(long)]
+        allow_partial: bool,
     },
     /// Save a cited proposal written by the current Jarvis reasoner.
     DraftSubmit {
@@ -221,6 +243,12 @@ pub enum Command {
         newsletter_id: String,
         #[arg(long)]
         brief_revision: u32,
+        /// Research run that supplied the draft evidence.
+        #[arg(long)]
+        run_id: String,
+        /// Save with failed or cancelled browser research disclosed in the draft.
+        #[arg(long)]
+        allow_partial: bool,
         #[arg(long)]
         proposal_json: String,
     },
@@ -278,6 +306,99 @@ fn browser_task_operation(
         format!("{newsletter_id}:{run_id}:{url}:{scroll}:{require_chrome}:{existing_session}").as_bytes(),
     );
     format!("browser-task:{digest:x}")
+}
+
+fn generate_operation(newsletter_id: &str, brief_revision: u32, run_id: &str) -> String {
+    format!("draft:{newsletter_id}:{brief_revision}:{run_id}")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResearchReadiness {
+    Ready,
+    Pending(usize),
+    Partial { failed: Vec<String>, cancelled: Vec<String> },
+}
+
+fn worker_task_readiness(response: &Value) -> Result<ResearchReadiness> {
+    if let Some(status) = response.get("status").and_then(Value::as_str) {
+        match status {
+            "ready" => return Ok(ResearchReadiness::Ready),
+            "pending" => {
+                let pending = response.get("pending").and_then(Value::as_u64)
+                    .context("research readiness response is missing pending task count")?;
+                return Ok(ResearchReadiness::Pending(usize::try_from(pending)
+                    .context("research readiness pending task count is too large")?));
+            }
+            "partial" => {
+                let ids = |name: &str| -> Result<Vec<String>> {
+                    response.get(name).and_then(Value::as_array)
+                        .context("research readiness response is missing task IDs")?
+                        .iter().map(|id| id.as_str().map(str::to_owned)
+                            .context("research readiness response has an invalid task ID"))
+                        .collect()
+                };
+                return Ok(ResearchReadiness::Partial { failed: ids("failed")?, cancelled: ids("cancelled")? });
+            }
+            _ => bail!("research readiness response has an invalid status"),
+        }
+    }
+
+    let tasks = response.as_array().or_else(|| response.get("tasks").and_then(Value::as_array))
+        .or_else(|| response.get("workerTasks").and_then(Value::as_array))
+        .context("research readiness response is missing browser tasks")?;
+    let mut pending = 0;
+    let mut failed = Vec::new();
+    let mut cancelled = Vec::new();
+    for task in tasks {
+        let id = task.get("id").and_then(Value::as_str)
+            .context("research readiness response has an invalid task ID")?;
+        match task.get("status").and_then(Value::as_str)
+            .context("research readiness response has an invalid task status")? {
+            "completed" | "succeeded" | "success" => {}
+            "failed" => failed.push(id.to_owned()),
+            "cancelled" => cancelled.push(id.to_owned()),
+            "queued" | "running" | "pending" => pending += 1,
+            _ => bail!("research readiness response has an invalid task status"),
+        }
+    }
+    if pending > 0 { Ok(ResearchReadiness::Pending(pending)) }
+    else if failed.is_empty() && cancelled.is_empty() { Ok(ResearchReadiness::Ready) }
+    else { Ok(ResearchReadiness::Partial { failed, cancelled }) }
+}
+
+fn draft_body(
+    brief_revision: u32,
+    proposal: Option<Value>,
+    run_id: &str,
+    allow_partial: bool,
+    readiness: &ResearchReadiness,
+) -> Result<Value> {
+    let mut body = json!({"briefRevision": brief_revision});
+    if let Some(proposal) = proposal { body["proposal"] = proposal; }
+    match readiness {
+        ResearchReadiness::Ready => {}
+        ResearchReadiness::Pending(pending) => bail!(
+            "research run {run_id} is not ready: {pending} browser task(s) still pending"
+        ),
+        ResearchReadiness::Partial { failed, cancelled } if !allow_partial => bail!(
+            "research run {run_id} has partial results: failed browser tasks: {}; cancelled browser tasks: {}",
+            failed.join(", "), cancelled.join(", ")
+        ),
+        ResearchReadiness::Partial { failed, cancelled } => {
+            body["partialResearch"] = json!({"failed": failed, "cancelled": cancelled});
+        }
+    }
+    Ok(body)
+}
+
+async fn draft_research_readiness(api: &Api, newsletter_id: &str, run_id: &str) -> Result<ResearchReadiness> {
+    let response = api.call(
+        Method::GET,
+        &format!("v1/newsletters/{newsletter_id}/research-runs/{run_id}/worker-tasks"),
+        None,
+        None,
+    ).await?;
+    worker_task_readiness(&response)
 }
 
 fn event_request_key(operation: &str) -> Result<String> {
@@ -780,6 +901,8 @@ struct Api {
     base: Url,
     token: String,
     client: Client,
+    #[cfg(test)]
+    timeouts: (Duration, Duration),
 }
 
 /// Load a NewsletterBuddy bearer token: an explicit private file
@@ -825,15 +948,40 @@ impl Api {
             &std::env::var("NEWSLETTERBUDDY_URL")
                 .context("NEWSLETTERBUDDY_URL is not configured")?,
         )?;
+        Self::with_production_timeouts(base, token)
+    }
+
+    fn with_production_timeouts(base: Url, token: String) -> Result<Self> {
+        Self::with_timeouts(base, token, CONNECT_TIMEOUT, TOTAL_TIMEOUT)
+    }
+
+    fn with_timeouts(
+        base: Url,
+        token: String,
+        connect_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Self> {
         Ok(Self {
             base,
             token,
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(75))
+                .connect_timeout(connect_timeout)
+                .timeout(total_timeout)
                 .build()?,
+            #[cfg(test)]
+            timeouts: (connect_timeout, total_timeout),
         })
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        base: Url,
+        token: String,
+        connect_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<Self> {
+        Self::with_timeouts(base, token, connect_timeout, total_timeout)
     }
 
     async fn call(
@@ -847,6 +995,7 @@ impl Api {
             .base
             .join(path)
             .context("invalid NewsletterBuddy API path")?;
+        let is_delete = method == Method::DELETE;
         let mut request = self.client.request(method, url).bearer_auth(&self.token);
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key);
@@ -854,26 +1003,61 @@ impl Api {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request
-            .send()
-            .await
-            .context("NewsletterBuddy unavailable; check NEWSLETTERBUDDY_URL and the server")?;
+        let response = request.send().await.map_err(|error| {
+            let code = if error.is_timeout() {
+                "timeout"
+            } else {
+                "unavailable"
+            };
+            NewsletterError {
+                code,
+                http_status: None,
+            }
+        })?;
         let status = response.status();
+        let http_error = |code: &'static str| NewsletterError {
+            code,
+            http_status: Some(status.as_u16()),
+        };
+        if status.is_redirection() {
+            return Err(http_error("redirect_refused").into());
+        }
+        if let Some(code) = match status.as_u16() {
+            401 => Some("unauthorized"),
+            403 => Some("forbidden"),
+            404 => Some("not_found"),
+            409 => Some("conflict"),
+            429 => Some("rate_limited"),
+            500..=599 => Some("server_error"),
+            _ => None,
+        } {
+            return Err(http_error(code).into());
+        }
         if status == reqwest::StatusCode::NO_CONTENT {
-            return Ok(json!({"cancelled": true}));
+            return if is_delete {
+                Ok(json!({"cancelled": true}))
+            } else {
+                Err(http_error("unexpected_empty_response").into())
+            };
         }
-        let value: Value = response
-            .json()
-            .await
-            .context("NewsletterBuddy returned non-JSON data")?;
         if !status.is_success() {
-            let code = value
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            bail!("NewsletterBuddy HTTP {}: {}", status.as_u16(), code);
+            return Err(http_error("http_error").into());
         }
-        Ok(value)
+        let bytes = response.bytes().await.map_err(|error| NewsletterError {
+            code: if error.is_timeout() {
+                "timeout"
+            } else {
+                "unavailable"
+            },
+            http_status: Some(status.as_u16()),
+        })?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            NewsletterError {
+                code: "invalid_json",
+                http_status: Some(status.as_u16()),
+            }
+            .into()
+        })
     }
 }
 
@@ -1538,23 +1722,36 @@ pub async fn run(command: &Command) -> Result<()> {
         Command::Generate {
             newsletter_id,
             brief_revision,
+            run_id,
+            allow_partial,
         } => {
             let id = uuid(newsletter_id)?;
-            let key = event_request_key(&format!("draft:{id}:{brief_revision}"))?;
+            let run = uuid(run_id)?;
+            let readiness = draft_research_readiness(&api, id, run).await?;
+            let body = draft_body(*brief_revision, None, run, *allow_partial, &readiness)?;
+            let key = event_request_key(&generate_operation(id, *brief_revision, run))?;
             api.call(
                 Method::POST,
                 &format!("v1/newsletters/{id}/drafts/generate"),
-                Some(json!({"briefRevision": brief_revision})),
+                Some(body),
                 Some(&key),
             )
             .await?
         }
-        Command::DraftSubmit { newsletter_id, brief_revision, proposal_json } => {
+        Command::DraftSubmit {
+            newsletter_id,
+            brief_revision,
+            run_id,
+            allow_partial,
+            proposal_json,
+        } => {
             let id = uuid(newsletter_id)?;
+            let run = uuid(run_id)?;
+            let readiness = draft_research_readiness(&api, id, run).await?;
             let proposal = validated_proposal(proposal_json)?;
-            let key = event_request_key(&format!("draft-submit:{id}:{brief_revision}"))?;
-            api.call(Method::POST, &format!("v1/newsletters/{id}/drafts"),
-                Some(json!({"briefRevision": brief_revision, "proposal": proposal})), Some(&key)).await?
+            let body = draft_body(*brief_revision, Some(proposal), run, *allow_partial, &readiness)?;
+            let key = event_request_key(&format!("draft-submit:{id}:{brief_revision}:{run}"))?;
+            api.call(Method::POST, &format!("v1/newsletters/{id}/drafts"), Some(body), Some(&key)).await?
         }
         Command::Draft {
             newsletter_id,
@@ -1734,6 +1931,157 @@ mod tests {
 
     use super::*;
 
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert!(count > 0);
+            bytes.extend_from_slice(&buffer[..count]);
+            if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                return;
+            }
+        }
+    }
+
+    fn test_api(address: std::net::SocketAddr, timeout: Duration) -> Api {
+        Api::for_test(
+            validated_url(&format!("http://{address}")).unwrap(),
+            "test-token".into(),
+            timeout,
+            timeout,
+        )
+        .unwrap()
+    }
+
+    fn newsletter_error(error: anyhow::Error) -> NewsletterError {
+        error.downcast::<NewsletterError>().unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_failures_map_to_stable_codes_with_one_attempt() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use tokio::io::AsyncWriteExt;
+
+        let cases = [
+            (401, "unauthorized"),
+            (403, "forbidden"),
+            (404, "not_found"),
+            (409, "conflict"),
+            (422, "http_error"),
+            (429, "rate_limited"),
+            (500, "server_error"),
+            (204, "unexpected_empty_response"),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let responder = tokio::spawn(async move {
+            for (status, _) in cases {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut socket).await;
+                let body = if status == 500 { "<html>bad gateway</html>" } else { "{}" };
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let api = test_api(address, Duration::from_secs(1));
+        for (status, code) in cases {
+            let error = newsletter_error(api.call(Method::POST, "test", None, None).await.unwrap_err());
+            assert_eq!(error.code, code);
+            assert_eq!(error.http_status, Some(status));
+        }
+        assert_eq!(
+            api.call(Method::DELETE, "test", None, None).await.unwrap(),
+            json!({"cancelled": true})
+        );
+        responder.await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), cases.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn transport_failures_map_to_unavailable_and_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_address = closed.local_addr().unwrap();
+        drop(closed);
+        let error = newsletter_error(test_api(closed_address, Duration::from_millis(200))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(error.http_status, None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stalled = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let error = newsletter_error(test_api(address, Duration::from_millis(200))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "timeout");
+        stalled.await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json").await.unwrap();
+        });
+        let error = newsletter_error(test_api(address, Duration::from_secs(1))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "invalid_json");
+        assert_eq!(error.http_status, Some(200));
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_to_other_origin_is_refused_without_forwarding_bearer() {
+        use tokio::io::AsyncWriteExt;
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_address = origin.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_address}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let error = newsletter_error(test_api(origin_address, Duration::from_secs(1))
+            .call(Method::GET, "test", None, None).await.unwrap_err());
+        assert_eq!(error.code, "redirect_refused");
+        assert_eq!(error.http_status, Some(307));
+        responder.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(200), target.accept()).await.is_err());
+    }
+
+    #[test]
+    fn production_timeout_configuration_uses_named_bounds() {
+        let api = Api::with_production_timeouts(
+            validated_url("http://127.0.0.1:1").unwrap(),
+            "test-token".into(),
+        )
+        .unwrap();
+
+        assert_eq!(api.timeouts, (CONNECT_TIMEOUT, TOTAL_TIMEOUT));
+        assert_eq!(
+            (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
+            (Duration::from_secs(10), Duration::from_secs(75))
+        );
+    }
+
     #[test]
     fn readiness_is_pending_while_a_browser_task_is_queued() {
         let run = json!({"status": "completed", "evidenceIngested": false});
@@ -1791,6 +2139,69 @@ mod tests {
             Readiness::Pending {
                 waiting: vec![json!({"id": null, "status": null})],
             }
+        );
+    }
+
+    #[test]
+    fn generate_refuses_while_research_pending() {
+        let run_id = "123e4567-e89b-12d3-a456-426614174001";
+        let readiness = worker_task_readiness(&json!({
+            "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174002", "status": "running"}]
+        })).unwrap();
+
+        let error = draft_body(2, None, run_id, false, &readiness).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("research run {run_id} is not ready: 1 browser task(s) still pending")
+        );
+    }
+
+    #[test]
+    fn generate_partial_requires_flag_and_discloses_failures() {
+        let readiness = worker_task_readiness(&json!({
+            "tasks": [
+                {"id": "123e4567-e89b-12d3-a456-426614174002", "status": "failed"},
+                {"id": "123e4567-e89b-12d3-a456-426614174003", "status": "cancelled"}
+            ]
+        })).unwrap();
+
+        let error = draft_body(2, None, "123e4567-e89b-12d3-a456-426614174001", false, &readiness)
+            .unwrap_err();
+        assert!(error.to_string().contains("123e4567-e89b-12d3-a456-426614174002"));
+        assert!(error.to_string().contains("123e4567-e89b-12d3-a456-426614174003"));
+
+        let body = draft_body(2, None, "123e4567-e89b-12d3-a456-426614174001", true, &readiness)
+            .unwrap();
+        assert_eq!(body["partialResearch"]["failed"], json!(["123e4567-e89b-12d3-a456-426614174002"]));
+        assert_eq!(body["partialResearch"]["cancelled"], json!(["123e4567-e89b-12d3-a456-426614174003"]));
+    }
+
+    #[test]
+    fn draft_submit_refuses_pending_and_discloses_allowed_partial_research() {
+        let run_id = "123e4567-e89b-12d3-a456-426614174001";
+        let pending = worker_task_readiness(&json!({
+            "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174002", "status": "queued"}]
+        })).unwrap();
+        assert!(draft_body(2, Some(json!({"subject": "Synthetic"})), run_id, false, &pending)
+            .unwrap_err().to_string().contains("1 browser task(s) still pending"));
+
+        let partial = worker_task_readiness(&json!({
+            "tasks": [{"id": "123e4567-e89b-12d3-a456-426614174003", "status": "cancelled"}]
+        })).unwrap();
+        let body = draft_body(2, Some(json!({"subject": "Synthetic"})), run_id, true, &partial)
+            .unwrap();
+        assert_eq!(body["partialResearch"], json!({
+            "failed": [], "cancelled": ["123e4567-e89b-12d3-a456-426614174003"]
+        }));
+    }
+
+    #[test]
+    fn generate_request_key_includes_run_id() {
+        let newsletter_id = "123e4567-e89b-12d3-a456-426614174000";
+        assert_ne!(
+            request_key("123:456", &generate_operation(newsletter_id, 2, "123e4567-e89b-12d3-a456-426614174001")),
+            request_key("123:456", &generate_operation(newsletter_id, 2, "123e4567-e89b-12d3-a456-426614174002")),
         );
     }
 
@@ -2130,6 +2541,7 @@ mod tests {
             base: validated_url(&format!("http://{address}")).unwrap(),
             token: "test-secret".into(),
             client: Client::new(),
+            timeouts: (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
         };
 
         let task = api.call(Method::GET, "v1/tasks/synthetic", None, None).await.unwrap();
@@ -2273,6 +2685,7 @@ mod tests {
             base: validated_url(&format!("http://{address}")).unwrap(),
             token: "test-secret".into(),
             client: Client::new(),
+            timeouts: (CONNECT_TIMEOUT, TOTAL_TIMEOUT),
         };
         let value = api
             .call(
