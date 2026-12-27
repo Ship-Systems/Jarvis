@@ -186,14 +186,8 @@ mod tests {
             false,
             1_000,
         );
-        s.record_owner_message(
-            "imessage",
-            "conv-a",
-            "out-at-inbound",
-            1_000,
-            "test",
-        )
-        .unwrap();
+        s.record_owner_message("imessage", "conv-a", "out-at-inbound", 1_000, "test")
+            .unwrap();
         assert!(!ev.owner_replied_since(&m));
         s.record_owner_message("imessage", "conv-a", "out-1", 2_000, "test")
             .unwrap();
