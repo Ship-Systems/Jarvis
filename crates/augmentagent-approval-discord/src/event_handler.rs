@@ -1853,6 +1853,9 @@ impl EventHandler for Handler {
                             }
                         });
                     }
+                    Verb::SaveRule => {
+                        crate::save_rule::handle(&ctx, &comp, self.state.action_handler.clone(), cid.action_id.clone()).await;
+                    }
                     Verb::ReviseModal | Verb::FillAskModal | Verb::ScheduleModal => {
                         debug!("unexpected modal verb on component interaction");
                     }
@@ -2113,8 +2116,7 @@ impl EventHandler for Handler {
                         // #1190 — lead the reposted card with the 🔁 Revise-
                         // result header so it can never be read as a coincidental
                         // 🚩 triage notice.
-                        let msg = approval_message(&action_id, &email, &draft, count)
-                            .content(revise_result_prefix());
+                        let msg = crate::layout::revised_approval_message(&action_id, &email, &draft, count);
                         match approval_channel.send_message(&ctx_clone.http, msg).await {
                             Ok(_) => new_card_posted = true,
                             Err(e) => warn!(
@@ -2852,6 +2854,8 @@ fn classify_custom_id(raw: &str) -> Option<(String, SweptKind)> {
         // #3108 — a read-only view control; the card's Approve button
         // already classifies it.
         | Verb::ShowConversation
+        // #808 — rides on a card that Approve already classifies.
+        | Verb::SaveRule
         // #3491 — opens a thread; the card's Approve button classifies it.
         | Verb::Rework
         // #2295 — heartbeat controls target heartbeat items, not actions.
