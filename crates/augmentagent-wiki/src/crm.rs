@@ -598,9 +598,16 @@ pub fn merge_stub_into(target_src: &str, stub_src: &str, stub_slug: &str) -> Stu
         content = set_do_not_contact(&content);
         moved.push(DO_NOT_CONTACT.to_string());
     }
+    // The identity index reads such front matter, but nothing here does: it
+    // would end up in the body, `do_not_contact` included.
+    let left_behind = if [target_src, stub_src].iter().any(|p| p.starts_with("---\r\n")) {
+        vec!["front matter with Windows line endings".to_string()]
+    } else {
+        lost_by_merge(stub_src, &content)
+    };
     StubMergeResult {
         changed: content != target_src,
-        left_behind: lost_by_merge(stub_src, &content),
+        left_behind,
         content,
         moved,
     }
@@ -1501,6 +1508,40 @@ mod tests {
         // Not in the classifier's vocabulary: someone else wrote it.
         let r = merge_stub_into(CANON, &stub_with("tags: [climber]\n", ""), "jane_at_contact");
         assert_eq!(r.left_behind, ["tags"]);
+    }
+
+    /// Rewriting the target's tags keeps vocabulary words only, so a target
+    /// with any other tag is left alone and the merge refuses instead.
+    #[test]
+    fn stub_merge_never_drops_the_targets_own_tags() {
+        let front = "tags: [friend]\ntag_evidence:\n  friend: [\"m-1\"]\n";
+        for own in [
+            "tags: [climber]\n",
+            "tags: [climber, coworker]\ntag_evidence:\n  coworker: [\"m-8\"]\n",
+            "tags: [coworker]\ntag_evidence:\n  climber: [\"m-8\"]\n",
+        ] {
+            let target = CANON.replace("---\n\n#", &format!("{own}---\n\n#"));
+            let r = merge_stub_into(&target, &stub_with(front, ""), "jane_at_contact");
+            assert!(r.content.contains(own), "{}", r.content);
+            assert_eq!(r.left_behind, ["tags"], "{own}");
+        }
+        // Nothing to carry: the odd tag stays and nothing blocks the merge.
+        let target = CANON.replace("---\n\n#", "tags: [climber, friend]\n---\n\n#");
+        let r = merge_stub_into(&target, &stub_with("tags: [friend]\n", ""), "jane_at_contact");
+        assert!(r.content.contains("tags: [climber, friend]\n"), "{}", r.content);
+        assert!(r.left_behind.is_empty(), "{:?}", r.left_behind);
+    }
+
+    /// The identity index reads CRLF front matter and this module does not, so
+    /// a merge would push a flag such as `do_not_contact` into the body.
+    #[test]
+    fn stub_merge_refuses_front_matter_with_windows_line_endings() {
+        let flagged = CANON.replace("---\n\n#", "do_not_contact: true\n---\n\n#");
+        let refused = ["front matter with Windows line endings"];
+        let r = merge_stub_into(&flagged.replace('\n', "\r\n"), &stub_with("", ""), "j_at_contact");
+        assert_eq!(r.left_behind, refused);
+        let r = merge_stub_into(CANON, &stub_with("", "").replace('\n', "\r\n"), "j_at_contact");
+        assert_eq!(r.left_behind, refused);
     }
 
     #[test]

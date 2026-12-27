@@ -19781,6 +19781,7 @@ fn execute_person_merge(
     };
     let stub_identities = augmentagent_wiki::crm::identity_summary(&stub_src);
     let target_identities = augmentagent_wiki::crm::identity_summary(&target_src);
+    let (stub_title, target_title) = (display_name(&stub_src, from), display_name(&target_src, into));
     Ok(PersonMergeReport {
         from: from.to_string(),
         into: into.to_string(),
@@ -19789,8 +19790,8 @@ fn execute_person_merge(
         updated_bumped: bumped,
         moved: merged.moved,
         phone_rows_repointed: repointed,
-        stub_title: display_name(&stub_src, from),
-        target_title: display_name(&target_src, into),
+        stub_title: stub_title.clone(),
+        target_title: target_title.clone(),
         last_message: stub_updated,
         evidence: augmentagent_wiki::crm::source_lines(&stub_src),
         target_evidence: augmentagent_wiki::crm::source_lines(&target_src),
@@ -19801,6 +19802,8 @@ fn execute_person_merge(
             match_evidence,
             matched,
             stub_keys: as_text(keys(&stub_src)),
+            target_keys: as_text(keys(&target_src)),
+            titles: [stub_title, target_title],
             left_behind: merged.left_behind,
         },
     })
@@ -19900,6 +19903,9 @@ struct MergeShown {
     match_evidence: Option<MatchEvidence>,
     matched: Vec<String>,
     stub_keys: Vec<String>,
+    target_keys: Vec<String>,
+    /// The names on the card, stub first.
+    titles: [String; 2],
     /// What deleting the stub would lose; a merge refuses unless empty.
     left_behind: Vec<String>,
 }
@@ -26970,6 +26976,33 @@ mod identity_merge_tests {
                 assert_eq!(again.raised, 1, "{what}: the next scan asks again");
             }
         }
+    }
+
+    /// The card names the target and lists its identities, so a target that
+    /// has become someone else since then is not the one the owner approved.
+    #[tokio::test]
+    async fn approve_refuses_when_the_target_changed_after_the_card() {
+        for (what, front, outdated) in [
+            ("renamed", "name: Karen Other", true),
+            ("nightly score", "strength:\n  score: 9", false),
+        ] {
+            let (store, _t, wiki) = seeded_env();
+            let discord = RecordingBroker::default();
+            run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+            let (id, _) = discord.posts.lock().unwrap().remove(0);
+            add_front(&wiki, TARGET, front);
+            let row = store.get_action_with_email(&id).unwrap().unwrap();
+            let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+            assert_eq!(matches!(out, ApprovalActionOutcome::Approved), !outdated, "{what}: {out:?}");
+            assert_eq!(page_path(&wiki, STUB).exists(), outdated, "{what}");
+            assert_eq!(status_of(&store, &id), if outdated { "superseded" } else { "sent" }, "{what}");
+        }
+        let (store, _t, wiki) = seeded_env();
+        let before = dry_run(&store, &wiki).shown;
+        let page = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        let page = page.replacen("identities:\n", "identities:\n  email: [other@example.com]\n", 1);
+        std::fs::write(page_path(&wiki, TARGET), page).unwrap();
+        assert_ne!(before, dry_run(&store, &wiki).shown, "another identity on the target");
     }
 
     /// A page named after a phone number names that person's number, so it
