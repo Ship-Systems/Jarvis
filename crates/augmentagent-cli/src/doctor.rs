@@ -318,35 +318,53 @@ pub async fn run(
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn provider_supervision_finding(os: &str, children_readable: bool) -> Finding {
+/// `process_evidence` is what the supervisor needs to find descendants:
+/// `/proc/<pid>/task/<tid>/children` on Linux, a readable process table on macOS.
+fn provider_supervision_finding(os: &str, process_evidence: bool) -> Finding {
     const NAME: &str = "provider_supervision";
-    if os != "linux" {
-        return Finding::error(
-            NAME,
-            "provider supervision needs Linux subreaper and /proc support; provider calls cannot run on this host yet (#1252)",
-            None,
-        );
-    }
-    if children_readable {
-        Finding::ok(NAME, "subreaper supervision available")
-    } else {
-        Finding::error(
+    match (os, process_evidence) {
+        ("linux", true) => Finding::ok(NAME, "subreaper supervision available"),
+        ("linux", false) => Finding::error(
             NAME,
             "provider calls fail: kernel lacks /proc/<pid>/task/<tid>/children",
             None,
-        )
+        ),
+        ("macos", true) => Finding::ok(
+            NAME,
+            "process-table polling supervision available; a descendant that starts and detaches between two polls stays unverified (#1252)",
+        ),
+        ("macos", false) => Finding::error(
+            NAME,
+            "provider calls fail: the process table cannot be read with ps",
+            None,
+        ),
+        _ => Finding::error(
+            NAME,
+            "provider supervision has no backend for this operating system; provider calls cannot run (#1252)",
+            None,
+        ),
     }
 }
 
 fn check_provider_supervision() -> Finding {
     let os = std::env::consts::OS;
-    let children_readable = if os == "linux" {
-        let pid = std::process::id();
-        std::fs::read(format!("/proc/self/task/{pid}/children")).is_ok()
-    } else {
-        false
+    let process_evidence = match os {
+        "linux" => {
+            let pid = std::process::id();
+            std::fs::read(format!("/proc/self/task/{pid}/children")).is_ok()
+        }
+        // The same listing scripts/provider-supervisor.py polls.
+        "macos" => ["/bin/ps", "/usr/bin/ps"].iter().any(|ps| {
+            std::process::Command::new(ps)
+                .args(["-A", "-o", "pid=,ppid=,lstart="])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+        }),
+        _ => false,
     };
-    provider_supervision_finding(os, children_readable)
+    provider_supervision_finding(os, process_evidence)
 }
 
 async fn check_sqlite_open() -> Finding {
@@ -2648,9 +2666,24 @@ mod tests {
         assert!(unavailable.message.contains("provider calls fail"));
         assert!(unavailable.message.contains("/proc/<pid>/task/<tid>/children"));
 
+        // macOS has a polling backend; its limit has to be stated.
         let macos = provider_supervision_finding("macos", true);
-        assert_eq!(macos.severity, Severity::Error);
-        assert!(macos.message.contains("#1252"));
+        assert_eq!(macos.severity, Severity::Ok, "{}", macos.message);
+        assert!(macos.message.contains("polling"), "{}", macos.message);
+        assert!(macos.message.contains("unverified"), "{}", macos.message);
+        let unreadable = provider_supervision_finding("macos", false);
+        assert_eq!(unreadable.severity, Severity::Error);
+        assert!(unreadable.message.contains("process table"));
+
+        let other = provider_supervision_finding("freebsd", true);
+        assert_eq!(other.severity, Severity::Error);
+        assert!(other.message.contains("#1252"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn provider_supervision_is_available_on_this_mac() {
+        assert_eq!(check_provider_supervision().severity, Severity::Ok);
     }
 
     #[test]
