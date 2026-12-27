@@ -184,6 +184,7 @@ mod socialapi_compose_identity;
 #[cfg(test)]
 mod socialapi_compose_identity_approver_tests;
 mod messages_cmd;
+mod guide_cmd;
 mod provider_auth_watch;
 mod embeddings_cmd;
 mod triage_prefilter_cmd;
@@ -323,6 +324,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Print a query-mode command manual (#2302). Read-only. With no topic,
+    /// lists the topics.
+    Guide {
+        /// Topic to print, e.g. `email`, `calendar`, `loops`.
+        topic: Option<String>,
+    },
     /// Gateway settings for interactive native CLI wrappers.
     Gateway {
         #[command(subcommand)]
@@ -1815,7 +1822,7 @@ enum WhatsappOp {
 
 #[derive(Subcommand)]
 enum CalendarOp {
-    /// Print query-mode Calendar command guidance. Read-only.
+    /// Print the query-mode Calendar manual (`augmentagent guide calendar`). Read-only.
     Guide,
     /// One-shot historical event ingest into the wiki Meeting log.
     /// Phase 2 — Phase 1 ships PollOnce only.
@@ -2387,7 +2394,7 @@ enum MeetupOp {
 
 #[derive(Subcommand)]
 enum GdriveOp {
-    /// Print query-mode Google Drive command guidance. Read-only.
+    /// Print the query-mode Google Drive manual (`augmentagent guide gdrive`). Read-only.
     Guide,
     /// Upload a local file (up to 5 MB) as a new Drive file.
     Upload {
@@ -2778,7 +2785,7 @@ enum DocOp {
 
 #[derive(Subcommand)]
 enum GmailOp {
-    /// Print query-mode Gmail command guidance. Read-only.
+    /// Print the query-mode Gmail manual (`augmentagent guide email`). Read-only.
     Guide,
     /// Search all connected Gmail accounts with a Gmail query string
     /// (e.g. `from:jeremy@acme.example.com`, `subject:deadline after:2026/04/01`).
@@ -3586,12 +3593,12 @@ enum WikiOp {
 
 #[derive(Subcommand)]
 enum RecallOp {
-    /// Print the recall-tool selection and usage guide.
+    /// Print the recall manual (`augmentagent guide recall`). Read-only.
     Guide,
 }
 
 fn recall_guide() -> &'static str {
-    include_str!("../../../schema/recall-guide.md")
+    guide_cmd::alias("recall")
 }
 
 fn print_recall_guide(mut writer: impl std::io::Write) -> Result<()> {
@@ -3990,6 +3997,10 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Team { op: TeamOp::List { json } } = cli.cmd {
         return team_list(json);
+    }
+    // #2302 — command guides are embedded text; no database.
+    if let Cmd::Guide { ref topic } = cli.cmd {
+        return guide_cmd::run(topic.as_deref());
     }
     if let Cmd::Newsletter { ref op } = cli.cmd {
         return newsletter::run(op).await;
@@ -5766,11 +5777,12 @@ async fn main() -> Result<()> {
         Cmd::Session { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
+        Cmd::Guide { .. } => unreachable!("handled before database initialization"),
         Cmd::Registry { .. } => unreachable!("handled before database initialization"),
         Cmd::Google { ref op } => google_cmd::run(store, op.clone()).await,
         Cmd::Gmail { ref op } => match op {
             GmailOp::Guide => {
-                print!("Gmail query guide\n\nStart with `augmentagent gmail accounts --json true` when account selection is unclear, and use search to locate the source message and its thread ID. Draft with `compose --post`; include the source thread and inbound message IDs for replies. `update-draft` replaces fields you do not repeat, so re-pass recipients and attachments. Use `get-attachment --deliver` for an original attachment. Do not use send unless the owner explicitly directs it after reviewing the draft. Search for an existing draft after a timeout before retrying, and keep recipient-facing content free of private tool metadata.\n");
+                print!("{}", guide_cmd::alias("email"));
                 Ok(())
             }
             GmailOp::Search { query, limit, full, account } => {
@@ -6349,7 +6361,7 @@ async fn main() -> Result<()> {
         },
         Cmd::Calendar { op } => match op {
             CalendarOp::Guide => {
-                print!("Calendar query guide\n\nUse `list-events` for schedule lookup and trust its `now:` header when resolving relative dates; use the returned event IDs. Pass RFC3339 timestamps with an offset to create-event and reschedule. Create-event and reschedule only propose approval cards, so check availability before proposing a time. Use rsvp only after identifying the invite; a decline needs `--post true`.\n");
+                print!("{}", guide_cmd::alias("calendar"));
                 Ok(())
             }
             CalendarOp::Backfill { .. } => {
@@ -6677,7 +6689,7 @@ async fn main() -> Result<()> {
         },
         Cmd::Gdrive { ref op } => match op {
             GdriveOp::Guide => {
-                print!("Google Drive query guide\n\nUse `accounts --json true` before selecting among multiple accounts. Search with Drive v3 query syntax and actual file IDs; preserve `incompleteSearch`, pagination tokens, and source links. Use get for metadata and read only supported text formats. Upload only owner-requested wiki files with an explicit account and existing folder ID; search after a timeout before retrying.\n");
+                print!("{}", guide_cmd::alias("gdrive"));
                 Ok(())
             }
             GdriveOp::Accounts { json } => run_gdrive_accounts(store, *json),
@@ -11065,7 +11077,7 @@ mod recall_guide_tests {
 
         let mut output = Vec::new();
         print_recall_guide(&mut output).unwrap();
-        assert_eq!(output, include_str!("../../../schema/recall-guide.md").as_bytes());
+        assert_eq!(output, include_str!("../../../schema/guides/recall.md").as_bytes());
     }
 }
 
