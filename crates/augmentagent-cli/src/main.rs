@@ -249,6 +249,7 @@ mod autoship_role_override {
 }
 mod doctor;
 mod env_cfg;
+mod fallback_digest;
 mod gmail_attach;
 mod google_cmd;
 mod gateway_cmd;
@@ -10824,6 +10825,16 @@ async fn run_digest(
         Ok(Some(line)) => digest = format!("{}\n\n{line}", digest.trim_end()),
         Ok(None) => {}
         Err(error) => warn!("LinkedIn session state unavailable for the digest: {error:#}"),
+    }
+    // #667 — appended too, so a quiet failover is in the digest every day it
+    // lasts.
+    let since = chrono::Utc::now() - chrono::Duration::hours(i64::from(since_hours));
+    if let Some(line) = fallback_digest::line(
+        &std::env::var("AUGMENTAGENT_REASONER_CHAIN").unwrap_or_default(),
+        &augmentagent_channel_core::token_usage::default_usage_log_path(),
+        since,
+    ) {
+        digest = format!("{}\n\n{line}", digest.trim_end());
     }
     // Inbound trust D15 — appended after composition, like the LinkedIn
     // line: counts only, so no attacker-written text reaches the digest model.
