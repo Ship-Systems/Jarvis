@@ -355,6 +355,7 @@ pub static PRODUCERS: &[Producer] = &[
     act(p("pr_awaiting_approval", "crates/augmentagent-cli/src/self_improve.rs", ".post_flag_notice(", 1, BROKER, "agent-coding PR awaiting approval")),
     p("heartbeat", "crates/augmentagent-heartbeat/src/runner.rs", ".post_flag_notice(", 2, BROKER, "heartbeat check-ins"),
     p("proactive", "crates/augmentagent-proactive/src/runner.rs", ".post_notice_once(", 1, BROKER, "proactive notices, retried until a surface takes them (#3671)"),
+    p("follow_up", "crates/augmentagent-proactive/src/follow_ups.rs", ".post_notice_once(", 1, BROKER, "no reply since the owner asked to be reminded (#3674)"),
     p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_notice_once(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
     p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_notice_once(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
     // #2255: the owner has to log in again, so this one is actionable.
