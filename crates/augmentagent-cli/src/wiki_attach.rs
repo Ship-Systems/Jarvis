@@ -370,13 +370,18 @@ mod tests {
     #[test]
     fn wiki_ask_schema_has_the_image_attach_rules() {
         let ask = include_str!("../../../schema/wiki-ask.md");
+        // #2302 — the command syntax and the `## Files` format moved into the
+        // attachments guide; the two never-rules stay in the prompt.
+        let guide = augmentagent_channel_core::guides::find("attachments").unwrap().body;
+        assert!(ask.contains("augmentagent guide attachments"), "prompt points at the guide");
+        assert!(ask.contains("augmentagent wiki attach"), "prompt names the command");
         assert!(
-            ask.contains("augmentagent wiki attach"),
+            guide.contains("augmentagent wiki attach <image-path> <page-key>"),
             "attach command rule"
         );
-        assert!(ask.contains("## Files"), "Files section rule");
+        assert!(guide.contains("## Files"), "Files section rule");
         assert!(
-            ask.contains("- <short description>: [<file>](<link>)"),
+            guide.contains("- <short description>: [<file>](<link>)"),
             "Files bullet format"
         );
         assert!(

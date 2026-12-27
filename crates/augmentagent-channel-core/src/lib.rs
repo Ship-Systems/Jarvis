@@ -39,6 +39,7 @@ pub mod fallback;
 pub mod gateway_breaker;
 pub mod gemini;
 pub mod governor;
+pub mod guides;
 pub mod handoff;
 mod handoff_outcome;
 mod review_history;
