@@ -125,6 +125,7 @@ async fn conversation(
     let mut final_event = None;
     let mut trigger = "error";
     let mut goodbye = crate::live_goodbye::LiveGoodbye::default();
+    let mut barge = crate::live_barge::LiveBargeIn::default();
     // At most one validated provider frame (16 KB) waits locally. Stop reading
     // provider events while it waits; caller input, marks and stop remain live.
     let mut pending_audio: Option<Vec<u8>> = None;
@@ -213,6 +214,7 @@ async fn conversation(
                     match &input {
                         LiveInput::Audio(audio)=>{
                             playback.received_output(audio.len());
+                            if media.pending_bytes()==0 { barge.output_started(); }
                             pending_audio = Some(audio.clone());
                         }
                         LiveInput::Rejected(rejection)=>{
@@ -241,6 +243,15 @@ async fn conversation(
                             } else {Ok(())};
                         },
                         _=>{
+                            let queued=media.pending_bytes()>0 || pending_audio.is_some();
+                            if barge.interrupts(&input,service.barge_in(),queued) {
+                                // #2678: the answer is stale; drop what Twilio still holds.
+                                playback.interrupted();
+                                playback.clear_requested(media.pending_bytes());
+                                let clear=media.clear().map_err(|_|LiveError::Protocol)?;
+                                send(socket,Message::Text(clear.to_string().into())).await?;
+                                pending_audio=None;
+                            }
                             let action=coordinator.event(&input)?;
                             goodbye.observe(&input);
                             send_action(&mut connection, action).await?;
