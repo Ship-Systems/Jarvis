@@ -169,7 +169,7 @@ mod tests {
     async fn failed_render_names_the_font_directory_override() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("brief.md"), "# Brief\n").unwrap();
-        std::env::set_var("AUGMENTAGENT_PDF_PYTHON", "/bin/false");
+        std::env::set_var("AUGMENTAGENT_PDF_PYTHON", "/usr/bin/false");
         let failure = render_pdf(root.path(), Path::new("brief.md"), None)
             .await
             .unwrap_err();
