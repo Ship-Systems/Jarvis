@@ -182,6 +182,43 @@ outbox item; any desired replacement message requires fresh owner authorization.
    owner's actual approval; never simulate it. Document measured latency and
    explicit exclusions. Clean only worktrees/branches created for this feature.
 
+## Verification status
+
+Everything below ran offline, with synthetic chats, handles and databases. No
+message was sent to a third party to verify this feature, and no owner decision
+was simulated against a live system.
+
+| Behaviour | Offline test | CI hosts |
+| --- | --- | --- |
+| Approve with a native thumbs-up, once, with the audit row | `thumbs_up_uses_the_shared_handler_once_and_records_real_native_authority` | Linux, macOS |
+| Revise and skip; an old card never approves the new draft | `revise_keeps_action_identity_invalidates_old_card_and_needs_fresh_approval` | Linux, macOS |
+| Removing a reaction or sending unscoped text never approves | `unscoped_text_and_removing_a_reaction_never_approve` | Linux, macOS |
+| Capture, replay, restart, rebinding and echo handling | `crates/augmentagent-store/tests/imessage_owner.rs` | Linux, macOS |
+| Reading replies and reactions from a synthetic `chat.db` | `scripts/imessage/tests/test_owner_events.py` | Linux |
+
+Run them with:
+
+```sh
+cargo test -p augmentagent-store --test imessage_owner
+cargo test -p augmentagent-approval-discord --test imessage_owner_surface
+python3 -m unittest discover -s scripts/imessage/tests
+```
+
+CI runs the Rust suites in "Owner alerts and iMessage delivery" (`platform.yml`
+on Linux, `macos.yml` on macOS) and the Python suite in `imessage.yml`.
+
+Not verified live:
+
+- Approve, revise and skip from the owner's own phone, including a real
+  thumbs-up written by the Messages app.
+- Delivery time from the Messages app to an action, and back.
+- The Python reader in CI on macOS. It runs there only when someone runs the
+  command above on a Mac.
+
+The owner's live check is a follow-up in
+[#1731](https://github.com/Ship-Systems/Jarvis/issues/1731). It does not block
+this document.
+
 ## Open threads and accepted constraints
 
 - Native chat.db reply/reaction column shapes and self-chat identity: bridge
