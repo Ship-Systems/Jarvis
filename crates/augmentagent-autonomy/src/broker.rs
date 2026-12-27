@@ -671,6 +671,14 @@ impl ApprovalBroker for AutonomyBroker {
     async fn post_flag_notice(&self, email: &Email, reason: &str) -> Result<(), ApprovalError> {
         self.inner.post_flag_notice(email, reason).await
     }
+    async fn post_notice_once(
+        &self,
+        key: &str,
+        email: &Email,
+        reason: &str,
+    ) -> Result<(), ApprovalError> {
+        self.inner.post_notice_once(key, email, reason).await
+    }
     async fn post_heartbeat_notice(
         &self,
         items: &[augmentagent_approval_discord::HeartbeatNoticeItem],

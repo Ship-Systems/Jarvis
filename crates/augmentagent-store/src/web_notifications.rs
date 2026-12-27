@@ -149,6 +149,26 @@ impl Store {
         })
     }
 
+    /// Write a keyed notification unless its key was ever written: a caller
+    /// that retries leaves the first row, and its read state, alone (#3670).
+    /// Returns whether a row was added.
+    pub fn web_notify_once(&self, n: &NewWebNotification<'_>, now: i64) -> StoreResult<bool> {
+        let written = match n.key {
+            Some(key) => self.with_conn(|c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM web_notifications WHERE dedupe_key = ?1)",
+                    [key],
+                    |r| r.get::<_, bool>(0),
+                )
+            })?,
+            None => false,
+        };
+        if !written {
+            self.web_notify(n, now)?;
+        }
+        Ok(!written)
+    }
+
     /// Newest first (by last update), `limit` (at most [`MAX_PAGE`]) from `offset`.
     pub fn web_notifications(&self, limit: i64, offset: i64) -> StoreResult<Vec<WebNotification>> {
         let limit = limit.clamp(1, MAX_PAGE);

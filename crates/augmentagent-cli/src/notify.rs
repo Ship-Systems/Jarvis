@@ -314,6 +314,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_owner_alert(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
     p("broker_fan_out", "crates/augmentagent-approval-discord/src/sync.rs", ".post_digest(", 1, BROKER, "MultiSurfaceBroker fan-out"),
     p("broker_fan_out", "crates/augmentagent-approval-discord/src/sync.rs", ".post_flag_notice(", 1, BROKER, "MultiSurfaceBroker fan-out"),
+    p("notice_once_default", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "a notice a caller retries until a surface takes it (#3670)"),
     p("broker_default_notice", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "ApprovalBroker default notice"),
     p("card_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 5, TRANSPORT, "Discord card builders"),
     p("heartbeat_notice_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 1, TRANSPORT, "heartbeat notice builder (#2295)"),
