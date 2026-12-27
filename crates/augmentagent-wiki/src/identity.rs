@@ -395,9 +395,10 @@ impl IdentityIndex {
 fn person_page(slug: String, path: PathBuf, fm: FrontMatter, name: Option<String>) -> PersonPage {
     let household = fm.household.iter().map(|s| page_slug(s)).collect();
     let keys = fm.identities.keys();
+    let has_name_field = matches!(&fm.name, Some(Value::String(s)) if !s.trim().is_empty());
     PersonPage {
         slug, path, identities: fm.identities, close: fm.close,
-        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, keys,
+        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, has_name_field, keys,
     }
 }
 
