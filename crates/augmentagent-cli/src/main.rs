@@ -23486,12 +23486,19 @@ async fn run_calendar_poll_once(
         }
     };
 
+    // #1649 — opt-in phone texts before a meeting starts.
+    let meeting_text_lead_min = augmentagent_channel_calendar::meeting_texts::lead_minutes(
+        std::env::var("AUGMENTAGENT_ALERT_MEETINGS").ok().as_deref(),
+        std::env::var("AUGMENTAGENT_CALENDAR_INTERVAL_MIN").ok().as_deref(),
+    );
+
     let config = CalendarChannelConfig {
         dry_run,
         wiki_root: wiki_dir,
         wiki_schema_path,
         alert_lead_min,
         agenda_local_hour,
+        meeting_text_lead_min,
         ..Default::default()
     };
     let mut channel = CalendarChannel::new(store, gcal, reasoner, config);

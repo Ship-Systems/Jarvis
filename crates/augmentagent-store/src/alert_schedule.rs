@@ -126,6 +126,15 @@ fn notice(c: &Connection, id: i64) -> rusqlite::Result<AlertNotice> {
     })
 }
 
+/// Alert ID for one meeting at one start time (#1649). Account and event IDs
+/// run past the alert ID limit, so this is a digest; `meeting_id` on the alert
+/// holds the readable key.
+pub fn meeting_start_alert_id(meeting_id: &str, start_ms: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(format!("{meeting_id}@{start_ms}").as_bytes()));
+    format!("gcal:{}", &digest[..40])
+}
+
 impl Store {
     pub fn tracked_owner_alert_meetings(&self, account: &str) -> StoreResult<Vec<String>> {
         self.with_conn(|c|{
@@ -203,6 +212,28 @@ impl Store {
     pub fn cancel_owner_alert_meeting(&self, id: &str, now: i64) -> StoreResult<()> {
         self.with_conn(|c|c.execute("UPDATE owner_alert_meetings SET cancelled=1,updated_at_ms=?2 WHERE id=?1 AND cancelled=0",params![id,now]))?;
         self.update_owner_alert_meeting(id, None, now)
+    }
+
+    /// Resolve this meeting's `gcal:` start alerts, and cancel their queued
+    /// texts, except the one for `keep_start` (#1649). Email alerts linked to
+    /// the same meeting are not touched.
+    pub fn withdraw_meeting_start_alerts(
+        &self,
+        meeting_id: &str,
+        keep_start: Option<i64>,
+        now: i64,
+    ) -> StoreResult<()> {
+        let withdrawn = self.with_conn(|c| {
+            c.execute(
+                "UPDATE owner_alerts SET state='resolved',updated_at_ms=?3 WHERE meeting_id=?1
+                AND substr(id,1,5)='gcal:' AND state!='resolved' AND due_at_ms IS NOT ?2",
+                params![meeting_id, keep_start, now],
+            )
+        })?;
+        if withdrawn > 0 {
+            self.reconcile_owner_alert_texts(now)?;
+        }
+        Ok(())
     }
 
     /// Revoke model context and reminders when a meeting becomes private.

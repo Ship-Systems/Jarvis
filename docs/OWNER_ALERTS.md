@@ -163,6 +163,18 @@ The handle inside a source ID is also the key the wiki identity index is matched
 on — a `whatsapp` JID, a `telegram` user id, an iMessage address — matched
 exactly, never fuzzily, so an unlisted sender is a stranger rather than a guess.
 
+## Meeting texts
+
+Off by default. `AUGMENTAGENT_ALERT_MEETINGS=<minutes>` in the calendar poller's
+environment turns a meeting about to start into one **Critical** owner alert with
+its join link and guest names, and so into a text when `imessage alerts configure
+--enabled` is on. The lead is raised to `AUGMENTAGENT_CALENDAR_INTERVAL_MIN`
+(default 30) when shorter, since a meeting starting between two polls would
+otherwise be missed; poll more often for a tighter lead. A reschedule withdraws
+the old alert and raises one more. Cancelling, declining, or marking the meeting
+free or private withdraws it. All-day, declined, free and private events never
+text. Conflicts and the morning agenda stay on Discord.
+
 ## Offline calibration
 
 No provider calls, database mutations, or sends are needed. On the machine that
