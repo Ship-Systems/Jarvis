@@ -8,7 +8,7 @@ import type { PendingApprovalRow } from "./approvalPush";
 import Database from "better-sqlite3";
 import type { OwnerAlertRow } from "./alerts.logic";
 import type { TurnStatus, WebThread } from "./daemonClient";
-import type { IndexRow } from "./people.logic";
+import type { IndexRow, StrengthRow } from "./people.logic";
 
 export const DEFAULT_MESSAGE_LIMIT = 100;
 export const MAX_MESSAGE_LIMIT = 200;
@@ -121,7 +121,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|wiki_claim_reviews|owner_alerts|actions|emails)/.test(err.message);
+  return err instanceof Error && /no such table: (web_|crm_strength|message_index|wiki_touches|wiki_claim_reviews|owner_alerts|actions|emails)/.test(err.message);
 }
 
 export class ReadDb {
@@ -421,6 +421,21 @@ export class ReadDb {
     } catch {
       return null;
     }
+  }
+
+  /** Relationship strength by person key, the page's file name (#3667). */
+  crmStrength(): Map<string, StrengthRow> {
+    return this.read(new Map(), () => {
+      const rows = this.db
+        .prepare(
+          `SELECT person_key AS personKey, score, msgs_365d AS msgs365d, dm, email, group_msgs AS groupMsgs,
+                  shared_groups AS sharedGroups, days_since_their_last AS daysSinceTheirLast, responsiveness,
+                  unanswered_days AS unansweredDays, channels, computed_ms AS computedMs
+           FROM crm_strength`,
+        )
+        .all() as Array<Omit<StrengthRow, "channels"> & { personKey: string; channels: string }>;
+      return new Map(rows.map(({ personKey, channels, ...r }) => [personKey, { ...r, channels: channels.split(",").filter(Boolean) }]));
+    });
   }
 
   /**

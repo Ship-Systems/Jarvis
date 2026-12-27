@@ -23,11 +23,11 @@
         <dt class="text-j-muted">Email</dt><dd class="tabular-nums"><%= n(person.breakdown.email) %></dd>
         <dt class="text-j-muted">Group messages</dt><dd class="tabular-nums"><%= n(person.breakdown.groupMsgs) %></dd>
         <dt class="text-j-muted">Shared groups</dt><dd class="tabular-nums"><%= n(person.breakdown.sharedGroups) %></dd>
-        <dt class="text-j-muted">Last from them</dt><dd><%= ago(person.daysSinceLast) %></dd>
+        <dt class="text-j-muted">Last from them</dt><dd><%= person.neverHeard ? 'never' : ago(person.daysSinceLast) %></dd>
         <dt class="text-j-muted">Responsiveness</dt><dd><%= person.responsiveness === null ? '—' : Math.round(person.responsiveness * 100) + '%' %></dd>
         <dt class="text-j-muted">Awaiting your reply</dt><dd><%= person.awaitingReplyDays === null ? 'unknown' : person.awaitingReplyDays ? person.awaitingReplyDays + ' d' : 'no' %></dd>
         <dt class="text-j-muted">Channels</dt><dd><%= person.channels.map((c) => platformLabel(c)).join(', ') || '—' %></dd>
-        <dt class="text-j-muted">Computed</dt><dd><%= n(person.computed) %></dd>
+        <dt class="text-j-muted">Computed</dt><dd><%= n(person.computed) %><% if (person.computedStale) { %> <span class="text-j-warn">out of date</span><% } %></dd>
       </dl>
       <p class="text-xs text-j-faint">Live from the message index: <%= activity.sent %> sent, <%= activity.received %> received (<%= activity.dmMessages %> DM, <%= activity.groupMessages %> group) in the last year.</p>
     </section>
