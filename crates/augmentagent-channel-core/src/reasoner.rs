@@ -4239,18 +4239,14 @@ mod tests {
         let opts = ask_opts(wiki.path().to_path_buf(), repo.path().to_path_buf());
         let section = opts
             .system_prompt
-            .split("### Defects you notice yourself")
-            .nth(1)
-            .expect("wiki-ask.md lost the #1372 self-observed defect rule")
-            .split("\n### ")
-            .next()
-            .unwrap();
+            .lines()
+            .find(|line| line.starts_with("**Also file defects you notice yourself**"))
+            .expect("wiki-ask.md lost the #1372 self-observed defect rule");
         for needle in [
             "in the same turn, without being asked",
-            "Dedupe first",
-            "Public-data boundary",
+            "dedupe and public-data rules",
             "URL",
-            "**Do not file your own mistakes.**",
+            "**Do not file your own mistakes**",
             "worked correctly",
         ] {
             assert!(section.contains(needle), "#1372 rule lost {needle:?}: {section}");
