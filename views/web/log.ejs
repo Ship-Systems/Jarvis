@@ -31,6 +31,7 @@
       <% } %>
       <time class="j-msg-time" datetime="<%= new Date(r.answerAt).toISOString() %>"><%= clockTime(r.answerAt) %></time>
       <%- include('trace', { turnId: r.turnId }) %>
+      <% if (r.owner) { %><a class="j-chip" href="/brain?turn=<%= encodeURIComponent(r.turnId) %>">Show in Brain</a><% } %>
     </div>
   </div>
   <% } %>

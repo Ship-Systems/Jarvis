@@ -4341,6 +4341,16 @@ async fn main() -> Result<()> {
             augmentagent_wiki::touch::record(&store, event)
         }));
     }
+    // #3647 — pages a dashboard answer opened, tied to its turn.
+    if let Some(wiki_root) = cli.wiki_dir.clone() {
+        let store = Arc::clone(&store);
+        augmentagent_channel_core::page_trace::install(
+            wiki_root,
+            Arc::new(move |event, turn: &str| {
+                augmentagent_wiki::touch::record_for_turn(&store, event, turn)
+            }),
+        );
+    }
 
     match cli.cmd {
         Cmd::Newsletter { .. } => unreachable!("newsletter dispatched before general store"),

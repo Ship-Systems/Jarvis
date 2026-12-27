@@ -4401,6 +4401,20 @@
     "evidence": null
   },
   {
+    "id": "route:web/brainPage:GET:/api/web/brain/turns/:id",
+    "source": "src/web/brainPage.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/brain/turns/:id with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/brain/turns/:id with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/brain/turns/:id in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:web/brainHistory:GET:/web/brain/page/history",
     "source": "src/web/brainHistory.ts",
     "linux_baseline": "Linux dashboard serves GET /web/brain/page/history with its current auth and response contract.",

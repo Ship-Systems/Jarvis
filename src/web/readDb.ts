@@ -93,6 +93,12 @@ export interface WikiTouch {
   at_ms: number;
 }
 
+/** A wiki page an answer touched, and how. */
+export interface TurnPage {
+  path: string;
+  kinds: WikiTouch["kind"][];
+}
+
 /** A message a wiki page cites: where it lives and when it was first seen, never its text. */
 export interface CitedMessage {
   platform: string;
@@ -325,6 +331,27 @@ export class ReadDb {
         .prepare("SELECT id, path, kind, actor, at_ms FROM wiki_touches WHERE at_ms >= ? ORDER BY at_ms, id LIMIT ?")
         .all(cursor, limit) as WikiTouch[],
     );
+  }
+
+  /** Pages one answer touched (#3647), in order of first touch, each with how it was used. */
+  turnWikiPages(turnId: string): TurnPage[] {
+    let rows: Array<{ path: string; kind: WikiTouch["kind"] }>;
+    try {
+      rows = this.read([], () =>
+        this.db.prepare("SELECT path, kind FROM wiki_touches WHERE turn_id = ? ORDER BY at_ms, id").all(turnId) as typeof rows,
+      );
+    } catch (err) {
+      // The daemon has not added the column yet.
+      if (err instanceof Error && /no such column: turn_id/.test(err.message)) return [];
+      throw err;
+    }
+    const pages = new Map<string, TurnPage>();
+    for (const { path, kind } of rows) {
+      const page = pages.get(path) ?? { path, kinds: [] };
+      if (!page.kinds.includes(kind)) page.kinds.push(kind);
+      pages.set(path, page);
+    }
+    return [...pages.values()];
   }
 
   /** The stored message a wiki page cites by id, or null when it is gone (#3646). */

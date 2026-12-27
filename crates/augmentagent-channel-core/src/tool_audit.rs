@@ -815,6 +815,7 @@ impl AuditLogger {
     /// logged at `warn!` and swallowed — auditing never blocks the
     /// reasoner's reply.
     pub async fn record(&self, record: &AuditRecord) {
+        crate::page_trace::note(record);
         if self.anchored.is_some() {
             if let Err(error) = self.record_checked(record).await {
                 warn!("tool-audit: protected append failed: {error}");
