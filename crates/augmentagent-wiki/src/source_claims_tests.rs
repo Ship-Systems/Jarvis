@@ -136,7 +136,14 @@ fn footnotes_resolve_through_the_sources_list() {
     // The definition stays while another claim uses it, then goes with the last.
     let once = remove_claim(FOOTNOTES, SLACK, &claims[0].hash).unwrap();
     assert!(once.contains("[^source-1]: Slack"));
-    let twice = remove_claim(&once, SLACK, &claims[1].hash).unwrap();
+    // Two sources support this one, so it has to lose the other first.
+    assert_eq!(
+        remove_claim(&once, SLACK, &claims[1].hash),
+        Err(Refusal::NotRemovable)
+    );
+    let once = once.replace("round.[^source-1][^source-10]", "round.[^source-1]");
+    let last = find_claims(&once, SLACK)[0].hash.clone();
+    let twice = remove_claim(&once, SLACK, &last).unwrap();
     assert!(!twice.contains("[^source-1]"), "{twice}");
     assert!(
         twice.contains("Hired a designer.[^source-10]") && twice.contains("[^source-10]: Mail")
@@ -213,6 +220,50 @@ fn an_unknown_heading_is_not_reported() {
 fn other_support_in_the_claim_is_counted() {
     let page = "- X (m: C0AB:1700000000.000100) (m: other-message) (user said, 2026-11-01)\n";
     assert_eq!(find_claims(page, SLACK)[0].other_sources, 2);
+}
+
+/// Text that cites something else too may state a fact the deleted message
+/// never held, so it can be edited but not removed whole.
+#[test]
+fn a_claim_that_also_cites_another_source_is_edited_not_removed() {
+    for page in [
+        "Ada is CTO at Acme (m: other-message). She moved to Paris (m: C0AB:1700000000.000100).\n",
+        "Ada is CTO (m: other-message)\nShe moved to Paris (m: C0AB:1700000000.000100)\n",
+        "- X (m: C0AB:1700000000.000100) (user said, 2026-11-01)\n",
+    ] {
+        let claims = find_claims(page, SLACK);
+        assert_eq!((claims.len(), claims[0].removable), (1, false), "{page}");
+        assert_eq!(
+            remove_claim(page, SLACK, &claims[0].hash),
+            Err(Refusal::NotRemovable)
+        );
+        assert!(replace_claim(page, SLACK, &claims[0].hash, "Ada is CTO.").is_ok());
+    }
+}
+
+/// Without its closing line a code block runs to the end of the page.
+#[test]
+fn an_unclosed_code_block_is_not_removed() {
+    let page = "```\nrun (m: C0AB:1700000000.000100)\n\n## Identity\n\nAda.\n";
+    let claims = find_claims(page, SLACK);
+    assert_eq!((claims.len(), claims[0].removable), (1, false));
+    let closed = "```\nrun (m: C0AB:1700000000.000100)\n```\n\nAda.\n";
+    let claims = find_claims(closed, SLACK);
+    assert!(claims[0].removable);
+    assert_eq!(
+        remove_claim(closed, SLACK, &claims[0].hash).unwrap(),
+        "\nAda.\n"
+    );
+}
+
+/// A line that opens and closes its own code is a sentence, not a block.
+#[test]
+fn a_line_with_inline_triple_backticks_does_not_open_a_code_block() {
+    let page = "```deploy.sh``` is the entry point\n\n- X (m: C0AB:1700000000.000100)\n\nAda.\n";
+    assert_eq!(
+        texts(page, SLACK),
+        ["- X (m: C0AB:1700000000.000100)"]
+    );
 }
 
 #[test]

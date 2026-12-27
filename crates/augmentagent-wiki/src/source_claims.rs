@@ -270,10 +270,14 @@ fn indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
+/// The marker of a code block `line` opens or closes. A line with backticks
+/// after its opening ones is inline code, as in Markdown.
 fn fence(line: &str) -> Option<&'static str> {
-    ["```", "~~~"]
-        .into_iter()
-        .find(|f| line.trim_start().starts_with(f))
+    let line = line.trim_start();
+    ["```", "~~~"].into_iter().find(|f| {
+        line.strip_prefix(f)
+            .is_some_and(|rest| *f == "~~~" || !rest.trim_start_matches('`').contains('`'))
+    })
 }
 
 fn line_kind(line: &str) -> BlockKind {
@@ -329,12 +333,14 @@ fn blocks(page: &Page<'_>) -> Vec<Block> {
             while i < lines.len() && !lines[i].trim_start().starts_with(mark) {
                 i += 1;
             }
+            // Without a closing line the block swallowed the rest of the page.
+            let closed = i < lines.len();
             i = (i + 1).min(lines.len());
             out.push(Block {
                 kind: BlockKind::Other,
                 span: start..i,
                 section,
-                removable: true,
+                removable: closed,
             });
             continue;
         }
@@ -517,13 +523,16 @@ pub fn find_claims(page: &str, source: Source<'_>) -> Vec<Claim> {
             copy.removable &= block.removable;
             continue;
         }
+        let other_sources = cited.iter().filter(|c| !own(c)).count();
         out.push(Claim {
             kind: ClaimKind::Text,
             hash,
             section: block.section,
             line: block.span.start + 1,
-            other_sources: cited.iter().filter(|c| !own(c)).count(),
-            removable: block.removable,
+            other_sources,
+            // Text with other support may state facts the deleted source never
+            // held. The owner can edit it, but one press must not take it all.
+            removable: block.removable && other_sources == 0,
             text,
             spans: vec![block.span.clone()],
         });
