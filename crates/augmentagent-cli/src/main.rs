@@ -24917,7 +24917,7 @@ async fn run_proactive_scan_once(
     let runner = ProactiveRunner::new(store, broker, wiki_root, default_scans())
         .with_suppression(suppression)
         .with_opt_in_required(!force);
-    // dry_run=true ⇒ persist+dedup but never post a card.
+    // A dry run writes nothing and posts nothing.
     let report = runner.run_once(!dry_run).await;
     println!(
         "proactive scan: emitted={} persisted={} dispatched={} suppressed={} (dry_run={})",

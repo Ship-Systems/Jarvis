@@ -1306,7 +1306,7 @@ export function listProactiveSignals(limit = 100): ProactiveSignalRow[] {
   return getDb()
     .prepare(
       `SELECT * FROM proactive_signals
-        WHERE status != 'dismissed'
+        WHERE status NOT IN ('dismissed', 'expired')
           AND (snooze_until_ms IS NULL OR snooze_until_ms <= ?)
         ORDER BY
           CASE urgency WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
@@ -1321,7 +1321,7 @@ export function listProactiveSignalsForPerson(slug: string): ProactiveSignalRow[
   ensureProactiveTables();
   return getDb()
     .prepare(
-      `SELECT * FROM proactive_signals WHERE person_slug = ?
+      `SELECT * FROM proactive_signals WHERE person_slug = ? AND status != 'expired'
         ORDER BY created_at_ms DESC LIMIT 100`
     )
     .all(slug) as ProactiveSignalRow[];
