@@ -42,7 +42,7 @@ pub struct PreparedDraftContext {
     /// to a prompt. Empty unless the owner enabled link reading.
     pub linked_pages: String,
     /// Images from OpenGraph link previews, held until drafting finishes.
-    pub link_images: Vec<crate::link_context::TempImage>,
+    pub link_images: Vec<crate::images::TempImage>,
 }
 
 impl PreparedDraftContext {

@@ -22,12 +22,12 @@
 use std::{
     collections::HashMap,
     future::Future,
-    io::Write,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use crate::known_contact::KnownContact;
+use crate::images::TempImage;
 
 pub const ENABLE_ENV: &str = "AUGMENTAGENT_DRAFT_LINKS";
 pub const MAX_LINKS: usize = 3;
@@ -227,41 +227,11 @@ async fn fetch(url: &reqwest::Url) -> Option<Page> {
     None
 }
 
-/// A downloaded link image. The file is removed when its owner drops it.
-pub struct TempImage {
-    file: tempfile::NamedTempFile,
-}
-
-impl TempImage {
-    pub fn path(&self) -> &std::path::Path { self.file.path() }
-
-    fn adopt(&self) -> Option<Self> {
-        temp_image(&std::fs::read(self.file.path()).ok()?)
-    }
-}
-
-fn temp_image(bytes: &[u8]) -> Option<TempImage> {
-    let mut file = tempfile::Builder::new().prefix("aa-img-").tempfile().ok()?;
-    file.write_all(bytes).ok()?;
-    Some(TempImage { file })
-}
-
-async fn safe_image_fetch(url: reqwest::Url) -> Option<TempImage> {
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() { return None; }
-    let addrs = crate::public_net::public_addrs(&url, false).await.ok()?;
-    let client = reqwest::Client::builder().timeout(FETCH_TIMEOUT).redirect(reqwest::redirect::Policy::none())
-        .no_proxy().resolve_to_addrs(url.host_str()?, &addrs).build().ok()?;
-    let mut response = client.get(url).send().await.ok()?;
-    if !response.status().is_success() || response.status().is_redirection() { return None; }
-    if !response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().starts_with("image/")) { return None; }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > MAX_PAGE_BYTES { return None; }
-        bytes.extend_from_slice(&chunk);
-    }
-    if bytes.is_empty() { return None; }
-    temp_image(&bytes)
+/// A second file with the same image, for a caller to own.
+fn copy_image(image: &TempImage) -> Option<TempImage> {
+    let copy = TempImage::create(image.path().extension()?.to_str()?).ok()?;
+    std::fs::copy(image.path(), copy.path()).ok()?;
+    Some(copy)
 }
 
 /// Shared result of reading one message's links.
@@ -276,13 +246,26 @@ impl LinkReading {
         Self {
             pages: self.pages.clone(),
             rendered: self.rendered.clone(),
-            link_images: self.link_images.iter().filter_map(TempImage::adopt).collect(),
+            link_images: self.link_images.iter().filter_map(copy_image).collect(),
         }
     }
 }
 
 static READ_CACHE: OnceLock<Mutex<HashMap<String, (Instant, LinkReading)>>> = OnceLock::new();
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// Each entry can hold image files, so a busy hour must not fill the disk.
+const MAX_CACHED: usize = 32;
+
+/// Store a reading, first dropping expired ones and then the oldest past
+/// [`MAX_CACHED`]. Dropping a reading deletes its image files.
+fn remember(cache: &mut HashMap<String, (Instant, LinkReading)>, msg_id: &str, value: LinkReading) {
+    cache.retain(|_, (stored, _)| stored.elapsed() < CACHE_TTL);
+    while cache.len() >= MAX_CACHED {
+        let Some(oldest) = cache.iter().min_by_key(|(_, (stored, _))| *stored).map(|(id, _)| id.clone()) else { break };
+        cache.remove(&oldest);
+    }
+    cache.insert(msg_id.to_string(), (Instant::now(), value));
+}
 
 /// Read and render links shared by a known contact, once per message for the
 /// cache lifetime. The contact capability prevents callers from opening links
@@ -295,7 +278,12 @@ pub async fn read(_contact: &KnownContact, message_text: &str, msg_id: &str) -> 
 }
 
 async fn read_enabled(msg_id: &str, message_text: &str) -> LinkReading {
-    read_enabled_with(msg_id, message_text, safe_image_fetch).await
+    read_enabled_with(msg_id, message_text, |url| async move {
+        let file = crate::safe_fetch::safe_image_fetch(url.as_str()).await.ok()?;
+        let ext = file.path().extension()?.to_str()?.to_owned();
+        TempImage::adopt(file.into_temp_path(), &ext).ok()
+    })
+    .await
 }
 
 async fn read_enabled_with<F, Fut>(msg_id: &str, message_text: &str, fetch_image: F) -> LinkReading
@@ -323,7 +311,7 @@ where
     }
     let value = LinkReading { rendered: render_untrusted(&pages), pages, link_images };
     let result = value.copy_for_caller();
-    cache.lock().unwrap().insert(msg_id.to_string(), (Instant::now(), value));
+    remember(&mut cache.lock().unwrap(), msg_id, value);
     result
 }
 
@@ -590,12 +578,17 @@ mod tests {
             &format!("{base}/post"),
             |url| async move {
                 assert_eq!(url.as_str(), "https://images.example/preview.png");
-                temp_image(b"image bytes")
+                let image = TempImage::create("png").unwrap();
+                std::fs::write(image.path(), b"image bytes").unwrap();
+                Some(image)
             },
         )
         .await;
         assert_eq!(reading.link_images.len(), 1);
-        assert_eq!(std::fs::read(reading.link_images[0].path()).unwrap(), b"image bytes");
+        let path = reading.link_images[0].path();
+        assert_eq!(std::fs::read(path).unwrap(), b"image bytes");
+        // The extension is what lets a prompt's IMAGE: line use the file.
+        assert_eq!(path.extension().unwrap(), "png");
     }
 
     #[tokio::test]
@@ -640,5 +633,27 @@ mod tests {
         assert_eq!(read_enabled(&msg_id, &text).await.pages.len(), 1);
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
-}
 
+    #[test]
+    fn the_cache_is_bounded_and_deletes_the_images_it_drops() {
+        let mut cache = HashMap::new();
+        let reading = || {
+            let image = TempImage::create("png").unwrap();
+            LinkReading { pages: Vec::new(), rendered: String::new(), link_images: vec![image] }
+        };
+        let first = reading();
+        let file = first.link_images[0].path().to_path_buf();
+        remember(&mut cache, "m0", first);
+        assert!(file.exists());
+        for n in 1..=MAX_CACHED {
+            remember(&mut cache, &format!("m{n}"), reading());
+        }
+        assert_eq!(cache.len(), MAX_CACHED);
+        assert!(!cache.contains_key("m0"), "the oldest goes first");
+        assert!(!file.exists());
+        let Some(past) = Instant::now().checked_sub(CACHE_TTL) else { return };
+        cache.insert("old".into(), (past, reading()));
+        remember(&mut cache, "new", reading());
+        assert!(!cache.contains_key("old"));
+    }
+}
