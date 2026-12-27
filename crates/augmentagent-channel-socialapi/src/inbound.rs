@@ -37,6 +37,8 @@ use async_trait::async_trait;
 use tracing::{debug, error, info, warn};
 
 use augmentagent_approval_discord::ApprovalBroker;
+use augmentagent_channel_core::dm_alert;
+use augmentagent_channel_email::dm_assessment;
 use augmentagent_channel_core::decision::{parse as parse_decision, DecisionKind};
 use augmentagent_channel_core::governor::{
     ActionKind, ActionRequest, Denial, Platform, RateGovernor, Risk,
@@ -776,6 +778,9 @@ pub struct SocialApiDmConfig {
     pub dry_run: bool,
     /// Wiki root passed into the triage/draft reasoner opts (grounding).
     pub wiki_root: Option<PathBuf>,
+    /// `schema/wiki-skill.md`. With it and `wiki_root`, a DM worth answering
+    /// is filed in the wiki (#1981).
+    pub wiki_schema: Option<String>,
     /// Skill dir whose `SKILL.md` seeds the draft system prompt.
     pub skill_dir: PathBuf,
 }
@@ -785,6 +790,7 @@ impl Default for SocialApiDmConfig {
         Self {
             dry_run: true,
             wiki_root: None,
+            wiki_schema: None,
             skill_dir: PathBuf::from("skills/email-triage"),
         }
     }
@@ -825,6 +831,14 @@ impl<R: Reasoner + 'static> SocialApiDmChannel<R> {
         let dm = payload.clone();
         // #1721 — the provider's group/1:1 verdict is stamped on the row.
         let conversation_kind = payload.conversation_kind;
+        // The provider often says nothing (every webhook push), so only a
+        // stated group is excluded from owner alerts.
+        let one_to_one = conversation_kind != Some(ConversationKind::Group);
+        let identity = match platform_label(&payload.sub_platform).as_deref() {
+            Some("X") => "twitter".to_string(),
+            Some(label) => label.to_ascii_lowercase(),
+            None => PLATFORM.to_string(),
+        };
         let email = payload.into_email();
         self.store
             .upsert_email_with_conversation_kind(&email, conversation_kind)?;
@@ -838,6 +852,13 @@ impl<R: Reasoner + 'static> SocialApiDmChannel<R> {
         // that, bounded so a permanently-failing DM cannot re-spawn a ~24k
         // token triage call on every poll forever (#448).
         match self.store.latest_action_for_message(&email.message_id)? {
+            // Every later sighting of this DM has an action row, so this runs
+            // once per message.
+            None if one_to_one => {
+                dm_alert::evaluate_stored(
+                    &self.store, &email, &identity, &dm_alert::dashboard_history_url(), self.config.wiki_root.as_deref(),
+                );
+            }
             None => {}
             Some((action_id, status, retries)) if status == ActionStatus::Error.as_str() => {
                 if retries >= DM_MAX_TRIAGE_RETRIES {
@@ -876,7 +897,11 @@ impl<R: Reasoner + 'static> SocialApiDmChannel<R> {
         }
 
         let triage_opts = triage_opts(self.config.wiki_root.clone());
-        let triage_prompt = triage_user_message(&email, "", "");
+        let mut triage_prompt = triage_user_message(&email, "", "");
+        let wiki = self.config.wiki_root.as_deref();
+        if one_to_one {
+            triage_prompt.push_str(&dm_assessment::prompt_context(&self.store, &email, wiki));
+        }
         let raw = self.reasoner.call(&triage_opts, &triage_prompt).await?;
         let decision = match parse_decision(&raw) {
             Ok(d) => d,
@@ -894,6 +919,9 @@ impl<R: Reasoner + 'static> SocialApiDmChannel<R> {
                 return Err(e.into());
             }
         };
+        if one_to_one {
+            dm_assessment::assess(&self.store, &email, &raw, wiki);
+        }
 
         if !matches!(decision.decision, DecisionKind::Reply) {
             // Spam / not-worth-a-reply → record + skip. Triage is the filter.
@@ -1053,7 +1081,37 @@ impl<R: Reasoner + 'static> SocialApiDmChannel<R> {
         }
         self.mark_seen(&dm)?;
         info!(action_id, dm = %email.message_id, "socialapi dm reply card posted");
+        self.file_in_wiki(&dm, email, decision.reason, draft).await;
         Ok(true)
+    }
+
+    /// #1981 — give the sender a person page and let ingest record the
+    /// exchange, as the other DM channels do. Only DMs that got a reply card
+    /// come here, so spam never becomes a person. Best effort: the card is
+    /// already up.
+    async fn file_in_wiki(
+        &self,
+        dm: &SocialApiDmPayload,
+        email: augmentagent_store::Email,
+        reason: Option<String>,
+        draft: String,
+    ) {
+        let (Some(root), Some(schema)) = (&self.config.wiki_root, &self.config.wiki_schema) else {
+            return;
+        };
+        if let Err(e) = crate::people::ensure_person(root, dm).await {
+            warn!(dm = %email.message_id, "socialapi dm: person page not written: {e:#}");
+        }
+        augmentagent_channel_core::ingest::spawn_ingest(
+            Arc::clone(&self.reasoner),
+            root.clone(),
+            schema.clone(),
+            email,
+            DecisionKind::Reply,
+            reason,
+            Some(draft),
+            augmentagent_channel_core::ingest::IngestTrigger::Drafted,
+        );
     }
 }
 
@@ -1236,6 +1294,7 @@ mod tests {
             config: SocialApiDmConfig {
                 dry_run,
                 wiki_root: None,
+                wiki_schema: None,
                 skill_dir: PathBuf::from("/tmp/nonexistent-skill"),
             },
         }
@@ -1908,6 +1967,25 @@ mod tests {
         assert!(store.is_socialapi_dm_seen("conv_1", "m1").unwrap());
     }
 
+    /// #1981 — a DM worth a card files its sender; a skipped one does not.
+    #[tokio::test]
+    async fn a_carded_dm_files_its_sender_in_the_wiki() {
+        for (verdict, pages) in [
+            (r#"{"decision":"reply","reason":"genuine question"}"#, 1),
+            (r#"{"decision":"skip","reason":"spam"}"#, 0),
+        ] {
+            let (store, _f) = tmp_store();
+            let wiki = tempfile::tempdir().unwrap();
+            let reasoner = Arc::new(ScriptedReasoner::new([verdict, "Sure, Thursday?", "ingested"]));
+            let mut ch = channel(store, reasoner, Arc::new(RecordingBroker::default()), false);
+            ch.config.wiki_schema = Some("schema".into());
+            ch.config.wiki_root = Some(wiki.path().to_path_buf());
+            ch.handle_dm(dm_payload("instagram")).await.unwrap();
+            let people = std::fs::read_dir(wiki.path().join("people")).map_or(0, |d| d.count());
+            assert_eq!(people, pages, "{verdict}");
+        }
+    }
+
     #[tokio::test]
     async fn skip_decision_posts_no_card() {
         let (store, _f) = tmp_store();
@@ -2497,5 +2575,51 @@ mod tests {
         }
         println!("socialapi_register_owner_override_suppressed");
         println!("socialapi_register_matching_or_insufficient_suppressed");
+    }
+
+    // ---- #2406/#2423 owner alerts -----------------------------------------
+
+    /// Skips the message while claiming one supported urgent request.
+    const URGENT: &str = r#"{"decision":"skip","reason":"r","alert":{"action":"Send the signed lease",
+        "reason":"The office is closing","urgency":"high","request_evidence":"Can you send me the signed lease?",
+        "consequence_evidence":"The office closes for good tonight"}}"#;
+    const URGENT_TEXT: &str = "Can you send me the signed lease? The office closes for good tonight.";
+
+    fn owner_alerts(store: &Store) -> i64 {
+        store.with_conn(|c| c.query_row("SELECT COUNT(*) FROM owner_alerts", [], |r| r.get(0))).unwrap()
+    }
+
+    /// One test, because the policy is read from the environment.
+    #[tokio::test]
+    async fn new_and_urgent_dms_alert_and_groups_or_an_unset_policy_never_do() {
+        use augmentagent_channel_core::dm_alert::POLICY_ENV;
+        let (store, _f) = tmp_store();
+        const SKIP: &str = r#"{"decision":"skip","reason":"r"}"#;
+        let dm = |conversation: &str, id: &str, minute: u32| SocialApiDmPayload {
+            conversation_id: conversation.into(), message_id: id.into(), text: URGENT_TEXT.into(),
+            created_at: format!("2026-08-04T00:{minute:02}:00Z"), ..dm_payload("instagram")
+        };
+        let receive = |payload: SocialApiDmPayload, reply: &'static str| {
+            let store = store.clone();
+            async move {
+                let ch = channel(store.clone(), Arc::new(ScriptedReasoner::new([reply])), Arc::new(RecordingBroker::default()), false);
+                ch.handle_dm(payload).await.unwrap();
+                owner_alerts(&store)
+            }
+        };
+        std::env::remove_var(POLICY_ENV);
+        assert_eq!(receive(dm("a", "a1", 0), URGENT).await, 0, "no policy, no alert");
+        std::env::set_var(POLICY_ENV, "socialapi=first-contact");
+        assert_eq!(receive(dm("a", "a2", 1), SKIP).await, 0, "a sender with history");
+        // The poll stores the whole unanswered run before the first is handled.
+        store.upsert_email(&dm("b", "b2", 3).into_email()).unwrap();
+        assert_eq!(receive(dm("b", "b1", 2), SKIP).await, 1, "the first DM of a new sender");
+        assert_eq!(receive(dm("b", "b2", 3), SKIP).await, 1, "a second DM within the hour");
+        assert_eq!(receive(dm("b", "b1", 2), URGENT).await, 1, "a handled DM is not looked at again");
+        let mut group = dm("g", "g1", 4);
+        group.conversation_kind = Some(ConversationKind::Group);
+        assert_eq!(receive(group, URGENT).await, 1, "a group");
+        assert_eq!(receive(dm("a", "a3", 5), URGENT).await, 2, "an urgent request from a known sender");
+        std::env::remove_var(POLICY_ENV);
     }
 }

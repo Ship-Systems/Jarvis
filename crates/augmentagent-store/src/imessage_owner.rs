@@ -270,6 +270,15 @@ pub(crate) fn guard_action(c: &Connection, action: &str, writing: bool) -> Store
     Ok(())
 }
 
+/// `-# ` at the start of a line is Discord's small print. A phone shows it as
+/// typed, so keep the words and drop the marker.
+fn without_discord_subtext(body: &str) -> String {
+    body.split('\n')
+        .map(|line| line.strip_prefix("-# ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl Store {
     pub fn set_imessage_owner_event_conversation(
         &self,
@@ -800,9 +809,10 @@ impl Store {
         guard: Option<(&str, &str, &str)>,
         now: i64,
     ) -> StoreResult<usize> {
+        let phone_body = without_discord_subtext(body);
         if origin.is_empty()
             || origin.len() > 256
-            || body.trim().is_empty()
+            || phone_body.trim().is_empty()
             || body.chars().count() > 256_000
         {
             return Err(StoreError::InvalidInput("invalid owner output".into()));
@@ -833,7 +843,8 @@ impl Store {
                 }
                 return Ok(0)
             }
-            let chars=body.chars().collect::<Vec<_>>(); let parts=chars.chunks(1980).collect::<Vec<_>>();
+            // The hash above stays on the original, so a replay still matches.
+            let chars=phone_body.chars().collect::<Vec<_>>(); let parts=chars.chunks(1980).collect::<Vec<_>>();
             for (i,part) in parts.iter().enumerate() {
                 let chunk=if parts.len()>1 {format!("[{}/{}] {}",i+1,parts.len(),part.iter().collect::<String>())}
                     else {part.iter().collect::<String>()};

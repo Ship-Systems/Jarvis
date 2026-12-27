@@ -10,6 +10,7 @@ the logs.
 | What | When | Does |
 |---|---|---|
 | `augmentagent disk prune` | hourly (`augmentagent-disk-prune.timer`) | Removes cold build output from every target dir the repo owns, and adopts unmanaged Cargo caches idle ≥7 days (`AUGMENTAGENT_ADOPT_UNMANAGED_DAYS`) |
+| `augmentagent disk scan` | hourly, after the prune | Writes `disk-scan.json` in the state dir: bytes per owned path, and paths nothing owns that grew by 500 MiB or more since the last scan (depth 3 under the home dir, depth 2 under `/mnt/store` and `/mnt/build`, top 20). Large backups and databases that nothing owns are listed on every scan after the first. `resource watch` copies the result into `resource-status.json`. It removes nothing. |
 | `augmentagent log-rotate` | daily, same timer | Rotates and compresses the state dir's logs and sinks |
 | `augmentagent ops-archive sync` | daily, same timer | Pushes rotated logs to a private repo, if one is configured |
 | `augmentagent deploy prune` | daily, and after every verified update | Keeps the newest deploy snapshots and rollback binaries |

@@ -472,3 +472,41 @@ fn only_relevant_future_calendar_changes_reopen_assessment() {
         .unwrap()
         .is_empty());
 }
+
+/// #1650: `imessage alerts stats` reports why the gate stayed quiet.
+#[test]
+fn each_assessment_records_its_outcome_and_a_fixed_decline_reason() {
+    use augmentagent_channel_email::owner_alerts::{persist_assessment, persist_assessment_for_source, AlertSource};
+    use augmentagent_store::Store;
+    let now = chrono::Utc::now().timestamp_millis();
+    let mail = email("Please send me the signed contract before noon or the deal falls through.");
+    let raw = |request: &str, consequence: &str, due: Option<i64>| serde_json::json!({"decision":"flag","alert":{
+        "action":"Send the signed contract","reason":"Signature requested","urgency":"high",
+        "request_evidence":request,"consequence_evidence":consequence,
+        "deadline_evidence": if due.is_some() {"the signed contract before noon"} else {""},
+        "due":due.map(|at| chrono::DateTime::from_timestamp_millis(at).unwrap().to_rfc3339())}}).to_string();
+    let request = "Please send me the signed contract";
+    for (raw, muted, expected) in [
+        (r#"{"decision":"skip","alert":null}"#.to_string(), false, Some("no_request")),
+        (r#"{"decision":"skip"}"#.to_string(), false, Some("no_request")),
+        (raw("Kindly wire the money today", "", None), false, Some("unsupported_evidence")),
+        (raw(request, "", None), false, Some("not_urgent")),
+        (raw(request, "", Some(now - 60_000)), false, Some("deadline_passed")),
+        (raw(request, "or the deal falls through", None), true, Some("muted_sender")),
+        (raw(request, "or the deal falls through", None), false, None),
+    ] {
+        let store = Store::open(":memory:").unwrap();
+        if muted { store.set_owner_alert_priority("colleague@example.test", Urgency::Routine).unwrap(); }
+        persist_assessment(&store, &mail, &raw, now).unwrap();
+        let day = store.owner_alert_stats(now, 1, "UTC").unwrap().remove(0);
+        let row = &day.sources[0];
+        assert_eq!((row.source.as_str(), row.assessed, row.outcome_unrecorded), ("gmail", 1, 0));
+        let reasons: Vec<_> = row.decline_reasons.iter().map(|(reason, _)| reason.as_str()).collect();
+        assert_eq!(reasons, expected.into_iter().collect::<Vec<_>>(), "{raw}");
+        assert_eq!(row.alerts_high, u64::from(expected.is_none()), "{raw}");
+    }
+    let store = Store::open(":memory:").unwrap();
+    let source = AlertSource { id: "discord:123", url: "https://discord.example.test/123" };
+    persist_assessment_for_source(&store, &mail, r#"{"alert":null}"#, Some(source), None, now).unwrap();
+    assert_eq!(store.owner_alert_stats(now, 1, "UTC").unwrap()[0].sources[0].source, "discord");
+}

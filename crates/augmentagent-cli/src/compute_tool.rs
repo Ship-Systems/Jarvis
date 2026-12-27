@@ -55,11 +55,60 @@ fn make_private(path: &Path) -> Result<()> {
     Ok(())
 }
 
+const CONTROL_PREFIX: &str = "jc-";
+const CONTROL_SOCKET: &str = "s";
+
+/// Whether a socket in a fresh control directory under `parent` fits the
+/// platform's fixed-size address, its terminating NUL included.
+fn socket_fits(parent: &Path) -> bool {
+    // SAFETY: all-zero is a valid sockaddr_un.
+    let limit = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path.len();
+    // tempfile appends six random characters to the prefix.
+    parent.join(format!("{CONTROL_PREFIX}XXXXXX")).join(CONTROL_SOCKET).as_os_str().len() < limit
+}
+
+/// Nobody else can swap out what we create there: our own private directory,
+/// or a root-owned sticky one such as /tmp.
+fn safe_parent(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    let ours = meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0;
+    let shared = meta.uid() == 0 && (meta.mode() & 0o1000 != 0 || meta.mode() & 0o022 == 0);
+    meta.is_dir() && (ours || shared)
+}
+
+/// A private directory for the turn's control socket (#2088). TMPDIR is a
+/// managed scratch path and can be too long for a socket address, so then the
+/// socket alone goes to a short runtime directory. Artifacts, exports and the
+/// compute scratch stay where they are.
+fn control_directory(temporary: &Path, short: &[PathBuf]) -> Result<tempfile::TempDir> {
+    let parent = if socket_fits(temporary) {
+        temporary.to_path_buf()
+    } else {
+        short
+            .iter()
+            .filter_map(|path| path.canonicalize().ok())
+            .find(|path| socket_fits(path) && safe_parent(path))
+            .context("no private directory with a path short enough for the compute control socket; shorten TMPDIR or set XDG_RUNTIME_DIR")?
+    };
+    let control = tempfile::Builder::new().prefix(CONTROL_PREFIX).tempdir_in(parent)?;
+    make_private(control.path())?;
+    Ok(control)
+}
+
+fn short_directories() -> Vec<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([PathBuf::from("/tmp")])
+        .collect()
+}
+
 impl ComputeTurn {
     async fn start(config: ServiceConfig) -> Result<Self> {
-        let control = tempfile::Builder::new().prefix("jc-").tempdir()?;
-        make_private(control.path())?;
-        let socket = control.path().join("s");
+        let control = control_directory(&std::env::temp_dir(), &short_directories())?;
+        let socket = control.path().join(CONTROL_SOCKET);
         let listener = UnixListener::bind(&socket)?;
         let service = ComputeService::start(config).await?;
         let grant = uuid::Uuid::new_v4().simple().to_string();
@@ -375,6 +424,56 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn private_root() -> tempfile::TempDir {
+        // Short enough on macOS, where the default TMPDIR takes 50 bytes.
+        tempfile::Builder::new().prefix("jt").tempdir_in(Path::new("/tmp").canonicalize().unwrap()).unwrap()
+    }
+
+    /// #2088: a managed scratch path for a long worktree name is longer than a
+    /// socket address, and binding there failed before any compute ran.
+    #[tokio::test]
+    async fn the_control_socket_binds_whatever_the_length_of_tmpdir() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = private_root();
+        let long = root.path().join("w".repeat(60)).join("x".repeat(60));
+        std::fs::create_dir_all(&long).unwrap();
+        assert!(UnixListener::bind(long.join("s")).is_err(), "the fixture path must be too long");
+        let runtime = root.path().join("run");
+        std::fs::create_dir(&runtime).unwrap();
+        make_private(&runtime).unwrap();
+        for (temporary, expected) in [(&long, &runtime), (&runtime, &runtime)] {
+            let control = control_directory(temporary, &[runtime.clone()]).unwrap();
+            let path = control.path().to_path_buf();
+            assert_eq!(path.parent().unwrap(), expected.as_path());
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+            let listener = UnixListener::bind(path.join(CONTROL_SOCKET)).unwrap();
+            UnixStream::connect(path.join(CONTROL_SOCKET)).await.unwrap();
+            drop((listener, control));
+            assert!(!path.exists(), "the socket directory is removed with the turn");
+        }
+        // The usual last resort.
+        assert!(control_directory(&long, &["/tmp".into()]).is_ok());
+    }
+
+    #[test]
+    fn an_unsafe_or_equally_long_runtime_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = private_root();
+        let long = root.path().join("w".repeat(120));
+        let open = root.path().join("open");
+        for path in [&long, &open] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&open, &link).unwrap();
+        for short in [vec![], vec![long.clone()], vec![open], vec![link], vec![root.path().join("absent")]] {
+            let error = control_directory(&long, &short).unwrap_err().to_string();
+            assert!(error.contains("XDG_RUNTIME_DIR"), "{short:?}: {error}");
+        }
+    }
+
     // The Linux-gated items below need a running compute helper, which owns
     // its process through pidfd and its storage through /proc/self/fd.
     #[cfg(target_os = "linux")]

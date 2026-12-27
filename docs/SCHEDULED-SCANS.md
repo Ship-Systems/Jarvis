@@ -2,7 +2,7 @@
 
 A scheduled scan is a `/loop` that searches your channels on a schedule for
 things that match criteria you wrote, and delivers each new match once
-(#2246). It is built from four optional loop settings. A loop that uses none
+(#2246). It is built from optional loop settings. A loop that uses none
 of them behaves exactly as loops always have.
 
 Example: every weekday morning, find conversations from the last day where
@@ -17,6 +17,11 @@ someone asked about pricing, and email yourself one note per person.
 | `--rereport-after <dur>` | A keyed finding is reported again once this long has passed since its last report (`7d`, `30d`). Without it, each key is reported once. |
 | `--email-findings-to <address>` | Emails each new finding to one of your own addresses, with no approval card. The loop's channel gets a short receipt. |
 | `--email-account <address>` | The connected account that sends those emails. Optional when one account is connected. |
+| `--run-timeout <dur>` | A run that takes longer than this (`10m`, `1h`) is stopped, recorded as `timeout` and counted as a failure. |
+
+Up to four due loops run at once, so a slow one does not hold up the rest. Set
+`AUGMENTAGENT_LOOP_MAX_CONCURRENT_RUNS` on the daemon to change that; `1` runs
+them one after another.
 
 ## Setup
 

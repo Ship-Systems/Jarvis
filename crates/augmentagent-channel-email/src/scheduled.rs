@@ -46,6 +46,9 @@ pub const SEND_DRAFT_TIMEOUT: Duration = Duration::from_secs(120);
 /// never be flipped under its caller.
 const STUCK_SENDING_GRACE_MS: i64 = 10 * 60 * 1000;
 
+/// Why a scheduled reply went back to the queue when they wrote again (#503).
+const NEW_MAIL_WHY: &str = "new mail arrived on this thread after it was scheduled";
+
 /// `retryCount` stamp that keeps a row out of `list_retryable_replies` for
 /// any plausible `retry_max_attempts` configuration. The generic retry path
 /// re-dispatches through `dispatch_reply`, which would repost an approval
@@ -357,6 +360,27 @@ impl<G: GmailApi> ScheduledSendEngine<G> {
                     continue;
                 }
             }
+            // #503 — they wrote again after this was scheduled, so the reply
+            // answers an older state of the thread: the owner decides.
+            match self.new_inbound(&action_id, armed_at_ms, thread_id.as_deref()) {
+                Ok(false) => {}
+                Ok(true) => {
+                    match self.return_to_queue(&action_id, NEW_MAIL_WHY).await {
+                        Ok(true) => summary.returned_to_queue += 1,
+                        Ok(false) => {}
+                        Err(e) => {
+                            warn!(action_id, "scheduled-send: return to queue errored: {e:#}")
+                        }
+                    }
+                    continue;
+                }
+                // Unknown is not "nothing new": the row stays armed for the
+                // next tick.
+                Err(e) => {
+                    warn!(action_id, "scheduled-send: new-mail check errored: {e:#}");
+                    continue;
+                }
+            }
             // #1291 — the missed-schedule policy: a send found later than
             // the window (the host was asleep or the daemon down at the
             // fire time) is not sent late; it goes back to the queue.
@@ -636,6 +660,24 @@ impl<G: GmailApi> ScheduledSendEngine<G> {
             }
         }
         Ok(None)
+    }
+
+    /// Whether anyone else wrote on the row's thread after it was armed.
+    fn new_inbound(
+        &self,
+        action_id: &str,
+        armed_at_ms: i64,
+        thread_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let Some(thread) = thread_id.filter(|t| !t.is_empty()) else {
+            return Ok(false);
+        };
+        let answering = self
+            .store
+            .get_action_with_email(action_id)?
+            .map(|a| a.email.message_id)
+            .unwrap_or_default();
+        Ok(self.store.thread_has_inbound_after(thread, armed_at_ms, &answering)?)
     }
 
     async fn fire_one(
@@ -1509,6 +1551,76 @@ mod tests {
         let later = engine.tick_once(at + 60 * MIN).await.unwrap();
         assert_eq!(later, TickSummary::default());
         assert_eq!(r.gmail.call_count(), 0);
+    }
+
+    /// Someone else's message on `thread`, first seen now.
+    fn inbound(store: &Store, message_id: &str, thread: &str) {
+        store
+            .upsert_email(&Email {
+                attachments: Vec::new(),
+                message_id: message_id.into(),
+                thread_id: Some(thread.into()),
+                from: "peer@example.com".into(),
+                to: String::new(),
+                cc: String::new(),
+                subject: "Re: hello".into(),
+                body: "never mind, cancelled".into(),
+                date: String::new(),
+                account_entity_id: Some("entity-1".into()),
+                platform: "gmail".into(),
+                kind: "dm".into(),
+            })
+            .unwrap();
+    }
+
+    /// #503 — Friday's scheduled reply must not answer Monday's state of a
+    /// thread they wrote on again on Tuesday.
+    #[tokio::test]
+    async fn fire_time_new_inbound_returns_row_to_queue() {
+        let r = rig();
+        let at = now_ms() - 1_000;
+        let id = seed_scheduled(&r.store, "held-1", at);
+        let slack = seed_slack_scheduled(&r.store, "held-2", at);
+        let slack_thread =
+            r.store.get_action_with_email(&slack).unwrap().unwrap().action.thread_id.unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        inbound(&r.store, "newer-1", "th-held-1");
+        inbound(&r.store, "newer-2", &slack_thread);
+        let s = r.engine().tick_once(now_ms()).await.unwrap();
+        assert_eq!((s.returned_to_queue, s.fired), (2, 0));
+        assert_eq!(r.gmail.call_count(), 0);
+        assert!(r.platform.calls.lock().unwrap().is_empty());
+        for id in [&id, &slack] {
+            assert_eq!(status_of(&r.store, id), "pending");
+        }
+        let flags = r.broker.flags.lock().unwrap().clone();
+        assert_eq!(flags.len(), 2);
+        assert!(flags.iter().all(|f| f.contains("new mail arrived on this thread")), "{flags:?}");
+    }
+
+    #[tokio::test]
+    async fn inbound_before_arming_does_not_block_fire() {
+        let r = rig();
+        inbound(&r.store, "older-1", "th-fires-1");
+        std::thread::sleep(Duration::from_millis(5));
+        let id = seed_scheduled(&r.store, "fires-1", now_ms() - 1_000);
+        let s = r.engine().tick_once(now_ms()).await.unwrap();
+        assert_eq!((s.fired, s.returned_to_queue), (1, 0));
+        assert_eq!(status_of(&r.store, &id), "sent");
+    }
+
+    #[tokio::test]
+    async fn an_owner_reply_after_arming_wins_over_new_inbound() {
+        let r = rig();
+        let id = seed_scheduled(&r.store, "both-1", now_ms() - 1_000);
+        std::thread::sleep(Duration::from_millis(5));
+        inbound(&r.store, "newer-3", "th-both-1");
+        r.store
+            .record_outbound_thread_event("entity-1", "mine", Some("th-both-1"), now_ms())
+            .unwrap();
+        let s = r.engine().tick_once(now_ms()).await.unwrap();
+        assert_eq!((s.superseded, s.returned_to_queue, s.fired), (1, 0, 0));
+        assert_eq!(status_of(&r.store, &id), "superseded");
     }
 
     #[tokio::test]

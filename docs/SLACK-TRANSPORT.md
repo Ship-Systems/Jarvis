@@ -481,11 +481,10 @@ voice; that stays an open blocker ([`SLACK-LIVE-VOICE.md`](SLACK-LIVE-VOICE.md),
 
 The Deepgram/ElevenLabs clients, provider selection
 (`AUGMENTAGENT_DISCORD_STT_PROVIDER` / `_TTS_PROVIDER`, `DEEPGRAM_API_KEY`,
-`ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`) and the credit fallback live
-only in the TypeScript sidecar (`sidecars/discord-voice`), bound to a live
-Discord voice session over private IPC; nothing in Rust calls them and they
-have no request/response mode for a recorded file. The Rust seam is
-`voice::speech`:
+`ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`) and the credit fallback lived
+only in the Discord voice sidecar, bound to a live voice session over private
+IPC, with no request/response mode for a recorded file. That sidecar was
+removed (#1496). The Rust seam is `voice::speech`:
 
 - `SpeechToText` / `TextToSpeech` traits over a finished file or text;
 - `SttStack` / `TtsStack` with the sidecar's rule: switch to the alternate

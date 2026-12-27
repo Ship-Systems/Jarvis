@@ -236,9 +236,11 @@ pub async fn run(
     findings.push(check_embeddings_provider());
     // 12. calendar — configured (Composio + gmail entities) but unscheduled? (#376)
     findings.push(check_calendar_scheduled(&store));
+    findings.extend(outbound_observer_findings(&store, chrono::Utc::now().timestamp_millis()));
     // 13. reasoner chain — configured providers + the model each tier runs (#658)
     findings.push(check_reasoner_chain());
     findings.push(check_gemini_cwd_env());
+    findings.push(check_wiki_injection_files());
     findings.extend(check_reasoner_workloads());
     // 14. reasoner CLI gate — is the daemon's #898 gate wedged? (#954)
     findings.push(check_reasoner_gate());
@@ -246,6 +248,7 @@ pub async fn run(
     findings.push(check_handoff_journals());
     // 16. build VM — Codex cargo/npm/npx runner readiness (#1041)
     findings.push(check_build_vm());
+    findings.push(check_command_confinement());
     // 17. build scratch — admission-limit validity and capacity (#1092)
     findings.push(check_build_scratch());
     findings.push(check_disk_filesystems());
@@ -319,35 +322,108 @@ pub async fn run(
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn provider_supervision_finding(os: &str, children_readable: bool) -> Finding {
+/// `process_evidence` is what the supervisor needs to find descendants:
+/// `/proc/<pid>/task/<tid>/children` on Linux, a readable process table on macOS.
+fn provider_supervision_finding(os: &str, process_evidence: bool) -> Finding {
     const NAME: &str = "provider_supervision";
-    if os != "linux" {
-        return Finding::error(
-            NAME,
-            "provider supervision needs Linux subreaper and /proc support; provider calls cannot run on this host yet (#1252)",
-            None,
-        );
-    }
-    if children_readable {
-        Finding::ok(NAME, "subreaper supervision available")
-    } else {
-        Finding::error(
+    match (os, process_evidence) {
+        ("linux", true) => Finding::ok(NAME, "subreaper supervision available"),
+        ("linux", false) => Finding::error(
             NAME,
             "provider calls fail: kernel lacks /proc/<pid>/task/<tid>/children",
             None,
-        )
+        ),
+        ("macos", true) => Finding::ok(
+            NAME,
+            "process-table polling supervision available; a descendant that starts and detaches between two polls stays unverified (#1252)",
+        ),
+        ("macos", false) => Finding::error(
+            NAME,
+            "provider calls fail: the process table cannot be read with ps",
+            None,
+        ),
+        _ => Finding::error(
+            NAME,
+            "provider supervision has no backend for this operating system; provider calls cannot run (#1252)",
+            None,
+        ),
     }
 }
 
 fn check_provider_supervision() -> Finding {
     let os = std::env::consts::OS;
-    let children_readable = if os == "linux" {
-        let pid = std::process::id();
-        std::fs::read(format!("/proc/self/task/{pid}/children")).is_ok()
-    } else {
-        false
+    let process_evidence = match os {
+        "linux" => {
+            let pid = std::process::id();
+            std::fs::read(format!("/proc/self/task/{pid}/children")).is_ok()
+        }
+        // The same listing scripts/provider-supervisor.py polls.
+        "macos" => ["/bin/ps", "/usr/bin/ps"].iter().any(|ps| {
+            std::process::Command::new(ps)
+                .args(["-A", "-o", "pid=,ppid=,lstart="])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+        }),
+        _ => false,
     };
-    provider_supervision_finding(os, children_readable)
+    provider_supervision_finding(os, process_evidence)
+}
+
+/// Guarded command tools run through `scripts/codex-command-sandbox.py`, which
+/// refuses to start without Landlock ABI 6 and libseccomp. Say so up front
+/// (#1251) and never suggest running without it.
+fn command_confinement_finding(os: &str, landlock_abi: Option<u32>, seccomp: bool) -> Finding {
+    const NAME: &str = "command_confinement";
+    const REQUIRED_ABI: u32 = 6;
+    if os != "linux" {
+        return Finding::error(
+            NAME,
+            "no supported command confinement backend on this host; guarded command tools fail closed (#1251)",
+            None,
+        );
+    }
+    let mut missing = Vec::new();
+    match landlock_abi {
+        Some(abi) if abi >= REQUIRED_ABI => {}
+        Some(abi) => missing.push(format!("Landlock ABI {abi} is older than the required {REQUIRED_ABI}")),
+        None => missing.push("Landlock is unavailable".to_string()),
+    }
+    if !seccomp {
+        missing.push("libseccomp.so.2 cannot be loaded".to_string());
+    }
+    if missing.is_empty() {
+        let abi = landlock_abi.unwrap_or(REQUIRED_ABI);
+        return Finding::ok(NAME, format!("landlock+seccomp available (Landlock ABI {abi})"));
+    }
+    Finding::error(
+        NAME,
+        format!("guarded command tools fail closed: {}", missing.join("; ")),
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn check_command_confinement() -> Finding {
+    // landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) returns
+    // the ABI and changes nothing. Same syscall number on every architecture.
+    let abi = unsafe {
+        libc::syscall(444, std::ptr::null::<libc::c_void>(), 0usize, 1u32)
+    };
+    let seccomp = unsafe {
+        let handle = libc::dlopen(c"libseccomp.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if !handle.is_null() {
+            libc::dlclose(handle);
+        }
+        !handle.is_null()
+    };
+    command_confinement_finding("linux", u32::try_from(abi).ok().filter(|abi| *abi > 0), seccomp)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_command_confinement() -> Finding {
+    command_confinement_finding(std::env::consts::OS, None, false)
 }
 
 async fn check_sqlite_open() -> Finding {
@@ -1151,6 +1227,54 @@ fn check_embeddings_provider() -> Finding {
     }
 }
 
+const OUTBOUND_OBSERVER_STALE_MS: i64 = 60 * 60 * 1000;
+
+/// #2673 — the outbound observer is the only thing that notices a reply the
+/// owner sent themselves. While it fails, every staleness rule reads "no
+/// reply yet", so say which account is blind and since when.
+fn outbound_observer_findings(store: &Store, now_ms: i64) -> Vec<Finding> {
+    const NAME: &str = "outbound_observer";
+    let accounts = match store.get_active_gmail_accounts() {
+        Ok(accounts) => accounts,
+        Err(e) => return vec![Finding::warn(NAME, format!("could not read the Gmail accounts: {e}"), None)],
+    };
+    if accounts.is_empty() {
+        return vec![Finding::ok(NAME, "no active Gmail accounts — skipped")];
+    }
+    let total = accounts.len();
+    let unhealthy: Vec<Finding> = accounts
+        .into_iter()
+        .filter_map(|account| {
+            let who = if account.email.is_empty() { &account.entity_id } else { &account.email };
+            let health = match store.outbound_observer_health(&account.entity_id) {
+                Ok(health) => health,
+                Err(e) => return Some(Finding::warn(NAME, format!("{who}: could not read observer health: {e}"), None)),
+            };
+            let last_ok = health.as_ref().and_then(|h| h.last_ok_ms);
+            let failures = health.as_ref().map_or(0, |h| h.consecutive_failures);
+            let fresh = last_ok.is_some_and(|at| now_ms - at <= OUTBOUND_OBSERVER_STALE_MS);
+            if fresh && failures < augmentagent_store::outbound_observer_health::FAILING_AFTER {
+                return None;
+            }
+            let last_ok = last_ok
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map_or_else(|| "never".to_string(), |at| at.format("%Y-%m-%d %H:%M UTC").to_string());
+            Some(Finding::warn(
+                NAME,
+                format!(
+                    "{who}: replies the owner sends directly are not being detected \
+                     ({failures} failed polls in a row; last success: {last_ok})"
+                ),
+                Some("check that `augmentagent serve` is running and this account is still connected"),
+            ))
+        })
+        .collect();
+    if unhealthy.is_empty() {
+        return vec![Finding::ok(NAME, format!("sent mail read within the last hour on {total} account(s)"))];
+    }
+    unhealthy
+}
+
 /// #376 — the calendar channel is deliberately not spawned by `serve`; an
 /// external timer drives `calendar poll-once`. Its prerequisites (≥1 gmail
 /// account it can reach) are often satisfied long
@@ -1300,6 +1424,57 @@ fn stray_env_files(start: &Path) -> Vec<PathBuf> {
     }
 
     files
+}
+
+/// #1078 — a file agent CLIs load as instructions has no business in the
+/// wiki. The write guards and `wiki sync` refuse new ones; this finds one that
+/// got there another way (a hand edit, a restored backup).
+fn check_wiki_injection_files() -> Finding {
+    match std::env::var_os("WIKI_ROOT").map(PathBuf::from) {
+        Some(root) => wiki_injection_finding(&root),
+        None => Finding::ok("wiki_injection_files", "WIKI_ROOT is not set — skipped"),
+    }
+}
+
+fn wiki_injection_finding(root: &Path) -> Finding {
+    const NAME: &str = "wiki_injection_files";
+    let mut found = Vec::new();
+    if let Err(e) = collect_injection_files(root, &mut found) {
+        return Finding::warn(NAME, format!("could not scan the wiki: {e}"), None);
+    }
+    if found.is_empty() {
+        return Finding::ok(NAME, "no agent instruction files in the wiki");
+    }
+    found.sort();
+    let listed: Vec<String> =
+        found.iter().map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string()).collect();
+    Finding::warn(
+        NAME,
+        format!("agent CLIs would load these wiki files as instructions: {}", listed.join(", ")),
+        Some("review these files, then delete them from the wiki"),
+    )
+}
+
+/// Paths with a protected name, matched on any component like the write
+/// guards. A protected directory is listed once, not walked. Links are not
+/// followed.
+fn collect_injection_files(dir: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let protected = augmentagent_channel_core::codex_tools::PROTECTED_INJECTION_NAMES
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+        if protected {
+            found.push(entry.path());
+        } else if entry.file_type()?.is_dir() {
+            collect_injection_files(&entry.path(), found)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_gemini_cwd_env() -> Finding {
@@ -2631,6 +2806,38 @@ mod tests {
     }
 
     #[test]
+    fn wiki_injection_check_names_planted_files_and_ignores_lookalikes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path();
+        for sub in ["people", ".git", "projects"] {
+            std::fs::create_dir_all(wiki.join(sub)).unwrap();
+        }
+        for page in ["index.md", "people/claude-shannon.md", "projects/agents.md.md", ".git/CLAUDE.md"] {
+            std::fs::write(wiki.join(page), "# page\n").unwrap();
+        }
+        assert_eq!(wiki_injection_finding(wiki).severity, Severity::Ok);
+
+        std::fs::create_dir_all(wiki.join("people/.claude")).unwrap();
+        std::fs::write(wiki.join("people/.claude/settings.json"), "{}").unwrap();
+        std::fs::write(wiki.join("projects/claude.md"), "synthetic-unread-content").unwrap();
+        std::fs::write(wiki.join(".mcp.json"), "{}").unwrap();
+        let finding = wiki_injection_finding(wiki);
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(
+            finding.message.ends_with(": .mcp.json, people/.claude, projects/claude.md"),
+            "{}",
+            finding.message
+        );
+        assert!(!finding.message.contains("synthetic-unread-content"));
+    }
+
+    #[test]
+    fn wiki_injection_check_warns_when_the_wiki_cannot_be_read() {
+        let finding = wiki_injection_finding(Path::new("/nonexistent-wiki-root"));
+        assert_eq!(finding.severity, Severity::Warn);
+    }
+
+    #[test]
     fn gemini_cwd_env_check_warns_with_paths_and_hint() {
         let dir = tempfile::tempdir().unwrap();
         let wiki = dir.path().join("wiki");
@@ -2660,9 +2867,71 @@ mod tests {
         assert!(unavailable.message.contains("provider calls fail"));
         assert!(unavailable.message.contains("/proc/<pid>/task/<tid>/children"));
 
+        // macOS has a polling backend; its limit has to be stated.
         let macos = provider_supervision_finding("macos", true);
-        assert_eq!(macos.severity, Severity::Error);
-        assert!(macos.message.contains("#1252"));
+        assert_eq!(macos.severity, Severity::Ok, "{}", macos.message);
+        assert!(macos.message.contains("polling"), "{}", macos.message);
+        assert!(macos.message.contains("unverified"), "{}", macos.message);
+        let unreadable = provider_supervision_finding("macos", false);
+        assert_eq!(unreadable.severity, Severity::Error);
+        assert!(unreadable.message.contains("process table"));
+
+        let other = provider_supervision_finding("freebsd", true);
+        assert_eq!(other.severity, Severity::Error);
+        assert!(other.message.contains("#1252"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn provider_supervision_is_available_on_this_mac() {
+        assert_eq!(check_provider_supervision().severity, Severity::Ok);
+    }
+
+    #[test]
+    fn command_confinement_finding_covers_every_backend_state() {
+        let ready = command_confinement_finding("linux", Some(6), true);
+        assert_eq!(ready.name, "command_confinement");
+        assert_eq!(ready.severity, Severity::Ok);
+        assert!(ready.message.contains("landlock+seccomp"), "{}", ready.message);
+        assert!(ready.message.contains("ABI 6"), "{}", ready.message);
+        assert_eq!(command_confinement_finding("linux", Some(7), true).severity, Severity::Ok);
+
+        for (abi, seccomp, named) in [
+            (Some(5), true, vec!["Landlock ABI 5"]),
+            (None, true, vec!["Landlock is unavailable"]),
+            (Some(6), false, vec!["libseccomp"]),
+            (None, false, vec!["Landlock is unavailable", "libseccomp"]),
+        ] {
+            let finding = command_confinement_finding("linux", abi, seccomp);
+            assert_eq!(finding.severity, Severity::Error);
+            assert!(finding.message.contains("fail closed"), "{}", finding.message);
+            for part in named {
+                assert!(finding.message.contains(part), "{}", finding.message);
+            }
+            assert_eq!(finding.message.contains("libseccomp"), !seccomp, "{}", finding.message);
+        }
+    }
+
+    #[test]
+    fn command_confinement_finding_on_macos_fails_closed_without_bypass_hints() {
+        for os in ["macos", "windows"] {
+            // Even claimed Linux facts cannot make another OS ready.
+            let finding = command_confinement_finding(os, Some(6), true);
+            assert_eq!(finding.severity, Severity::Error);
+            assert!(finding.message.contains("#1251"));
+            assert!(finding.message.contains("fail closed"));
+            let text = format!("{} {}", finding.message, finding.suggested_cmd.unwrap_or_default())
+                .to_lowercase();
+            for hint in ["disable", "unsandboxed", "on the host", "bypass"] {
+                assert!(!text.contains(hint), "{text}");
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn command_confinement_check_reports_an_error_off_linux() {
+        assert_eq!(check_command_confinement().severity, Severity::Error);
     }
 
     #[test]
@@ -4031,5 +4300,29 @@ mod tests {
         )));
         assert_eq!(err[0].severity, Severity::Error);
         assert!(err[0].suggested_cmd.is_some());
+    }
+
+    #[test]
+    fn outbound_observer_warns_after_three_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data.db")).unwrap();
+        let severity = |now| outbound_observer_findings(&store, now)[0].severity;
+        assert_eq!(severity(0), Severity::Ok, "no accounts");
+        let account = store.upsert_google_gmail_account("observer@example.com").unwrap();
+        assert_eq!(severity(0), Severity::Warn, "never polled");
+
+        let at = 1_798_300_000_000;
+        store.record_outbound_poll_ok(&account, at).unwrap();
+        assert_eq!(severity(at + 1), Severity::Ok);
+        assert_eq!(severity(at + OUTBOUND_OBSERVER_STALE_MS + 1), Severity::Warn, "stale");
+        for n in 1..=3 {
+            assert_eq!(severity(at + n), Severity::Ok, "{n}");
+            store.record_outbound_poll_failure(&account, "unavailable", at + n).unwrap();
+        }
+        let findings = outbound_observer_findings(&store, at + 4);
+        assert_eq!((findings.len(), findings[0].severity), (1, Severity::Warn));
+        let message = &findings[0].message;
+        assert!(message.contains("observer@example.com") && message.contains("3 failed polls in a row"), "{message}");
+        assert!(message.contains("last success: 2026-12-26 "), "{message}");
     }
 }

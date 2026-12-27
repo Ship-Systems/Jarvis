@@ -270,6 +270,7 @@ mod tests {
             usage: Default::default(),
             duration_ms: 0,
             outcome: None,
+            caller: None,
         });
 
         assert!(state.join("reasoner-cooldowns.json").is_file());

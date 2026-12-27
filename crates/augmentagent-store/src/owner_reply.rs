@@ -18,7 +18,7 @@
 //! on every channel today except where the live and history sides of one
 //! channel disagree on a prefix; [`conversation_ids_for`] owns that mapping.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 
 use crate::{Store, StoreResult};
 
@@ -86,42 +86,48 @@ pub fn conversation_ids_for(platform: &str, thread_id: &str) -> Vec<String> {
     ids
 }
 
-fn exists(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> rusqlite::Result<bool> {
-    Ok(conn.query_row(sql, p, |_| Ok(())).optional()?.is_some())
+fn newest(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(sql, p, |r| r.get(0))
 }
 
-fn replied_in(
+/// The newest message the owner sent in the conversation, by any route, under
+/// any id [`conversation_ids_for`] maps it to. The one reader of the four
+/// evidence tables: reply detection and [`crate::last_contact`] both use it.
+pub(crate) fn last_owner_message(
     conn: &Connection,
     platform: &str,
     conversation_id: &str,
-    since_ms: i64,
-) -> rusqlite::Result<bool> {
-    if !platform.is_empty()
-        && (exists(
+) -> rusqlite::Result<Option<i64>> {
+    let mut last = None;
+    for id in conversation_ids_for(platform, conversation_id) {
+        if !platform.is_empty() {
+            last = last.max(newest(
+                conn,
+                "SELECT MAX(ts_ms) FROM message_index WHERE conversation_id = ?1 \
+                   AND platform = ?2 AND from_me = 1 AND ts_fallback = 0",
+                params![id, platform],
+            )?);
+            last = last.max(newest(
+                conn,
+                "SELECT MAX(sent_at_ms) FROM owner_messages \
+                  WHERE platform = ?1 AND conversation_id = ?2",
+                params![platform, id],
+            )?);
+        }
+        // Thread-keyed Gmail ledgers, unscoped by platform as the reconcile
+        // sweep's Rule 1 always read them.
+        last = last.max(newest(
             conn,
-            "SELECT 1 FROM message_index WHERE conversation_id = ?1 AND platform = ?2 \
-               AND from_me = 1 AND ts_fallback = 0 AND ts_ms > ?3 LIMIT 1",
-            params![conversation_id, platform, since_ms],
-        )? || exists(
+            "SELECT MAX(sent_at_ms) FROM outbound_thread_log WHERE thread_id = ?1",
+            params![id],
+        )?);
+        last = last.max(newest(
             conn,
-            "SELECT 1 FROM owner_messages WHERE platform = ?1 AND conversation_id = ?2 \
-               AND sent_at_ms > ?3 LIMIT 1",
-            params![platform, conversation_id, since_ms],
-        )?)
-    {
-        return Ok(true);
+            "SELECT MAX(sent_at_ms) FROM self_sent_messages WHERE thread_id = ?1",
+            params![id],
+        )?);
     }
-    // Thread-keyed Gmail ledgers, unscoped by platform as the reconcile
-    // sweep's Rule 1 always read them.
-    Ok(exists(
-        conn,
-        "SELECT 1 FROM outbound_thread_log WHERE thread_id = ?1 AND sent_at_ms > ?2 LIMIT 1",
-        params![conversation_id, since_ms],
-    )? || exists(
-        conn,
-        "SELECT 1 FROM self_sent_messages WHERE thread_id = ?1 AND sent_at_ms > ?2 LIMIT 1",
-        params![conversation_id, since_ms],
-    )?)
+    Ok(last)
 }
 
 impl Store {
@@ -139,14 +145,8 @@ impl Store {
         conversation_id: &str,
         since_ms: i64,
     ) -> StoreResult<bool> {
-        let ids = conversation_ids_for(platform, conversation_id);
         let guard = self.conn.lock().expect("store mutex poisoned");
-        for id in &ids {
-            if replied_in(&guard, platform, id, since_ms)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(last_owner_message(&guard, platform, conversation_id)? > Some(since_ms))
     }
 
     /// Record one message the owner sent. Idempotent per
@@ -198,13 +198,7 @@ impl Store {
             let platform: String = r.get(0)?;
             let conversation_id: String = r.get(1)?;
             let last_ms: i64 = r.get(2)?;
-            let answered = conversation_ids_for(&platform, &conversation_id)
-                .iter()
-                .map(|id| replied_in(&guard, &platform, id, last_ms))
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .any(|b| b);
-            if answered {
+            if last_owner_message(&guard, &platform, &conversation_id)? > Some(last_ms) {
                 continue;
             }
             let (message_id, conv_kind, title) = guard.query_row(

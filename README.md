@@ -20,9 +20,8 @@ code for you, watches for things on a schedule, and can build its own fixes.
   Slack through a Socket Mode app ([runbook](docs/SLACK-RUNBOOK.md)), in your
   WhatsApp self-chat, in a chat-first web app with threads, approvals, an
   inbox and Web Push, and from the terminal with `augmentagent wiki ask`. An
-  [iMessage owner surface](docs/IMESSAGE-OWNER-SURFACE.md),
-  [phone calls](docs/phone/implementation.md) and
-  [Discord voice](docs/discord-voice/setup.md) are built but still being
+  [iMessage owner surface](docs/IMESSAGE-OWNER-SURFACE.md) and
+  [phone calls](docs/phone/implementation.md) are built but still being
   qualified.
 - **Answers from your own data.** A private Markdown wiki of the people you
   deal with, an identity index (email/phone/handles → person), and a
@@ -203,7 +202,7 @@ Dual implementation with shared behavior:
   a versioned JSON API (`src/apiV1.ts`) for split deployment, and the original
   polling agent.
 - **Sidecars (`sidecars/`)** — fetch, renderer, a whatsmeow-based WhatsApp
-  sidecar, the Code Mode runner, Discord voice and a browser-research worker,
+  sidecar, the Code Mode runner and a browser-research worker,
   spoken to over local Unix sockets. Browser work goes through TabAgent in the
   owner's Chrome (`docs/TABAGENT.md`).
 

@@ -1,6 +1,7 @@
 //! WhatsApp archive → searchable history, incremental wiki capture, and reply
 //! cards (#1764). No linked device, live channel or automated send: Approve
 //! hands the owner the text to paste, and the archive confirms it (#1765).
+pub mod aliases;
 pub mod reply;
 
 use anyhow::{bail, Context, Result};

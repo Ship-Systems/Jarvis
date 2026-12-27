@@ -115,7 +115,7 @@ pub fn parse_person_page(path: &Path) -> Option<PersonPage> {
         .events
         .iter()
         .filter_map(|e| {
-            let date = e.date.as_deref().and_then(parse_date)?;
+            let date = e.date.as_deref().and_then(parse_event_date)?;
             let kind = e.kind.clone().unwrap_or_else(|| "other".into());
             Some(LifeEvent { date, kind })
         })
@@ -158,6 +158,20 @@ fn parse_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(s, "%Y/%m/%d"))
         .ok()
+}
+
+/// Stands in for the year of an event whose year nobody said. A leap year, so
+/// February 29 stays a date.
+const UNKNOWN_YEAR: i32 = 2000;
+
+/// An `events:` date (#991). Birthdays learned in conversation usually come
+/// without a year: `09-05`, `--09-05` or `9/5`, month first.
+fn parse_event_date(s: &str) -> Option<NaiveDate> {
+    parse_date(s).or_else(|| {
+        let s = s.trim();
+        let (month, day) = s.strip_prefix("--").unwrap_or(s).split_once(['-', '/'])?;
+        NaiveDate::from_ymd_opt(UNKNOWN_YEAR, month.parse().ok()?, day.parse().ok()?)
+    })
 }
 
 fn deslug(slug: &str) -> String {
@@ -285,6 +299,19 @@ mod tests {
             .iter()
             .any(|e| e.kind == "birthday"
                 && e.date == NaiveDate::from_ymd_opt(2026, 3, 15).unwrap()));
+    }
+
+    #[test]
+    fn parses_yearless_birthday_event() {
+        let d = TempDir::new().unwrap();
+        let events: String = ["09-05", "\"--09-09\"", "2/29", "13-40", "02-30", "soon", "9-", "1990-04-01"]
+            .iter()
+            .map(|date| format!("  - date: {date}\n    kind: birthday\n"))
+            .collect();
+        let p = write(d.path(), "z", &format!("---\nevents:\n{events}---\n\n# Z\n"));
+        let got: Vec<String> =
+            parse_person_page(&p).unwrap().events.iter().map(|e| e.date.to_string()).collect();
+        assert_eq!(got, ["2000-09-05", "2000-09-09", "2000-02-29", "1990-04-01"]);
     }
 
     #[test]

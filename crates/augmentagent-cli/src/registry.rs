@@ -313,6 +313,17 @@ fn move_safety_copies(state: &Path, backups: &Path, dry_run: bool, held: &dyn Fn
     steps
 }
 
+/// The tool caches held under [`CACHE_CAP`], one path per version or profile.
+pub fn cache_units(home: &Path) -> Vec<PathBuf> {
+    let cache = home.join(".cache");
+    let mut units: Vec<PathBuf> = ["ms-playwright", "deno", "pip", "node-gyp"]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(cache.join(d)).into_iter().flatten().filter_map(Result::ok).map(|e| e.path()))
+        .collect();
+    units.extend(std::fs::read_dir(cache.join("google-chrome")).into_iter().flatten().filter_map(Result::ok).map(|e| e.path().join("Cache")).filter(|p| p.is_dir()));
+    units
+}
+
 /// Entry point for `augmentagent registry apply`.
 pub async fn run(dry_run: bool, json: bool) -> anyhow::Result<i32> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("no HOME"))?;
@@ -334,12 +345,7 @@ pub async fn run(dry_run: bool, json: bool) -> anyhow::Result<i32> {
         Err(why) => notes.push(format!("archive entries skipped: {why}")),
     }
 
-    let cache = home.join(".cache");
-    let mut units: Vec<PathBuf> = ["ms-playwright", "deno", "pip", "node-gyp"]
-        .iter()
-        .flat_map(|d| std::fs::read_dir(cache.join(d)).into_iter().flatten().filter_map(Result::ok).map(|e| e.path()))
-        .collect();
-    units.extend(std::fs::read_dir(cache.join("google-chrome")).into_iter().flatten().filter_map(Result::ok).map(|e| e.path().join("Cache")).filter(|p| p.is_dir()));
+    let units = cache_units(&home);
     steps.extend(trim_caches(&units, CACHE_CAP, dry_run, &held));
 
     let report_only: Vec<(String, u64)> = ["sessions", "task-evidence", "packages"]

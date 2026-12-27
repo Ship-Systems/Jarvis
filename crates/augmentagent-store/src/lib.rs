@@ -9,6 +9,7 @@ pub mod autonomy;
 // #1289 — durable approval-card pointers per surface.
 pub mod email_guards;
 mod email_triage_retry;
+pub mod event_drafts;
 pub mod conversation_context;
 pub mod draft_context_receipts;
 pub mod approval_cards;
@@ -17,6 +18,7 @@ pub mod approval_history;
 pub mod triage_outcomes;
 pub mod document_signatures;
 pub mod alert_schedule;
+pub mod calendar_invitations;
 pub mod daemon_report;
 pub mod delivery;
 // #2924 — tells a composed draft from a message.
@@ -27,12 +29,16 @@ pub mod imessage_owner;
 pub mod whatsapp_outbox;
 pub mod models;
 pub mod merge_suggestions;
+// #3661 — the one last-contact calculation.
+pub mod last_contact;
 pub mod linkedin_archive;
 pub mod loop_declared;
 pub mod notes;
+pub mod outbound_observer_health;
 pub mod owner;
 // #2284 — cross-channel "has the owner replied?" signal.
 pub mod owner_reply;
+pub mod thread_inbound;
 pub mod phone;
 // #3406 — per-call timing for chat turns.
 pub mod chat_metrics;
@@ -43,6 +49,7 @@ pub mod owner_alert_gate;
 pub mod owner_alert_digest;
 // Durable wiki-ingest jobs: persisted before they are queued.
 pub mod ingest_jobs;
+pub mod alert_stats;
 pub mod recipients;
 pub mod redact;
 pub mod team_coverage;
@@ -66,6 +73,7 @@ pub mod surface_reply_modes;
 pub mod web_chat;
 pub mod web_notifications;
 
+pub use last_contact::{LastContact, PersonKey};
 pub use loop_declared::{DeclaredLoop, UpsertOutcome};
 pub use merge_suggestions::{MergeSuggestion, ProposeOutcome};
 

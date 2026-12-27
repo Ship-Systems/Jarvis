@@ -96,7 +96,7 @@ impl AlertCandidate {
 
     /// Timed, opaque, not declined — participates in upcoming + conflict
     /// detection.
-    fn blocks_time(&self) -> bool {
+    pub(crate) fn blocks_time(&self) -> bool {
         !self.all_day && !self.transparent && !self.declined_by_self
     }
 }

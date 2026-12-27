@@ -2899,6 +2899,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_drive_accounts_active ON drive_accounts(active);",
         )?;
 
+        conn.execute_batch(crate::event_drafts::SCHEMA)?;
+
         // #1103 — structured message index. Rust-only derived data: every
         // write to `emails` (from any process, including the Node dashboard)
         // enqueues its messageId via triggers; `augmentagent-messages`
@@ -2993,10 +2995,12 @@ impl Store {
         crate::draft_context_receipts::migrate(conn)?;
         crate::owner_alerts::migrate(conn)?;
         crate::alert_schedule::migrate(conn)?;
+        crate::calendar_invitations::migrate(conn)?;
         crate::slack_contact::migrate(conn)?;
         crate::address_book::migrate(conn)?;
         // #1296 — one record per Slack message across live/poll/catch-up.
         crate::slack_ingest::migrate(conn)?;
+        crate::outbound_observer_health::migrate(conn)?;
         conn.execute_batch(include_str!("linkedin_archive.sql"))?;
 
         // #2387 — durable Gmail compose queue: a compose parked when the

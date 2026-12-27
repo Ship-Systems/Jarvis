@@ -14,6 +14,7 @@ use thiserror::Error;
 
 use augmentagent_store::{Email, GmailRateRefusal};
 
+use crate::draft_list::{self, parse_draft_list, DraftSummary};
 use crate::outbound::parse_rfc2822_or_ms;
 
 #[derive(Debug, Error)]
@@ -35,6 +36,14 @@ pub enum GmailError {
         retry_after: String,
         log_id: String,
     },
+}
+
+/// What `update_draft_with_attachment` left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedDraft {
+    pub id: String,
+    /// Why the draft it replaces could not be deleted (#394).
+    pub not_deleted: Option<String>,
 }
 
 #[async_trait]
@@ -717,49 +726,63 @@ impl ComposioClient {
             let (g, email) = route?;
             return g.draft_thread_id(&email, draft_id).await;
         }
-        const MAX_PAGES: u32 = 5;
+        let found = self
+            .walk_drafts(entity_id, false, |drafts| drafts.iter().any(|d| d.draft_id == draft_id))
+            .await?;
+        Ok(found.into_iter().find(|d| d.draft_id == draft_id).and_then(|d| d.thread_id))
+    }
+
+    /// The mailbox's drafts, newest first as Gmail lists them, with their
+    /// subjects where the provider gives them (#403).
+    pub async fn list_drafts(&self, entity_id: &str, limit: usize) -> Result<Vec<DraftSummary>, GmailError> {
+        if let Some(route) = self.google_route(entity_id) {
+            let (g, email) = route?;
+            return g.list_drafts(&email, limit).await;
+        }
+        let mut drafts = self.walk_drafts(entity_id, true, |drafts| drafts.len() >= limit).await?;
+        drafts.truncate(limit);
+        Ok(drafts)
+    }
+
+    /// The draft id behind `id`, which may be the id of the message inside the
+    /// draft: that is the only one `gmail search` shows (#394). An id nobody
+    /// lists comes back unchanged, for Gmail to refuse.
+    pub async fn resolve_draft_id(&self, entity_id: &str, id: &str) -> Result<String, GmailError> {
+        if let Some(route) = self.google_route(entity_id) {
+            let (g, email) = route?;
+            return g.resolve_draft_id(&email, id).await;
+        }
+        let drafts = self
+            .walk_drafts(entity_id, false, |drafts| draft_list::resolve(drafts, id).as_deref() == Some(id))
+            .await?;
+        Ok(draft_list::resolve(&drafts, id).unwrap_or_else(|| id.to_string()))
+    }
+
+    /// Read `GMAIL_LIST_DRAFTS` pages until `done`, the last page, or
+    /// [`draft_list::MAX_PAGES`].
+    async fn walk_drafts(
+        &self,
+        entity_id: &str,
+        verbose: bool,
+        done: impl Fn(&[DraftSummary]) -> bool,
+    ) -> Result<Vec<DraftSummary>, GmailError> {
+        let mut drafts = Vec::new();
         let mut page_token: Option<String> = None;
-        for _ in 0..MAX_PAGES {
+        for _ in 0..draft_list::MAX_PAGES {
             // No inline user_id — see resolve_thread_id for why.
-            let mut args = serde_json::json!({
-                "max_results": 100,
-                "verbose": false,
-            });
+            let mut args = serde_json::json!({ "max_results": 100, "verbose": verbose });
             if let Some(t) = &page_token {
                 args["page_token"] = serde_json::Value::String(t.clone());
             }
-            let v = self.execute("GMAIL_LIST_DRAFTS", entity_id, args).await?;
-            let drafts = v
-                .pointer("/data/drafts")
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for d in &drafts {
-                if d.get("id").and_then(serde_json::Value::as_str) != Some(draft_id) {
-                    continue;
-                }
-                let msg_id = d
-                    .pointer("/message/id")
-                    .and_then(serde_json::Value::as_str);
-                let thread_id = d
-                    .pointer("/message/threadId")
-                    .or_else(|| d.pointer("/message/thread_id"))
-                    .and_then(serde_json::Value::as_str);
-                return Ok(match (msg_id, thread_id) {
-                    (Some(m), Some(t)) if m != t => Some(t.to_string()),
-                    _ => None,
-                });
-            }
-            page_token = v
-                .pointer("/data/next_page_token")
-                .or_else(|| v.pointer("/data/nextPageToken"))
-                .and_then(serde_json::Value::as_str)
-                .map(String::from);
-            if page_token.is_none() {
+            let page = self.execute("GMAIL_LIST_DRAFTS", entity_id, args).await?;
+            let (listed, next) = parse_draft_list(&page);
+            drafts.extend(listed);
+            if done(&drafts) || next.is_none() || next == page_token {
                 break;
             }
+            page_token = next;
         }
-        Ok(None)
+        Ok(drafts)
     }
 
     /// #417 — Upload a local file into Composio's attachment store and return
@@ -1027,7 +1050,8 @@ impl ComposioClient {
 
     /// `update_draft` (create replacement + delete old) with an optional
     /// attachment (#417) and cc/bcc lists (#439) for the replacement.
-    /// Mirrors the trait default; returns the NEW draft id.
+    /// Mirrors the trait default; returns the NEW draft id, and why the old
+    /// draft is still in the mailbox if it is.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_draft_with_attachment(
         &self,
@@ -1040,7 +1064,7 @@ impl ComposioClient {
         attachments: &[Attachment],
         cc: &[String],
         bcc: &[String],
-    ) -> Result<String, GmailError> {
+    ) -> Result<UpdatedDraft, GmailError> {
         if let Some(route) = self.google_route(entity_id) {
             let (g, email) = route?;
             let local = attachments
@@ -1062,21 +1086,24 @@ impl ComposioClient {
                         compose_key: None,
                     },
                 )
-                .await;
+                .await
+                // An update in place: there is no old draft to delete.
+                .map(|id| UpdatedDraft { id, not_deleted: None });
         }
         let new_id = self
             .create_draft_with_attachment(
                 entity_id, to, subject, body, thread_id, attachments, cc, bcc,
             )
             .await?;
-        if let Err(e) = self.delete_draft(entity_id, draft_id).await {
+        let not_deleted = self.delete_draft(entity_id, draft_id).await.err().map(|e| {
             tracing::warn!(
                 old_draft_id = draft_id,
                 new_draft_id = %new_id,
                 "update_draft: new draft created but old draft not deleted: {e}"
             );
-        }
-        Ok(new_id)
+            e.to_string()
+        });
+        Ok(UpdatedDraft { id: new_id, not_deleted })
     }
 
     /// The subject a message on this thread will actually be sent under
@@ -2961,6 +2988,40 @@ mod tests {
         assert_eq!(new_id, "NEWDRAFT");
     }
 
+    /// #394 — `gmail search` prints only the message id, so that is what the
+    /// agent passed as the draft id.
+    #[tokio::test]
+    async fn resolve_draft_id_accepts_the_message_id_of_a_draft() {
+        let body = r#"{"successful":true,"data":{"drafts":[
+            {"id":"r-1","message":{"id":"m-1","threadId":"t-1","subject":"Venue"}}
+        ]}}"#;
+        let addr = spawn_repeating_http(200, body, "").await;
+        let client = ComposioClient::new("ak_fake".into()).with_base_url(format!("http://{addr}"));
+        for id in ["r-1", "m-1"] {
+            assert_eq!(client.resolve_draft_id("entity-x", id).await.unwrap(), "r-1");
+        }
+        assert_eq!(client.resolve_draft_id("entity-x", "gone").await.unwrap(), "gone");
+        let listed = client.list_drafts("entity-x", 20).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].subject.as_deref(), Some("Venue"));
+    }
+
+    #[tokio::test]
+    async fn update_draft_reports_an_old_draft_it_could_not_delete() {
+        let created = r#"{"successful":true,"data":{"id":"NEWDRAFT"}}"#;
+        let refused = r#"{"successful":false,"error":"Requested entity was not found","log_id":"log_1"}"#;
+        for (delete, left_behind) in [(refused, true), (created, false)] {
+            let addr = spawn_sequence_http(vec![(200, created), (200, delete)]).await;
+            let client = ComposioClient::new("ak_fake".into()).with_base_url(format!("http://{addr}"));
+            let updated = client
+                .update_draft_with_attachment("entity-x", "OLD", "to@example.com", "s", "b", None, &[], &[], &[])
+                .await
+                .unwrap();
+            assert_eq!(updated.id, "NEWDRAFT");
+            assert_eq!(updated.not_deleted.is_some(), left_behind, "{updated:?}");
+        }
+    }
+
     // ---- #417: attachment upload flow ----
 
     // upload_attachment: request a presigned URL (mock A), PUT the bytes to
@@ -4081,5 +4142,6 @@ impl GmailApi for ComposioClient {
             entity_id, draft_id, to, subject, body, thread_id, &[], &[], &[],
         )
         .await
+        .map(|updated| updated.id)
     }
 }

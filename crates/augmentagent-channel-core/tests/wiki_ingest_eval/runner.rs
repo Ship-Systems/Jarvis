@@ -354,15 +354,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_unsent_draft_reaches_the_model_as_a_draft() {
+    async fn sent_and_unsent_replies_reach_the_model_labelled() {
         let (model, seen) = fake(|_, _| Ok("ingested".into()));
         run_all(&only("draft-commitment"), 1, model).await;
         let seen = seen.lock().unwrap();
-        assert!(seen.iter().all(|(_, m)| m.contains("<draft>")));
-        assert!(
-            seen.iter().any(|(_, m)| m.contains("trigger: drafted"))
-                && seen.iter().any(|(_, m)| m.contains("trigger: sent"))
-        );
+        for (trigger, block) in [("drafted", "<unsent_draft>"), ("sent", "<sent_reply>")] {
+            assert!(
+                seen.iter()
+                    .any(|(_, m)| m.contains(&format!("trigger: {trigger}")) && m.contains(block)),
+                "{trigger}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -115,6 +115,27 @@ impl IngestTrigger {
     }
 }
 
+/// The tag around the reply Jarvis wrote, naming what became of it (#3685).
+/// A match without a catch-all: a new trigger has to decide.
+fn reply_block_tag(trigger: &IngestTrigger) -> &'static str {
+    match trigger {
+        IngestTrigger::Sent => "sent_reply",
+        IngestTrigger::Rejected => "rejected_draft",
+        // The owner answered in their own words; this draft was not sent.
+        IngestTrigger::GmailOwnerReplied
+        | IngestTrigger::Triaged
+        | IngestTrigger::Drafted
+        | IngestTrigger::DryRunDrafted
+        | IngestTrigger::GmailBulk
+        | IngestTrigger::VoiceMemo
+        | IngestTrigger::Meeting
+        | IngestTrigger::Journal
+        | IngestTrigger::ImessageHistory
+        | IngestTrigger::WhatsappHistory
+        | IngestTrigger::AppleNotes => "unsent_draft",
+    }
+}
+
 /// Build the user message for the ingest call.
 ///
 /// Every channel's ingest passes through here, so this is where secrets are
@@ -140,7 +161,8 @@ pub fn ingest_user_message(
     // untrusted inbound content, so neutralize boundary tags here too (#299).
     let draft_block = match draft {
         Some(d) if !d.trim().is_empty() => {
-            format!("\n\n<draft>\n{}\n</draft>", sanitize_untrusted(&mask(d)))
+            let tag = reply_block_tag(trigger);
+            format!("\n\n<{tag}>\n{}\n</{tag}>", sanitize_untrusted(&mask(d)))
         }
         _ => String::new(),
     };
@@ -214,6 +236,14 @@ pub fn known_person_note(index: &IdentityIndex, platform: &str, from: &str) -> O
     let handle = match (from.rfind('<'), from.strip_suffix('>')) {
         (Some(open), Some(inner)) => &inner[open + 1..],
         _ => from,
+    };
+    // SocialAPI fronts several networks as `name <socialapi:network:id>`; only
+    // the name is an identity a page can declare (#1981).
+    let (platform, handle) = match (platform, handle.split(':').collect::<Vec<_>>().as_slice()) {
+        ("socialapi", ["socialapi", network, _]) => {
+            (*network, from.split('<').next().unwrap_or_default().trim())
+        }
+        _ => (platform, handle),
     };
     let kind = match platform {
         "whatsapp" | "imessage" | "telegram" | "twitter" | "instagram" | "discord" | "slack"
@@ -754,7 +784,7 @@ mod tests {
         std::fs::create_dir(root.path().join("people")).unwrap();
         std::fs::write(
             root.path().join("people/pat-doe.md"),
-            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n  email: [pat@example.com]\n---\n# Pat Doe\n",
+            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n  email: [pat@example.com]\n  instagram: pat_ig\n---\n# Pat Doe\n",
         )
         .unwrap();
         let index = IdentityIndex::build(&WikiLayout::new(root.path().to_path_buf())).unwrap();
@@ -763,6 +793,7 @@ mod tests {
             ("whatsapp", "14155550123@s.whatsapp.net"), // pii-ok synthetic
             ("imessage", "+14155550123"),
             ("gmail", "Pat Doe <Pat@Example.com>"),
+            ("socialapi", "Pat_IG <socialapi:instagram:77>"),
         ] {
             let note = known_person_note(&index, platform, from).unwrap_or_default();
             assert!(note.contains("people/pat-doe.md"), "{platform} {from}: {note:?}");
@@ -863,6 +894,36 @@ mod tests {
 
     /// Identifiers are cited verbatim by the wiki, so they are never masked,
     /// even when one happens to look like a token.
+    /// #3685 — the block's own name says what became of the reply, so the
+    /// model does not have to work it out from the trigger.
+    #[test]
+    fn reply_block_says_whether_the_reply_was_sent() {
+        use IngestTrigger::*;
+        let e = email("m1");
+        for (trigger, want) in [
+            (Sent, "sent_reply"),
+            (Rejected, "rejected_draft"),
+            (Triaged, "unsent_draft"),
+            (Drafted, "unsent_draft"),
+            (DryRunDrafted, "unsent_draft"),
+            (GmailBulk, "unsent_draft"),
+            // The owner replied, but with their own words, not this draft.
+            (GmailOwnerReplied, "unsent_draft"),
+            (VoiceMemo, "unsent_draft"),
+            (Meeting, "unsent_draft"),
+            (Journal, "unsent_draft"),
+            (ImessageHistory, "unsent_draft"),
+            (WhatsappHistory, "unsent_draft"),
+            (AppleNotes, "unsent_draft"),
+        ] {
+            let msg = ingest_user_message(&e, DecisionKind::Reply, None, Some("On <it>."), &trigger);
+            let block = format!("\n\n<{want}>\nOn &lt;it&gt;.\n</{want}>\n");
+            assert!(msg.ends_with(&block), "{}: {msg}", trigger.label());
+            let none = ingest_user_message(&e, DecisionKind::Reply, None, Some("  "), &trigger);
+            assert!(!none.contains("_reply>") && !none.contains("_draft>"), "{none}");
+        }
+    }
+
     #[test]
     fn masking_never_rewrites_message_or_thread_ids() {
         let lookalike = fake_tokens().remove(4);
