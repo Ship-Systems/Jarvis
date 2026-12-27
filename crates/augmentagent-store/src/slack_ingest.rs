@@ -32,6 +32,7 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::models::Email;
+use crate::source_deletions::record_source_deletion;
 use crate::store::{Store, StoreError, StoreResult};
 
 /// Which path saw a message first.
@@ -473,6 +474,8 @@ impl Store {
         tx(self, |c| {
             let Some(row) = known_row(c, key, now_ms)? else {
                 insert_ledger(c, key, None, SlackIngestSource::Live, Some(now_ms), now_ms)?;
+                // The wiki may cite it even though no copy is stored (#3643).
+                record_source_deletion(c, &key.message_id(), "slack", "deleted", now_ms)?;
                 return Ok(SlackDeleteOutcome::Tombstoned);
             };
             if row.deleted {
@@ -498,6 +501,7 @@ impl Store {
                   WHERE message_id = ?1",
                 params![row.message_id, now_ms],
             )?;
+            record_source_deletion(c, &row.message_id, "slack", "deleted", now_ms)?;
             Ok(SlackDeleteOutcome::Applied)
         })
     }

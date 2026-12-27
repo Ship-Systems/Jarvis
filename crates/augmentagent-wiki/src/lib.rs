@@ -30,13 +30,15 @@ pub mod resolve;
 pub mod roles;
 pub mod search;
 pub mod slug;
+pub mod source_claims;
+pub mod source_review;
 pub mod strength;
 pub mod tags;
 pub mod touch;
 
 pub use crm::{merge_person_page, MergeResult, PersonPatch};
 pub use duplicates::{find_duplicates, DuplicateGroup, Evidence};
-pub use identity::{Identities, IdentityIndex, PersonPage};
+pub use identity::{identity_keys, page_name, Identities, IdentityIndex, PersonPage};
 pub use graph::{build_graph, WikiGraph};
 pub use index::{rebuild_index, IndexStats};
 pub use layout::WikiLayout;

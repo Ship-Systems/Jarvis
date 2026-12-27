@@ -815,6 +815,7 @@ impl GoogleGmail {
         email: &str,
         thread_id: &str,
         max: u32,
+        drafts: bool,
     ) -> Result<Vec<Email>, GmailError> {
         let path = format!("users/me/threads/{thread_id}");
         let v = self
@@ -826,6 +827,7 @@ impl GoogleGmail {
         let mut msgs: Vec<Email> = thread
             .messages
             .into_iter()
+            .filter(|m| drafts || !m.label_ids.iter().any(|l| l == "DRAFT"))
             .map(|m| {
                 self.record_sender_auth(&m);
                 m.into_email(&entity)
