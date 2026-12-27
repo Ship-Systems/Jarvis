@@ -12,8 +12,10 @@
 //! - **No burst.** Replay fills free workers only. A provider-side failure
 //!   holds every stored job; afterwards one job probes before the rest run.
 //! - **No repeated edits.** A retry reuses its turn id, so the operation
-//!   journal supplies receipts and can prove the work complete. Any other
-//!   retry runs, and is told which files already cite the message: a mention
+//!   journal supplies receipts and can prove the work complete. A turn cut off
+//!   in the middle of an edit can no longer write, so its retry gets a new id,
+//!   and no reply counts as done while such an edit is open. Any other retry
+//!   runs, and is told which files already cite the message: a mention
 //!   in the wiki names the message, not the job, so it proves nothing.
 //! - **Current rules.** The trust verdict and the schema are read again on
 //!   every attempt; the row holds only the schema's name.
@@ -54,6 +56,13 @@ fn backoff_ms(attempts: i64) -> i64 {
     MINUTES[index] * MINUTE_MS
 }
 
+/// When to ask a rate-limited provider again: its reset, but at most
+/// [`MAX_HOLD_MS`] away. A chain reports the reset of its last provider, which
+/// can be days off while an earlier one is back in minutes.
+fn retry_at(now: i64, reset_ms: Option<i64>) -> i64 {
+    reset_ms.unwrap_or(0).min(now + MAX_HOLD_MS)
+}
+
 /// The pause after provider-side failures. Lives in memory: a restarted
 /// daemon finds out with its first jobs, at most one per worker.
 #[derive(Debug, Default)]
@@ -80,7 +89,10 @@ impl Hold {
     fn provider_failed(&mut self, now: i64, reset_ms: Option<i64>) {
         let wait = (MINUTE_MS << self.failures.min(5)).min(MAX_HOLD_MS);
         self.failures += 1;
-        self.until_ms = self.until_ms.max(now + wait).max(reset_ms.unwrap_or(0));
+        self.until_ms = self
+            .until_ms
+            .max(now + wait)
+            .max(retry_at(now, reset_ms));
         self.probing = false;
     }
 
@@ -122,6 +134,8 @@ pub type SchemaLoader = Arc<dyn Fn(IngestSchema) -> Option<String> + Send + Sync
 pub(super) struct Journal {
     store: Arc<Store>,
     load_schema: SchemaLoader,
+    /// Where the reasoner keeps each turn's operation journal.
+    handoffs: Option<PathBuf>,
 }
 
 /// What a stored job must remember about where its text came from.
@@ -154,7 +168,20 @@ impl IngestPool {
     /// Store jobs in `store` from now on, and read their schema with
     /// `load_schema` at every attempt. First call wins.
     pub fn set_journal(&self, store: Arc<Store>, load_schema: SchemaLoader) {
-        let _ = self.journal.set(Journal { store, load_schema });
+        self.set_journal_at(store, load_schema, crate::handoff::system_root());
+    }
+
+    fn set_journal_at(
+        &self,
+        store: Arc<Store>,
+        load_schema: SchemaLoader,
+        handoffs: Option<PathBuf>,
+    ) {
+        let _ = self.journal.set(Journal {
+            store,
+            load_schema,
+            handoffs,
+        });
     }
 
     /// The current text of a stored job's schema.
@@ -453,7 +480,7 @@ async fn run_stored<R: Reasoner + 'static>(
     if reasoner_error.is_some_and(ReasonerError::is_provider_side) {
         pool.hold().provider_failed(now(), reset_ms);
     }
-    let next = (now() + backoff_ms(job.attempts)).max(reset_ms.unwrap_or(0));
+    let next = (now() + backoff_ms(job.attempts)).max(retry_at(now(), reset_ms));
     let state = store.retry_ingest_job(
         job_id,
         &token,
@@ -472,6 +499,18 @@ async fn run_stored<R: Reasoner + 'static>(
         info!(message_id = %job.message_id, attempt = job.attempts, "wiki ingest will be retried");
     }
     Ok(Some(wiki_root))
+}
+
+/// The turn id for a job's next attempt: `base`, or the first later one whose
+/// turn can still finish. Bounded, because every attempt can use up one.
+fn turn_id(base: &str, handoffs: Option<&Path>) -> String {
+    let Some(root) = handoffs else {
+        return base.to_string();
+    };
+    std::iter::once(base.to_string())
+        .chain((1..=MAX_ATTEMPTS).map(|n| format!("{base}:again-{n}")))
+        .find(|id| !crate::handoff::turn_is_stuck(root, id))
+        .unwrap_or_else(|| base.to_string())
 }
 
 enum Attempt {
@@ -504,6 +543,13 @@ async fn attempt<R: Reasoner + 'static>(
             cited.join(", ")
         )
     });
+    let handoffs = pool.journal.get().and_then(|j| j.handoffs.clone());
+    // The creation time keeps a later, separate job with the same text from
+    // inheriting this one's receipts.
+    let turn = turn_id(
+        &format!("wiki-ingest:{}:{}", job.job_id, job.created_at_ms),
+        handoffs.as_deref(),
+    );
     let run = Run {
         wiki_root: PathBuf::from(&job.wiki_root),
         schema,
@@ -512,21 +558,22 @@ async fn attempt<R: Reasoner + 'static>(
         reason: payload.reason,
         draft: payload.draft,
         trigger,
-        // The creation time keeps a later, separate job with the same text
-        // from inheriting this one's receipts.
-        session_id: Some(format!("wiki-ingest:{}:{}", job.job_id, job.created_at_ms)),
+        session_id: Some(turn.clone()),
         note,
     };
     match run_ingest(pool, reasoner.as_ref(), run).await {
         // The edits are in the wiki; only the closing line is missing.
         Err(e)
             if e.downcast_ref::<crate::handoff_outcome::CompletedWithoutSummary>()
-                .is_some() =>
-        {
-            Ok(Attempt::Done)
-        }
-        result => result.map(|()| Attempt::Done),
+                .is_some() => {}
+        result => result?,
     }
+    // Refused edits are only mentioned in the reply, so ask the journal.
+    anyhow::ensure!(
+        !handoffs.is_some_and(|root| crate::handoff::turn_is_stuck(&root, &turn)),
+        "the ingest ended with an unfinished or failed edit"
+    );
+    Ok(Attempt::Done)
 }
 
 /// Everything decided anew before each attempt, because it may have changed

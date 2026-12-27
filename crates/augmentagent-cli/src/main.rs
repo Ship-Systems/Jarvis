@@ -15522,7 +15522,11 @@ impl CliJournalOps {
                 Arc::clone(&self.reasoner),
                 root.clone(),
                 schema.clone(),
-                journal::channel::synthetic_journal_email(&entry, &text_for_replies),
+                // Stored until the ingest succeeds, so scrub it as the poller does.
+                journal::channel::synthetic_journal_email(
+                    &entry,
+                    &journal::scrub::scrub_secrets(&text_for_replies).0,
+                ),
                 DecisionKind::Capture,
                 Some("discord journaling session".to_string()),
                 None,

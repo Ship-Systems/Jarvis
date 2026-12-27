@@ -19,15 +19,13 @@ pub(crate) fn system_root() -> Option<PathBuf> {
 /// Calls without a turn id receive an isolated id rather than conflating two
 /// intentional, identical requests from the same user.
 pub(crate) fn request_path(root: &Path, opts: &ReasonerOpts) -> anyhow::Result<PathBuf> {
-    use sha2::{Digest, Sha256};
     use std::os::unix::fs::DirBuilderExt;
     let identity = opts.session_id.as_deref().filter(|id| !id.trim().is_empty() && *id != "-")
         .map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     // Prompt context contains clocks, refreshed owner instructions and runtime
     // settings. None of those makes a replayed channel event a new request.
     // Callers must supply a globally namespaced per-turn id, not a chat id.
-    let digest = Sha256::digest(serde_json::to_vec(&json!(["turn-v1", identity]))?);
-    let request = root.join(format!("{digest:x}"));
+    let request = request_directory(root, &identity);
     let address = || -> anyhow::Result<Option<PathBuf>> {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&request)?;
         for path in [root, request.as_path()] {
@@ -48,6 +46,28 @@ pub(crate) fn request_path(root: &Path, opts: &ReasonerOpts) -> anyhow::Result<P
         }
     }
     anyhow::bail!("handoff request directory is being removed concurrently")
+}
+
+fn request_directory(root: &Path, identity: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(json!(["turn-v1", identity]).to_string());
+    root.join(format!("{digest:x}"))
+}
+
+/// The turn `identity` can no longer finish its work: an operation has no
+/// outcome, so the bridge denies every later write, or a verdict refuses every
+/// later dispatch although an operation failed. A journal that cannot be read
+/// counts too. False for a turn that never ran; nothing is created.
+pub(crate) fn turn_is_stuck(root: &Path, identity: &str) -> bool {
+    let journal = request_directory(root, identity).join(JOURNAL);
+    let state = match std::fs::read(&journal) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let Some(rows) = state["operations"].as_array() else { return true };
+    let any = |status: &str| rows.iter().any(|row| row["status"] == status);
+    any("started") || any("failed") && journal.with_file_name(VERDICT_FILE).exists()
 }
 
 /// Owner-private, and a real directory rather than a link to one.

@@ -94,11 +94,16 @@ impl Fixture {
             index_rebuild_debounce: Duration::from_millis(1),
         }));
         let schema = Arc::clone(&self.schema);
-        pool.set_journal(
+        pool.set_journal_at(
             Arc::clone(&self.store),
             Arc::new(move |id| Some(format!("{} for {}", schema.lock().unwrap(), id.as_str()))),
+            Some(self.handoffs()),
         );
         pool
+    }
+
+    fn handoffs(&self) -> std::path::PathBuf {
+        self.dir.path().join("handoffs")
     }
 
     fn submit(&self, pool: &Arc<IngestPool>, r: &Arc<Scripted>, email: Email) {
@@ -284,10 +289,12 @@ async fn an_outage_keeps_every_job_and_recovery_starts_with_one_probe() {
     assert_eq!((up.calls(), f.states().len()), (5, 0));
 }
 
+/// The reset belongs to the last provider of a chain that may recover much
+/// sooner, and it can be days away. The single probe keeps asking cheap.
 #[tokio::test]
-async fn a_rate_limit_reset_time_is_honoured() {
+async fn a_far_rate_limit_reset_does_not_hold_the_queue_until_then() {
     let f = Fixture::new();
-    let reset = chrono::Utc::now() + chrono::Duration::hours(3);
+    let reset = chrono::Utc::now() + chrono::Duration::days(7);
     let r = Scripted::new(0, move |_, _| {
         Err(ReasonerError::RateLimited {
             provider: "t".into(),
@@ -299,8 +306,18 @@ async fn a_rate_limit_reset_time_is_honoured() {
     let pool = f.pool(8, 1);
     f.submit(&pool, &r, email("m1"));
     idle(&pool).await;
-    assert_eq!(pool.hold.lock().unwrap().until_ms, reset.timestamp_millis());
-    assert!(f.store.ingest_jobs(9).unwrap()[0].next_attempt_at_ms >= reset.timestamp_millis());
+    let latest = now() + MAX_HOLD_MS;
+    let held = pool.hold.lock().unwrap().until_ms;
+    assert!(held > now() + 29 * MINUTE_MS && held <= latest, "{held}");
+    let next = f.store.ingest_jobs(9).unwrap()[0].next_attempt_at_ms;
+    assert!(next > now() + 29 * MINUTE_MS && next <= latest, "{next}");
+}
+
+#[test]
+fn a_near_rate_limit_reset_is_honoured() {
+    let mut hold = Hold::default();
+    hold.provider_failed(0, Some(10 * MINUTE_MS));
+    assert_eq!(hold.until_ms, 10 * MINUTE_MS);
 }
 
 #[tokio::test]
@@ -701,6 +718,125 @@ async fn a_partial_ingest_resumes_the_same_turn_and_names_the_cited_pages() {
         "{sessions:?}"
     );
     assert_eq!(sessions[0], sessions[1]);
+}
+
+/// Write the operation journal of the turn `session`, one row per status.
+fn journal(root: &Path, session: &str, statuses: &[&str]) {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)
+        .unwrap();
+    let mut opts = ingest_opts("s".into(), root.to_path_buf());
+    opts.session_id = Some(session.into());
+    let path = crate::handoff::request_path(root, &opts).unwrap();
+    let rows: Vec<_> = statuses
+        .iter()
+        .map(|s| serde_json::json!({"tool": "Edit", "arguments": {}, "status": s, "result": {}}))
+        .collect();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    let state = serde_json::json!({"version": 1, "operations": rows});
+    std::io::Write::write_all(&mut file, state.to_string().as_bytes()).unwrap();
+}
+
+/// An edit cut off by a restart leaves a `started` row, and the tool bridge
+/// then denies every further edit of that turn.
+#[tokio::test]
+async fn a_retry_after_an_unfinished_edit_gets_a_turn_that_can_write() {
+    let f = Fixture::new();
+    let r = Scripted::new(0, |n, _| {
+        if n == 1 {
+            Err(anyhow::anyhow!("killed"))
+        } else {
+            Ok("ingested".into())
+        }
+    });
+    let pool = f.pool(8, 1);
+    f.submit(&pool, &r, email("m1"));
+    idle(&pool).await;
+    let first = r.sessions.lock().unwrap()[0].clone().unwrap();
+    journal(&f.handoffs(), &first, &["completed", "started"]);
+    f.elapse();
+    replay_once(&pool, &r).unwrap();
+    idle(&pool).await;
+    let second = r.sessions.lock().unwrap()[1].clone().unwrap();
+    assert_ne!(first, second);
+    assert!(second.starts_with(&first), "{second}");
+    assert_eq!(f.states().len(), 0);
+}
+
+/// The model reports refused edits in its reply, so a reply alone does not
+/// show that the job finished.
+#[tokio::test]
+async fn a_reply_over_an_unfinished_edit_is_not_success() {
+    let f = Fixture::new();
+    let root = f.handoffs();
+    let sessions = Arc::new(Mutex::new(Vec::<String>::new()));
+    struct LeavesRow(std::path::PathBuf, Arc<Mutex<Vec<String>>>);
+    #[async_trait]
+    impl Reasoner for LeavesRow {
+        async fn call(&self, opts: &ReasonerOpts, _: &str) -> anyhow::Result<String> {
+            let id = opts.session_id.clone().unwrap();
+            let mut seen = self.1.lock().unwrap();
+            if seen.is_empty() {
+                journal(&self.0, &id, &["started"]);
+            }
+            seen.push(id);
+            Ok("I could not edit the page".into())
+        }
+    }
+    let r = Arc::new(LeavesRow(root, Arc::clone(&sessions)));
+    let pool = f.pool(8, 1);
+    spawn_ingest_from_on(
+        Arc::clone(&pool),
+        Arc::clone(&r),
+        f.dir.path().join("wiki"),
+        "s".into(),
+        email("m1"),
+        DecisionKind::Skip,
+        None,
+        None,
+        IngestTrigger::Triaged,
+        IngestOrigin::default(),
+    );
+    idle(&pool).await;
+    assert_eq!(f.states(), [("m1".into(), IngestJobState::Pending, 1)]);
+    f.elapse();
+    replay_once(&pool, &r).unwrap();
+    idle(&pool).await;
+    assert_eq!((sessions.lock().unwrap().len(), f.states().len()), (2, 0));
+}
+
+/// Some edits done, one failed, and no closing line: not finished. The verdict
+/// would answer for that turn for good, so the retry gets a new one.
+#[test]
+fn a_turn_that_ended_with_a_failed_edit_is_not_reused() {
+    let f = Fixture::new();
+    let root = f.handoffs();
+    let reusable = |statuses: &[&str], verdict: bool| {
+        let id = format!("t-{}-{verdict}", statuses.join("-"));
+        journal(&root, &id, statuses);
+        if verdict {
+            let mut opts = ingest_opts("s".into(), root.clone());
+            opts.session_id = Some(id.clone());
+            let path = crate::handoff::request_path(&root, &opts).unwrap();
+            crate::handoff_outcome::settle(&path).unwrap();
+        }
+        turn_id(&id, Some(&root)) == id
+    };
+    assert!(reusable(&["completed"], true));
+    assert!(!reusable(&["completed", "failed"], true));
+    // Without a verdict the turn goes on, and a failed edit can be redone.
+    assert!(reusable(&["completed", "failed"], false));
+    assert!(!reusable(&["started"], false));
+    assert_eq!(turn_id("never-ran", Some(&root)), "never-ran");
 }
 
 #[tokio::test]
