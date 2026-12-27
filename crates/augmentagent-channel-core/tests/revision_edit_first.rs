@@ -1,6 +1,6 @@
 //! #2012 — a revision is one edit call; retrieval only when the model asks.
 use augmentagent_channel_core::draft_workflow::{
-    parse_edit_response, redraft_with, EditResponse, RevisionConfig,
+    parse_edit_response, redraft_with, redraft_with_calendar, EditResponse, RevisionConfig,
 };
 use augmentagent_channel_core::{Reasoner, ReasonerOpts};
 use augmentagent_store::{ActionStatus, Email, Store};
@@ -296,6 +296,41 @@ async fn reused_wiki_path_outside_the_wiki_is_never_read() {
     let agent = Recorder::default().edit("ok");
     revise(&f, &agent, "make it warmer", config()).await;
     assert!(!agent.prompt(Kind::Edit).contains("TOP SECRET"));
+}
+
+struct BrokenCalendar;
+
+#[async_trait::async_trait]
+impl augmentagent_channel_core::draft_evidence::CalendarLookup for BrokenCalendar {
+    async fn events(
+        &self,
+        _: chrono::DateTime<chrono::Utc>,
+        _: chrono::DateTime<chrono::Utc>,
+        _: &str,
+    ) -> anyhow::Result<Vec<augmentagent_channel_core::draft_evidence::CalendarFact>> {
+        anyhow::bail!("events.list → 500")
+    }
+}
+
+/// #2626 — a calendar that cannot be read is a gap the owner sees, never a
+/// failed revision.
+#[tokio::test]
+async fn api_error_becomes_unavailable_gap_not_revision_failure() {
+    let f = fixture();
+    let agent = Recorder::default()
+        .edit("NEEDS_CONTEXT: the meeting link")
+        .evidence(json!({"action":"calendar_events","after":"2026-12-11T00:00:00Z","before":"2026-12-12T00:00:00Z","query":"planning","reason":"find the link"}))
+        .evidence(json!({"action":"ready","facts":[],"gaps":[]}))
+        .full("Hey! Friday works. Link to follow.");
+    let draft = redraft_with_calendar(
+        Some(&BrokenCalendar), &f.store, &agent, &f.email, &f.action, PREVIOUS, "add the meeting link",
+        Some(&f.wiki), "Write a reply",
+    )
+    .await
+    .unwrap();
+    assert!(draft.contains("Friday works"), "{draft}");
+    let gaps = receipts(&f).last().unwrap()["gaps"].to_string();
+    assert!(gaps.contains("calendar unavailable: events.list → 500"), "{gaps}");
 }
 
 #[tokio::test]

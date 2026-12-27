@@ -678,6 +678,81 @@ pub fn is_meeting_invite(subject: &str, body: &str, attachments: &[String]) -> b
         .any(|m| subject_lower.starts_with(m))
 }
 
+/// Longest `When:` value repeated in a notice: it is the sender's own text.
+const WHEN_MAX_CHARS: usize = 120;
+
+/// When a meeting invite says it takes place (#498): the times of an inline
+/// calendar event, else the first `When:` header line. `None` when the body
+/// has neither; a time mentioned in prose is never guessed at.
+pub fn invite_when(body: &str) -> Option<String> {
+    vevent_when(body).or_else(|| {
+        body.lines().find_map(|line| {
+            let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '>' || c == '*');
+            let value = line.get(..5).filter(|h| h.eq_ignore_ascii_case("when:")).map(|_| &line[5..])?;
+            let value: String = value
+                .trim_matches(|c: char| c.is_whitespace() || c == '*')
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(WHEN_MAX_CHARS)
+                .collect();
+            (!value.is_empty()).then_some(value)
+        })
+    })
+}
+
+/// `DTSTART` and `DTEND` of the first inline `VEVENT`. A `VTIMEZONE` block has
+/// a `DTSTART` of its own, so only lines inside the event count.
+fn vevent_when(body: &str) -> Option<String> {
+    let mut inside = false;
+    let (mut start, mut end) = (None, None);
+    for line in body.lines().map(str::trim) {
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            inside = true;
+        } else if line.eq_ignore_ascii_case("END:VEVENT") {
+            break;
+        } else if let Some((property, value)) = line.split_once(':').filter(|_| inside) {
+            let name = property.split(';').next().unwrap_or_default();
+            if name.eq_ignore_ascii_case("DTSTART") {
+                start = ical_time(property, value);
+            } else if name.eq_ignore_ascii_case("DTEND") {
+                end = ical_time(property, value);
+            }
+        }
+    }
+    let start = start?;
+    Some(match end {
+        Some(end) => format!("{start} to {end}"),
+        None => start,
+    })
+}
+
+/// `20261201T150000Z` as `2026-12-01 15:00Z`, a zoned time with its `TZID`
+/// after it, a whole-day date as the date alone.
+fn ical_time(property: &str, value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Ok(day) = chrono::NaiveDate::parse_from_str(value, "%Y%m%d") {
+        return Some(day.to_string());
+    }
+    let (clock, utc) = match value.strip_suffix(['Z', 'z']) {
+        Some(clock) => (clock, true),
+        None => (value, false),
+    };
+    let at = chrono::NaiveDateTime::parse_from_str(clock, "%Y%m%dT%H%M%S")
+        .ok()?
+        .format("%Y-%m-%d %H:%M");
+    if utc {
+        return Some(format!("{at}Z"));
+    }
+    let zone = property.split(';').skip(1).find_map(|p| {
+        let (key, zone) = p.split_once('=')?;
+        key.eq_ignore_ascii_case("TZID").then(|| zone.trim_matches('"'))
+    });
+    Some(match zone {
+        Some(zone) => format!("{at} {}", zone.chars().take(60).collect::<String>()),
+        None => at.to_string(),
+    })
+}
+
 /// Pull the bare `local@domain` from a raw `From:` header value that may
 /// include a display name (`"Foo" <foo@bar.com>` or `Foo <foo@bar.com>`). // pii-ok
 /// Falls back to the trimmed input if no angle-bracket pattern is found.
@@ -1188,6 +1263,41 @@ pub fn signature_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VEVENT: &str = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nDTSTART:19701101T020000\r\nEND:VTIMEZONE\r\n\
+        BEGIN:VEVENT\r\nDTSTART:20261201T150000Z\r\nDTEND:20261201T153000Z\r\nEND:VEVENT\r\n\
+        BEGIN:VEVENT\r\nDTSTART:20271201T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn invite_when_prefers_vevent_dtstart() {
+        assert_eq!(
+            invite_when(&format!("When: Wed Dec 2, 9am\n{VEVENT}")).as_deref(),
+            Some("2026-12-01 15:00Z to 2026-12-01 15:30Z")
+        );
+        for (event, want) in [
+            ("DTSTART;TZID=America/New_York:20261201T150000", "2026-12-01 15:00 America/New_York"),
+            ("DTSTART;VALUE=DATE:20261201", "2026-12-01"),
+            ("DTSTART:20261201T150000", "2026-12-01 15:00"),
+        ] {
+            let body = format!("BEGIN:VEVENT\n{event}\nEND:VEVENT");
+            assert_eq!(invite_when(&body).as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn invite_when_falls_back_to_when_header_and_none() {
+        for body in [
+            "Hello,\nWhen: Tue Dec 1, 3pm-3:30pm ET\nWhere: Room 4",
+            "> *When:* Tue Dec 1, 3pm-3:30pm ET",
+            "BEGIN:VEVENT\nDTSTART:soon\nEND:VEVENT\nwhen: Tue Dec 1, 3pm-3:30pm ET",
+        ] {
+            assert_eq!(invite_when(body).as_deref(), Some("Tue Dec 1, 3pm-3:30pm ET"), "{body}");
+        }
+        for body in ["", "Can we meet Tuesday at 3pm?", "Say when: Tuesday at 3pm", "When:\nTuesday", "Wh\u{e9}n: x"] {
+            assert_eq!(invite_when(body), None, "{body}");
+        }
+        assert_eq!(invite_when(&format!("When: {}", "x".repeat(500))).unwrap().len(), 120);
+    }
     use async_trait::async_trait;
     use std::sync::Mutex;
 

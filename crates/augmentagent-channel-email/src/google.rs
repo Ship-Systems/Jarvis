@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use augmentagent_auth::{default_store, CredentialStore};
 use augmentagent_store::Email;
 
+use crate::draft_list::DraftSummary;
 use crate::gmail::{split_recipient_entries, AttachmentMeta, ComposeIdentity, DraftCandidate, GmailError};
 
 /// Entity-id prefix that marks a Google-connected mailbox. Everything after
@@ -877,14 +878,48 @@ impl GoogleGmail {
         let v = self
             .get_required(email, &path, &[("format", "minimal".to_string())])
             .await?;
-        let msg_id = v.pointer("/message/id").and_then(serde_json::Value::as_str);
-        let thread_id = v
-            .pointer("/message/threadId")
-            .and_then(serde_json::Value::as_str);
-        Ok(match (msg_id, thread_id) {
-            (Some(m), Some(t)) if m != t => Some(t.to_string()),
-            _ => None,
-        })
+        Ok(DraftSummary::parse(&v).and_then(|d| d.thread_id))
+    }
+
+    /// `drafts.list`, then each draft's subject, which the list leaves out.
+    pub async fn list_drafts(&self, email: &str, limit: usize) -> Result<Vec<DraftSummary>, GmailError> {
+        let mut drafts = self.walk_drafts(email, |drafts| drafts.len() >= limit).await?;
+        drafts.truncate(limit);
+        for draft in &mut drafts {
+            let path = format!("users/me/drafts/{}", draft.draft_id);
+            let fetched = self.get(email, &path, &[("format", "metadata".to_string())]).await?;
+            draft.subject = fetched.as_ref().and_then(DraftSummary::parse).and_then(|d| d.subject);
+        }
+        Ok(drafts)
+    }
+
+    /// See [`crate::gmail::ComposioClient::resolve_draft_id`].
+    pub async fn resolve_draft_id(&self, email: &str, id: &str) -> Result<String, GmailError> {
+        let drafts = self
+            .walk_drafts(email, |drafts| crate::draft_list::resolve(drafts, id).as_deref() == Some(id))
+            .await?;
+        Ok(crate::draft_list::resolve(&drafts, id).unwrap_or_else(|| id.to_string()))
+    }
+
+    async fn walk_drafts(
+        &self,
+        email: &str,
+        done: impl Fn(&[DraftSummary]) -> bool,
+    ) -> Result<Vec<DraftSummary>, GmailError> {
+        let mut drafts = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..crate::draft_list::MAX_PAGES {
+            let mut query = vec![("maxResults", "100".to_string())];
+            query.extend(page_token.iter().map(|t| ("pageToken", t.clone())));
+            let page = self.get_required(email, "users/me/drafts", &query).await?;
+            let (listed, next) = crate::draft_list::parse_draft_list(&page);
+            drafts.extend(listed);
+            if done(&drafts) || next.is_none() || next == page_token {
+                break;
+            }
+            page_token = next;
+        }
+        Ok(drafts)
     }
 
     /// `drafts.create`. Returns the draft id.
@@ -2159,6 +2194,25 @@ mod tests {
         assert_eq!(found[0].draft_id, "d-here");
         assert_eq!(found[0].thread_id.as_deref(), Some("t-1"));
         assert_eq!(found[0].compose_key.as_deref(), Some("key-abc"));
+    }
+
+    #[tokio::test]
+    async fn drafts_are_listed_with_subjects_and_found_by_message_id() {
+        let fake = FakeGoogle::start(vec![
+            token_route("at-1"),
+            ("GET", "/users/me/drafts/r-1", 200,
+             serde_json::json!({"id":"r-1","message":{"id":"m-1","threadId":"t-1",
+                 "payload":{"headers":[{"name":"Subject","value":"Venue"}]}}}).to_string()),
+            ("GET", "/users/me/drafts?", 200,
+             r#"{"drafts":[{"id":"r-1","message":{"id":"m-1","threadId":"t-1"}},{"id":"r-2","message":{"id":"m-2","threadId":"m-2"}}]}"#.into()),
+        ])
+        .await;
+        let g = client_with_token(&fake, Some(stored(MAILBOX)));
+        let drafts = g.list_drafts(MAILBOX, 1).await.unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!((drafts[0].draft_id.as_str(), drafts[0].subject.as_deref()), ("r-1", Some("Venue")));
+        assert_eq!(g.resolve_draft_id(MAILBOX, "m-2").await.unwrap(), "r-2");
+        assert_eq!(g.resolve_draft_id(MAILBOX, "unknown").await.unwrap(), "unknown");
     }
 
     #[tokio::test]

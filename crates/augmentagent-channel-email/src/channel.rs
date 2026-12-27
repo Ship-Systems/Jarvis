@@ -39,7 +39,9 @@ use crate::gmail::{
     extract_bare_email, split_recipients, ComposeIdentity, DraftReconciliation, GmailApi,
 };
 use crate::outbound::parse_rfc2822_or_ms;
-use crate::sigextract::{is_cc_only_bystander, is_event_blast, is_human_sender, is_meeting_invite};
+use crate::sigextract::{
+    invite_when, is_cc_only_bystander, is_event_blast, is_human_sender, is_meeting_invite,
+};
 use crate::verification_code::is_verification_code_email;
 
 fn gmail_ingest_trigger(store: &Store, email: &Email, fallback: IngestTrigger) -> IngestTrigger {
@@ -153,6 +155,7 @@ pub struct GmailChannel<G: GmailApi, R: Reasoner> {
     /// #1127 — optional similarity pre-filter consulted before the triage
     /// reasoner call. `None` (the default) means every message is triaged.
     prefilter: Option<Arc<dyn crate::prefilter::TriagePrefilter>>,
+    cooldowns: crate::cooldown_log::CooldownLog,
 }
 
 /// The meeting transcript repository, when `AUGMENTAGENT_TRANSCRIPTS_DIR`
@@ -207,6 +210,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             reasoner,
             approvals,
             config,
+            cooldowns: Default::default(),
             wiki_schema,
             gh_issue_runner: Arc::new(GhCliIssueRunner::new()),
             prefilter: None,
@@ -644,11 +648,12 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 .store
                 .gmail_inbound_cursor_ms(&account.entity_id)
                 .unwrap_or(None);
-            match self
+            let fetched = self
                 .gmail
                 .fetch_unread_since(&account.entity_id, since_ms, self.config.per_account_limit)
-                .await
-            {
+                .await;
+            self.cooldowns.observe(&account.entity_id, &fetched);
+            match fetched {
                 Ok(emails) => {
                     outcome.emails_checked += emails.len();
                     for email in emails {
@@ -674,6 +679,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                         }
                     }
                 }
+                Err(e) if crate::cooldown_log::is_cooldown(&e) => {}
                 Err(e) => {
                     outcome.errors += 1;
                     error!(account = %account.entity_id, "fetch_unread failed: {e}");
@@ -1864,7 +1870,10 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         email: &augmentagent_store::Email,
         existing_action_id: Option<&str>,
     ) -> anyhow::Result<DispatchOutcome> {
-        let reason = "meeting invite (no draft)";
+        let when = invite_when(&email.body);
+        let reason =
+            format!("meeting invite (no draft): {}", when.as_deref().unwrap_or("time not found in invite"));
+        let reason = reason.as_str();
         match existing_action_id {
             Some(id) => {
                 self.store.update_action_status(
@@ -3640,6 +3649,36 @@ Where: Microsoft Teams
         assert!(flags[0].1.contains("meeting invite"));
         // Terminally processed — the next tick must not re-spawn a draft.
         assert!(store.is_email_complete("m-invite").unwrap());
+    }
+
+    /// #498 — the heads-up says when the meeting is, or that the invite does
+    /// not say.
+    #[tokio::test]
+    async fn meeting_invite_flag_reason_carries_time() {
+        for (header, want) in [
+            ("When: Tue Dec 1, 3pm-3:30pm ET\n", "meeting invite (no draft): Tue Dec 1, 3pm-3:30pm ET"),
+            ("", "meeting invite (no draft): time not found in invite"),
+        ] {
+            let (store, _f) = tmp_store();
+            let mut email = threaded_inbound();
+            email.body = format!("Microsoft Teams meeting\n{header}Join the meeting now\n");
+            assert!(is_meeting_invite(&email.subject, &email.body, &[]));
+            store.upsert_email(&email).unwrap();
+            let broker = Arc::new(RecordingBroker::default());
+            let ch = GmailChannel::new(
+                store.clone(),
+                Arc::new(StubGmail { emails: vec![] }),
+                Arc::new(ScriptedReasoner::new([])),
+                broker.clone(),
+                GmailChannelConfig { skill_dir: PathBuf::from("/tmp/nonexistent-skill"), dry_run: false, ..Default::default() },
+            );
+            ch.suppress_meeting_invite(&email, None).await.unwrap();
+            assert_eq!(broker.flag_posts.lock().unwrap()[0].1, want);
+            let stored: String = store
+                .with_conn(|c| c.query_row("SELECT errorMessage FROM actions", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(stored, want);
+        }
     }
 
     /// #834 REGRESSION (queued/retried traffic). `dispatch_reply` runs AFTER
