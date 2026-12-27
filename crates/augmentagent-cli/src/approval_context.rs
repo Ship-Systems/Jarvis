@@ -55,6 +55,9 @@ impl ReplyApprover {
         if action.email.platform == "document-signing" && !matches!(verb, "approve" | "skip") {
             return ApprovalActionOutcome::Failed { message: "Signing supports Approve or Skip only; changes require a new document proposal.".into() };
         }
+        if action.email.platform == crate::finance_links::PLATFORM && !matches!(verb, "approve" | "skip") {
+            return ApprovalActionOutcome::Failed { message: "A bank link supports Approve or Skip only; ask again to change it.".into() };
+        }
         // Already completed approvals retain their existing recovery/receipt behavior.
         if verb == "approve" && !matches!(action.action.status.as_str(), "pending" | "error") {
             return f.await;

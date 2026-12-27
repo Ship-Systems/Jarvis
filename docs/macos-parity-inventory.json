@@ -4009,6 +4009,20 @@
     "evidence": null
   },
   {
+    "id": "cli:finance-link-tool",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Owner-only Discord MCP tools file a bank-link request and read its status; no URL, token or bank credential reaches the process.",
+    "macos_target": "Owner-only Discord MCP tools file a bank-link request and read its status; no URL, token or bank credential reaches the process.",
+    "prerequisites": [
+      "Rust CLI",
+      "synthetic database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1474",
+    "test_plan": "Run cargo test -p augmentagent-cli --bin augmentagent finance_link on native Linux and macOS; record OS, architecture and result.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:composio-auth-tool",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Owner-gated MCP start, live status, and verified completion of Composio consent; selected DB credentials and port reach the child.",
