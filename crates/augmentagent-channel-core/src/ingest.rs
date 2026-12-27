@@ -592,7 +592,8 @@ pub fn spawn_ingest_on<R>(
         .flatten();
         user_msg.push_str(note.as_deref().unwrap_or(""));
         let started = SystemTime::now();
-        match reasoner.call(&opts, &user_msg).await {
+        let turn = reasoner.call(&opts, &user_msg);
+        match crate::page_guard::guard_person_pages(&wiki_root, turn).await {
             Ok(reply) => {
                 if let Some(sink) = TOUCH_SINK.get().cloned() {
                     let root = wiki_root.clone();

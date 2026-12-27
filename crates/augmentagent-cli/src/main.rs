@@ -10917,7 +10917,9 @@ async fn run_resume_ingest(cli: &Cli, file: PathBuf) -> Result<()> {
 
     info!(wiki = %wiki_root.display(), file = %file.display(), "running resume ingest");
     let reasoner = build_reasoner();
-    let report = reasoner.call(&opts, &user_msg).await?;
+    let turn = reasoner.call(&opts, &user_msg);
+    let report =
+        augmentagent_channel_core::page_guard::guard_person_pages(&wiki_root, turn).await?;
     println!("{report}");
     Ok(())
 }

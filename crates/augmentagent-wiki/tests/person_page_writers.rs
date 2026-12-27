@@ -30,6 +30,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("augmentagent-wiki/src/bin/autoship_case.rs", 2, "a test fixture binary"),
     ("augmentagent-channel-instagram/src/bin/autoship_case.rs", 1, "a test fixture binary"),
     ("augmentagent-channel-core/src/reasoner.rs", 2, "a temporary MCP config and a provider session copy"),
+    (
+        "augmentagent-channel-core/src/page_guard.rs",
+        4,
+        "puts back the exact bytes a page held, and keeps the rejected text outside the wiki",
+    ),
     ("augmentagent-channel-email/src/owner_alert_gate.rs", 1, "a database row, not a file"),
     ("augmentagent-channel-discord-dm/src/channel.rs", 1, "a downloaded attachment"),
     ("augmentagent-cli/src/owner_alert_calibration.rs", 1, "a report outside the wiki"),
