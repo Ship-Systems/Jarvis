@@ -22,6 +22,10 @@ use serenity::all::{
     CreateCommandOption,
 };
 
+use augmentagent_store::Store;
+
+use crate::timeparse::{describe_send_time, owner_zone, Zone};
+
 const REPLY_LIMIT: usize = 1900;
 const LIST_LIMIT: usize = 10;
 
@@ -78,6 +82,11 @@ pub(crate) fn crm_command() -> CreateCommand {
             "stats",
             "CRM totals, strength and tags",
         ))
+        .add_option(CreateCommandOption::new(
+            CommandOptionType::SubCommand,
+            "followups",
+            "Your open follow-up reminders",
+        ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +95,7 @@ pub(crate) enum CrmSub {
     Drifting(Option<i64>),
     Tag { name: String, tags: Vec<String> },
     Stats,
+    FollowUps,
 }
 
 /// Where a `/crm` reply is going, reduced to what decides the audience.
@@ -138,6 +148,7 @@ pub(crate) fn parse_crm(command: &CommandInteraction) -> Option<CrmSub> {
             tags: split_tags(&text("tags")?),
         }),
         "stats" => Some(CrmSub::Stats),
+        "followups" => Some(CrmSub::FollowUps),
         _ => None,
     }
 }
@@ -148,7 +159,8 @@ pub const CRM_TEXT_USAGE: &str = "\
 `/crm who <name>` - one contact\n\
 `/crm drifting [days]` - strong contacts gone quiet\n\
 `/crm tag <name>: <tags>` - set your tags (commas or spaces)\n\
-`/crm stats` - totals";
+`/crm stats` - totals\n\
+`/crm followups` - your open follow-up reminders";
 
 pub const CRM_NO_WIKI: &str = "The CRM needs a wiki directory (--wiki-dir).";
 
@@ -172,6 +184,7 @@ pub(crate) fn parse_crm_text(text: &str) -> Option<Result<CrmSub, &'static str>>
         "drifting" if arg.is_empty() => Some(CrmSub::Drifting(None)),
         "drifting" => arg.parse().ok().map(|d| CrmSub::Drifting(Some(d))),
         "stats" if arg.is_empty() => Some(CrmSub::Stats),
+        "followups" if arg.is_empty() => Some(CrmSub::FollowUps),
         "tag" => arg.split_once(':').and_then(|(name, tags)| {
             let (name, tags) = (name.trim(), split_tags(tags));
             (!name.is_empty() && !tags.is_empty()).then(|| CrmSub::Tag { name: name.to_string(), tags })
@@ -184,11 +197,19 @@ pub(crate) fn parse_crm_text(text: &str) -> Option<Result<CrmSub, &'static str>>
 /// A `/crm …` typed in the owner's app: the owner audience, and a tag edit
 /// holds the same per-page lock as wiki ingest, as on Discord. `None` when
 /// the text is not a `/crm` command.
-pub async fn web_crm_reply(wiki_root: Option<std::path::PathBuf>, text: &str, today: NaiveDate) -> Option<String> {
+pub async fn web_crm_reply(
+    wiki_root: Option<std::path::PathBuf>,
+    store: Option<&Store>,
+    text: &str,
+    today: NaiveDate,
+) -> Option<String> {
     let sub = match parse_crm_text(text)? {
         Ok(sub) => sub,
         Err(usage) => return Some(usage.to_string()),
     };
+    if sub == CrmSub::FollowUps {
+        return Some(follow_ups_reply(store, Audience::Owner, &owner_zone()));
+    }
     let Some(root) = wiki_root else {
         return Some(CRM_NO_WIKI.to_string());
     };
@@ -203,6 +224,33 @@ pub async fn web_crm_reply(wiki_root: Option<std::path::PathBuf>, text: &str, to
         None => run().await,
     };
     Some(out.unwrap_or_else(|e| format!("The CRM command failed: {e}")))
+}
+
+/// `/crm followups`: open follow-ups, soonest first (#3675). They carry the
+/// owner's private notes, so a shared surface only says where to look.
+pub(crate) fn follow_ups_reply(store: Option<&Store>, audience: Audience, zone: &Zone) -> String {
+    if audience != Audience::Owner {
+        return "Your follow-ups are only shown in your private Jarvis channel or a DM.".into();
+    }
+    let Some(store) = store else {
+        return "Follow-ups are not available here.".into();
+    };
+    let open = match store.open_follow_ups(None) {
+        Ok(open) => open,
+        Err(e) => return format!("Could not read your follow-ups: {e}"),
+    };
+    if open.is_empty() {
+        return "No open follow-ups.".into();
+    }
+    let mut s = format!("**Follow-ups** ({} open)\n", open.len());
+    for f in open.iter().take(LIST_LIMIT) {
+        s.push_str(&format!("- **{}** - {}", f.person_name, describe_send_time(f.due_at_ms, zone)));
+        if !f.note.is_empty() {
+            s.push_str(&format!(": {}", f.note));
+        }
+        s.push('\n');
+    }
+    truncate(s)
 }
 
 pub(crate) fn split_tags(raw: &str) -> Vec<String> {
@@ -285,6 +333,8 @@ pub(crate) fn run_crm(
             Resolved::Many(v) => ambiguous(name, &v),
             Resolved::None => format!("No one in the CRM matches `{name}`."),
         },
+        // Not wiki data: callers answer it with `follow_ups_reply`.
+        CrmSub::FollowUps => follow_ups_reply(None, audience, &owner_zone()),
         CrmSub::Stats => format!(
             "**CRM stats**\n{}",
             stats(&all, today, audience).render_table()
@@ -415,14 +465,38 @@ mod tests {
     async fn web_reply_is_owner_audience_and_writes_tags() {
         let d = wiki();
         let root = Some(d.path().to_path_buf());
-        assert_eq!(web_crm_reply(root.clone(), "not crm", today()).await, None);
-        let who = web_crm_reply(root.clone(), "/crm who Jordan Fixture", today()).await.unwrap();
+        assert_eq!(web_crm_reply(root.clone(), None, "not crm", today()).await, None);
+        let who = web_crm_reply(root.clone(), None, "/crm who Jordan Fixture", today()).await.unwrap();
         assert!(who.contains("romantic"), "owner sees private tags: {who}");
-        let tagged = web_crm_reply(root.clone(), "/crm tag Jordan Fixture: friend family", today()).await.unwrap();
+        let tagged = web_crm_reply(root.clone(), None, "/crm tag Jordan Fixture: friend family", today()).await.unwrap();
         assert!(tagged.starts_with("Tagged **Jordan Fixture**"), "{tagged}");
         let page = std::fs::read_to_string(d.path().join("people/jordan-fixture.md")).unwrap();
         assert!(page.contains("family"), "{page}");
-        assert_eq!(web_crm_reply(None, "/crm stats", today()).await.as_deref(), Some(CRM_NO_WIKI));
+        assert_eq!(web_crm_reply(None, None, "/crm stats", today()).await.as_deref(), Some(CRM_NO_WIKI));
+    }
+
+    #[tokio::test]
+    async fn shared_surface_does_not_list_follow_ups() {
+        use augmentagent_store::follow_ups::NewFollowUp;
+        let d = wiki();
+        let store = Store::open(d.path().join("agent.db")).unwrap();
+        let zone = chrono_tz::America::New_York;
+        assert!(follow_ups_reply(Some(&store), Audience::Owner, &zone).contains("No open follow-ups"));
+        // 2100-01-04 14:00 UTC is 9:00 in New York.
+        let due_at_ms = 4_102_754_400_000;
+        store
+            .create_follow_up(
+                NewFollowUp { person_key: "jordan-fixture", person_name: "Jordan Fixture", note: "the deposit", due_at_ms },
+                1,
+            )
+            .unwrap();
+        let owner = follow_ups_reply(Some(&store), Audience::Owner, &zone);
+        assert!(owner.contains("Jordan Fixture") && owner.contains("the deposit") && owner.contains("9:00 AM"), "{owner}");
+        let shared = follow_ups_reply(Some(&store), Audience::Shared, &zone);
+        assert!(!shared.contains("Jordan") && !shared.contains("deposit"), "{shared}");
+        assert!(!shared.is_empty());
+        let app = web_crm_reply(None, Some(&store), "/crm followups", today()).await.unwrap();
+        assert!(app.contains("Jordan Fixture"), "needs no wiki: {app}");
     }
 
     #[test]
@@ -596,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn command_has_the_four_subcommands() {
+    fn command_lists_every_subcommand() {
         let v = serde_json::to_value(crm_command()).unwrap();
         let names: Vec<_> = v["options"]
             .as_array()
@@ -604,7 +678,7 @@ mod tests {
             .iter()
             .map(|o| o["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names, vec!["who", "drifting", "tag", "stats"]);
+        assert_eq!(names, vec!["who", "drifting", "tag", "stats", "followups"]);
     }
 
     #[test]

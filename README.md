@@ -88,6 +88,7 @@ code for you, watches for things on a schedule, and can build its own fixes.
 
 - **Proactive CRM.** A scheduled engine surfaces stale contacts, unmet
   commitments, and upcoming events as nudges, backed by the person wiki.
+  Off by default; turn on "Relationship nudges" in the dashboard's Settings.
 - **Owner alerts.** Urgent email and meeting preparation are raised right
   away, with follow-ups until you acknowledge them. See
   [Owner alerts](docs/OWNER_ALERTS.md).

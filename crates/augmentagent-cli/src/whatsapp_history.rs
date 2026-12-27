@@ -363,6 +363,27 @@ pub async fn card_command(store: Arc<Store>, jid: &str, wiki_root: Option<PathBu
     Ok(())
 }
 
+/// #3092 — put new phone/LID pairs on person pages before this poll's messages
+/// are ingested, so they find the page. Reading every page is not free, so an
+/// unchanged map is skipped; a restart runs it once.
+async fn retain_aliases(
+    config: &Config,
+    wiki_root: &std::path::Path,
+    store: &Store,
+    last: &history::aliases::Aliases,
+) -> Result<history::aliases::Aliases> {
+    let bundle = config.directory.clone();
+    let current = tokio::task::spawn_blocking(move || history::aliases::read(&bundle)).await??;
+    if current != *last {
+        let now = chrono::Utc::now().timestamp_millis();
+        let report = history::aliases::retain(wiki_root, store, &current, now).await?;
+        if report != Default::default() {
+            info!(linked = report.linked, conflicts = report.conflicts, "WhatsApp aliases recorded on person pages");
+        }
+    }
+    Ok(current)
+}
+
 pub async fn run_loop<R: Reasoner + 'static>(
     config: Config,
     store: Arc<Store>,
@@ -388,6 +409,7 @@ pub async fn run_loop<R: Reasoner + 'static>(
         poll_secs = poll_interval.as_secs(),
         "WhatsApp history poller started"
     );
+    let mut aliases = history::aliases::Aliases::new();
     loop {
         tokio::select! { _ = shutdown.cancelled() => return Ok(()), _ = interval.tick() => {} }
         let report = tokio::select! {
@@ -403,6 +425,12 @@ pub async fn run_loop<R: Reasoner + 'static>(
             skipped = report.skipped,
             "WhatsApp history poll complete"
         );
+        if let Some(root) = &wiki_root {
+            match retain_aliases(&config, root, &store, &aliases).await {
+                Ok(current) => aliases = current,
+                Err(e) => warn!("WhatsApp alias pass failed: {e:#}"),
+            }
+        }
         let replies = replier.handle_deltas(&report.deltas).await;
         if replies != Default::default() {
             info!(?replies, "WhatsApp reply cards");

@@ -134,5 +134,32 @@ expect_block "Without readlink -m a journal symlink remains blocked" \
 expect_block "Without readlink -m a protected symlink name remains blocked" \
   Write file_path "$WIKI/sub/CLAUDE.md" PATH="$PORTABLE_PATH"
 
+# #3673 — mail from someone the owner never wrote to may update a person page
+# but not create one; bulk mail may do neither.
+printf 'Dana\n' > "$WIKI/people/dana.md"
+UPDATE_ONLY="AUGMENTAGENT_INGEST_UPDATE_ONLY=1"
+expect_block "Update-only mail cannot create a person page" \
+  Write file_path "$WIKI/people/stranger.md" "$UPDATE_ONLY"
+expect_block "Update-only mail cannot create one through a relative path" \
+  Write file_path "orgs/../people/stranger.md" "$UPDATE_ONLY"
+expect_block "Update-only mail cannot create one in a subfolder" \
+  Write file_path "$WIKI/people/new/stranger.md" "$UPDATE_ONLY"
+expect_block "Update-only mail cannot create one by spelling the folder differently" \
+  Write file_path "$WIKI/People/stranger.md" "$UPDATE_ONLY"
+expect_block "Without readlink -m update-only mail still cannot create one" \
+  Write file_path "$WIKI/people/stranger.md" "$UPDATE_ONLY" PATH="$PORTABLE_PATH"
+expect_allow "Update-only mail can edit an existing person page" \
+  Edit file_path "$WIKI/people/dana.md" "$UPDATE_ONLY"
+expect_allow "Update-only mail can rewrite an existing person page" \
+  Write file_path "people/dana.md" "$UPDATE_ONLY"
+expect_allow "Update-only mail can create an organization page" \
+  Write file_path "$WIKI/orgs/acme.md" "$UPDATE_ONLY"
+expect_allow "Other mail can still create a person page" \
+  Write file_path "$WIKI/people/stranger.md"
+expect_block "Bulk mail cannot edit a person page" \
+  Edit file_path "$WIKI/people/dana.md" AUGMENTAGENT_INGEST_BULK_MAIL=1
+expect_block "Bulk mail cannot by spelling the folder differently" \
+  Edit file_path "$WIKI/People/dana.md" AUGMENTAGENT_INGEST_BULK_MAIL=1
+
 printf '\n%d ok, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

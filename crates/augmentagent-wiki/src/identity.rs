@@ -290,14 +290,7 @@ impl IdentityIndex {
                 Ok((fm, name)) if fm.redirect.is_none()
                     && !matches!(fm.status.as_deref(), Some("draft" | "deprecated"))
                     && matches!(fm.kind.as_deref(), None | Some("person")) => {
-                    let household = fm.household.iter().map(|s| page_slug(s)).collect();
-                    let keys = fm.identities.keys();
-                    let has_name_field =
-                        matches!(&fm.name, Some(Value::String(s)) if !s.trim().is_empty());
-                    people.push(PersonPage {
-                        slug, path, identities: fm.identities, close: fm.close,
-                        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, has_name_field, keys,
-                    })
+                    people.push(person_page(slug, path, fm, name))
                 }
                 Ok(_) => {}
                 Err(e) => warn!(path = %path.display(), error = %e, "skipping page with bad front-matter"),
@@ -399,6 +392,25 @@ impl IdentityIndex {
     }
 }
 
+fn person_page(slug: String, path: PathBuf, fm: FrontMatter, name: Option<String>) -> PersonPage {
+    let household = fm.household.iter().map(|s| page_slug(s)).collect();
+    let keys = fm.identities.keys();
+    let has_name_field = matches!(&fm.name, Some(Value::String(s)) if !s.trim().is_empty());
+    PersonPage {
+        slug, path, identities: fm.identities, close: fm.close,
+        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, has_name_field, keys,
+    }
+}
+
+/// Read one page outside `people/` as a person: `about/me.md`, which
+/// describes the owner. `None` when it is missing or its front matter does
+/// not parse.
+pub fn read_person_page(path: &Path) -> Option<PersonPage> {
+    let slug = path.file_stem()?.to_str()?.to_string();
+    let (fm, name) = parse_front_matter(path).ok()?;
+    Some(person_page(slug, path.to_path_buf(), fm, name))
+}
+
 /// A `household:` entry as written by hand: `sam-doe`, `[[sam-doe]]` and
 /// `people/sam-doe.md` all name the same page.
 fn page_slug(raw: &str) -> String {
@@ -437,6 +449,25 @@ pub fn page_name(page: &str) -> Option<String> {
 /// nothing from its body. Empty when the front matter does not parse.
 pub fn identity_keys(page: &str) -> Vec<IdentityKey> {
     front_matter(Path::new("(page text)"), page).map(|fm| fm.identities.keys()).unwrap_or_default()
+}
+
+/// The front-matter facts a save must not lose (#3658).
+pub(crate) struct PageFacts {
+    pub has_kind: bool,
+    pub has_name: bool,
+    pub redirects: bool,
+    pub keys: Vec<IdentityKey>,
+}
+
+/// Fails exactly when [`IdentityIndex::build`] would skip the page as broken.
+pub(crate) fn page_facts(page: &str) -> anyhow::Result<PageFacts> {
+    let fm = front_matter(Path::new("(page text)"), page)?;
+    Ok(PageFacts {
+        has_kind: fm.kind.is_some(),
+        has_name: matches!(&fm.name, Some(Value::String(s)) if !s.trim().is_empty()),
+        redirects: fm.redirect.is_some(),
+        keys: fm.identities.keys(),
+    })
 }
 
 /// The first `# ` heading of a page, trimmed.

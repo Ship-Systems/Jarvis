@@ -194,6 +194,50 @@ fn reserve(path: &Path, repository: &str, numbers: &[u64]) -> Result<Vec<u64>> {
     tx.commit()?;
     Ok(ordered)
 }
+/// #2078: a receipt still `pending` means the label write was sent and its
+/// result was never recorded. The issue has usually left the inventory by
+/// then, so nothing else would look again. Read what GitHub says happened and
+/// record that; the write itself is never repeated here.
+async fn settle_receipts(repo: &Path, repository: &str, path: &Path) -> Result<()> {
+    let pending: Vec<u64> = {
+        let conn = rusqlite::Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_readmission_receipt')", [], |r| r.get(0))?;
+        if !exists {
+            return Ok(());
+        }
+        let mut query = conn.prepare("SELECT issue FROM legacy_readmission_receipt WHERE repository=?1 AND status='pending'")?;
+        let rows = query.query_map([repository], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let controller = agent_claims::autoship_login(repo).await.context("controller identity unavailable")?;
+    for number in reserve(path, &format!("{repository} receipts"), &pending)? {
+        let events = match timeline(repo, repository, number).await {
+            Ok(events) => events,
+            Err(error) => {
+                warn!(issue = number, "readmission receipt still unknown: {error:#}");
+                continue;
+            }
+        };
+        let last = events.iter().rev().find(|event| {
+            matches!(event["event"].as_str(), Some("labeled" | "unlabeled")) && event["label"]["name"] == GAVE_UP_LABEL
+        });
+        // Still (or again) labelled: the normal sweep decides from there.
+        let Some(removed) = last.filter(|event| event["event"] == "unlabeled") else { continue };
+        let ours = removed["actor"]["login"] == controller.as_str();
+        let status = if ours { "readmitted" } else { "removed_by_other" };
+        rusqlite::Connection::open(path)?.execute(
+            "UPDATE legacy_readmission_receipt SET status=?3 WHERE repository=?1 AND issue=?2 AND status='pending'",
+            rusqlite::params![repository, number, status])?;
+        note_readoption(path, repository, number, None)?;
+        info!(issue = number, status, "settled an unrecorded readmission from the issue's own history");
+    }
+    Ok(())
+}
 pub(super) async fn timeline(repo: &Path, repository: &str, issue: u64) -> Result<Vec<Value>> {
     let mut events = vec![];
     let mut identities = std::collections::BTreeSet::new();
@@ -249,6 +293,11 @@ async fn sweep_inner(repo: &Path, provided: Option<&Value>, dry_run: bool) -> Re
         return Ok(());
     }
     let repository = workflow::canonical_repository(repo).await?;
+    if workflow::path().exists() {
+        if let Err(error) = settle_receipts(repo, &repository, &workflow::path()).await {
+            warn!("readmission receipts not settled: {error:#}");
+        }
+    }
     let inventory = if let Some(rows) = provided {
         rows.clone()
     } else {
@@ -409,6 +458,10 @@ mod tests {
     async fn predicted_refusal_is_readmitted_without_owner_readoption() {
         migration_fixture("readoption-required","predicted_refusal_is_readmitted_without_owner_readoption").await;
     }
+    #[tokio::test]
+    async fn an_unrecorded_label_removal_is_settled_without_repeating_it() {
+        migration_fixture("lost-completion","an_unrecorded_label_removal_is_settled_without_repeating_it").await;
+    }
     fn cross_reference() -> Value {
         // GitHub omits `id` on cross-referenced timeline rows (#1550/#1595/#1596).
         serde_json::json!({"event":"cross-referenced","actor":{"login":"controller"},"created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","source":{"type":"issue","issue":{"number":9}}})
@@ -491,6 +544,42 @@ else:sys.exit(2)
             serde_json::to_vec(&history(GIVE_UP_OVERTAKEN)).unwrap(),
         )
         .unwrap();
+        if case=="lost-completion" {
+            let path=workflow::path();
+            let sql=|sql:&str|rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+            let status=||rusqlite::Connection::open(&path).unwrap()
+                .query_row("SELECT status FROM legacy_readmission_receipt WHERE issue=7",[],|r|r.get::<_,String>(0)).unwrap();
+            let edits=||std::fs::read_to_string(root.join("edits")).unwrap_or_default();
+            reserve(&path,"controller/repo",&[]).unwrap();
+            // The label comes off, then the process dies before it says so.
+            sql("CREATE TRIGGER lost BEFORE UPDATE ON legacy_readmission_receipt BEGIN SELECT RAISE(ABORT,'lost'); END");
+            sweep(&root,Some(&inventory),false).await.unwrap();
+            assert_eq!((edits().as_str(),status().as_str()),("7\n","pending"));
+            sql("DROP TRIGGER lost");
+            note_readoption(&path,"controller/repo",7,Some("stale advice")).unwrap();
+
+            let empty=serde_json::json!([]);
+            let by=|event:&str,id:u64,login:&str|serde_json::json!({"id":id,"event":event,"label":{"name":GAVE_UP_LABEL},"actor":{"login":login}});
+            let publish=|extra:Vec<Value>| {
+                let mut events=history(GIVE_UP_OVERTAKEN);events.extend(extra);
+                std::fs::write(root.join("timeline.json"),serde_json::to_vec(&events).unwrap()).unwrap();
+            };
+            // Not removed, or removed and put back: nothing is known to be done.
+            for extra in [vec![],vec![by("unlabeled",90,"controller"),by("labeled",91,"owner")]] {
+                publish(extra);
+                sweep(&root,Some(&empty),false).await.unwrap();
+                assert_eq!(status(),"pending");
+            }
+            for (login,settled) in [("owner","removed_by_other"),("controller","readmitted")] {
+                sql("UPDATE legacy_readmission_receipt SET status='pending'");
+                publish(vec![by("unlabeled",90,login)]);
+                sweep(&root,Some(&empty),false).await.unwrap();
+                assert_eq!(status(),settled);
+                assert!(readoption_rows(&path).is_empty());
+            }
+            assert_eq!(edits(),"7\n","settling repeated the label change");
+            return;
+        }
         if case=="cross-referenced" {
             let mut events=history(GIVE_UP_OVERTAKEN);
             events.insert(0,cross_reference());

@@ -132,9 +132,9 @@ pub const SCOPE_GUARD_SCRIPT: &str = "aa-wiki-scope-guard.sh";
 /// `protected_injection_names_are_mirrored_across_guard_and_bridge`.
 ///
 /// This list is the injection boundary; the guard/bridge hooks enforce it on
-/// write. Proposal #2 (`--setting-sources`, to stop parent-directory memory
-/// loading) is a token-cost optimization (#448), not this boundary, and is
-/// deferred there — the write denial holds regardless of what a call loads.
+/// write. `--setting-sources ""`, which calls also pass, is defence in depth
+/// and a token saving (#448), not this boundary: the write denial holds
+/// regardless of what a call loads. See docs/SECURITY.md.
 pub const PROTECTED_INJECTION_NAMES: &[&str] =
     &["CLAUDE.md", "CLAUDE.local.md", ".claude", ".mcp.json", "AGENTS.md"];
 /// Discord attachments (augmentagent-approval-discord, #441/#939) are written
@@ -854,8 +854,9 @@ mod tests {
         opts.env.push(("AUGMENTAGENT_BUILD_SCRATCH_HEADROOM_GIB".into(), "1".into()));
         opts.handoff_path = Some(temp.path().join("private-handoff.json"));
         let launch = BridgeLaunch::prepare(&opts, &launch_dir).unwrap();
-        assert!(launch.native_cwd.starts_with(&launch_dir));
-        assert_ne!(launch.native_cwd, wiki);
+        // macOS temp dirs live under /var, a symlink to /private/var.
+        assert!(launch.native_cwd.starts_with(launch_dir.canonicalize().unwrap()));
+        assert_ne!(launch.native_cwd, wiki.canonicalize().unwrap());
         let args = launch.config_overrides.join("\n");
         assert!(args.contains("features.shell_tool=false"));
         assert!(args.contains("features.view_image=false"));

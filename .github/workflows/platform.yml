@@ -151,13 +151,10 @@ jobs:
       # the shared session conformance scenario against Discord and Slack.
       - name: Slack conversation harness
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform/16"
-      # The real scope-guard script, including the Slack inbound carve-out
-      # (#1288). Linux only: on macOS the script's older cases rely on GNU
-      # `readlink -m`, which BSD readlink lacks; the Slack carve-out itself
-      # is covered on both hosts by the codex_tools tests above, which run
-      # the same script.
-      - name: Wiki scope guard script (Linux)
-        if: runner.os == 'Linux'
+      # The real scope-guard script and the tool policy that embeds it, on
+      # both hosts: paths resolve differently under BSD tools and the macOS
+      # /var symlink (#1338).
+      - name: Wiki scope guard script and tool policy
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform/17"
 
       # #1289 — approvals on Slack: cards, clicks, modals, presets, text

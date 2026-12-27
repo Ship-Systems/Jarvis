@@ -155,7 +155,7 @@
     if (!ghost) {
       var fr = node.freshness || "unknown";
       rows.push(["Freshness", fr.charAt(0).toUpperCase() + fr.slice(1) + (node.as_of_ms ? " · as of " + day(node.as_of_ms) : "")]);
-      if (node.review_pending) rows.push(["Review", "A cited source was deleted; keep, edit or remove the claims"]);
+      if (node.review_pending) rows.push(["Review", "A cited source was deleted or its sender marked as junk; keep, edit or remove the claims"]);
       var tags = (node.tags || []).filter(function (t) { return cfg.ownerOnlyTags.indexOf(t) < 0; });
       if (tags.length) rows.push(["Tags", tags.join(", ")]);
     }
@@ -166,7 +166,37 @@
     return rows;
   }
 
-  window.BrainPage = { toRenderer: toRenderer, filterGraph: filterGraph, pushTouch: pushTouch, tickerLine: tickerLine, resolveId: resolveId, cardRows: cardRows,
+  // --- the pages one answer opened (#3647) ---
+
+  /** A copy of the renderer data with every note but `ids` faded back. */
+  function dimOthers(data, ids) {
+    if (!ids.length) return data;
+    var keep = new Set(ids);
+    return Object.assign({}, data, { notes: data.notes.map(function (n) {
+      return keep.has(n.id) ? n : Object.assign({}, n, { fade: n.fade * 0.15 });
+    }) });
+  }
+
+  var KIND_LABELS = { read: "read", search_hit: "search hit", write: "written" };
+  var TRACE_EMPTY = {
+    none: "No wiki pages were recorded for this answer.",
+    expired: "Jarvis keeps page activity for 7 days, so this answer's pages are no longer known.",
+    running: "Jarvis is still answering. Reload to see the pages it read.",
+  };
+  /** `find(path)` gives the graph node for a touched path, or null. */
+  function traceHtml(trace, find) {
+    var head = '<div class="brain-detail-head"><h2>Pages read for this answer</h2><a class="j-btn-text" href="/brain">Show all</a></div>';
+    if (!trace.pages.length) return head + '<p class="brain-note">' + esc(TRACE_EMPTY[trace.state] || TRACE_EMPTY.none) + "</p>";
+    return head + '<ol class="brain-list">' + trace.pages.map(function (p) {
+      var n = find(p.path);
+      var name = esc((n && n.title) || p.path.replace(/\.md$/, ""));
+      return "<li>" + (n ? '<button type="button" class="brain-link" data-id="' + esc(n.id) + '">' + name + "</button>" : name) +
+        ' <span class="brain-note">' + p.kinds.map(function (k) { return KIND_LABELS[k] || esc(k); }).join(", ") + "</span>" +
+        (n && n.freshness === "stale" ? ' <span class="j-tag text-j-warn">stale</span>' : "") + "</li>";
+    }).join("") + '</ol><p class="brain-note">' + esc("Reading a page doesn't prove it shaped the answer.") + "</p>";
+  }
+
+  window.BrainPage = { dimOthers: dimOthers, traceHtml: traceHtml, toRenderer: toRenderer, filterGraph: filterGraph, pushTouch: pushTouch, tickerLine: tickerLine, resolveId: resolveId, cardRows: cardRows,
     recency: recency, recencyLegend: recencyLegend };
 
   // --- wiring (only on the Brain page) ---
@@ -175,7 +205,7 @@
   if (!root || !window.Brain || typeof GS !== "object") return;
   var cfg = JSON.parse(root.dataset.config || "{}");
   var byId = function (id) { return document.getElementById(id); };
-  var statusEl = byId("g-status"), nowEl = byId("brain-now"), detailEl = byId("brain-detail"), legendEl = byId("brain-legend");
+  var statusEl = byId("g-status"), nowEl = byId("brain-now"), detailEl = byId("brain-detail"), legendEl = byId("brain-legend"), traceEl = byId("brain-trace");
   var state = { raw: null, byId: new Map(), touches: new Map(), ticker: [], focus: root.dataset.focus || "", filter: { staleOnly: false, off: [] } };
   var has = function (id) { return state.byId.has(id); };
 
@@ -188,7 +218,22 @@
     var scale = state.byAge ? recency(state.raw.nodes) : null;
     legendEl.hidden = !scale;
     legendEl.innerHTML = scale ? recencyLegend(scale, cfg) : "";
-    window.Brain.setData(toRenderer(filterGraph(state.raw, state.filter), cfg, scale, state.raw));
+    var ids = state.trace ? state.trace.pages.map(function (p) { return resolveId(p.path, has); }).filter(Boolean) : [];
+    window.Brain.setData(dimOthers(toRenderer(filterGraph(state.raw, state.filter), cfg, scale, state.raw), ids));
+    if (state.trace) {
+      traceEl.innerHTML = traceHtml(state.trace, function (p) { var id = resolveId(p, has); return id ? state.byId.get(id) : null; });
+      traceEl.hidden = false;
+    }
+  }
+
+  function loadTrace() {
+    fetch("/api/web/brain/turns/" + encodeURIComponent(root.dataset.turn), { credentials: "same-origin", headers: { accept: "application/json" } })
+      .then(function (r) {
+        if (!r.ok) throw new Error(r.status === 404 ? "That answer no longer exists." : "Could not load this answer's pages.");
+        return r.json();
+      })
+      .then(function (t) { state.trace = t; render(); })
+      .catch(function (err) { traceEl.textContent = err.message; traceEl.hidden = false; });
   }
 
   function load() {
@@ -300,8 +345,10 @@
   window.gCard = function () { baseCard.apply(this, arguments); renderDetail(); };
   window.gPanel = function () { basePanel.apply(this, arguments); extendPanel(); };
 
-  // A ticker entry turns the brain to face its page.
-  nowEl.addEventListener("click", function (e) { var b = e.target.closest("button[data-id]"); if (b && b.dataset.id) window.Brain.focus(b.dataset.id); });
+  // A ticker or trace entry turns the brain to face its page.
+  [nowEl, traceEl].forEach(function (el) {
+    el.addEventListener("click", function (e) { var b = e.target.closest("button[data-id]"); if (b && b.dataset.id) window.Brain.focus(b.dataset.id); });
+  });
 
   function onTouch(d) {
     if (!d || typeof d.path !== "string") return;
@@ -323,4 +370,5 @@
     es.addEventListener("wiki_changed", function () { clearTimeout(refetch); refetch = setTimeout(load, 400); });
   }
   load();
+  if (root.dataset.turn) loadTrace();
 })();

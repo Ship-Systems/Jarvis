@@ -7,6 +7,7 @@ import pathlib
 import subprocess
 import shutil
 import sys
+import time
 
 
 MAX_FILES = 100000
@@ -61,7 +62,11 @@ def export(repository, head, destination, reserve_bytes=0):
     if any(destination.iterdir()):
         raise ValueError("verifier export must start empty")
     command = ["/usr/bin/git", "--no-replace-objects", "-C", str(repository)]
-    source_mtime = int(subprocess.check_output(command + ["show", "-s", "--format=%ct", head]).strip())
+    # Cargo decides freshness by mtime against its last build, at one shared
+    # pathname and cache. Commit times lie to it (synthetic commits share one
+    # date, main is often older than a candidate), so every reconstruction is
+    # stamped as new. Registry dependencies are not exported and stay cached.
+    source_mtime_ns = time.time_ns()
     require_space(destination, reserve_bytes)
     rows = manifest(command + ["ls-tree", "-r", "-z", "--full-tree", head])
     count = 0
@@ -100,7 +105,7 @@ def export(repository, head, destination, reserve_bytes=0):
                 if objects.stdout.read(1) != b"\n":
                     raise ValueError("invalid object stream terminator")
                 target.chmod(0o755 if mode == b"100755" else 0o644)
-                os.utime(target, (source_mtime, source_mtime))
+                os.utime(target, ns=(source_mtime_ns, source_mtime_ns))
                 digest.update(row + b"\0")
             objects.stdin.close()
             if objects.wait() != 0:
@@ -112,7 +117,7 @@ def export(repository, head, destination, reserve_bytes=0):
         finally:
             rows.close()
     require_space(destination, reserve_bytes)
-    return {"schema_version": 1, "head": head, "files": count, "bytes": total, "tree_manifest_sha256": digest.hexdigest(), "source_mtime": source_mtime}
+    return {"schema_version": 1, "head": head, "files": count, "bytes": total, "tree_manifest_sha256": digest.hexdigest(), "source_mtime_ns": source_mtime_ns}
 
 
 if __name__ == "__main__":

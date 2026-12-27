@@ -169,6 +169,21 @@ restart_agent() {
   return 0
 }
 
+# #1254 — tenant agents run the same binary, so they need a bounce after a
+# rebuild too. Only running ones: a tenant that is loaded but has never started
+# is waiting for its credentials, and one that crashed is relaunched by launchd
+# on the new binary anyway. Best effort, as on Linux: a failure is logged by
+# name and never fails the update.
+restart_tenant_agents() {
+  local label
+  while read -r label; do
+    [ -n "$label" ] || continue
+    restart_agent "$label" || _sr_log "tenant restart $label failed (continuing)"
+  done < <(launchctl list 2>/dev/null \
+    | awk '$1 ~ /^[0-9]+$/ && $3 ~ /^com\.nolanmak\.augmentagent\.tenant-[a-z0-9-]+$/ { print $3 }')
+  return 0
+}
+
 # --- #1571: the unit must launch the binary the updater built ---------------
 #
 # 2026-10-20 → 10-24: a rollout session installed a systemd drop-in that

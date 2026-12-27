@@ -68,6 +68,7 @@ impl Urgency {
 #[serde(rename_all = "snake_case")]
 pub enum SignalKind {
     StaleContact,
+    /// Retired by #3677; kept so old rows load.
     StaleCommitment,
     EventReminder,
     /// #2798 — weekly roll-up of strong contacts gone quiet.
@@ -170,6 +171,13 @@ pub trait ScheduledScan: Send + Sync {
     fn id(&self) -> &'static str;
     fn cadence(&self) -> Cadence;
     async fn scan(&self, ctx: &ScanCtx) -> anyhow::Result<Vec<ProactiveSignal>>;
+    /// Whether a stored signal came from this rule. Every rule starts its
+    /// dedup keys with its id.
+    fn owns(&self, dedup_key: &str) -> bool {
+        dedup_key
+            .strip_prefix(self.id())
+            .is_some_and(|rest| rest.starts_with(':'))
+    }
 }
 
 #[cfg(test)]

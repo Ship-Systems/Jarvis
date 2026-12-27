@@ -58,13 +58,95 @@ pub async fn recent_output(
     Ok(output)
 }
 
+/// The ID in a `https://www.linkedin.com/messaging/thread/<id>/` link.
+fn thread_link_id(link: &str) -> Option<String> {
+    let url = reqwest::Url::parse(link.trim()).ok()?;
+    let host = url.host_str()?;
+    if host != "linkedin.com" && !host.ends_with(".linkedin.com") {
+        return None;
+    }
+    let mut path = url.path_segments()?;
+    if (path.next(), path.next()) != (Some("messaging"), Some("thread")) {
+        return None;
+    }
+    let id = path.next()?.replace("%3D", "=").replace("%3d", "=");
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_=".contains(&b);
+    (!id.is_empty() && id.bytes().all(plain)).then_some(id)
+}
+
+/// A thread link as the URN the API takes; anything else passes through.
+fn conversation_urn(thread: &str, mailbox: &str) -> Result<String> {
+    if let Some(id) = thread_link_id(thread) {
+        return Ok(format!("urn:li:msg_conversation:({mailbox},{id})"));
+    }
+    anyhow::ensure!(!thread.contains("://"), "not a LinkedIn messaging thread link: {thread}");
+    Ok(thread.to_string())
+}
+
+/// `live`, or, when LinkedIn refused the session, who is in the thread
+/// according to the archive (#2503). `account` is `None` when no session could
+/// be loaded at all. Any other failure is returned as it is.
+pub fn thread_or_archive(
+    store: &Store,
+    account: Option<&str>,
+    thread: &str,
+    json: bool,
+    live: Result<String>,
+) -> Result<String> {
+    use augmentagent_channel_linkedin::archive::ArchiveError;
+    let error = match live {
+        Err(error)
+            if account.is_none()
+                || matches!(error.downcast_ref(), Some(ArchiveError::Auth | ArchiveError::Redirect)) => error,
+        other => return other,
+    };
+    let suffix = thread_link_id(thread).map(|id| format!(",{id})"));
+    let people: Vec<(String, String, String, String)> = store.with_conn(|c| {
+        let mut q = c.prepare(
+            "SELECT account,conversation,urn,name FROM linkedin_archive_participants
+            WHERE (?1 IS NULL OR account=?1)
+            AND (conversation=?2 OR substr(conversation,-length(?3))=?3) ORDER BY account,name,urn",
+        )?;
+        let rows = q.query_map(augmentagent_store::rusqlite::params![account, thread.trim(), suffix],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect()
+    })?;
+    let reconnect = format!("LinkedIn did not accept the saved session ({error}). Reconnect with `augmentagent linkedin login`.");
+    let Some((account, conversation, ..)) = people.first().cloned() else {
+        anyhow::bail!(
+            "{reconnect} The stored archive does not have this thread either, so it cannot be resolved offline. \
+             The person's name or /in/ profile link is needed."
+        );
+    };
+    let participants: Vec<_> = people
+        .iter()
+        .filter(|(a, ..)| *a == account)
+        .map(|(_, _, urn, name)| {
+            serde_json::json!({"urn":urn,"name":name,"owner":*urn==account,
+                "profile_url":urn.strip_prefix("urn:li:fsd_profile:").map(|id| format!("https://www.linkedin.com/in/{id}"))})
+        })
+        .collect();
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version":1,"source":"archive","live_error":reconnect,"account_id":format!("linkedin:{account}"),
+            "conversation":{"urn":conversation,"participants":participants},"messages":[],"complete":false}))?));
+    }
+    let mut output = format!("{reconnect}\nFrom the stored archive, this thread is with:\n");
+    for p in participants.iter().filter(|p| p["owner"] == false) {
+        output.push_str(&format!("{} {}\n", p["name"].as_str().unwrap_or_default(),
+            p["profile_url"].as_str().or(p["urn"].as_str()).unwrap_or_default()));
+    }
+    Ok(output)
+}
+
 pub async fn thread_output(
     api: &ArchiveReader,
-    urn: &str,
+    thread: &str,
     cursor: Option<&str>,
     max_pages: usize,
     json: bool,
 ) -> Result<String> {
+    let urn = &conversation_urn(thread, api.mailbox())?;
     let conversation = api.conversation(urn).await?;
     anyhow::ensure!(
         conversation

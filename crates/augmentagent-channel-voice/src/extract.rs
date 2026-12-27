@@ -56,6 +56,7 @@ fn opts() -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: None,
     }
 }
 

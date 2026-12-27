@@ -12,7 +12,7 @@ use augmentagent_approval_discord::source_review::{
     describe, handle_control, Control, SourceReviewNotice, MAX_CLAIMS,
 };
 use augmentagent_approval_discord::ApprovalBroker;
-use augmentagent_store::source_deletions::{ClaimReview, ReviewPost};
+use augmentagent_store::source_deletions::{ClaimReview, ReviewPost, ReviewReason};
 use augmentagent_store::Store;
 use tokio_util::sync::CancellationToken;
 
@@ -54,25 +54,30 @@ pub fn report_line(pages: &BTreeMap<String, usize>) -> String {
         n => format!(", … and {n} more"),
     };
     format!(
-        "- a cited source was deleted, waiting for your review (`augmentagent wiki reviews`): {}{more}\n",
+        "- a cited source was deleted or its sender marked as junk, waiting for your review (`augmentagent wiki reviews`): {}{more}\n",
         rows.join(", ")
     )
 }
 
 /// Post the reviews the owner has not been told about, one card per deleted
-/// source and up to [`MAX_CLAIMS`] claims a card, oldest deletion first and
+/// source or junk sender and up to [`MAX_CLAIMS`] claims a card, oldest deletion first and
 /// within the budget. The rest stay pending: listed by `wiki reviews`, marked
 /// on their pages, and posted as the budget allows. Returns how many claims
 /// were posted.
 pub async fn announce(store: &Store, broker: &dyn ApprovalBroker, now_ms: i64) -> Result<usize> {
-    let mut by_source: BTreeMap<(i64, String), Vec<ClaimReview>> = BTreeMap::new();
+    // A junk sender's messages are one subject and share cards.
+    let mut by_source: BTreeMap<(i64, ReviewReason, String), Vec<ClaimReview>> = BTreeMap::new();
     for review in store
         .pending_claim_reviews()?
         .into_iter()
         .filter(|r| !r.notified)
     {
+        let source = match review.reason {
+            ReviewReason::Deleted => review.source_id.clone(),
+            ReviewReason::Junk => String::new(),
+        };
         by_source
-            .entry((review.deleted_at_ms, review.source_id.clone()))
+            .entry((review.deleted_at_ms, review.reason, source))
             .or_default()
             .push(review);
     }
@@ -113,7 +118,7 @@ pub async fn announce(store: &Store, broker: &dyn ApprovalBroker, now_ms: i64) -
             "claims cite"
         };
         let body = format!(
-            "{more} more wiki {claims} a deleted source and had no card yet. Cards for them \
+            "{more} more wiki {claims} a deleted source or a junk sender and had no card yet. Cards for them \
              follow over the next days, at most {MAX_CARDS_PER_DAY} a day. To see and decide them \
              all now: `augmentagent wiki reviews`."
         );

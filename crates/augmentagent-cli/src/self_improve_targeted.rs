@@ -995,6 +995,40 @@ mod tests {
             assert!(claimed.reply.contains("stage ") && !claimed.reply.contains("stage unknown"),"{}",claimed.reply);
             assert!(claimed.reply.contains("owner-pause-requested"),"{}",claimed.reply);
             drop(store);
+            // #2134 — work submitted from the CLI, with updates going to an old
+            // DM, is routed here by one message; the coding binding moves too.
+            let elsewhere=crate::autoship_workflow::delivery::Destination {bot:11,owner:22,channel:77};
+            let mut store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            let moved=store.submit_authorized("cli-rebind","github:owner",&Request {target:Target::Pr(43),..pr_request.clone()},310).unwrap().workflow;
+            store.bind_delivery(&moved,"github:owner",elsewhere,311).unwrap();
+            assert!(store.discord_workflow(&origin(120),Some(&moved)).is_err());drop(store);
+            let rebind=format!("!autoship delivery rebind --workflow {moved}");
+            scenario(serde_json::json!({"permission":"READ","pr":pr}));
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(120),&rebind).await.unwrap());
+            let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            assert!(store.discord_workflow(&origin(121),Some(&moved)).is_err(),"no repository access, no route change");drop(store);
+            scenario(serde_json::json!({"permission":"WRITE","pr":pr}));
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(121),&rebind).await.unwrap());
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(121),&rebind).await.unwrap(),"redelivery replays");
+            let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            let reply=store.replay_discord_control(&origin(121),&digest(&rebind)).unwrap().unwrap();
+            assert_eq!(reply.reason,"delivery-bound","{}",reply.reply);
+            assert!(reply.reply.contains("this DM"),"{}",reply.reply);
+            assert_eq!(store.discord_workflow(&origin(122),Some(&moved)).unwrap(),Some(moved.clone()));
+            assert!(store.pending_progress(11,22).unwrap().iter().filter(|(_,id,_)|*id==moved).all(|(route,_,_)|route.channel==33));drop(store);
+            // An update that may already have arrived is not moved or resent.
+            let mut store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            let sequence=store.pending_progress(11,22).unwrap().into_iter().find(|(_,id,_)|*id==moved).unwrap().2;
+            store.bind_delivery(&moved,"github:owner",elsewhere,312).unwrap();
+            store.claim_progress(&crate::autoship_workflow::discord_ingress::DiscordOrigin {channel:77,..origin(1)},&moved,sequence,313).unwrap().unwrap();drop(store);
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(122),&rebind).await.unwrap());
+            let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            assert!(store.discord_workflow(&origin(123),Some(&moved)).is_err(),"an uncertain send blocks the move");drop(store);
+            let retry=format!("!autoship delivery retry --workflow {}",discord.admission.workflow);
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(108),&retry).await.unwrap());
+            let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            let retried=store.replay_discord_control(&origin(108),&digest(&retry)).unwrap().unwrap();
+            assert_eq!(retried.reason,"delivery-retry-scheduled","{}",retried.reply);drop(store);
             // #1713 — Discord cancel requires an explicit workflow, retires it
             // through T's fenced cancel, and later controls are terminal.
             assert!(gateway::dispatch(&adapter,&wire,&control_context(109),"!autoship cancel").await.unwrap());

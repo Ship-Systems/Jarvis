@@ -262,6 +262,12 @@ async fn gate_check_order_table() {
             f.email.platform = "whatsapp".into();
             f
         }, Reason::ChannelNotEnabled),
+        ("2 a bank link request always goes to the owner", {
+            let mut f = Fx::new();
+            f.email.platform = "finance-link".into();
+            f.email.kind = "bank_link".into();
+            f
+        }, Reason::ChannelNotEnabled),
         ("2 compose is not a v1 inbound", {
             let mut f = Fx::new();
             f.email.kind = "compose".into();
@@ -529,6 +535,67 @@ async fn reply_step_still_requires_complete_receipt() {
         assert_eq!(got, Err(Reason::EvidenceIncomplete));
     }
     assert_eq!(run_named(Fx::reply()).await.0, Ok(()));
+}
+
+/// #3278, synthetic repro: a research note claims three bookings, the owner
+/// had already settled one by email, and the drafter asks a teammate about it
+/// in the owner's voice.
+#[tokio::test]
+async fn an_ungrounded_question_or_owner_claim_goes_to_a_card() {
+    const ASK: &str = "Can you confirm which booking is live? I have conflicting invites.";
+    // (draft, sources the evidence cited, runs unattended)
+    for (draft, sources, runs) in [
+        (ASK, vec![], false),
+        (ASK, vec!["research-note"], false),
+        ("I have conflicting invites.", vec!["research-note"], false),
+        (ASK, vec!["research-note", "owner-booked-slot-c"], true),
+        ("Do you still need the room?", vec!["calendar:evt-1"], true),
+        ("Sounds good, see you then.", vec![], true),
+    ] {
+        let (_dir, store) = store();
+        let fx = Fx::reply();
+        let action_id = seed(&store, &fx.email, draft, None);
+        let receipt = store
+            .save_draft_context_receipt(
+                &fx.email.message_id,
+                &serde_json::json!({"version":1,"gaps":[],"review_finished":true,"fact_sources":[sources]}),
+            )
+            .unwrap();
+        assert!(store
+            .attach_draft_context_receipt(&receipt, &action_id)
+            .unwrap());
+        store
+            .record_self_sent_message("owner-booked-slot-c", Some("t-9"), None, None)
+            .unwrap();
+        let cal: Arc<dyn CalendarOps> = FakeCalendar::new(fx.lookup.clone());
+        let planner: Arc<dyn Reasoner> = FakePlanner::new(fx.planner);
+        let g = gate(
+            &store,
+            true,
+            snapshot(contact(fx.tier, &fx.allowed)),
+            Some(cal),
+            Some(planner),
+        );
+        match g
+            .evaluate(&input(&action_id, &fx.email, draft))
+            .await
+            .verdict
+        {
+            Verdict::Ready(_) => assert!(runs, "{draft:?} {sources:?}"),
+            Verdict::Hold {
+                reason,
+                contact,
+                detail,
+            } => {
+                assert!(!runs, "{draft:?} {sources:?}: {detail:?}");
+                assert_eq!(reason, Reason::EvidenceIncomplete);
+                assert!(
+                    contact.is_some() && reason.notes_card(),
+                    "the owner gets a noted card"
+                );
+            }
+        }
+    }
 }
 
 fn ready_broker(

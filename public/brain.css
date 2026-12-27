@@ -52,3 +52,4 @@
   font: 13px/1.6 ui-monospace, "SF Mono", Menlo, monospace; border: 1px solid rgb(var(--j-line)); border-radius: 10px; }
 .brain-diff ins { text-decoration: underline; background: rgb(47 182 124 / .22); } .brain-diff del { text-decoration: line-through; background: rgb(239 68 68 / .2); }
 .brain-gap { color: rgb(var(--j-faint)); }
+.brain-link { padding: 0; border: 0; background: none; font: inherit; color: rgb(var(--j-accent)); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }

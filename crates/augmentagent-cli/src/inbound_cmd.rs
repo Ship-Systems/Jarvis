@@ -47,7 +47,8 @@ pub enum Op {
         #[arg(long)]
         reprocess: bool,
     },
-    /// Quarantine a sender or one message as junk.
+    /// Quarantine a sender or one message as junk. For a sender, wiki claims
+    /// that cite their messages are queued for your review.
     Block {
         platform: String,
         #[arg(long, conflicts_with = "message")]
@@ -198,6 +199,20 @@ fn set_override(store: &Store, platform: &str, sender: Option<String>, message: 
     let n = backfill(store, 36_500, false, Some((platform, kind, &subject)))?;
     let verb = match level { Some(l) => format!("set to {}", l.as_str()), None => "removed".into() };
     println!("override for {kind} {subject} {verb}; re-classified {} message(s)", n.0 + n.1);
+    // #3643 — the wiki may hold claims taken from what this sender wrote.
+    if kind == "sender" {
+        if level == Some(Level::Junk) {
+            let queued = store.review_junk_sender(platform, &subject, now_ms())?;
+            if queued > 0 {
+                println!(
+                    "looking for wiki claims that cite their {queued} message(s); any found come to you for \
+                     review (`augmentagent wiki reviews`), and none is changed until you decide"
+                );
+            }
+        } else {
+            store.withdraw_junk_sender(platform, &subject, now_ms())?;
+        }
+    }
     Ok(())
 }
 
@@ -348,6 +363,25 @@ mod tests {
         assert_eq!(s.message_trust("gmail", "g1").unwrap().unwrap().level, "known", "the sender release now applies");
         assert!(set_override(&s, "whatsapp", Some("x".into()), None, Some(Level::Known)).is_err());
         assert!(set_override(&s, "gmail", None, None, Some(Level::Known)).is_err());
+    }
+
+    /// #3643 — blocking a sender asks about what the wiki took from them;
+    /// blocking one message, or releasing the sender, does not.
+    #[test]
+    fn blocking_a_sender_queues_their_messages_for_wiki_review() {
+        let (_d, s) = store();
+        put(&s, "g1", "Pal <pal@x.example>", "lunch?");
+        put(&s, "g2", "Pal <pal@x.example>", "dinner?");
+        put(&s, "g3", "Eve <eve@x.example>", "hello");
+        let queued = |s: &Store| -> Vec<String> {
+            s.due_source_deletions(i64::MAX, 10).unwrap().into_iter().map(|e| e.source_id).collect()
+        };
+        set_override(&s, "gmail", None, Some("g3".into()), Some(Level::Junk)).unwrap();
+        assert!(queued(&s).is_empty());
+        set_override(&s, "gmail", Some("pal@x.example".into()), None, Some(Level::Junk)).unwrap();
+        assert_eq!(queued(&s), ["g1", "g2"]);
+        set_override(&s, "gmail", Some("pal@x.example".into()), None, None).unwrap();
+        assert!(queued(&s).is_empty());
     }
 
     #[test]

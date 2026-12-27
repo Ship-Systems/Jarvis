@@ -202,12 +202,47 @@ test("drifting: past the cadence's days, else past 30 days; ad-hoc never drifts;
   assert.equal(logic.driftThresholdDays("ad-hoc"), null);
 });
 
-test("live message_index contact overrides an older frontmatter days_since_their_last", () => {
-  const p = logic.toPerson("p", { kind: "person", strength: { score: 50, days_since_their_last: 40, computed: "2026-06-20" } }, "", NOW, {
-    theirLastMs: NOW - 2 * DAY,
-  });
-  assert.equal(p.daysSinceLast, 2);
-  assert.equal(p.drifting, false);
+const strengthRow = (over = {}) => ({
+  score: 71.4, msgs365d: 210, dm: 150, email: 40, groupMsgs: 20, sharedGroups: 3, daysSinceTheirLast: 6,
+  responsiveness: 0.5, unansweredDays: 4, channels: ["imessage", "email"], computedMs: NOW, ...over,
+});
+
+test("a database row replaces the page's mirror as a whole, never field by field", () => {
+  const page = { kind: "person", strength: { score: 50, days_since_last: 40, computed: "2026-06-20", msgs_365d: 9, channels: ["sms"] } };
+  const p = logic.toPerson("p", page, "", NOW, strengthRow({ responsiveness: null }));
+  assert.equal(p.score, 71.4);
+  assert.equal(p.daysSinceLast, 6);
+  assert.equal(p.msgs365d, 210);
+  assert.equal(p.awaitingReplyDays, 4);
+  assert.equal(p.responsiveness, null, "missing in the row is missing, not taken from the page");
+  assert.deepEqual(p.channels, ["imessage", "email"]);
+  assert.deepEqual(p.breakdown, { dm: 150, email: 40, groupMsgs: 20, sharedGroups: 3 });
+  assert.equal(logic.toPerson("p", page, "", NOW, null).daysSinceLast, 40, "no row: the mirror");
+});
+
+test("day counts age from the computed date, but nothing owed stays nothing", () => {
+  const at = (days, over) => logic.toPerson("p", { kind: "person" }, "", NOW, strengthRow({ computedMs: NOW - days * DAY, ...over }));
+  assert.equal(at(2).daysSinceLast, 8);
+  assert.equal(at(2).awaitingReplyDays, 6);
+  assert.equal(at(2, { unansweredDays: 0 }).awaitingReplyDays, 0);
+  assert.equal(at(2).computed, "2026-06-18");
+  // The repo ships no schedule for `crm score`, so an old run says so.
+  assert.equal(at(3).computedStale, false);
+  assert.equal(at(3.5).computedStale, true);
+  assert.equal(person({ strength: { score: 5, computed: "2026-06-10", unanswered_days: 1 } }).awaitingReplyDays, 11);
+  assert.equal(person({ strength: { score: 5, computed: "2026-06-10" } }).computedStale, true);
+  assert.equal(person({}).computedStale, false);
+});
+
+test("never heard from is a state, not a day count", () => {
+  for (const daysSinceTheirLast of [9000, 9999]) {
+    const p = logic.toPerson("p", { kind: "person", cadence: "weekly" }, "", NOW, strengthRow({ daysSinceTheirLast, computedMs: NOW - DAY }));
+    assert.equal(p.neverHeard, true);
+    assert.equal(p.daysSinceLast, null);
+    assert.equal(p.drifting, false);
+  }
+  assert.equal(person({ strength: { score: 5, days_since_last: 9999, computed: "2026-06-20" } }).neverHeard, true);
+  assert.equal(person({}).neverHeard, false, "unknown is not never");
 });
 
 test("legacy days_since_last is still read; responsiveness and unanswered_days map to the person", () => {
@@ -668,6 +703,84 @@ test("positive shows days and the badge", async (t) => {
   assert.equal(status, "3 d");
   assert.match(page, /awaiting reply 3 d/);
   assert.match(row, /awaiting reply 3 d/);
+});
+
+/** Rows in the table `crm score` fills (crates/augmentagent-store/src/crm_strength.rs). */
+function strengthTable(t, rows) {
+  const w = new Database(dbPath);
+  w.exec(`CREATE TABLE IF NOT EXISTS crm_strength (
+    person_key TEXT PRIMARY KEY, score REAL NOT NULL, msgs_365d INTEGER NOT NULL, dm INTEGER NOT NULL,
+    email INTEGER NOT NULL, group_msgs INTEGER NOT NULL, shared_groups INTEGER NOT NULL,
+    days_since_their_last INTEGER NOT NULL, responsiveness REAL, unanswered_days INTEGER NOT NULL,
+    channels TEXT NOT NULL, computed_ms INTEGER NOT NULL)`);
+  const add = w.prepare("INSERT INTO crm_strength VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
+  for (const r of rows) add.run(...r);
+  t.after(() => {
+    w.exec("DROP TABLE crm_strength");
+    w.close();
+  });
+}
+const cell = (html, label) => new RegExp(`${label}</dt><dd[^>]*>([^<]*)`).exec(html)?.[1];
+
+test("breakdown comes from the database row", async (t) => {
+  strengthTable(t, [["devon-quinn", 64.2, 321, 200, 70, 51, 4, 9, 0.75, 2, "imessage,email", NOW - DAY]]);
+  const { call } = await startApp(t);
+  const page = (await call("GET", "/people/devon-quinn")).text;
+  assert.equal(cell(page, "Messages, 365 d"), "321");
+  assert.equal(cell(page, "DMs"), "200");
+  assert.equal(cell(page, "Email"), "70");
+  assert.equal(cell(page, "Group messages"), "51");
+  assert.equal(cell(page, "Shared groups"), "4");
+  assert.equal(cell(page, "Last from them"), "10 d ago");
+  assert.equal(cell(page, "Responsiveness"), "75%");
+  assert.equal(cell(page, "Awaiting your reply"), "3 d");
+  assert.equal(cell(page, "Computed"), "2026-06-19");
+  const table = (await call("GET", "/people?q=devon")).text;
+  assert.match(table, /10 d ago/);
+  assert.match(table, /awaiting reply 3 d/);
+  const json = (await call("GET", "/api/people/devon-quinn")).json.person;
+  assert.equal(json.daysSinceLast, 10);
+  assert.equal(json.score, 64.2);
+  const stats = (await call("GET", "/api/people/stats")).json;
+  assert.ok(stats.top.some((p) => p.slug === "devon-quinn"), "stats read the same row");
+});
+
+test("never heard from is not shown as 9999 days", async (t) => {
+  strengthTable(t, [["devon-quinn", 12, 3, 3, 0, 0, 0, 9999, null, 0, "email", NOW]]);
+  const { call } = await startApp(t);
+  assert.equal(cell((await call("GET", "/people/devon-quinn")).text, "Last from them"), "never");
+  const table = (await call("GET", "/people?q=devon")).text;
+  assert.match(table, />never</);
+  assert.doesNotMatch(table, /9999/);
+});
+
+test("group message does not change last from them", async (t) => {
+  // Avery wrote in a group four days ago and by iMessage yesterday; the row says 30.
+  strengthTable(t, [["avery-stone", 82, 600, 520, 30, 50, 2, 30, 0.83, 0, "imessage", NOW]]);
+  const { call } = await startApp(t);
+  assert.equal(cell((await call("GET", "/people/avery-stone")).text, "Last from them"), "30 d ago");
+});
+
+test("mirror is used when there is no row", async (t) => {
+  strengthTable(t, []);
+  const { call } = await startApp(t);
+  const page = (await call("GET", "/people/blake-rivers")).text;
+  assert.equal(cell(page, "Last from them"), "50 d ago");
+  assert.equal(cell(page, "Awaiting your reply"), "12 d");
+});
+
+test("an old score is marked stale", async (t) => {
+  strengthTable(t, [["devon-quinn", 60, 1, 1, 0, 0, 0, 1, null, 0, "email", NOW - 5 * DAY]]);
+  const { call } = await startApp(t);
+  assert.match((await call("GET", "/people/devon-quinn")).text, /2026-06-15 <span[^>]*>out of date<\/span>/);
+  assert.doesNotMatch((await call("GET", "/people/avery-stone")).text, /out of date/);
+});
+
+test("missing table does not break the page", async (t) => {
+  const { call } = await startApp(t);
+  const res = await call("GET", "/people/avery-stone");
+  assert.equal(res.status, 200);
+  assert.equal(cell(res.text, "DMs"), "520", "the page's own values");
 });
 
 test("GET /people supports the table and kanban views", async (t) => {

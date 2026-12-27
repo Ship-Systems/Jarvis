@@ -26,6 +26,8 @@ use chrono::NaiveDate;
 use serde::Serialize;
 use serde_yaml_ng::Value as Yaml;
 
+use crate::person_save::save_person_page_locked;
+
 /// The fixed tag vocabulary (epic D3). One list, owned by [`crate::tags`].
 pub const TAG_VOCABULARY: [&str; crate::tags::VOCABULARY.len()] = crate::tags::VOCABULARY;
 /// The owner-only tag.
@@ -1069,8 +1071,8 @@ fn slug_path(people_dir: &Path, slug: &str) -> Result<PathBuf, CrmError> {
     Ok(path)
 }
 
-/// Read-modify-write one person page. The new text replaces the file
-/// atomically (temp file + rename), and an unchanged page is not rewritten.
+/// Read-modify-write one person page, through the checked save
+/// ([`crate::person_save`]). An unchanged page is not rewritten.
 pub fn update_page(
     people_dir: &Path,
     slug: &str,
@@ -1081,12 +1083,9 @@ pub fn update_page(
     let src = std::fs::read_to_string(&path).map_err(io)?;
     let next = edit(&src)?;
     if next != src {
-        let tmp = path.with_extension(format!("md.crm-{}.tmp", std::process::id()));
-        std::fs::write(&tmp, &next).map_err(io)?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            io(e)
-        })?;
+        // Callers in the daemon hold the page lock around the whole command.
+        save_person_page_locked(&path, Some(&src), &next, false)
+            .map_err(|e| CrmError::Io(e.to_string()))?;
     }
     Ok(path)
 }

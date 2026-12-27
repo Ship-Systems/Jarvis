@@ -323,6 +323,7 @@ mod tests {
 
     #[test]
     fn default_auth_path_honors_env_override() {
+        let _env = crate::test_env::test_env_lock();
         std::env::set_var("AUGMENTAGENT_TWITTER_AUTH", "/tmp/custom-tw.json");
         let p = default_auth_path(Path::new("/repo"));
         assert_eq!(p, PathBuf::from("/tmp/custom-tw.json"));

@@ -4,6 +4,7 @@
 
 pub mod call_proposal;
 pub mod drafts;
+pub mod follow_ups;
 pub mod person;
 pub mod rules;
 pub mod runner;

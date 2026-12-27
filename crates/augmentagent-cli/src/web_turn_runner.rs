@@ -123,6 +123,8 @@ pub struct WebTurnRunner {
     cancels: Mutex<HashMap<String, CancellationToken>>,
     /// Where the dashboard stages composer uploads; `None` refuses them.
     uploads: Option<PathBuf>,
+    /// Where attached documents are kept for signing; `None` keeps none.
+    signing: Option<web_attachments::Signing>,
     /// A deploy waits for the turns counted here.
     pub(crate) work: augmentagent_approval_discord::owner_work::OwnerWork,
 }
@@ -131,7 +133,7 @@ impl WebTurnRunner {
     /// A runner with no pre-model commands and no uploads (tests).
     #[cfg(test)]
     pub fn new(store: Arc<Store>, handler: Arc<dyn QueryHandler>, cwd: String) -> Arc<Self> {
-        Self::with_commands_and_uploads(store, handler, cwd, Vec::new(), None)
+        Self::with_commands_and_uploads(store, handler, cwd, Vec::new(), None, None)
     }
 
     /// A runner that answers `commands` before the model (tests).
@@ -142,7 +144,7 @@ impl WebTurnRunner {
         cwd: String,
         commands: Vec<Arc<dyn WebCommand>>,
     ) -> Arc<Self> {
-        Self::with_commands_and_uploads(store, handler, cwd, commands, None)
+        Self::with_commands_and_uploads(store, handler, cwd, commands, None, None)
     }
 
     /// A runner that accepts composer attachments staged in `uploads` (tests).
@@ -153,7 +155,7 @@ impl WebTurnRunner {
         cwd: String,
         uploads: Option<PathBuf>,
     ) -> Arc<Self> {
-        Self::with_commands_and_uploads(store, handler, cwd, Vec::new(), uploads)
+        Self::with_commands_and_uploads(store, handler, cwd, Vec::new(), uploads, None)
     }
 
     /// A runner that answers `commands` before the model and accepts composer
@@ -164,6 +166,7 @@ impl WebTurnRunner {
         cwd: String,
         commands: Vec<Arc<dyn WebCommand>>,
         uploads: Option<PathBuf>,
+        signing: Option<web_attachments::Signing>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
@@ -173,6 +176,7 @@ impl WebTurnRunner {
             permits: Semaphore::new(WEB_TURN_PERMITS),
             cancels: Mutex::default(),
             uploads,
+            signing,
             work: augmentagent_approval_discord::owner_work::owner_work().clone(),
         })
     }
@@ -314,6 +318,8 @@ impl WebTurnRunner {
                 web_attachments::prepare(
                     dir,
                     Path::new("/tmp"),
+                    // A yolo thread stays apart from the owner's own files.
+                    self.signing.as_ref().filter(|_| !is_yolo_thread(&self.store, thread_id)),
                     thread_id,
                     web_attachments::turn_seq(turn_id),
                     text,

@@ -1,0 +1,10 @@
+<p class="text-sm mb-1">Relationship nudges are <%= nudgesOn ? 'on' : 'off' %></p>
+<p class="text-xs text-gray-500 mb-4">
+  When on, Jarvis posts up to 5 cards a day about people you may want to contact. You can snooze or stop each one under
+  <a href="/people/signals" class="text-blue-400 hover:underline">Signals</a>.
+</p>
+<form hx-post="/api/config" hx-target="#nudge-switch" hx-swap="innerHTML">
+  <input type="hidden" name="key" value="proactive_enabled" />
+  <input type="hidden" name="value" value="<%= nudgesOn ? '0' : '1' %>" />
+  <button type="submit" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 rounded-md text-sm font-medium transition-colors"><%= nudgesOn ? 'Turn off' : 'Turn on' %></button>
+</form>

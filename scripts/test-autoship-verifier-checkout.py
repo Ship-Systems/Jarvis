@@ -3,6 +3,7 @@ import importlib.util
 import os
 import pathlib
 import py_compile
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -72,6 +73,45 @@ class CommittedSource(unittest.TestCase):
         head = self.commit()
         with self.assertRaisesRegex(ValueError, "regular committed blobs"):
             self.exported(head)
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
+    def test_cargo_rebuilds_a_reconstructed_source_with_an_old_commit_time(self):
+        # Synthetic CI commits all carry one fixed date, and a revert to main
+        # is older than the candidate built before it. Same pathname, same
+        # cache: the second source must run its own code, not the first's.
+        (self.repo / "src").mkdir()
+        (self.repo / "Cargo.toml").write_text('[package]\nname="replay"\nversion="0.1.0"\nedition="2021"\n')
+        main = self.repo / "src" / "main.rs"
+        dates = {name: "2000-01-01T00:00:00Z" for name in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE")}
+        source, cache = self.root / "export", self.root / "cache"
+
+        def committed(body):
+            main.write_text(body)
+            self.git("add", ".")
+            subprocess.run(["/usr/bin/git", "-C", str(self.repo), "commit", "-qm", "fixture"],
+                           env={**os.environ, **dates}, check=True)
+            return self.git("rev-parse", "HEAD")
+
+        def cargo(head, *command):
+            if source.exists():
+                shutil.rmtree(source)
+            self.exported(head)
+            return self.cargo(source, cache, *command)
+
+        first = committed('fn main(){println!("first")}')
+        other = committed('fn main(){println!("other")}')
+        broken = committed("fn main(){compile_error!(\"changed\")}")
+        self.assertEqual(cargo(first, "run", "-q").stdout, "first\n")
+        self.assertEqual(cargo(other, "run", "-q").stdout, "other\n")
+        self.assertNotEqual(cargo(broken, "build").returncode, 0, "a green cached binary hid a compile error")
+        self.assertEqual(cargo(first, "run", "-q").stdout, "first\n")
+        # Later steps of the same job still build once.
+        self.assertIn("Fresh replay", self.cargo(source, cache, "build", "-v").stderr)
+
+    def cargo(self, source, cache, *command):
+        return subprocess.run(["cargo", command[0], "--offline", *command[1:]], cwd=source, text=True, capture_output=True,
+                              env={**os.environ, "CARGO_TARGET_DIR": str(cache), "CARGO_INCREMENTAL": "0",
+                                   "CARGO_TERM_COLOR": "never"})
 
     def test_real_process_oversized_manifest_and_record_are_bounded(self):
         from unittest.mock import patch

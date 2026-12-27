@@ -3,7 +3,8 @@
 //! (unanswered people, automated mail triage skipped) with code, the model
 //! judges that short list against the operator's `HEARTBEAT.md` checklist,
 //! and at most N items are posted on one notice card. Each item surfaces
-//! once.
+//! once. The same loop reads the owner's sent direct messages for promises
+//! with a due date ([`promises`]).
 //!
 //! Modeled on OpenClaw's heartbeat and Hermes Agent's `/heartbeat` + cron,
 //! keeping their lessons: skip before spending (empty checklist, quiet hours,
@@ -15,6 +16,7 @@ pub mod checklist;
 pub mod config;
 pub mod decision;
 pub mod outreach;
+pub mod promises;
 pub mod replies;
 pub mod runner;
 pub mod store_ext;

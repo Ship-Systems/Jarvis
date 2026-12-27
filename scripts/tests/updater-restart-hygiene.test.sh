@@ -195,5 +195,66 @@ grep -q "self-improve run" "$LOG_FILE" \
 pkill -P "$XDG_HOLDER" 2>/dev/null; kill "$XDG_HOLDER" 2>/dev/null; wait "$XDG_HOLDER" 2>/dev/null
 rm -rf "$TMP"
 
+# --- macOS tenants pick up the new binary (#1254) -----------------------------
+# launchctl stub: every job runs as pid 100 until it is kicked; `list` shows a
+# running tenant, one loaded but waiting for its credentials, and other jobs.
+darwin_case() {
+  make_case
+  printf '#!/usr/bin/env bash\necho Darwin\n' > "$TMP/bin/uname"
+  cat > "$TMP/bin/launchctl" <<'STUB'
+#!/usr/bin/env bash
+label="${!#}"; label="${label##*/}"
+case "$1" in
+  list)
+    printf 'PID\tStatus\tLabel\n100\t0\tcom.nolanmak.augmentagent\n'
+    printf '100\t0\tcom.nolanmak.augmentagent.tenant-alpha\n'
+    printf -- '-\t0\tcom.nolanmak.augmentagent.tenant-new\n'
+    printf '100\t0\tcom.nolanmak.augmentagent.tenant-beta\n'
+    printf '100\t0\tcom.example.tenant-other\n' ;;
+  print)
+    pid=100; [ -e "$STUB_DIR/kicked-$label" ] && pid=101
+    printf '\tstate = running\n\tpid = %s\n' "$pid" ;;
+  kickstart)
+    echo "$label" >> "$STUB_DIR/kicks"
+    [ "$label" = "${KICK_FAIL:-none}" ] && exit 5
+    touch "$STUB_DIR/kicked-$label" ;;
+esac
+exit 0
+STUB
+  chmod +x "$TMP/bin/launchctl"
+}
+D=com.nolanmak.augmentagent
+kicks() { grep -E "^$D(\.tenant-.*)?$" "$TMP/kicks" 2>/dev/null | tr '\n' ' '; }
+
+darwin_case
+AUGMENTAGENT_RESTART_POLL_SECS=0 run_updater; rc=$?
+[ "$(kicks)" = "$D $D.tenant-alpha $D.tenant-beta " ] \
+  && ok "macOS: restarts the daemon, then each running tenant and nothing else" \
+  || bad "macOS: restarts the daemon, then each running tenant and nothing else" "kicked: $(kicks)"
+[ -s "$STAMP_FILE" ] && ok "macOS: writes the stamp" || bad "macOS: writes the stamp" "$(tail -5 "$LOG_FILE")"
+rm -rf "$TMP"
+
+darwin_case
+KICK_FAIL="$D.tenant-alpha" AUGMENTAGENT_RESTART_POLL_SECS=0 run_updater
+grep -q "tenant restart $D.tenant-alpha failed" "$LOG_FILE" \
+  && ok "macOS: a tenant that does not restart is logged by name" \
+  || bad "macOS: a tenant that does not restart is logged by name" "$(tail -5 "$LOG_FILE")"
+[ -e "$TMP/kicked-$D.tenant-beta" ] && [ -s "$STAMP_FILE" ] \
+  && ok "macOS: …and holds up neither the next tenant nor the stamp" \
+  || bad "macOS: …and holds up neither the next tenant nor the stamp" "kicked: $(kicks)"
+rm -rf "$TMP"
+
+darwin_case; low_memory
+AUGMENTAGENT_RESTART_POLL_SECS=0 run_updater
+[ -z "$(kicks)" ] && ok "macOS: a deferred deploy leaves tenants alone" \
+                  || bad "macOS: a deferred deploy leaves tenants alone" "kicked: $(kicks)"
+rm -rf "$TMP"
+
+darwin_case
+KICK_FAIL="$D" AUGMENTAGENT_RESTART_POLL_SECS=0 run_updater
+[ "$(kicks)" = "$D " ] && ok "macOS: a failed daemon restart, retried every tick, does not bounce tenants each time" \
+                       || bad "macOS: a failed daemon restart, retried every tick, does not bounce tenants each time" "kicked: $(kicks)"
+rm -rf "$TMP"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use augmentagent_store::{CrmStrengthRow, Store, NEVER_HEARD_DAYS};
 use augmentagent_wiki::crm_contacts::Strength;
+use augmentagent_wiki::person_save::save_person_page_locked;
 use augmentagent_wiki::{IdentityIndex, WikiLayout};
 use serde::Serialize;
 use tracing::{info, warn};
@@ -41,10 +42,10 @@ pub struct Tally {
     pub group_msgs: i64,
     pub shared_groups: i64,
     pub channels: Vec<String>,
-    /// Days since their newest 1:1 message, over all time;
-    /// [`NEVER_HEARD_DAYS`] when the index holds nothing from them.
+    /// Days since their newest 1:1 message or held meeting, over all time;
+    /// [`NEVER_HEARD_DAYS`] when the store holds neither.
     pub days_since_their_last: i64,
-    /// Days the owner has owed a reply; 0 when the owner answered last.
+    /// Days the owner has owed a reply, rounded up; 0 when nothing is owed.
     pub unanswered_days: i64,
 }
 
@@ -132,7 +133,14 @@ fn row(person_key: &str, t: &Tally, now_ms: i64) -> CrmStrengthRow {
 const PERSON_JOIN: &str = "JOIN message_people mp ON mp.handle = \
      CASE WHEN mi.from_me = 1 THEN mi.counterpart_handle ELSE mi.sender_handle END";
 
-/// One tally per person with any message in the index, across every platform.
+/// Whole days between `ms` and `now_ms`, never the "unknown" marker.
+fn days_since(ms: i64, now_ms: i64) -> i64 {
+    ((now_ms - ms).max(0) / DAY_MS).min(NEVER_HEARD_DAYS - 1)
+}
+
+/// One tally per person with a message in the window or who was ever heard
+/// from, across every platform. Last contact comes from
+/// [`augmentagent_store::last_contact`].
 pub fn tallies(
     store: &Store,
     now_ms: i64,
@@ -171,34 +179,22 @@ pub fn tallies(
     })?;
 
     // Recency spans all of history: a contact last heard from two years ago is
-    // quiet, not unknown. Group traffic does not count as 1:1 contact.
-    let last: Vec<(String, Option<i64>, Option<i64>)> = store.with_conn(|c| {
-        let mut stmt = c.prepare(&format!(
-            "SELECT mp.person_key, MAX(CASE WHEN mi.from_me = 0 THEN mi.ts_ms END), \
-             MAX(CASE WHEN mi.from_me = 1 THEN mi.ts_ms END) \
-             FROM message_index mi {PERSON_JOIN} \
-             WHERE mi.conv_kind IN ('dm', 'email') GROUP BY mp.person_key"
-        ))?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
-        rows
-    })?;
-    let last: BTreeMap<String, (Option<i64>, Option<i64>)> = last
-        .into_iter()
-        .map(|(key, theirs, mine)| (key, (theirs, mine)))
-        .collect();
-    // Someone last heard from before the window still needs a tally.
-    for key in last.keys() {
-        out.entry(key.clone()).or_default();
+    // quiet, not unknown, so they need a tally even with nothing in the window.
+    let last = store.last_contacts(now_ms)?;
+    for (key, contact) in &last {
+        if contact.heard_from().is_some() {
+            out.entry(key.clone()).or_default();
+        }
     }
 
-    let days = |ms: i64| ((now_ms - ms).max(0) / DAY_MS).min(NEVER_HEARD_DAYS - 1);
     for (key, t) in out.iter_mut() {
-        let (their_last, my_last) = last.get(key).copied().unwrap_or((None, None));
-        t.days_since_their_last = their_last.map_or(NEVER_HEARD_DAYS, days);
-        t.unanswered_days = match (their_last, my_last) {
-            (Some(theirs), mine) if Some(theirs) > mine => days(theirs),
-            _ => 0,
-        };
+        let contact = last.get(key).copied().unwrap_or_default();
+        t.days_since_their_last = contact
+            .heard_from()
+            .map_or(NEVER_HEARD_DAYS, |ms| days_since(ms, now_ms));
+        t.unanswered_days = contact
+            .unanswered_since()
+            .map_or(0, |ms| days_since(ms - (DAY_MS - 1), now_ms).max(1));
         t.shared_groups = groups.get(key).map_or(0, |g| g.len()) as i64;
         t.channels = channels
             .get(key)
@@ -239,12 +235,6 @@ fn excluded(page: &str) -> bool {
     })
 }
 
-fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("md.crm-strength.tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)
-}
-
 /// One full run: tally, score, materialize, mirror (when `opts.apply`).
 pub async fn run(
     store: &Store,
@@ -281,22 +271,25 @@ pub async fn run(
         store.replace_crm_strength(&rows)?;
         for (path, snap) in pages {
             let target = path.clone();
-            let changed = augmentagent_wiki::with_page_lock(&path, move || async move {
+            let saved = augmentagent_wiki::with_page_lock(&path, move || async move {
                 // Re-read under the lock: an ingest may have edited the page.
                 let fresh = std::fs::read_to_string(&target)?;
                 match augmentagent_wiki::strength::apply(&fresh, &snap) {
                     Some(next) => {
-                        write_atomic(&target, &next)?;
-                        anyhow::Ok(true)
+                        Ok(save_person_page_locked(&target, Some(&fresh), &next, false).map(|()| true))
                     }
-                    None => anyhow::Ok(false),
+                    None => Ok(Ok(false)),
                 }
             })
             .await?;
-            if changed {
-                report.pages_written += 1;
-            } else {
-                report.pages_unchanged += 1;
+            match saved {
+                Ok(true) => report.pages_written += 1,
+                Ok(false) => report.pages_unchanged += 1,
+                Err(e) if e.is_page_specific() => {
+                    warn!(page = ?path.file_stem(), problem = %e, "crm score: page skipped");
+                    report.pages_unchanged += 1;
+                }
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -325,5 +318,123 @@ mod tests {
         };
         assert_eq!(score(&strong), 100.0);
         assert!(score(&Tally::default()) < score(&strong));
+    }
+
+    const NOW: i64 = 1_800_000_000_000;
+    const DAY: i64 = DAY_MS;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("t.db")).unwrap();
+        (dir, store)
+    }
+
+    fn person(store: &Store, handle: &str, key: &str) {
+        store
+            .with_conn(|c| {
+                c.execute("INSERT INTO message_people(handle, person_key) VALUES (?1, ?2)", [handle, key])
+            })
+            .unwrap();
+    }
+
+    /// `(platform, kind, conversation, handle)`: from them, or to them when
+    /// `from_me`. Gmail rows carry no counterpart, as the extractor writes them.
+    fn message(store: &Store, at: (&str, &str, &str, &str), from_me: bool, ts_ms: i64) {
+        let (platform, kind, conversation, handle) = at;
+        let sender = if from_me { "me" } else { handle };
+        let counterpart = (platform != "gmail").then_some(handle);
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO message_index(message_id, platform, conv_kind, conversation_id, \
+                     sender_handle, counterpart_handle, from_me, ts_ms, has_attachment, extractor_version) \
+                     SELECT 'm' || COUNT(*), ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 4 FROM message_index",
+                    augmentagent_store::rusqlite::params![
+                        platform, kind, conversation, sender, counterpart, from_me, ts_ms
+                    ],
+                )
+            })
+            .unwrap();
+    }
+
+    fn tally_of(store: &Store, key: &str) -> Tally {
+        tallies(store, NOW, 365).unwrap().remove(key).expect("a row")
+    }
+
+    const SAM: (&str, &str, &str, &str) = ("gmail", "email", "thread-1", "email:sam@example.com");
+    const ARI: (&str, &str, &str, &str) =
+        ("imessage", "dm", "imessage:+15550000001", "phone:+15550000001");
+
+    #[test]
+    fn answered_email_is_not_awaiting_reply() {
+        let (_d, store) = store();
+        person(&store, SAM.3, "sam");
+        message(&store, SAM, false, NOW - 10 * DAY);
+        assert_eq!(tally_of(&store, "sam").unanswered_days, 10);
+        store
+            .record_outbound_thread_event("acct", "sent-1", Some(SAM.2), NOW - 9 * DAY)
+            .unwrap();
+        let t = tally_of(&store, "sam");
+        assert_eq!((t.unanswered_days, t.days_since_their_last), (0, 10));
+    }
+
+    #[test]
+    fn held_meeting_refreshes_recency() {
+        let (_d, store) = store();
+        person(&store, SAM.3, "sam");
+        person(&store, "email:kit@example.com", "kit");
+        message(&store, SAM, false, NOW - 100 * DAY);
+        for handle in [SAM.3, "email:kit@example.com"] {
+            message(&store, ("gcal", "meeting", "ev-1", handle), false, NOW - 2 * DAY);
+            message(&store, ("gcal", "meeting", "ev-2", handle), false, NOW + 2 * DAY);
+        }
+        assert_eq!(tally_of(&store, "sam").days_since_their_last, 2);
+        // Meetings only: recency, but no message volume and nothing owed.
+        let kit = tally_of(&store, "kit");
+        assert_eq!((kit.days_since_their_last, kit.msgs_365d(), kit.unanswered_days), (2, 0, 0));
+        assert_eq!(snapshot(&kit, "2027-01-15").days_since_last, Some(2));
+    }
+
+    #[test]
+    fn reply_owed_since_this_morning_is_one_day() {
+        let (_d, store) = store();
+        person(&store, ARI.3, "ari");
+        message(&store, ARI, false, NOW - DAY / 4);
+        let t = tally_of(&store, "ari");
+        assert_eq!((t.unanswered_days, t.days_since_their_last), (1, 0));
+    }
+
+    #[test]
+    fn person_last_heard_from_two_years_ago_keeps_a_row() {
+        let (_d, store) = store();
+        person(&store, ARI.3, "ari");
+        message(&store, ARI, false, NOW - 730 * DAY);
+        assert_eq!(tally_of(&store, "ari").days_since_their_last, 730);
+        // Writing to someone who never answered makes no row of its own.
+        person(&store, "email:kit@example.com", "kit");
+        store.record_owner_sent("gmail", "kit@example.com", NOW - DAY).unwrap();
+        assert!(!tallies(&store, NOW, 365).unwrap().contains_key("kit"));
+    }
+
+    /// The figures are what the previous last-message query gave.
+    #[test]
+    fn weights_and_volume_are_unchanged() {
+        let (_d, store) = store();
+        person(&store, ARI.3, "ari");
+        for i in 0..6 {
+            message(&store, ARI, i % 3 == 0, NOW - (90 + i) * DAY);
+        }
+        let t = tally_of(&store, "ari");
+        assert_eq!(
+            t,
+            Tally {
+                dm_in: 4,
+                dm_out: 2,
+                channels: vec!["imessage".into()],
+                days_since_their_last: 91,
+                ..Tally::default()
+            }
+        );
+        assert_eq!(score(&t), 35.8);
     }
 }

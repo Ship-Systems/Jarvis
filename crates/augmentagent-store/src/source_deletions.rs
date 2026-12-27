@@ -1,6 +1,9 @@
 //! #3643 — messages and notes the owner's sources deleted, and the wiki
 //! claims that cite them and wait for the owner's decision.
 //!
+//! The same review is offered for a sender the owner marked as junk
+//! ([`ReviewReason::Junk`]): their messages are queued here as if deleted.
+//!
 //! * `source_deletions` has one row per explicit deletion event. The path
 //!   that removes the stored copy inserts it in the same transaction
 //!   ([`record_source_deletion`]), so an event exists exactly when the copy is
@@ -71,7 +74,50 @@ pub(crate) fn migrate(conn: &Connection) -> StoreResult<()> {
         CREATE INDEX IF NOT EXISTS idx_wiki_claim_review_posts_kind
         ON wiki_claim_review_posts(kind, posted_at_ms);",
     )?;
+    for table in ["source_deletions", "wiki_claim_reviews"] {
+        let has_reason = conn
+            .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = 'reason'")?
+            .exists([table])?;
+        if !has_reason {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN reason TEXT NOT NULL DEFAULT 'deleted'"
+            ))?;
+        }
+    }
     Ok(())
+}
+
+/// Why the owner is asked about a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReviewReason {
+    Deleted,
+    /// The owner marked its sender as junk.
+    Junk,
+}
+
+impl ReviewReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::Junk => "junk",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "deleted" => Self::Deleted,
+            "junk" => Self::Junk,
+            _ => return None,
+        })
+    }
+}
+
+fn unknown(index: usize, value: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        format!("unknown value {value:?}").into(),
+    )
 }
 
 /// Record one explicit deletion of `source_id` (an `emails.messageId`). Call
@@ -99,7 +145,9 @@ pub struct SourceDeletion {
     pub id: i64,
     pub source_id: String,
     pub platform: String,
+    /// When it was deleted, or its sender marked as junk.
     pub deleted_at_ms: i64,
+    pub reason: ReviewReason,
 }
 
 /// What a claim is on its page.
@@ -189,29 +237,25 @@ pub struct ClaimReview {
     pub source_id: String,
     pub platform: String,
     pub deleted_at_ms: i64,
+    pub reason: ReviewReason,
     pub at: ClaimLocation,
     pub status: ClaimReviewStatus,
     pub notified: bool,
 }
 
 const REVIEW_COLUMNS: &str = "id, source_id, platform, deleted_at_ms, page, kind, claim_hash, \
-     page_hash, section, line, other_sources, removable, status, notified_at_ms";
+     page_hash, section, line, other_sources, removable, status, notified_at_ms, reason";
 
 fn review(row: &Row<'_>) -> rusqlite::Result<ClaimReview> {
-    let unknown = |index: usize, value: String| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Text,
-            format!("unknown value {value:?}").into(),
-        )
-    };
     let kind: String = row.get(5)?;
     let status: String = row.get(12)?;
+    let reason: String = row.get(14)?;
     Ok(ClaimReview {
         id: row.get(0)?,
         source_id: row.get(1)?,
         platform: row.get(2)?,
         deleted_at_ms: row.get(3)?,
+        reason: ReviewReason::parse(&reason).ok_or_else(|| unknown(14, reason))?,
         at: ClaimLocation {
             page: row.get(4)?,
             kind: ClaimKind::parse(&kind).ok_or_else(|| unknown(5, kind))?,
@@ -233,15 +277,15 @@ fn review(row: &Row<'_>) -> rusqlite::Result<ClaimReview> {
 /// keeps listing the message after its claims were dealt with.
 fn queue(
     conn: &Connection,
-    (source_id, platform, deleted_at_ms): (&str, &str, i64),
+    (source_id, platform, deleted_at_ms, reason): (&str, &str, i64, ReviewReason),
     found: &[ClaimLocation],
     now_ms: i64,
 ) -> rusqlite::Result<usize> {
     let mut stmt = conn.prepare(
         "INSERT INTO wiki_claim_reviews
              (source_id, platform, deleted_at_ms, page, kind, claim_hash, page_hash, section,
-              line, other_sources, removable, created_at_ms, updated_at_ms)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12
+              line, other_sources, removable, created_at_ms, updated_at_ms, reason)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13
           WHERE NOT (?5 = 'page' AND EXISTS (
                 SELECT 1 FROM wiki_claim_reviews
                  WHERE source_id = ?1 AND page = ?4 AND claim_hash <> ?6))
@@ -249,7 +293,8 @@ fn queue(
               status = 'pending', notified_at_ms = NULL, page_hash = excluded.page_hash,
               section = excluded.section, line = excluded.line,
               other_sources = excluded.other_sources, removable = excluded.removable,
-              deleted_at_ms = excluded.deleted_at_ms, updated_at_ms = excluded.updated_at_ms
+              deleted_at_ms = excluded.deleted_at_ms, updated_at_ms = excluded.updated_at_ms,
+              reason = excluded.reason
           WHERE wiki_claim_reviews.status = 'gone'",
     )?;
     let mut new = 0;
@@ -267,6 +312,7 @@ fn queue(
             at.other_sources,
             at.removable,
             now_ms,
+            reason.as_str(),
         ])?;
     }
     Ok(new)
@@ -297,7 +343,42 @@ fn record_post(conn: &Connection, kind: ReviewPost, now_ms: i64) -> rusqlite::Re
 }
 
 impl Store {
-    /// Events whose next scan is due at `now_ms`, oldest first.
+    /// Queue every message of `sender` that is withheld as junk (or scam) for
+    /// the same review as a deleted one. `sender` is the handle
+    /// `message_trust` holds, so classify the sender's messages first. Returns
+    /// how many are new; marking the sender again adds nothing.
+    pub fn review_junk_sender(&self, platform: &str, sender: &str, now_ms: i64) -> StoreResult<usize> {
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO source_deletions
+                     (source_id, event_key, platform, deleted_at_ms, next_scan_at_ms, reason)
+                 SELECT message_id, 'junk', platform, ?3, 0, 'junk' FROM message_trust
+                  WHERE platform = ?1 AND sender = ?2 AND level IN ('junk', 'scam')
+                  ORDER BY message_id",
+                params![platform, sender, now_ms],
+            )
+        })
+    }
+
+    /// The owner no longer treats `sender` as junk: drop the messages still to
+    /// be looked up and the reviews still open. Decisions stand.
+    pub fn withdraw_junk_sender(&self, platform: &str, sender: &str, now_ms: i64) -> StoreResult<()> {
+        const THEIRS: &str = "reason = 'junk' AND platform = ?1 AND source_id IN
+             (SELECT message_id FROM message_trust WHERE platform = ?1 AND sender = ?2)";
+        self.with_conn(|c| {
+            let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+            tx.execute(&format!("DELETE FROM source_deletions WHERE {THEIRS}"), params![platform, sender])?;
+            tx.execute(
+                &format!("UPDATE wiki_claim_reviews SET status = 'gone', updated_at_ms = ?3
+                           WHERE status = 'pending' AND {THEIRS}"),
+                params![platform, sender, now_ms],
+            )?;
+            tx.commit()
+        })
+    }
+
+    /// Events whose next scan is due at `now_ms`, deletions first and then
+    /// oldest first: a junk sender may have thousands of messages.
     pub fn due_source_deletions(
         &self,
         now_ms: i64,
@@ -305,11 +386,14 @@ impl Store {
     ) -> StoreResult<Vec<SourceDeletion>> {
         self.with_conn(|c| {
             c.prepare(
-                "SELECT id, source_id, platform, deleted_at_ms FROM source_deletions
-                  WHERE scans < ?1 AND next_scan_at_ms <= ?2 ORDER BY id LIMIT ?3",
+                "SELECT id, source_id, platform, deleted_at_ms, reason FROM source_deletions
+                  WHERE scans < ?1 AND next_scan_at_ms <= ?2
+                  ORDER BY reason = 'junk', id LIMIT ?3",
             )?
             .query_map(params![SCANS, now_ms, limit as i64], |r| {
+                let reason: String = r.get(4)?;
                 Ok(SourceDeletion {
+                    reason: ReviewReason::parse(&reason).ok_or_else(|| unknown(4, reason))?,
                     id: r.get(0)?,
                     source_id: r.get(1)?,
                     platform: r.get(2)?,
@@ -334,6 +418,7 @@ impl Store {
                 event.source_id.as_str(),
                 event.platform.as_str(),
                 event.deleted_at_ms,
+                event.reason,
             );
             let new = queue(&tx, source, found, now_ms)?;
             tx.execute(
@@ -360,6 +445,7 @@ impl Store {
                 gone.source_id.as_str(),
                 gone.platform.as_str(),
                 gone.deleted_at_ms,
+                gone.reason,
             );
             let new = queue(&tx, source, found, now_ms)?;
             tx.execute(

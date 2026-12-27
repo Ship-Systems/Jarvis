@@ -128,6 +128,10 @@ fn policy(conn: &Connection, workflow: &str) -> Result<Option<(Milestone, Option
     .transpose()
 }
 
+/// A held job is the owner's, except one its own resume parked
+/// (`Checkpoint::resume_parked`, #1896). That one is retried at most daily, as
+/// the automatic resume lane does, so an unchanged park cannot spend a run
+/// every five minutes.
 const DUE_COMMAND_SQL: &str = "SELECT j.workflow FROM command_job j
              LEFT JOIN command_schedule s ON s.workflow=j.workflow
              LEFT JOIN workflow w ON w.id=j.workflow
@@ -135,7 +139,11 @@ const DUE_COMMAND_SQL: &str = "SELECT j.workflow FROM command_job j
              AND (w.id IS NULL OR (
                 w.lease_until<=?2
                 AND json_extract(w.checkpoint,'$.next.eligible_at_ms')<=?2
-                AND json_extract(w.checkpoint,'$.stage') NOT IN ('held','retired','merged','merge')
+                AND json_extract(w.checkpoint,'$.stage') NOT IN ('retired','merged','merge')
+                AND (json_extract(w.checkpoint,'$.stage') IS NOT 'held' OR (
+                    json_extract(w.checkpoint,'$.next.reason')='resume_deferred'
+                    AND json_extract(w.checkpoint,'$.next.action')='resume_preserved_work'
+                    AND (s.attempted_at IS NULL OR s.attempted_at<=?2-86400000)))
                 AND json_extract(w.checkpoint,'$.next.action') IS NOT 'await_child_completion'
                 AND NOT (j.until_milestone='\"pr\"' AND json_extract(w.checkpoint,'$.stage')='await_checks')
              ))
@@ -790,6 +798,42 @@ mod tests {
         }
         assert_eq!(store.next_command_job("owner/repo", 100).unwrap().as_deref(), Some("owner/repo/pr/48"));
         assert_eq!(store.snapshot("owner/repo/pr/42").unwrap().unwrap().checkpoint.stage, Stage::Held);
+    }
+
+    /// #1896: a submitted job parked by its own resume is work, not a hold.
+    /// Every other hold, an owner pause and an early retry stay off the lane.
+    #[test]
+    fn command_queue_takes_back_only_a_deferred_resume_and_at_most_daily() {
+        const DAY: i64 = 86_400_000;
+        let queue = |reason: &str, action: &str, pause: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = WorkflowStore::open(&dir.path().join("queue.db")).unwrap();
+            let mut req = request(Milestone::Merged); req.target = Target::Pr(42);
+            let id = store.submit_authorized("request-42", "owner", &req, 1).unwrap().workflow;
+            store.register(&id, "branch", Binding { head:"head".into(), contract:"contract".into(), evidence_hash:"evidence".into() }, 1).unwrap();
+            let mut cp = store.snapshot(&id).unwrap().unwrap().checkpoint;
+            cp.stage = Stage::Held; cp.next.reason = reason.into(); cp.next.action = action.into(); cp.next.eligible_at_ms = 0;
+            store.conn.execute("UPDATE workflow SET checkpoint=?2,pr=42 WHERE id=?1", params![id,serde_json::to_string(&cp).unwrap()]).unwrap();
+            if pause { store.set_owner_pause(&id, "github:owner", 0, true, 2).unwrap(); }
+            (dir, store, id)
+        };
+        let (_dir, mut store, id) = queue("resume_deferred", "resume_preserved_work", false);
+        assert!(store.command_queue_due("owner/repo", 100).unwrap());
+        assert_eq!(store.next_command_job("owner/repo", 100).unwrap(), Some(id.clone()));
+        assert_eq!(store.next_command_job("owner/repo", 101).unwrap(), None, "the normal lane's turn");
+        // Still parked: the five-minute command retry must not re-run it.
+        assert_eq!(store.next_command_job("owner/repo", 100 + DAY - 1).unwrap(), None);
+        assert_eq!(store.next_command_job("owner/repo", 100 + DAY).unwrap(), Some(id));
+        for (reason, action, pause) in [
+            ("resume_deferred", "resume_preserved_work", true),
+            ("resume_deferred", "await_owner_approval", false),
+            ("adopted_execution_retry", "resume_preserved_pr", false),
+            ("late-owner-hold", "resume_preserved_work", false),
+        ] {
+            let (_dir, mut store, _) = queue(reason, action, pause);
+            assert!(!store.command_queue_due("owner/repo", 100).unwrap(), "{reason}/{action} pause={pause}");
+            assert_eq!(store.next_command_job("owner/repo", 100).unwrap(), None, "{reason}/{action} pause={pause}");
+        }
     }
 
     #[test]

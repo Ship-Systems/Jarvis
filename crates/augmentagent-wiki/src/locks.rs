@@ -78,6 +78,23 @@ where
     result
 }
 
+/// The lock [`with_page_lock`] takes, for synchronous writers. `None` after
+/// [`LOCK_TIMEOUT`]. Do not call it while holding the same page's lock.
+pub(crate) fn lock_page_sync(path: &Path) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let mutex = locks()
+        .entry(normalize(path))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let started = std::time::Instant::now();
+    loop {
+        match Arc::clone(&mutex).try_lock_owned() {
+            Ok(guard) => return Some(guard),
+            Err(_) if started.elapsed() >= LOCK_TIMEOUT => return None,
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
 /// Normalize a path to a canonical key for the lock map. We do NOT call
 /// `canonicalize` (would fail on not-yet-created pages); instead, lexically
 /// strip `.` and `..` segments. Caller is expected to feed an absolute path

@@ -55,6 +55,9 @@ impl ReplyApprover {
         if action.email.platform == "document-signing" && !matches!(verb, "approve" | "skip") {
             return ApprovalActionOutcome::Failed { message: "Signing supports Approve or Skip only; changes require a new document proposal.".into() };
         }
+        if action.email.platform == crate::finance_links::PLATFORM && !matches!(verb, "approve" | "skip") {
+            return ApprovalActionOutcome::Failed { message: "A bank link supports Approve or Skip only; ask again to change it.".into() };
+        }
         // Already completed approvals retain their existing recovery/receipt behavior.
         if verb == "approve" && !matches!(action.action.status.as_str(), "pending" | "error") {
             return f.await;
@@ -141,6 +144,14 @@ impl ReplyApprover {
         // never fence it as "unconfirmed" (that blocks every later click).
         let idempotent = action.email.platform == "gcal" && action.email.kind.starts_with("rsvp");
         let outcome = f.await;
+        if !matches!(
+            outcome,
+            ApprovalActionOutcome::AlreadyResolved { .. } | ApprovalActionOutcome::NotFound
+        ) {
+            if let Err(e) = self.store.record_decision_source(id, crate::decision_source()) {
+                tracing::warn!(action_id = id, "could not record where this was decided: {e}");
+            }
+        }
         let (state, detail) = match &outcome {
             ApprovalActionOutcome::DocumentSigned { receipt, .. } => ("completed", receipt.clone()),
             ApprovalActionOutcome::Approved => ("completed", "Handler confirmed completion".into()),

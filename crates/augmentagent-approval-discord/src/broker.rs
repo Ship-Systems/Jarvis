@@ -95,6 +95,8 @@ pub(crate) struct BrokerState {
     /// #1396 — interrupted turns the owner has not been told about yet;
     /// drained by the first `Ready`.
     pub(crate) interrupted_turns: std::sync::Mutex<Vec<augmentagent_store::InterruptedDiscordTurn>>,
+    /// #390 — query messages waiting for their conversation's running turn.
+    pub(crate) turn_queue: crate::turn_queue::TurnQueue<crate::event_handler::QueryMessage>,
     /// #3108 — the "Show conversation" reader; `None` when not wired.
     pub(crate) conversations: Option<Arc<dyn crate::conversation_card::ConversationReader>>,
 }
@@ -106,7 +108,7 @@ impl BrokerState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         approval_channel_id: ChannelId,
         query_channel_id: Option<ChannelId>,
         allowed_user_id: Option<UserId>,
@@ -139,6 +141,7 @@ impl BrokerState {
             bot_user_id: std::sync::OnceLock::new(),
             autoship_delivery_started: std::sync::atomic::AtomicBool::new(false),
             interrupted_turns: std::sync::Mutex::new(Vec::new()),
+            turn_queue: Default::default(),
             conversations: None,
         }
     }
@@ -341,6 +344,7 @@ impl ApprovalBroker for DiscordApprovalBroker {
             .map_err(|error| ApprovalError::Discord(error.to_string()))?;
         let message = match message {
             OwnerDm::Link { url } => owner_dm_link_message(&url),
+            OwnerDm::Text { body } => crate::layout::owner_dm_text_message(&body),
         };
         channel
             .id

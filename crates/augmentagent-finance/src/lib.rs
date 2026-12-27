@@ -1,5 +1,6 @@
 //! Read-only bank ingestion with durable cursors and derived knowledge pages.
 mod client;
+pub mod requests;
 mod store;
 use anyhow::{bail, Context, Result};
 pub use client::{ApiError, Client};

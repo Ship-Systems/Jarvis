@@ -377,6 +377,9 @@ apply_update() {
           log "restarting daemon via launchctl kickstart -k $LABEL"
           if restart_agent "$LABEL"; then
             record_restart
+            # Only behind a verified daemon restart: a failed one is retried
+            # every tick and must not bounce the tenants each time (#1254).
+            restart_tenant_agents
           else
             RESTART_FAILURES=$((RESTART_FAILURES + 1))
           fi

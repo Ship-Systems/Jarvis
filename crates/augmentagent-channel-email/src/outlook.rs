@@ -92,7 +92,14 @@ impl GraphMailApi for OutlookGraphClient {
                 self.base_url
             ),
         };
-        let response = self.http.get(url).bearer_auth(&self.access_token).send().await?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(&self.access_token)
+            // Plain text, not the HTML most mail carries.
+            .header("Prefer", "outlook.body-content-type=\"text\"")
+            .send()
+            .await?;
         let status = response.status();
         let value: Value = response.json().await?;
         if !status.is_success() {

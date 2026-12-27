@@ -706,20 +706,21 @@ pub fn code_mode_repair_user_message(
 ///
 /// Email cards get one extra clause (#652): a `Subject:` first line is the
 /// only channel the model has to act on "change the subject to X", and
-/// [`split_redraft_subject`] parses it back out. Chat platforms (discord,
+/// [`split_redraft_headers`] parses it back out. Chat platforms (discord,
 /// slack, telegram, …) share this prompt and have no subject at all, so they
 /// keep the pre-#652 bytes.
 pub fn redraft_message(email: &Email, previous_draft: &str, feedback: &str) -> String {
     if email.kind == "compose" && matches!(email.platform.as_str(), "imessage" | "slack") {
         return redraft_composed_message(email, previous_draft, feedback);
     }
+    let unless = if email.platform == "gmail" { ", except as described next" } else { "" };
     let subject_clause = if email.platform == "gmail" {
-        " If — and only if — the user's feedback asks for a different subject line, put the new subject on the very first line as `Subject: <new subject>`, followed by one blank line, then the body. Otherwise never include a Subject line."
+        " If — and only if — the user's feedback asks for a different subject line, put the new subject on the very first line as `Subject: <new subject>`, followed by one blank line, then the body. Otherwise never include a Subject line. The same goes for recipients: only if the feedback gives an email address to send to or copy, start with a line `To: <address>` (replaces the recipient), `Cc: <address>` or `Bcc: <address>` (adds one), then one blank line and the body."
     } else {
         ""
     };
     format!(
-        r#"You are a professional email draft editor. Revise the draft based on the user's feedback and return ONLY the revised email text — no JSON, no quotes, no commentary, except the optional `<!--aa:assumes …-->` block described in your system prompt. Do not add To:, Cc:, Bcc:, or other recipient/header lines; recipients are managed separately from the email body.{subject_clause}
+        r#"You are a professional email draft editor. Revise the draft based on the user's feedback and return ONLY the revised email text — no JSON, no quotes, no commentary, except the optional `<!--aa:assumes …-->` block described in your system prompt. Do not add To:, Cc:, Bcc:, or other recipient/header lines; recipients are managed separately from the email body{unless}.{subject_clause}
 
 <original_email>
 From: {from}
@@ -775,32 +776,79 @@ Write the revised message now.
     )
 }
 
-/// #652 — split a `Subject: …` override off the front of a redraft, returning
-/// `(subject, body)`. This is both the channel [`redraft_message`] asks for
-/// and the shape a model leaks unprompted when told to change the subject
-/// (#650), so parsing it here applies the change AND keeps the header out of
-/// the sent body. Only the first non-blank line counts: a `Subject:` deeper in
-/// the text is prose and stays put, and a draft without one comes back
-/// byte-identical.
-pub fn split_redraft_subject(redraft: &str) -> (Option<String>, String) {
-    let Some(first_char) = redraft.find(|c: char| !c.is_whitespace()) else {
-        return (None, redraft.to_string());
-    };
-    let line_start = redraft[..first_char].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let (first_line, rest) = match redraft[line_start..].split_once('\n') {
-        Some((line, rest)) => (line, rest),
-        None => (&redraft[line_start..], ""),
-    };
-    let first_line = first_line.trim();
-    if !first_line
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("subject:"))
-    {
-        return (None, redraft.to_string());
+/// Header lines a redraft may open with: a new subject (#652) and new
+/// recipients (#2859).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedraftHeaders {
+    pub subject: Option<String>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+}
+
+/// Split the header lines off the front of a redraft: `Subject:` (#652) and
+/// `To:`/`Cc:`/`Bcc:` (#2859), in any order. They are the channel
+/// [`redraft_message`] asks for and the shape a model leaks unprompted
+/// (#650), so parsing them applies the change AND keeps them out of the sent
+/// body. Only leading lines count: a header deeper in the text is prose, and
+/// a redraft without one comes back byte-identical.
+///
+/// Recipients are kept only when the owner's `feedback` names the address, so
+/// neither the model nor text in the thread can choose who gets the mail.
+pub fn split_redraft_headers(redraft: &str, feedback: &str) -> (RedraftHeaders, String) {
+    let named = addresses_in(feedback);
+    let mut headers = RedraftHeaders::default();
+    let mut rest = redraft;
+    let mut found = false;
+    loop {
+        // After the first header, a blank line ends the block.
+        let line_start = if found {
+            0
+        } else {
+            match rest.find(|c: char| !c.is_whitespace()) {
+                Some(first) => rest[..first].rfind('\n').map_or(0, |i| i + 1),
+                None => break,
+            }
+        };
+        let (line, after) = rest[line_start..].split_once('\n').unwrap_or((&rest[line_start..], ""));
+        let Some((name, value)) = line.trim().split_once(':') else { break };
+        let name = name.to_ascii_lowercase();
+        if name == "subject" {
+            let value = value.trim();
+            headers.subject = (!value.is_empty()).then(|| value.to_string());
+        } else {
+            let list = match name.as_str() {
+                "to" => &mut headers.to,
+                "cc" => &mut headers.cc,
+                "bcc" => &mut headers.bcc,
+                _ => break,
+            };
+            // "To: everyone on the team" is the message, not a header.
+            if !value.contains('@') && !value.trim().is_empty() {
+                break;
+            }
+            *list = addresses_in(value).into_iter().filter(|a| named.contains(a)).collect();
+        }
+        found = true;
+        rest = after;
     }
-    let subject = first_line[8..].trim();
-    let subject = (!subject.is_empty()).then(|| subject.to_string());
-    (subject, rest.trim_start().to_string())
+    let body = if found { rest.trim_start() } else { redraft };
+    (headers, body.to_string())
+}
+
+/// The email addresses in `text`, lowercased, in order.
+fn addresses_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || ",;:<>()[]\"'`|".contains(c)) {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        let is_address = word
+            .split_once('@')
+            .is_some_and(|(user, host)| !user.is_empty() && host.contains('.') && !host.contains('@'));
+        if is_address && !out.contains(&word) {
+            out.push(word);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1086,15 +1134,20 @@ mod tests {
         );
     }
 
+    fn subject_and_body(redraft: &str) -> (Option<String>, String) {
+        let (headers, body) = split_redraft_headers(redraft, "");
+        (headers.subject, body)
+    }
+
     #[test]
     fn split_redraft_subject_pulls_a_leading_header() {
         let (subject, body) =
-            split_redraft_subject("Subject: Invoice for July\n\nHi Alice,\nthanks.");
+            subject_and_body("Subject: Invoice for July\n\nHi Alice,\nthanks.");
         assert_eq!(subject.as_deref(), Some("Invoice for July"));
         assert_eq!(body, "Hi Alice,\nthanks.");
 
         // Lower-case and leading blank lines are accepted too.
-        let (subject, body) = split_redraft_subject("\n  subject:  Invoice  \nHi Alice,");
+        let (subject, body) = subject_and_body("\n  subject:  Invoice  \nHi Alice,");
         assert_eq!(subject.as_deref(), Some("Invoice"));
         assert_eq!(body, "Hi Alice,");
     }
@@ -1102,7 +1155,7 @@ mod tests {
     #[test]
     fn split_redraft_subject_leaves_a_plain_draft_byte_identical() {
         let draft = "Hi Alice,\n\nSubject: not a header, just prose.\n\n— N";
-        let (subject, body) = split_redraft_subject(draft);
+        let (subject, body) = subject_and_body(draft);
         assert_eq!(subject, None);
         assert_eq!(body, draft);
     }
@@ -1111,9 +1164,51 @@ mod tests {
     fn split_redraft_subject_drops_an_empty_header() {
         // An empty value is not an override, but the line still must not
         // reach the sent body.
-        let (subject, body) = split_redraft_subject("Subject:   \n\nHi Alice,");
+        let (subject, body) = subject_and_body("Subject:   \n\nHi Alice,");
         assert_eq!(subject, None);
         assert_eq!(body, "Hi Alice,");
+    }
+
+    fn addresses(redraft: &str, feedback: &str) -> (Vec<String>, Vec<String>, Vec<String>, String) {
+        let (h, body) = split_redraft_headers(redraft, feedback);
+        (h.to, h.cc, h.bcc, body)
+    }
+    fn list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn redraft_headers_take_only_addresses_the_owner_named() {
+        // #2859
+        let note = "send to B@x.example instead, cc <c@x.example>. bcc:d@x.example";
+        assert_eq!(
+            addresses("To: b@x.example\nCc: C <c@x.example>, invented@y.example\nBcc: d@x.example\n\nHi,\nTo: prose", note),
+            (list(&["b@x.example"]), list(&["c@x.example"]), list(&["d@x.example"]), "Hi,\nTo: prose".into())
+        );
+        // An address the owner did not type is dropped, and so is its line.
+        assert_eq!(
+            addresses("To: invented@y.example\n\nHi,", note),
+            (vec![], vec![], vec![], "Hi,".into())
+        );
+        // A longer address is not the one the owner named.
+        assert_eq!(addresses("To: b@x.example\n\nHi,", "send to ab@x.example or b@x.example.org").0, list(&[]));
+    }
+
+    #[test]
+    fn redraft_headers_combine_in_any_order_and_leave_prose_alone() {
+        let (h, body) = split_redraft_headers("\nTo: b@x.example\nSubject: Invoice\n\nHi,", "to b@x.example");
+        assert_eq!((h.subject.as_deref(), h.to, body.as_str()), (Some("Invoice"), list(&["b@x.example"]), "Hi,"));
+        let prose = "To: everyone on the team\n\nThanks.";
+        assert_eq!(addresses(prose, "shorter").3, prose);
+    }
+
+    #[test]
+    fn redraft_offers_a_recipient_channel_on_gmail_only() {
+        let got = redraft_message(&email(), "the previous draft", "send to b@x.example instead");
+        assert!(got.contains("`To: <address>`"), "{got}");
+        let mut chat = email();
+        chat.platform = "slack".into();
+        assert!(!redraft_message(&chat, "draft", "send to b@x.example").contains("`To: <address>`"));
     }
 
     #[test]

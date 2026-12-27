@@ -490,7 +490,7 @@ async fn a_failed_job_the_owner_retries_still_gets_the_note() {
         if n > 1 {
             return Ok("ingested".into());
         }
-        std::fs::write(wiki.join("people/p.md"), "a fact (m: m1)")?;
+        std::fs::write(wiki.join("people/p.md"), "---\nkind: person\n---\na fact (m: m1)")?;
         Err(anyhow::anyhow!("cut off"))
     });
     let pool = f.pool(8, 1);
@@ -687,8 +687,8 @@ async fn an_older_log_entry_does_not_hide_an_unfinished_job() {
 async fn a_partial_ingest_resumes_the_same_turn_and_names_the_cited_pages() {
     let f = Fixture::new();
     let r = Scripted::new(0, |n, wiki| {
-        std::fs::write(wiki.join("people/ada.md"), "x-jarvis-message-id: \"m1\"")?;
-        std::fs::write(wiki.join("people/bo.md"), "x-jarvis-message-id: \"m12\"")?;
+        std::fs::write(wiki.join("people/ada.md"), "---\nkind: person\n---\nx-jarvis-message-id: \"m1\"")?;
+        std::fs::write(wiki.join("people/bo.md"), "---\nkind: person\n---\nx-jarvis-message-id: \"m12\"")?;
         if n == 1 {
             Err(anyhow::anyhow!("cut off"))
         } else {
@@ -882,4 +882,9 @@ fn every_trigger_label_round_trips() {
         );
     }
     assert!(IngestTrigger::from_label("nope").is_none());
+    // #3673 — a stored cold email must keep its limit when it is replayed.
+    assert!(matches!(
+        IngestTrigger::from_label(IngestTrigger::GmailUpdateOnly.label()),
+        Some(IngestTrigger::GmailUpdateOnly)
+    ));
 }

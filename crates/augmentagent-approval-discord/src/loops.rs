@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, LocalResult, TimeZone, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
 use std::str::FromStr;
@@ -59,6 +59,16 @@ pub fn pause_after_failures() -> i64 {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(i64::MAX)
+}
+
+/// #1265 — how many due loops run at once. Default 4; `1` runs them one after
+/// another. Set with `AUGMENTAGENT_LOOP_MAX_CONCURRENT_RUNS`.
+pub fn max_concurrent_runs() -> usize {
+    std::env::var("AUGMENTAGENT_LOOP_MAX_CONCURRENT_RUNS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(4)
 }
 
 /// #1135 — spacing between reminder nags within one open cycle. Fixed at once
@@ -638,6 +648,7 @@ fn truncate(s: &str, max: usize) -> String {
 /// `last_run_ms + interval` is in the past (or which has never run), runs the
 /// prompt and posts the result back. Failures are recorded so the store can
 /// auto-pause after repeated trouble.
+#[derive(Clone)]
 pub struct LoopScheduler {
     store: Arc<Store>,
     runner: Arc<dyn LoopRunner>,
@@ -652,7 +663,12 @@ pub struct LoopScheduler {
     wiki_root: Option<std::path::PathBuf>,
     /// #2246 — fixed allowlist for tests; `None` reads the environment.
     self_send: Option<Vec<String>>,
+    /// #1265 — due loops run at once.
+    max_concurrent_runs: usize,
 }
+
+/// `last_status` of a run stopped at its own time limit (#1266).
+pub const RUN_TIMEOUT_STATUS: &str = "timeout";
 
 impl LoopScheduler {
     pub fn new(
@@ -669,6 +685,7 @@ impl LoopScheduler {
             mailer: None,
             wiki_root: None,
             self_send: None,
+            max_concurrent_runs: max_concurrent_runs(),
         }
     }
 
@@ -715,6 +732,7 @@ impl LoopScheduler {
         // #2817 — loops whose run this tick was their last one: the result
         // just posted, so an expiry notice right after it says nothing new.
         let mut final_runs = std::collections::HashSet::new();
+        let mut due = std::collections::VecDeque::new();
         for l in loops {
             // A completed final delivery can survive a crash before the expiry
             // sweep. Never turn that recovery into a new model occurrence.
@@ -756,9 +774,24 @@ impl LoopScheduler {
             if due_at > now {
                 continue;
             }
-            self.run_one(&l, due_at).await;
-            if l.expires_at_ms.is_some_and(|expires| expires <= now_millis()) {
-                final_runs.insert(l.id.clone());
+            due.push_back((l, due_at));
+        }
+        // #1265 — a slow run holds one slot, not the whole tick. Each loop is
+        // in `due` once and touches only its own rows.
+        let mut running = tokio::task::JoinSet::new();
+        loop {
+            while running.len() < self.max_concurrent_runs {
+                let Some((l, due_at)) = due.pop_front() else { break };
+                let scheduler = self.clone();
+                running.spawn(async move {
+                    scheduler.run_one(&l, due_at).await;
+                    l.expires_at_ms.is_some_and(|expires| expires <= now_millis()).then_some(l.id)
+                });
+            }
+            match running.join_next().await {
+                None => break,
+                Some(Ok(finished)) => final_runs.extend(finished),
+                Some(Err(e)) => error!("loop run did not finish: {e}"),
             }
         }
         // Sweep any loops whose `for <duration>` deadline has passed. The
@@ -832,7 +865,21 @@ impl LoopScheduler {
             Err(error)=>Err(error.into()),
             Ok(Some(answer)) => Ok(answer),
             Ok(None) => match self.store.loop_execution_prompt(&request_id) {
-                Ok(prompt)=>self.runner.run_prompt(&request_id, &l.owner, &prompt, l.model_profile.as_deref()).await,
+                Ok(prompt)=> {
+                    let run = self.runner.run_prompt(&request_id, &l.owner, &prompt, l.model_profile.as_deref());
+                    match options.run_timeout_secs.and_then(|secs| u64::try_from(secs).ok()) {
+                        None => run.await,
+                        // Dropping the run cancels it, as at shutdown.
+                        Some(secs) => match tokio::time::timeout(Duration::from_secs(secs), run).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                warn!(loop_id = %l.id, secs, "loop run stopped at its time limit");
+                                let _ = self.store.fail_loop_occurrence(&request_id, RUN_TIMEOUT_STATUS, false, pause_after);
+                                return;
+                            }
+                        },
+                    }
+                }
                 Err(error)=>Err(error.into()),
             },
         };
@@ -1022,9 +1069,25 @@ pub fn next_cron_firing_ms(
     let zone: Tz = tz.parse().ok()?;
     let anchor_ms = last_run_ms.unwrap_or(created_at_ms);
     let anchor_utc: DateTime<Utc> = Utc.timestamp_millis_opt(anchor_ms).single()?;
-    let anchor_in_tz = anchor_utc.with_timezone(&zone);
-    let next = schedule.after(&anchor_in_tz).next()?;
-    Some(next.with_timezone(&Utc).timestamp_millis())
+    // #2647 — walk the schedule on the wall clock and map each candidate into
+    // the zone afterwards. Walking zoned time makes the cron crate drop every
+    // time in the hour that repeats when clocks go back, so a loop due then
+    // lost a day.
+    let wall_clock = anchor_utc.with_timezone(&zone).naive_local();
+    // The anchor may itself be in the second pass of the repeated hour, where
+    // a wall time later than its own can still be an earlier instant, so
+    // candidates at or before the anchor are skipped below. That is at most
+    // the hour's own firings.
+    schedule
+        .after(&wall_clock.and_utc())
+        .filter_map(|candidate| match zone.from_local_datetime(&candidate.naive_utc()) {
+            // The wall time happens twice: fire once, the first time.
+            LocalResult::Single(at) | LocalResult::Ambiguous(at, _) => Some(at.with_timezone(&Utc)),
+            // Clocks skipped it.
+            LocalResult::None => None,
+        })
+        .find(|at| *at > anchor_utc)
+        .map(|at| at.timestamp_millis())
 }
 
 #[cfg(test)]
@@ -1124,6 +1187,33 @@ mod cron_helpers_tests {
         // cron crate's after() should return the next valid 02:30 = the 9th.
         // 02:30 EDT on the 9th = 06:30 UTC.
         assert_eq!(next_utc.format("%Y-%m-%d %H:%M").to_string(), "2026-03-09 06:30");
+    }
+
+    /// Clocks in New York go back from 02:00 EDT to 01:00 EST on 2026-11-01,
+    /// so 01:30 happens at 05:30 and again at 06:30 UTC.
+    fn next_new_york(cron: &str, anchor: (u32, u32, u32)) -> String {
+        let anchor = Utc.with_ymd_and_hms(2026, 11, anchor.0, anchor.1, anchor.2, 0).unwrap().timestamp_millis();
+        let next = next_cron_firing_ms(cron, "America/New_York", None, anchor).unwrap();
+        Utc.timestamp_millis_opt(next).unwrap().format("%Y-%m-%d %H:%M").to_string()
+    }
+
+    #[test]
+    fn next_firing_fires_once_on_dst_fall_back_overlap() {
+        assert_eq!(next_new_york("30 1 * * *", (1, 4, 0)), "2026-11-01 05:30");
+        // Having fired the first time, or found itself between or after the
+        // two, it waits for the next day.
+        for anchor in [(1, 5, 30), (1, 6, 10), (1, 6, 30)] {
+            assert_eq!(next_new_york("30 1 * * *", anchor), "2026-11-02 06:30", "{anchor:?}");
+        }
+        assert_eq!(next_new_york("0 9 * * *", (1, 6, 10)), "2026-11-01 14:00");
+    }
+
+    /// Known limit: a loop that runs several times an hour fires through the
+    /// first pass of the repeated hour and pauses for the second.
+    #[test]
+    fn next_firing_of_a_frequent_loop_skips_the_repeated_hour() {
+        assert_eq!(next_new_york("*/20 * * * *", (1, 5, 20)), "2026-11-01 05:40");
+        assert_eq!(next_new_york("*/20 * * * *", (1, 5, 40)), "2026-11-01 07:00");
     }
 
     #[test]
@@ -1908,5 +1998,124 @@ mod tests {
             2,
             "acknowledged loop must not nag again until its next scheduled cycle",
         );
+    }
+
+    // ---- #1265 concurrency, #1266 per-loop time limits ---------------------
+
+    /// Prompts say what to do: `ok`, `fail`, or `hang` until released.
+    struct Busy {
+        active: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        done: std::sync::Mutex<Vec<String>>,
+        release: tokio::sync::Semaphore,
+    }
+    impl Busy {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                active: Default::default(),
+                most: Default::default(),
+                done: Default::default(),
+                release: tokio::sync::Semaphore::new(0),
+            })
+        }
+        fn done(&self) -> usize { self.done.lock().unwrap().len() }
+    }
+    struct ActiveGuard<'a>(&'a Busy);
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) { self.0.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
+    }
+    #[async_trait]
+    impl LoopRunner for Busy {
+        async fn run_prompt(&self, _id: &str, _owner: &str, prompt: &str, _model: Option<&str>) -> anyhow::Result<String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.most.fetch_max(self.active.fetch_add(1, SeqCst) + 1, SeqCst);
+            let _active = ActiveGuard(self);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if prompt.starts_with("hang") { self.release.acquire().await.unwrap().forget(); }
+            self.done.lock().unwrap().push(prompt.into());
+            anyhow::ensure!(!prompt.starts_with("fail"), "synthetic failure");
+            Ok("done".into())
+        }
+    }
+
+    fn busy_scheduler(prompts: &[&str], cap: usize) -> (Arc<Store>, Arc<Busy>, Arc<LoopScheduler>, tempfile::NamedTempFile) {
+        let (store, file) = tmp_store();
+        for prompt in prompts {
+            store.create_user_loop("owner", "discord", "channel", 60, prompt, None, None, None).unwrap();
+        }
+        let (store, runner) = (Arc::new(store), Busy::new());
+        let poster = Arc::new(CoveragePoster { posts: Default::default(), fail_once: Default::default() });
+        let mut scheduler = LoopScheduler::new(store.clone(), runner.clone(), poster);
+        scheduler.max_concurrent_runs = cap;
+        (store, runner, Arc::new(scheduler), file)
+    }
+
+    #[tokio::test]
+    async fn respects_concurrency_cap() {
+        for (cap, most) in [(2, 2), (1, 1), (9, 5)] {
+            let (_store, runner, scheduler, _f) = busy_scheduler(&["ok 1", "ok 2", "ok 3", "ok 4", "ok 5"], cap);
+            scheduler.tick().await.unwrap();
+            assert_eq!(runner.most.load(std::sync::atomic::Ordering::SeqCst), most, "cap {cap}");
+            assert_eq!(runner.done(), 5);
+            // Each due loop ran once; none is due again.
+            scheduler.tick().await.unwrap();
+            assert_eq!(runner.done(), 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_loop_does_not_block_others_and_expiry_sweep_waits_for_it() {
+        let (store, runner, scheduler, _f) = busy_scheduler(&["hang", "ok 1", "ok 2"], 2);
+        store.create_user_loop("owner", "discord", "channel", 60, "hang expiring", Some(now_millis() - 1), None, None).unwrap();
+        let tick = tokio::spawn({ let scheduler = scheduler.clone(); async move { scheduler.tick().await } });
+        tokio::time::timeout(Duration::from_secs(5), async { while runner.done() < 2 { tokio::task::yield_now().await; } })
+            .await.expect("the other loops waited for the slow one");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!tick.is_finished());
+        assert_eq!(store.list_active_user_loops().unwrap().len(), 4, "swept before its last run finished (#108)");
+        runner.release.add_permits(2);
+        tick.await.unwrap().unwrap();
+        assert_eq!((runner.done(), store.list_active_user_loops().unwrap().len()), (4, 3));
+    }
+
+    #[tokio::test]
+    async fn failure_bookkeeping_correct_under_concurrency() {
+        let (store, _runner, scheduler, _f) = busy_scheduler(&["fail 1", "ok 1", "fail 2", "ok 2", "fail 3"], 4);
+        scheduler.tick().await.unwrap();
+        for row in store.list_active_user_loops().unwrap() {
+            assert_eq!(row.fail_count, i64::from(row.prompt.starts_with("fail")), "{}", row.prompt);
+            assert!(row.last_run_ms.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn run_exceeding_timeout_is_cancelled_and_marked() {
+        let (store, runner, scheduler, _f) = busy_scheduler(&["hang", "ok"], 4);
+        for row in store.list_active_user_loops().unwrap() {
+            store.set_loop_options(&row.id, &augmentagent_store::LoopOptions { run_timeout_secs: Some(1), ..Default::default() }).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), scheduler.tick()).await.expect("the run was not stopped").unwrap();
+        assert_eq!(runner.active.load(std::sync::atomic::Ordering::SeqCst), 0, "the run is cancelled, not left behind");
+        let rows = store.list_active_user_loops().unwrap();
+        let row = |prompt: &str| rows.iter().find(|r| r.prompt == prompt).unwrap();
+        assert_eq!((row("hang").last_status.as_deref(), row("hang").fail_count), (Some(RUN_TIMEOUT_STATUS), 1));
+        assert!(row("hang").last_run_ms.is_some(), "it waits for its next turn");
+        assert_eq!(row("ok").fail_count, 0);
+        // A time limit is a failure like any other, so it pauses the loop too.
+        let id = row("hang").id.clone();
+        store.prepare_loop_occurrence(&id, "next", "hang").unwrap();
+        store.fail_loop_occurrence("next", RUN_TIMEOUT_STATUS, false, 2).unwrap();
+        assert!(!store.list_active_user_loops().unwrap().iter().any(|r| r.id == id));
+    }
+
+    #[tokio::test]
+    async fn no_time_limit_leaves_a_long_run_alone() {
+        let (store, runner, scheduler, _f) = busy_scheduler(&["hang"], 1);
+        let tick = tokio::spawn({ let scheduler = scheduler.clone(); async move { scheduler.tick().await } });
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!tick.is_finished());
+        runner.release.add_permits(1);
+        tick.await.unwrap().unwrap();
+        assert_eq!(store.list_active_user_loops().unwrap()[0].fail_count, 0);
     }
 }

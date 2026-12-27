@@ -12,7 +12,8 @@ EXCLUDED={'autonomous-code-scanner.yml':'scheduled autonomous scanner and issue 
           'issue-to-pr.yml':'issue-driven implementation and publication, not PR validation',
           'claude-pr-review.yml':'optional comment-only external review',
           'rust-cache.yml':'main-branch Rust dependency cache warming, not PR validation',
-          'gvisor-conformance.yml':'main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation'}
+          'gvisor-conformance.yml':'main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation',
+          'full-suite.yml':'nightly and manual report of every suite on macOS and Linux, not PR validation'}
 
 # Base and head of the change under test: the pull request's, or in the merge
 # queue the group's (its base branch tip and the group commit).

@@ -218,6 +218,7 @@ pub const MARKERS: &[&str] = &[
     "CreateMessage::new(",
     ".post_digest(",
     ".post_flag_notice(",
+    ".post_notice_once(",
     ".post_owner_alert(",
     "DISCORD_WEBHOOK_URL",
     "impl LoopPoster for",
@@ -323,7 +324,7 @@ pub static PRODUCERS: &[Producer] = &[
     p("broker_default_notice", "crates/augmentagent-approval-discord/src/lib.rs", ".post_flag_notice(", 1, BROKER, "ApprovalBroker default notice"),
     p("card_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 6, TRANSPORT, "Discord card builders"),
     p("heartbeat_notice_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 1, TRANSPORT, "heartbeat notice builder (#2295)"),
-    p("owner_dm_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 1, TRANSPORT, "owner-DM link button message builder (#2414)"),
+    p("owner_dm_layout", "crates/augmentagent-approval-discord/src/layout.rs", "CreateMessage::new(", 2, TRANSPORT, "owner-DM link button and text message builders (#2414, #2416)"),
     p("code_mode_failure", "crates/augmentagent-channel-core/src/code_mode/failure.rs", ".post_flag_notice(", 1, BROKER, "code-mode failure notice"),
     p("engagement", "crates/augmentagent-channel-core/src/engagement.rs", ".post_digest(", 1, BROKER, "engagement digest"),
     p("engagement", "crates/augmentagent-channel-core/src/engagement.rs", ".post_flag_notice(", 2, BROKER, "engagement notices"),
@@ -353,7 +354,10 @@ pub static PRODUCERS: &[Producer] = &[
     p("reasoner_latch_notice", CLI, ".post_flag_notice(", 1, BROKER, "reasoner latch engaged/cleared transitions from the daemon"),
     act(p("pr_awaiting_approval", "crates/augmentagent-cli/src/self_improve.rs", ".post_flag_notice(", 1, BROKER, "agent-coding PR awaiting approval")),
     p("heartbeat", "crates/augmentagent-heartbeat/src/runner.rs", ".post_flag_notice(", 2, BROKER, "heartbeat check-ins"),
-    p("proactive", "crates/augmentagent-proactive/src/runner.rs", ".post_flag_notice(", 1, BROKER, "proactive notices"),
+    p("proactive", "crates/augmentagent-proactive/src/runner.rs", ".post_notice_once(", 1, BROKER, "proactive notices, retried until a surface takes them (#3671)"),
+    p("follow_up", "crates/augmentagent-proactive/src/follow_ups.rs", ".post_notice_once(", 1, BROKER, "no reply since the owner asked to be reminded (#3674)"),
+    p("autonomy_forwarding", "crates/augmentagent-autonomy/src/broker.rs", ".post_notice_once(", 1, BROKER, "AutonomyBroker forwards to the inner broker"),
+    p("web_inbox_forwarding", "crates/augmentagent-cli/src/web_inbox.rs", ".post_notice_once(", 1, BROKER, "InboxBroker records the dashboard inbox row and forwards to the surfaces broker"),
     // #2255: the owner has to log in again, so this one is actionable.
     act(p("linkedin_session", "crates/augmentagent-channel-linkedin/src/session_guard.rs", ".post_flag_notice(", 1, BROKER, "LinkedIn session stopped reading, daily reminder, and reading again")),
     // -- Loops (#1292) --------------------------------------------------------

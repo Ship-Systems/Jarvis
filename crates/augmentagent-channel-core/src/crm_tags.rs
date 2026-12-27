@@ -17,11 +17,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use augmentagent_store::Store;
+use augmentagent_wiki::person_save::save_person_page_locked;
 use augmentagent_wiki::tags::{self, PageTags, RomanticSignals, TagFinding};
 use augmentagent_wiki::{IdentityIndex, WikiLayout};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::crm_breadcrumbs::{self, Breadcrumbs, WikiText};
 use crate::reasoner::{Reasoner, ReasonerOpts};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -70,6 +72,8 @@ pub struct Candidate {
     pub slug: String,
     pub path: PathBuf,
     pub handles: Vec<String>,
+    /// `aliases:` on the page: other names people use for them.
+    pub aliases: Vec<String>,
     pub recent_messages: i64,
     pub has_strength: bool,
 }
@@ -142,7 +146,7 @@ fn handles_for(store: &Store, slug: &str) -> anyhow::Result<Vec<String>> {
     })?)
 }
 
-fn in_list(n: usize, start: usize) -> String {
+pub(crate) fn in_list(n: usize, start: usize) -> String {
     (start..start + n)
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
@@ -202,6 +206,7 @@ pub fn candidates(
             slug: page.slug.clone(),
             path: page.path.clone(),
             handles,
+            aliases: page.aliases.clone(),
             recent_messages,
             has_strength,
         });
@@ -259,7 +264,12 @@ pub fn page_id(slug: &str) -> String {
 /// The classifier's user message, plus the ids it may cite. Existing tag
 /// fields are removed from the page so the model judges from evidence, not
 /// from a previous answer.
-pub fn build_prompt(slug: &str, page: &str, excerpts: &[Excerpt]) -> (String, BTreeSet<String>) {
+pub fn build_prompt(
+    slug: &str,
+    page: &str,
+    excerpts: &[Excerpt],
+    crumbs: &Breadcrumbs,
+) -> (String, BTreeSet<String>) {
     let mut allowed = BTreeSet::new();
     let pid = page_id(slug);
     allowed.insert(pid.clone());
@@ -276,11 +286,13 @@ pub fn build_prompt(slug: &str, page: &str, excerpts: &[Excerpt]) -> (String, BT
         let text = e.text.replace('\n', " ");
         msg.push_str(&format!("[{}] {when} {who}: {text}\n", e.id));
     }
+    msg.push_str(&crumbs.text);
+    allowed.extend(crumbs.ids.iter().cloned());
     msg.push_str("\nAnswer with the JSON object only.");
     (msg, allowed)
 }
 
-fn strip_tag_fields(page: &str) -> String {
+pub(crate) fn strip_tag_fields(page: &str) -> String {
     // Re-render with no tag fields at all: redact first (fails closed), then
     // drop the remaining tag keys.
     let redacted = augmentagent_wiki::tags::redact_owner_only(page);
@@ -365,12 +377,6 @@ pub fn classifier_opts() -> ReasonerOpts {
     )
 }
 
-fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("md.crm-tags.tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)
-}
-
 /// One full run: select, classify, validate, merge (when `opts.apply`).
 pub async fn run(
     store: &Store,
@@ -387,13 +393,15 @@ pub async fn run(
         ..Default::default()
     };
     let system = classifier_opts();
+    let wiki = if due.is_empty() { WikiText::default() } else { WikiText::load(wiki_root) };
     for c in due {
         let Ok(page) = std::fs::read_to_string(&c.path) else {
             report.failed += 1;
             continue;
         };
         let shown = excerpts(store, &c.handles, opts.excerpts)?;
-        let (prompt, allowed) = build_prompt(&c.slug, &page, &shown);
+        let crumbs = crm_breadcrumbs::gather(store, &wiki, &c)?;
+        let (prompt, allowed) = build_prompt(&c.slug, &page, &shown, &crumbs);
         let answer = match reasoner.call(&system, &prompt).await {
             Ok(a) => a,
             Err(e) => {
@@ -415,15 +423,24 @@ pub async fn run(
         if opts.apply {
             let path = c.path.clone();
             let today = today.to_string();
-            augmentagent_wiki::with_page_lock(&c.path, move || async move {
+            let saved = augmentagent_wiki::with_page_lock(&c.path, move || async move {
                 // Re-read under the lock: an ingest may have edited the page.
                 let fresh = std::fs::read_to_string(&path)?;
                 if let Some(next) = tags::apply_findings(&fresh, &findings, &today) {
-                    write_atomic(&path, &next)?;
+                    return Ok(save_person_page_locked(&path, Some(&fresh), &next, false));
                 }
-                anyhow::Ok(())
+                Ok(Ok(()))
             })
             .await?;
+            match saved {
+                Ok(()) => {}
+                Err(e) if e.is_page_specific() => {
+                    warn!(slug = %c.slug, problem = %e, "crm tags: page skipped");
+                    report.failed += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         info!(slug = %c.slug, public_tags_added = ?added, "crm tags: classified");
         if !added.is_empty() {
@@ -584,6 +601,7 @@ mod tests {
             "p",
             "---\ntags: [romantic]\ntags_user: [friend]\n---\n# p\n",
             &ex,
+            &Breadcrumbs::default(),
         );
         assert!(prompt.contains("[p-m0]") && prompt.contains("[wiki:people/p.md]"));
         assert!(

@@ -39,7 +39,7 @@
       <a href="/people/<%= encodeURIComponent(p.slug) %>" class="j-card" style="padding:10px;gap:4px">
         <span class="font-semibold"><%= p.name %></span>
         <% if (group === 'role' && p.tags.length) { %><span class="text-xs"><%- include('people-tags', { tags: p.tags }) %></span><% } else if (group !== 'role' && p.roles.length) { %><span class="text-xs"><%- include('people-roles', { roles: p.roles }) %></span><% } %>
-        <span class="flex items-center gap-2 text-xs text-j-muted"><span style="width:60px"><%- meter(p.score, 'Strength') %></span><%= p.score === null ? 'unscored' : Math.round(p.score) %> · <%= ago(p.daysSinceLast) %></span>
+        <span class="flex items-center gap-2 text-xs text-j-muted"><span style="width:60px"><%- meter(p.score, 'Strength') %></span><%= p.score === null ? 'unscored' : Math.round(p.score) %> · <%= p.neverHeard ? 'never' : ago(p.daysSinceLast) %></span>
         <% if (p.shipLead && byStage) { %><span class="text-xs text-j-faint"><%= p.shipLead.offering || '' %><%= p.shipLead.fit !== null ? ' · fit ' + p.shipLead.fit : '' %></span><% } %>
         <% if (p.drifting) { %><span class="text-xs text-j-warn">drifting</span><% } %>
         <% if (p.awaitingReplyDays) { %><span class="text-xs text-j-warn">awaiting reply <%= p.awaitingReplyDays %> d</span><% } %>
@@ -72,7 +72,7 @@
           <td class="px-3 py-2"><div class="flex items-center gap-2"><span style="width:60px"><%- meter(p.score, 'Strength') %></span><span class="tabular-nums"><%= p.score === null ? '—' : Math.round(p.score) %></span></div></td>
           <td class="px-3 py-2"><%- include('people-tags', { tags: p.tags }) %><% if (p.tagsSource === 'user') { %><span class="text-xs text-j-faint" title="Set by you">✎</span><% } %></td>
           <td class="px-3 py-2"><%- include('people-roles', { roles: p.roles }) %></td>
-          <td class="px-3 py-2 whitespace-nowrap"><%= ago(p.daysSinceLast) %><% if (p.drifting) { %> <span class="j-tag text-j-warn">drifting</span><% } %></td>
+          <td class="px-3 py-2 whitespace-nowrap"><% if (p.neverHeard) { %><span class="text-j-faint">never</span><% } else { %><%= ago(p.daysSinceLast) %><% } %><% if (p.drifting) { %> <span class="j-tag text-j-warn">drifting</span><% } %></td>
           <td class="px-3 py-2 whitespace-nowrap"><% if (p.awaitingReplyDays) { %><span class="j-tag text-j-warn">awaiting reply <%= p.awaitingReplyDays %> d</span><% } else if (p.responsiveness !== null) { %><span class="text-j-muted"><%= Math.round(p.responsiveness * 100) %>%</span><% } else { %><span class="text-j-faint">—</span><% } %></td>
           <td class="px-3 py-2 text-j-muted"><%= p.channels.map((c) => platformLabel(c)).join(', ') %></td>
           <td class="px-3 py-2 text-right tabular-nums"><%= p.msgs365d === null ? '—' : p.msgs365d %></td>

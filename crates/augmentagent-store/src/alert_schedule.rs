@@ -82,7 +82,7 @@ pub(crate) fn migrate(c: &Connection) -> StoreResult<()> {
         prepare_first_ms INTEGER NOT NULL DEFAULT 3600000,prepare_last_ms INTEGER NOT NULL DEFAULT 900000,
         max_notices INTEGER NOT NULL DEFAULT 6);
         INSERT OR IGNORE INTO owner_alert_schedule_policy(singleton) VALUES(1);")?;
-    Ok(())
+    crate::alert_stats::migrate(c)
 }
 
 fn details(c: &Connection, id: &str) -> rusqlite::Result<Option<AlertDetails>> {
@@ -124,6 +124,15 @@ fn notice(c: &Connection, id: i64) -> rusqlite::Result<AlertNotice> {
         triggers,
         attempt,
     })
+}
+
+/// Alert ID for one meeting at one start time (#1649). Account and event IDs
+/// run past the alert ID limit, so this is a digest; `meeting_id` on the alert
+/// holds the readable key.
+pub fn meeting_start_alert_id(meeting_id: &str, start_ms: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(format!("{meeting_id}@{start_ms}").as_bytes()));
+    format!("gcal:{}", &digest[..40])
 }
 
 impl Store {
@@ -203,6 +212,28 @@ impl Store {
     pub fn cancel_owner_alert_meeting(&self, id: &str, now: i64) -> StoreResult<()> {
         self.with_conn(|c|c.execute("UPDATE owner_alert_meetings SET cancelled=1,updated_at_ms=?2 WHERE id=?1 AND cancelled=0",params![id,now]))?;
         self.update_owner_alert_meeting(id, None, now)
+    }
+
+    /// Resolve this meeting's `gcal:` start alerts, and cancel their queued
+    /// texts, except the one for `keep_start` (#1649). Email alerts linked to
+    /// the same meeting are not touched.
+    pub fn withdraw_meeting_start_alerts(
+        &self,
+        meeting_id: &str,
+        keep_start: Option<i64>,
+        now: i64,
+    ) -> StoreResult<()> {
+        let withdrawn = self.with_conn(|c| {
+            c.execute(
+                "UPDATE owner_alerts SET state='resolved',updated_at_ms=?3 WHERE meeting_id=?1
+                AND substr(id,1,5)='gcal:' AND state!='resolved' AND due_at_ms IS NOT ?2",
+                params![meeting_id, keep_start, now],
+            )
+        })?;
+        if withdrawn > 0 {
+            self.reconcile_owner_alert_texts(now)?;
+        }
+        Ok(())
     }
 
     /// Revoke model context and reminders when a meeting becomes private.
@@ -445,6 +476,12 @@ impl Store {
                 tx.execute("INSERT INTO owner_alert_notices(alert_id,generation,triggers,status,attempts,claimed_at_ms,next_attempt_ms)
                     VALUES(?1,?2,?3,'claimed',1,?4,?4)",params![alert.id,generation,pending,now])?;
                 let id=tx.last_insert_rowid();
+                // #1649 — a preparation reminder also goes to the phone while the
+                // alert is unseen. One posted together with the first notice
+                // does not: that text waits its normal delay.
+                if pending & 12 != 0 && pending & 1 == 0 && alert.state==AlertState::Open {
+                    crate::owner_alerts::queue_reminder_text(&tx,&alert,now)?;
+                }
                 tx.execute("UPDATE owner_alert_schedule SET consumed=consumed|?2,notice_count=notice_count+1 WHERE alert_id=?1",params![alert.id,due])?;
                 tx.commit()?;
                 return Ok(Some(AlertNotice{id,alert,details:metadata,triggers:pending,attempt:1}));

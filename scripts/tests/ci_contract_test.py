@@ -375,10 +375,11 @@ class ContractTests(unittest.TestCase):
     self.assertIn('github.ref',policy['group'],where)
     groups.add((source.name if 'github.workflow' in policy['group'] else '')+policy['group']);seen[where]=job.get('needs')
   self.assertEqual(set(seen),{'macos.yml:channels-macos','macos.yml:platform-macos','rust.yml:macos-check','rust-cache.yml:warm',
-   'dashboard-sessions.yml:sessions-macos','model-router.yml:installer-macos','computer-use.yml:browser-macos'})
+   'dashboard-sessions.yml:sessions-macos','model-router.yml:installer-macos','computer-use.yml:browser-macos',
+   'full-suite.yml:full-suite'})
   # One group per workflow-level policy and one per batched job: no two
   # different macOS jobs replace each other's waiting run.
-  self.assertEqual(len(groups),6)
+  self.assertEqual(len(groups),7)
   self.assertEqual({k:v for k,v in seen.items() if v},{'dashboard-sessions.yml:sessions-macos':['sessions'],'model-router.yml:installer-macos':['installer','mac-paths'],
    'computer-use.yml:browser-macos':['browser']})
   # A new macOS job cannot enter a contract workflow unbatched.
@@ -387,6 +388,61 @@ class ContractTests(unittest.TestCase):
    shutil.copyfile(ROOT/'scripts/ci-contract.json',root/'scripts/ci-contract.json')
    target=root/'.github/workflows/privacy.yml';target.write_text(target.read_text().rstrip()+'\n  extra-macos:\n    runs-on: macos-latest\n    steps:\n      - run: "true"\n')
    with self.assertRaisesRegex(ValueError,'macOS batching policy'):sync.generate(root)
+
+class FullSuiteTests(unittest.TestCase):
+ """#2986: the whole suite runs at night on both hosts and never on a PR."""
+ def setUp(self):
+  self.flow=yaml_load(ROOT/'.github/workflows/full-suite.yml');self.job=self.flow['jobs']['full-suite']
+ def test_full_suite_workflow_runs_only_on_schedule_and_dispatch(self):
+  events=self.flow.get('on',self.flow.get(True))
+  self.assertEqual(set(events),{'schedule','workflow_dispatch'})
+  policy=self.job['concurrency']
+  self.assertIs(policy['cancel-in-progress'],False);self.assertIn('matrix.os',policy['group'])
+  self.assertNotIn('concurrency',self.flow)
+  # Not a check any pull request or merge group can wait for.
+  self.assertNotIn('full-suite',(ROOT/'scripts/ci-targeted.py').read_text())
+ def test_full_suite_jobs_mirror_each_other(self):
+  self.assertEqual(list(self.flow['jobs']),['full-suite'])
+  self.assertEqual(self.job['strategy'],{'fail-fast':False,'matrix':{'os':['macos-latest','ubuntu-latest']}})
+  host=[s for s in self.job['steps'] if 'runner.os' in str(s.get('if',''))]
+  self.assertEqual([s['name'] for s in host],['Fonts and poppler (Linux)','Fonts and poppler (macOS)'])
+  runs=[s['run'] for s in self.job['steps'] if s not in host and 'full_suite.py' in s.get('run','')]
+  self.assertEqual(runs,['python3 scripts/full_suite.py --out "$RUNNER_TEMP/full-suite"'])
+ def test_full_suite_uploads_its_summary_even_when_red(self):
+  upload=[s for s in self.job['steps'] if s.get('uses','').startswith('actions/upload-artifact@')]
+  self.assertEqual([s['if'] for s in upload],['always()'])
+  run=next(s for s in self.job['steps'] if 'full_suite.py' in s.get('run',''))
+  self.assertLess(run['timeout-minutes'],self.job['timeout-minutes'],'the upload needs time after a hang')
+ def test_full_suite_restores_the_warm_cache_without_writing(self):
+  cache=next(s for s in self.job['steps'] if s.get('uses','').startswith('Swatinem/rust-cache@'))
+  warm=yaml_load(ROOT/'.github/workflows/rust-cache.yml')['jobs']['warm']
+  self.assertEqual(cache['with'],{'shared-key':'ci','env-vars':'ImageOS','save-if':False})
+  self.assertEqual({k:v for k,v in self.job['env'].items() if k.startswith('CARGO')},warm['env'])
+
+class FullSuiteRunnerTests(unittest.TestCase):
+ def runner(self):
+  s=importlib.util.spec_from_file_location('full_suite',ROOT/'scripts/full_suite.py');m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+ def test_failures_are_named_for_each_kind_of_suite(self):
+  f=self.runner().failures
+  self.assertEqual(f('test a::ok ... ok\ntest a::bad ... FAILED\ntest a::bad ... FAILED\n'),['a::bad'])
+  self.assertEqual(f('FAIL: test_x (mod.Case.test_x)\nERROR: test_y (mod.Case.test_y)\n'),['test_x (mod.Case.test_x)','test_y (mod.Case.test_y)'])
+  self.assertEqual(f('all good\n'),[])
+ def test_every_suite_runs_and_the_summary_lists_what_failed(self):
+  m=self.runner()
+  with tempfile.TemporaryDirectory() as d:
+   out=Path(d)/'out'
+   suites=[('cargo',['sh','-c','echo "test a::bad ... FAILED"; exit 1']),('later',['sh','-c','exit 0']),
+           ('silent',['sh','-c','exit 3']),('missing',['/nonexistent/tool'])]
+   with patch('builtins.print'):self.assertEqual(m.run(suites,out),1)
+   text=(out/'summary.md').read_text()
+   for line in ['- cargo: failed (exit 1)','  - a::bad','- later: passed','- silent: failed (exit 3)','- missing: failed (could not start)']:
+    self.assertIn(line,text)
+   self.assertIn('a::bad',(out/'cargo.log').read_text())
+   with patch('builtins.print'):self.assertEqual(m.run([('later',['true'])],out),0)
+ def test_the_real_list_covers_rust_python_and_every_shell_suite(self):
+  names=[name for name,_ in self.runner().suites()]
+  self.assertEqual(names[:2],['cargo','python'])
+  self.assertEqual(names[2:],sorted('shell-'+p.name for p in (ROOT/'scripts/tests').glob('*.test.sh')))
 
 class RetiredBrowserStack(unittest.TestCase):
  def test_ci_no_longer_builds_the_playwright_browser_sidecar(self):

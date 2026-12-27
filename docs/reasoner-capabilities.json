@@ -119,6 +119,13 @@
         "mcp__composio_auth__complete_auth"
       ]
     },
+    "finance-link-mcp": {
+      "scope": "Owner-authorized Discord turns only, when bank credentials are configured: files a bank-link request and reads its state. The child gets only the database path; the link goes from the daemon to the owner's DM and is never returned.",
+      "operations": [
+        "mcp__finance_link__request_link",
+        "mcp__finance_link__link_status"
+      ]
+    },
     "owner-phone-mcp": {
       "scope": "Transport-authenticated owner and conversation only; revocable private broker grants. Preserve existing tool permissions and approval policy. Number/code entry bypasses the model; speech is present only during an accepted phone turn.",
       "operations": [
@@ -796,6 +803,19 @@
       "provider_conformance": "verified"
     },
     {
+      "callsite": "crates/augmentagent-heartbeat/src/runner.rs::read_promises",
+      "permission_profile": "text",
+      "output_contract": "Strict JSON naming at most one dated promise the owner made; anything malformed or past due records nothing.",
+      "model_tier": "fast",
+      "tier_rationale": "Short extraction from one message, run in bulk on a schedule; quality does not justify the quality tier.",
+      "conformance": [
+        "owner_message_with_a_dated_commitment_becomes_a_promise",
+        "malformed_or_past_due_reply_inserts_nothing",
+        "inbound_messages_are_never_read"
+      ],
+      "provider_conformance": "unverified"
+    },
+    {
       "callsite": "crates/augmentagent-heartbeat/src/runner.rs::heartbeat_opts",
       "permission_profile": "wiki-read",
       "output_contract": "One JSON decision object: {\"notify\": false} or {\"notify\": true, \"items\": [{\"id\": ..., \"note\": ...}]} naming known sweep candidates; anything else is recorded as an error and never delivered",
@@ -815,6 +835,19 @@
         "runner::tests::heartbeat_opts_are_read_only_fast_and_scoped_to_the_wiki",
         "runner::tests::outreach_off_system_prompt_is_the_base_contract"
       ]
+    },
+    {
+      "callsite": "crates/augmentagent-cli/src/finance_link_tool.rs::attach",
+      "permission_profile": "finance-link-mcp",
+      "output_contract": "Preserve the wrapped preset output contract; say a link is on its way, never show or ask for one.",
+      "model_tier": "preserved",
+      "tier_rationale": "Adds owner-gated request tools without changing the wrapped model.",
+      "conformance": [
+        "finance_link_tool::tests::not_registered_for_non_discord_turn",
+        "finance_link_tool::tests::request_link_output_never_contains_url_or_link_token",
+        "finance_link_tool::tests::subprocess_env_has_no_plaid_vars"
+      ],
+      "provider_conformance": "unverified"
     },
     {
       "callsite": "crates/augmentagent-cli/src/composio_auth_tool.rs::configure",

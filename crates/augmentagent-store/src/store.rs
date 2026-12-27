@@ -1665,6 +1665,14 @@ impl Store {
                 ON draft_revisions(outcome, createdAt)",
             [],
         )?;
+        // #667 — the model of a revision that is written but not yet recorded.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS draft_revision_models (\
+                 actionId TEXT PRIMARY KEY REFERENCES actions(id) ON DELETE CASCADE,\
+                 modelId  TEXT NOT NULL\
+             )",
+            [],
+        )?;
 
         // #83 — RateGovernor (per-platform rate events, halts, warmup).
         conn.execute(
@@ -1816,6 +1824,7 @@ impl Store {
         crate::ingest_jobs::migrate(conn)?;
         crm_strength::migrate(conn)?;
         crate::email_triage_retry::migrate(conn)?;
+        crate::follow_ups::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
         // migrate cleanly with `None` (run forever until manually stopped).
         if !column_exists(conn, "user_loops", "expires_at_ms")? {
@@ -2011,6 +2020,12 @@ impl Store {
                 ON proactive_signals(dedup_key, created_at_ms)",
             [],
         )?;
+        // #3677 — nothing raises these any more, so none may stay on the list.
+        conn.execute(
+            "UPDATE proactive_signals SET status = 'dismissed'
+              WHERE kind = 'stale_commitment' AND status <> 'dismissed'",
+            [],
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_proactive_signals_person \
                 ON proactive_signals(person_slug)",
@@ -2089,6 +2104,14 @@ impl Store {
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_heartbeat_promises_due \
                 ON heartbeat_promises(due_at_ms) WHERE resolved_at_ms IS NULL",
+            [],
+        )?;
+        // #3676 — owner messages already read for promises.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS heartbeat_promise_reads (\
+                 message_id TEXT PRIMARY KEY,\
+                 read_at_ms INTEGER NOT NULL\
+             )",
             [],
         )?;
 
@@ -2913,6 +2936,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_drive_accounts_active ON drive_accounts(active);",
         )?;
 
+        conn.execute_batch(crate::event_drafts::SCHEMA)?;
+
         // #1103 — structured message index. Rust-only derived data: every
         // write to `emails` (from any process, including the Node dashboard)
         // enqueues its messageId via triggers; `augmentagent-messages`
@@ -3010,10 +3035,12 @@ impl Store {
         crate::draft_context_receipts::migrate(conn)?;
         crate::owner_alerts::migrate(conn)?;
         crate::alert_schedule::migrate(conn)?;
+        crate::calendar_invitations::migrate(conn)?;
         crate::slack_contact::migrate(conn)?;
         crate::address_book::migrate(conn)?;
         // #1296 — one record per Slack message across live/poll/catch-up.
         crate::slack_ingest::migrate(conn)?;
+        crate::outbound_observer_health::migrate(conn)?;
         conn.execute_batch(include_str!("linkedin_archive.sql"))?;
 
         // #2387 — durable Gmail compose queue: a compose parked when the
@@ -3852,6 +3879,22 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// The `provider/model` that wrote the revision about to be recorded for
+    /// `action_id` (#667). [`Self::record_revision_triple`] stamps it on the
+    /// new row once; `None` forgets it, so a failed or unattributed revision
+    /// never inherits an earlier one's model.
+    pub fn note_revision_model(&self, action_id: &str, model: Option<&str>) -> StoreResult<()> {
+        self.with_conn(|c| match model {
+            Some(model) => c.execute(
+                "INSERT INTO draft_revision_models(actionId, modelId) VALUES (?1, ?2) \
+                 ON CONFLICT(actionId) DO UPDATE SET modelId = excluded.modelId",
+                params![action_id, model],
+            ),
+            None => c.execute("DELETE FROM draft_revision_models WHERE actionId = ?1", [action_id]),
+        })?;
+        Ok(())
+    }
+
     /// Persist a (draft, feedback, revised_draft) triple for action `action_id`
     /// (#37 — draft-quality feedback loop).
     ///
@@ -3918,9 +3961,12 @@ impl Store {
             "INSERT INTO draft_revisions \
                (id, actionId, iteration, draftBody, feedbackText, presetId, \
                 outcome, modelId, promptTokens, completionTokens, createdAt) \
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'pending', '', NULL, NULL, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'pending', \
+                     COALESCE((SELECT modelId FROM draft_revision_models WHERE actionId = ?2), ''), \
+                     NULL, NULL, ?6)",
             params![revised_id, action_id, revised_iter, revised_draft, feedback, now],
         )?;
+        tx.execute("DELETE FROM draft_revision_models WHERE actionId = ?1", [action_id])?;
         tx.commit()?;
         Ok(revised_id)
     }
@@ -7834,6 +7880,19 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Record `source` as where a decided action was decided, unless its own
+    /// transition already did (#2861).
+    pub fn record_decision_source(&self, action_id: &str, source: &str) -> StoreResult<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "UPDATE actions SET status_source = ?2, status_updated_at = COALESCE(status_updated_at, ?3)
+                  WHERE id = ?1 AND status_source IS NULL AND status <> 'pending'",
+                params![action_id, source, now_millis()],
+            )
+        })?;
+        Ok(())
+    }
+
     /// The surface that last resolved an action (NULL if still pending or
     /// pre-migration). Drives the Discord echo-suppression on the broadcast.
     pub fn action_status_source(
@@ -11223,6 +11282,26 @@ mod tests {
         assert_eq!(rows[1].feedback_text.as_deref(), Some("less formal please"));
         assert_eq!(rows[1].outcome, "pending");
         assert_eq!(rows[1].id, revised_id);
+    }
+
+    /// #667 — the model that wrote a revision is stored with it, and never
+    /// carried over to a later one.
+    #[test]
+    fn a_revision_is_stamped_with_the_model_that_wrote_it() {
+        let (s, _f) = fresh_store();
+        s.upsert_email(&sample_email("m1")).unwrap();
+        let action_id = s
+            .log_action("m1", None, "a@b.example.com", "s", None, Some("v0"), ActionStatus::Pending)
+            .unwrap();
+        s.note_revision_model(&action_id, Some("claude/a")).unwrap();
+        s.note_revision_model(&action_id, Some("codex/b")).unwrap();
+        s.record_revision_triple(&action_id, "v0", "shorter", "v1").unwrap();
+        s.record_revision_triple(&action_id, "v1", "warmer", "v2").unwrap();
+        s.note_revision_model(&action_id, Some("codex/b")).unwrap();
+        s.note_revision_model(&action_id, None).unwrap();
+        s.record_revision_triple(&action_id, "v2", "again", "v3").unwrap();
+        let models: Vec<_> = s.list_revisions_for_action(&action_id).unwrap().into_iter().map(|r| r.model_id).collect();
+        assert_eq!(models, ["", "codex/b", "", ""], "the first draft's model is not known here");
     }
 
     #[test]

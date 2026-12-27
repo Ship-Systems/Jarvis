@@ -26,6 +26,7 @@ pub mod cooldown;
 pub mod conversation_view;
 pub mod crm_review;
 pub mod crm_ship_leads;
+pub mod crm_breadcrumbs;
 pub mod crm_strength;
 pub mod crm_tags;
 pub mod decision;
@@ -52,9 +53,11 @@ pub mod ingest;
 pub mod mcp;
 pub mod memory_nudge;
 pub mod outbound_scrub;
+pub mod people_audit;
 pub mod prompt;
 pub mod public_net;
 pub mod safe_fetch;
+pub mod provider_budget;
 pub mod providers;
 pub mod public_report;
 pub mod reasoner;
@@ -63,6 +66,7 @@ pub mod stale_time;
 pub mod resolve;
 pub mod run_resources;
 pub mod secret_loader;
+pub mod serving;
 pub mod skills;
 pub mod state_dir;
 // #1930 — one storage authority for every writer: the CLI build gate and the
@@ -147,6 +151,8 @@ pub mod surface_turn;
 // #3406 — chat-turn context and per-call timing.
 pub mod chat_turn;
 
+pub mod page_guard;
+pub mod page_trace;
 pub mod phone_agent;
 pub mod phone_attention;
 mod phone_timing;

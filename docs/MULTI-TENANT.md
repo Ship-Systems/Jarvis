@@ -63,9 +63,32 @@ Then follow the printed checklist:
 `scripts/check-for-updates.sh` (the prod auto-updater) restarts the prod agent
 first (unchanged behavior), then additively restarts every
 `augmentagent-tenant-*.service` so tenants pick up the rebuilt binary. With
-zero tenants the loop is a no-op. Tenant units are **not** auto-registered by
-the updater (they need secrets a git push can't carry) — provisioning is always
-a deliberate operator action via `install-tenant.sh`.
+zero tenants the loop is a no-op.
+
+On macOS it does the same for running `com.nolanmak.augmentagent.tenant-<name>`
+LaunchAgents, once the prod agent has verifiably restarted. A tenant that is
+loaded but has not started yet (its credentials are missing) is left alone. On
+both systems a tenant that fails to restart is logged by name in `update.log`
+and keeps running the previous binary until it is restarted. macOS tenants run
+`~/.local/bin/augmentagent`, so make that a symlink to
+`target/release/augmentagent`: a copy stays on the old build after a restart.
+
+Tenant units are **not** auto-registered by the updater (they need secrets a
+git push can't carry) — provisioning is always a deliberate operator action via
+`install-tenant.sh`.
+
+## Resource limits: Linux and macOS
+
+| Limit | Linux (systemd) | macOS (launchd) |
+|---|---|---|
+| Memory | `MemoryHigh` / `MemoryMax`, enforced on the whole process tree by the cgroup | **none** |
+| Tasks | `TasksMax`, for the unit | `NumberOfProcesses`, counted over all of the user's processes |
+| Open files | `LimitNOFILE`, per process | `NumberOfFiles`, per process |
+
+launchd has no enforced equivalent of a cgroup memory cap, so a tenant that
+leaks memory on a Mac is not stopped before it affects the prod agent or other
+tenants. Do not run a tenant you would not trust with the whole machine's
+memory there; use a Linux host for one that needs a hard cap.
 
 ## Rollback
 

@@ -18,6 +18,7 @@ pub mod conversation_card;
 pub mod interaction;
 pub mod owner_text;
 pub mod owner_work;
+pub mod turn_queue;
 #[cfg(test)]
 mod yolo_isolation_tests;
 pub mod voice_bridge;
@@ -53,6 +54,7 @@ mod presets;
 // #1289 — outcome copy and cross-surface card sync shared with Slack.
 pub mod outcome;
 pub mod source_review;
+pub mod signable_upload;
 pub mod sync;
 // #501 — deterministic send-time parsing. Public module: the event handler's
 // select/modal arms resolve here, and `augmentagent-channel-core` re-exports
@@ -251,6 +253,8 @@ pub trait HeartbeatActionHandler: Send + Sync {
 pub enum OwnerDm {
     /// Deliver a link as a Discord link button rather than in message content.
     Link { url: String },
+    /// A plain message.
+    Text { body: String },
 }
 
 /// Post a fresh approval card to Discord. Non-blocking: returns once the
@@ -461,7 +465,7 @@ pub trait ApprovalBroker: Send + Sync {
         &self,
         notice: &source_review::SourceReviewNotice,
     ) -> Result<(), ApprovalError> {
-        self.post_digest(source_review::TITLE, &notice.text()).await
+        self.post_digest(notice.title(), &notice.text()).await
     }
 }
 

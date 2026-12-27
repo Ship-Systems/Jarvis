@@ -878,6 +878,7 @@ mod tests {
 
     #[tokio::test]
     async fn mock_only_gate_skips_reads_without_live_optin() {
+        let _env = crate::test_env::test_env_lock();
         // No AUGMENTAGENT_TWITTER_BASE_URL, no allow_live → mock-only.
         // (validate() must NOT construct a client / hit the network.)
         std::env::remove_var("AUGMENTAGENT_TWITTER_BASE_URL");
@@ -900,6 +901,7 @@ mod tests {
 
     #[tokio::test]
     async fn mock_only_report_carries_session_age_fingerprint() {
+        let _env = crate::test_env::test_env_lock();
         let mut a = auth();
         a.harvested_at_ms = now_millis() - 90 * 24 * 60 * 60 * 1000;
         std::env::remove_var("AUGMENTAGENT_TWITTER_BASE_URL");

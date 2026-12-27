@@ -137,3 +137,12 @@ fn limitation_an_unknown_recognizer_function_is_not_detected() {
         Vec::<String>::new()
     );
 }
+
+/// #2134 — every `!autoship` form the parser takes is listed in the help.
+#[test]
+fn autoship_help_lists_readopt_and_delivery() {
+    let autoship = OWNER_COMMANDS.iter().find(|c| c.name == "autoship").unwrap();
+    for form in ["cancel --workflow ID", "readopt <issue or PR URL> --reason TEXT", "delivery retry|rebind --workflow ID"] {
+        assert!(autoship.usage.contains(form), "help misses `{form}`: {}", autoship.usage);
+    }
+}

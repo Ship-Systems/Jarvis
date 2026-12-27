@@ -37,6 +37,15 @@ impl Store {
         })
     }
 
+    /// Give a taken message back: it waits behind a running turn, and only the
+    /// process that starts its turn takes it (#390).
+    pub fn discord_release_message(&self, message_id: u64) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM discord_message_receipts WHERE message_id = ?1", [message_id.to_string()])
+                .map(|_| ())
+        })
+    }
+
     pub fn discord_message_taken(&self, message_id: u64) -> StoreResult<bool> {
         self.with_conn(|conn| {
             conn.query_row(

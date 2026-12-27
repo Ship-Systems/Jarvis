@@ -1,6 +1,7 @@
 //! Evidence-backed urgency classification. Sender emphasis alone is not urgency.
 use augmentagent_store::{
     alert_schedule::AlertDetails,
+    alert_stats::{source_prefix, AssessmentOutcome, DeclineReason},
     owner_alerts::{NewOwnerAlert, Urgency},
     Email, Store,
 };
@@ -165,6 +166,10 @@ pub fn persist_assessment_for_source(
     wiki: Option<&std::path::Path>,
     now: i64,
 ) -> anyhow::Result<Option<String>> {
+    let origin = match source {
+        Some(source) => source_prefix(source.id).unwrap_or("other"),
+        None => "gmail",
+    };
     let blob = augmentagent_channel_core::decision::extract_json_blob(raw)
         .ok_or_else(|| anyhow::anyhow!("missing triage JSON"))?;
     let value: serde_json::Value = serde_json::from_str(&blob)?;
@@ -177,13 +182,16 @@ pub fn persist_assessment_for_source(
                 ),
             "missing alert assessment or valid triage decision"
         );
-        store.mark_owner_alert_assessed(&email.message_id, now)?;
+        store.record_owner_alert_assessment(&email.message_id, origin,
+            AssessmentOutcome::Declined(DeclineReason::NoRequest), now)?;
         return Ok(None);
     };
     let a: Assessment = serde_json::from_value(value.clone())?;
     let (meetings, priority) = context_with_wiki(store, email, wiki, now)?;
     let zone = timezone();
-    let mut plan = assess(email, &a, &meetings, priority, &zone, now)?;
+    let assessed = assess_or_reason(email, &a, &meetings, priority, now)?;
+    let mut declined = assessed.as_ref().err().copied().unwrap_or(DeclineReason::NoRequest);
+    let mut plan = assessed.ok();
     if crate::owner_alert_gate::enabled() {
         let catalog = crate::owner_alert_gate::Catalog::load(wiki)?;
         let gate = crate::owner_alert_gate::classify(
@@ -193,7 +201,10 @@ pub fn persist_assessment_for_source(
             &catalog,
         );
         match &gate {
-            crate::owner_alert_gate::Gate::Muted => plan = None,
+            crate::owner_alert_gate::Gate::Muted => {
+                plan = None;
+                declined = DeclineReason::MutedSender;
+            }
             crate::owner_alert_gate::Gate::Relationship { line, .. } => {
                 if let Some(p) = plan.as_mut() {
                     p.evidence.push_str(&format!("\n{line}"));
@@ -216,7 +227,8 @@ pub fn persist_assessment_for_source(
     let id = plan
         .map(|p| p.persist(store, email, source, &zone, now, delay))
         .transpose()?;
-    store.mark_owner_alert_assessed(&email.message_id, now)?;
+    let outcome = if id.is_some() { AssessmentOutcome::Alerted } else { AssessmentOutcome::Declined(declined) };
+    store.record_owner_alert_assessment(&email.message_id, origin, outcome, now)?;
     Ok(id)
 }
 
@@ -278,12 +290,25 @@ pub fn assess(
     _timezone: &str,
     now: i64,
 ) -> anyhow::Result<Option<AlertPlan>> {
-    if priority == Some(Urgency::Routine)
-        || a.action.trim().len() < 8
+    Ok(assess_or_reason(email, a, meetings, priority, now)?.ok())
+}
+
+/// [`assess`], keeping why nothing was planned for `imessage alerts stats`.
+fn assess_or_reason(
+    email: &Email,
+    a: &Assessment,
+    meetings: &[MeetingContext],
+    priority: Option<Urgency>,
+    now: i64,
+) -> anyhow::Result<Result<AlertPlan, DeclineReason>> {
+    if priority == Some(Urgency::Routine) {
+        return Ok(Err(DeclineReason::MutedSender));
+    }
+    if a.action.trim().len() < 8
         || a.reason.trim().is_empty()
         || !supported(&email.body, &a.request_evidence)
     {
-        return Ok(None);
+        return Ok(Err(DeclineReason::UnsupportedEvidence));
     }
     let sender = crate::gmail::extract_bare_email(&email.from).to_lowercase();
     let meeting = meetings.iter().find(|m| {
@@ -309,14 +334,14 @@ pub fn assess(
         };
     let due = explicit_due.or_else(|| meeting.map(|m| m.start_ms));
     if due.is_some_and(|d| d <= now) {
-        return Ok(None);
+        return Ok(Err(DeclineReason::DeadlinePassed));
     }
     let consequential = supported(&email.body, &a.consequence_evidence);
     if priority.is_none()
         && due.is_none()
         && !(consequential && matches!(a.urgency.as_str(), "high" | "critical"))
     {
-        return Ok(None);
+        return Ok(Err(DeclineReason::NotUrgent));
     }
     let urgency = priority.unwrap_or_else(|| {
         if due.is_some_and(|d| d - now <= 3_600_000) || (a.urgency == "critical" && consequential) {
@@ -325,7 +350,7 @@ pub fn assess(
             Urgency::High
         }
     });
-    Ok(Some(AlertPlan {
+    Ok(Ok(AlertPlan {
         action: a.action.chars().take(400).collect(),
         reason: a.reason.chars().take(400).collect(),
         evidence: a.request_evidence.clone(),

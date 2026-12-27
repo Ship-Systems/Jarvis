@@ -95,12 +95,39 @@ COMMAND_TIMEOUT_DEFAULT = 120
 COMMAND_TIMEOUT_MAX = 900
 
 
-def process_start_time(pid):
-    """Kernel start time (clock ticks since boot) of pid, or None if it is gone.
+def darwin_process_record(pid):
+    """(exists, start) for pid from libproc; exists is None when unknown (#1252).
 
+    start is microseconds since the epoch as a decimal string, much finer than
+    `ps -o lstart`. A zombie reads as gone, like on Linux. Another user's
+    process is refused by the kernel and stays unknown.
+    """
+    import ctypes
+    import errno
+    # struct proc_bsdinfo is 136 bytes and ends with u64 start seconds and
+    # microseconds.
+    record = ctypes.create_string_buffer(136)
+    try:
+        libproc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+        ctypes.set_errno(0)
+        size = libproc.proc_pidinfo(ctypes.c_int(pid), 3, ctypes.c_uint64(0), record, len(record))
+    except (OSError, AttributeError):
+        return None, None
+    if size != len(record):
+        return (False if ctypes.get_errno() == errno.ESRCH else None), None
+    seconds, micros = (int.from_bytes(record.raw[at:at + 8], sys.byteorder) for at in (120, 128))
+    return True, str(seconds * 1_000_000 + micros)
+
+
+def process_start_time(pid):
+    """Kernel start time of pid, or None if it is gone or unreadable.
+
+    Clock ticks since boot on Linux, microseconds since the epoch on macOS.
     Paired with the pid it identifies one process: pids are reused, start
     times of a reused pid differ.
     """
+    if sys.platform == 'darwin':
+        return darwin_process_record(pid)[1]
     try:
         stat_line = Path(f'/proc/{pid}/stat').read_text()
     except OSError:
@@ -111,7 +138,8 @@ def process_start_time(pid):
 def proc_is_own_namespace():
     """Whether /proc describes this process's pid namespace (#2799).
 
-    Without it a live owner could look exited, so nothing is reclaimed.
+    Without it a live owner could look exited, so nothing is reclaimed. Always
+    false on macOS, where session_in_use has no /proc to inspect.
     """
     try:
         return os.readlink('/proc/self') == str(os.getpid())
@@ -125,6 +153,9 @@ def process_gone(pid, start_time):
     A reused pid (different start time) or a zombie is gone. An unreadable
     entry is unknown, never gone.
     """
+    if sys.platform == 'darwin':
+        exists, start = darwin_process_record(pid)
+        return exists is False or (exists is True and start != start_time)
     try:
         stat_line = Path(f'/proc/{pid}/stat').read_text()
     except (FileNotFoundError, ProcessLookupError):

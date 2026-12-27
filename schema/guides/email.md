@@ -129,6 +129,14 @@ When the user names a future send time — "email X tomorrow at 9am", "reply Fri
 - If a scheduled send already exists for the same recipient + subject, `compose` refuses — tell the user about the existing schedule (its Discord notice has Send Now / Back to queue / Cancel) instead of forcing `--allow-duplicate`.
 - In your chat reply, confirm the armed time explicitly ("card posted — on Approve it sends tomorrow at 9:00 AM"), because approval and sending now happen at different moments.
 
+### Find a draft
+
+```
+augmentagent gmail list-drafts --account me@example.com
+```
+
+Prints each saved draft with its `draftId`. Use it to find a draft before updating or sending it, and to check whether a `compose` that timed out saved one before you retry.
+
 ### Update an existing draft
 
 ```
