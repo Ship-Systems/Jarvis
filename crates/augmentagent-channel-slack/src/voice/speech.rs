@@ -2,7 +2,7 @@
 //! traits, with the provider fallback rule of the Discord voice sidecar.
 //!
 //! The streaming Deepgram/ElevenLabs clients live only in the TypeScript
-//! sidecar (`sidecars/discord-voice/src/{stt,tts}.ts`), bound to a live
+//! sidecar (removed in #1496), bound to a live
 //! Discord session over private IPC; there is no Rust client and no
 //! request/response call for a recorded clip. This module is therefore the
 //! smallest shared Rust seam rather than a second provider stack:

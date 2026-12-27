@@ -2,7 +2,7 @@ name: Rust suites
 
 # One workflow for the Rust feature suites that used to run as separate
 # workflows (approval history, finance, heartbeat, LinkedIn, phone, WhatsApp
-# sidecar, Discord voice, Code Mode, model router adapters, Apple Notes,
+# sidecar, Code Mode, model router adapters, Apple Notes,
 # WhatsApp history, PDF generation). Each of those compiled the same
 # workspace crates (augmentagent-cli above all) on its own runner, and
 # together they queued ~16 Rust jobs per push against the hosted

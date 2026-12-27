@@ -9,6 +9,7 @@ pub mod autonomy;
 // #1289 — durable approval-card pointers per surface.
 pub mod email_guards;
 mod email_triage_retry;
+pub mod event_drafts;
 pub mod conversation_context;
 pub mod draft_context_receipts;
 pub mod approval_cards;

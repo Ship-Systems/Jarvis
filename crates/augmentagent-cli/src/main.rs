@@ -10,6 +10,7 @@ mod team_coverage;
 mod owner_reply_sweep;
 mod linkedin_archive;
 mod disk_pressure;
+mod disk_scan;
 mod digest_coverage;
 mod autoship_worktree_cleanup;
 mod document_signing;
@@ -21,6 +22,7 @@ mod test_env;
 mod provider_migration_tests;
 mod owner_reply_check;
 mod model_tool;
+mod event_draft;
 mod yolo_command;
 mod yolo_turn;
 mod full_mode_turn;
@@ -1380,6 +1382,14 @@ enum DiskOp {
         /// Idle days an artifact needs before a `--cap-mb` trim takes it.
         #[arg(long, requires = "cap_mb")]
         stale_days: Option<f64>,
+    },
+    /// Measure what fills the disk: bytes per owned path, and paths nothing
+    /// owns that grew by 500 MiB or more since the last scan (#3495). Writes
+    /// `disk-scan.json` in the state dir and removes nothing.
+    Scan {
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Free space on every filesystem that holds build output or state
     /// (#1409), one line per mount, with what lives there.
@@ -2964,6 +2974,14 @@ enum GmailOp {
         /// Must be between 2 minutes and 60 days out.
         #[arg(long)]
         send_at: Option<String>,
+        /// #1374 — hold this email until the event card with this action id is
+        /// decided, then post its card with the event's real Meet link in
+        /// place of `{{meet_link}}`. Needs AUGMENTAGENT_DRAFT_MEET_LINK=1.
+        #[arg(long, requires = "body_without_link", conflicts_with_all = ["attach", "send_at"])]
+        after_event: Option<String>,
+        /// The body to use when that event is skipped, fails or has no link.
+        #[arg(long, requires = "after_event")]
+        body_without_link: Option<String>,
     },
     /// Replace an existing draft's content. Composio has no update-in-place
     /// tool (#382), so this creates a replacement draft and deletes the old
@@ -3584,6 +3602,20 @@ enum WikiOp {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Report which `people/` pages are not people (#3050). Dry run only.
+    ///
+    /// Proposes organizations to move, one-way senders to deprecate and pages
+    /// named only by a number. A page is kept when the owner ever wrote to
+    /// them, or when there is any doubt. Prints counts; the names go to
+    /// `--out`, a new private file outside the wiki.
+    PeopleAudit {
+        /// Where to write the page list. It must not exist yet.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write the list as JSON instead of Markdown.
+        #[arg(long, requires = "out")]
+        json: bool,
+    },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// navigator with separate catalogs for the core wiki directories.
     Index {
@@ -4184,6 +4216,7 @@ async fn main() -> Result<()> {
                 },
                 &mut std::io::stdout().lock(),
             ),
+            DiskOp::Scan { json } => disk_scan::run(&repo_root, *json, &mut std::io::stdout().lock()),
             DiskOp::Status { json, unmanaged } => {
                 disk::run_status(&repo_root, *json, *unmanaged, &mut std::io::stdout().lock())
             }
@@ -5614,6 +5647,7 @@ async fn main() -> Result<()> {
                 // classifier version (and anything never classified) once per
                 // start, off the async runtime; resumable because it selects
                 // only stale rows. Also prunes 90-day-old link provenance.
+                event_draft::spawn(Arc::clone(&store));
                 {
                     let sweep_store = Arc::clone(&store);
                     tokio::task::spawn_blocking(move || {
@@ -5743,6 +5777,7 @@ async fn main() -> Result<()> {
             }
             WikiOp::Jobs { retry, limit } => ingest_jobs_cmd::run(&store, *retry, *limit),
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
+            WikiOp::PeopleAudit { out, json } => run_wiki_people_audit(&cli, &store, out.as_deref(), *json),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Recall { .. } => unreachable!("handled before database initialization"),
@@ -5825,7 +5860,21 @@ async fn main() -> Result<()> {
                 account, to, cc, bcc, subject, body, body_file, thread_id, json,
                 post, allow_duplicate, attach, reply_to_message_id, reply_to_from,
                 reply_to_subject, reply_to_body, reply_to_body_file, send_at,
+                after_event, body_without_link,
             } => {
+                if let Some(event) = after_event {
+                    let request = event_draft::Request {
+                        account: account.clone(), to: to.clone(), cc: cc.clone(), bcc: bcc.clone(), subject: subject.clone(),
+                        body: read_body(body.clone(), body_file.clone())?,
+                        body_without_link: body_without_link.clone().unwrap_or_default(),
+                        thread_id: thread_id.clone(), reply_to_message_id: reply_to_message_id.clone(),
+                        reply_to_from: reply_to_from.clone(), reply_to_subject: reply_to_subject.clone(),
+                        reply_to_body: read_optional_body(reply_to_body.clone(), reply_to_body_file.clone())?,
+                    };
+                    event_draft::save(&store, event_draft::enabled(), event, &request)?;
+                    println!("the email card will be posted after event card {event} is decided");
+                    return Ok(());
+                }
                 run_gmail_compose(
                     store,
                     account.clone(),
@@ -11451,6 +11500,59 @@ fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<(
     Ok(())
 }
 
+fn run_wiki_people_audit(cli: &Cli, store: &Store, out: Option<&Path>, json: bool) -> Result<()> {
+    let wiki_root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki people-audit")?;
+    let report = augmentagent_channel_core::people_audit::audit(store, &wiki_root)?;
+    if let Some(out) = out {
+        let body = if json { serde_json::to_string_pretty(&report)? } else { report.markdown() };
+        write_private_report(&wiki_root, out, &body)?;
+    }
+    println!("{}", report.summary());
+    Ok(())
+}
+
+/// A new 0600 file outside the wiki, which is synced to a remote.
+fn write_private_report(wiki_root: &Path, out: &Path, body: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = parent.canonicalize().with_context(|| format!("no directory {}", parent.display()))?;
+    anyhow::ensure!(!parent.starts_with(wiki_root.canonicalize()?), "write the report outside the wiki: it lists names and the wiki is synced");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .with_context(|| format!("create {}", out.display()))?;
+    file.write_all(body.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod people_audit_command_tests {
+    use super::*;
+
+    #[test]
+    fn the_report_file_is_new_private_and_outside_the_wiki() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path().join("wiki");
+        std::fs::create_dir_all(wiki.join("people")).unwrap();
+        assert!(write_private_report(&wiki, &wiki.join("people/report.md"), "x").is_err());
+        let out = dir.path().join("report.md");
+        write_private_report(&wiki, &out, "x").unwrap();
+        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(write_private_report(&wiki, &out, "y").is_err(), "never overwrites");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "x");
+    }
+
+    #[test]
+    fn json_needs_a_file_so_names_are_never_printed() {
+        assert!(Cli::try_parse_from(["augmentagent", "wiki", "people-audit"]).is_ok());
+        assert!(Cli::try_parse_from(["augmentagent", "wiki", "people-audit", "--json"]).is_err());
+    }
+}
+
 fn run_wiki_index(cli: &Cli, store: Arc<Store>, rebuild: bool) -> Result<()> {
     let wiki_root = cli
         .wiki_dir
@@ -13364,6 +13466,9 @@ impl QueryHandler for WikiQuerier {
         let question = approval_context::inject(self.conversation_store.as_deref(), history_allowed, question)?;
         let question = question.as_str();
         let mut opts = ask_opts(self.wiki_root.clone(), self.repo_root.clone());
+        if let Some(note) = event_draft::prompt_note() {
+            opts.system_prompt.push_str(note);
+        }
         if history_allowed {
             if let Some(store)=self.conversation_store.as_ref() {
                 let db=store.db_path();
@@ -18716,34 +18821,12 @@ fn format_local_send_time(at_ms: i64) -> String {
     augmentagent_approval_discord::timeparse::format_local_send_time(at_ms)
 }
 
-/// launchd gives macOS agents no `XDG_RUNTIME_DIR`, so there voice falls back
-/// to the owner-private runtime dir the other macOS sidecars already share
-/// (`scripts/install-sidecar.py`). Linux keeps erroring without a runtime dir.
-fn resolve_discord_voice_socket(
-    enabled: bool,
-    explicit: Option<std::ffi::OsString>,
-    runtime: Option<std::ffi::OsString>,
-    os: &str,
-) -> Result<Option<PathBuf>> {
-    if !enabled { return Ok(None); }
-    let path = explicit.filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| runtime.filter(|value| !value.is_empty())
-            .map(|value| PathBuf::from(value).join("augmentagent/discord-voice.sock")))
-        .or_else(|| (os == "macos").then(|| {
-            // SAFETY: getuid(2) cannot fail and has no preconditions.
-            let uid = unsafe { libc::getuid() };
-            PathBuf::from(format!("/tmp/augmentagent-{uid}/discord-voice.sock"))
-        }))
-        .context("Discord voice needs AUGMENTAGENT_DISCORD_VOICE_SOCKET or XDG_RUNTIME_DIR")?;
-    anyhow::ensure!(path.is_absolute(), "Discord voice socket path must be absolute");
-    // `sun_path` is a fixed-size buffer, so an over-long path would otherwise
-    // surface much later as an opaque connect failure.
-    let limit = if os == "macos" { 104 } else { 108 };
-    anyhow::ensure!(path.as_os_str().len() < limit,
-        "Discord voice socket path must be under {limit} bytes on {os}: {} bytes",
-        path.as_os_str().len());
-    Ok(Some(path))
+/// #1496: phone calls replaced the Discord voice sidecar. The flag still turns
+/// on native sessions per Discord channel, so it is not an error.
+fn retired_discord_voice_notice(flag: Option<&str>) -> Option<&'static str> {
+    (flag == Some("1")).then_some(
+        "Discord voice was removed; ask Jarvis to call you to talk by phone (docs/phone/implementation.md). AUGMENTAGENT_DISCORD_VOICE_ENABLED now only keeps native sessions per channel",
+    )
 }
 
 async fn build_broker(
@@ -19013,10 +19096,9 @@ async fn start_discord_broker(
         .ok()
         .and_then(|s| s.parse().ok());
 
-    let voice_enabled = std::env::var("AUGMENTAGENT_DISCORD_VOICE_ENABLED").as_deref() == Ok("1");
-    let voice_socket_path = resolve_discord_voice_socket(voice_enabled,
-        std::env::var_os("AUGMENTAGENT_DISCORD_VOICE_SOCKET"), std::env::var_os("XDG_RUNTIME_DIR"),
-        std::env::consts::OS)?;
+    if let Some(notice) = retired_discord_voice_notice(std::env::var("AUGMENTAGENT_DISCORD_VOICE_ENABLED").ok().as_deref()) {
+        warn!("{notice}");
+    }
 
     let query_handler=shared_query;
     // #428 — `!journal` write-back bridge. Present iff SHADOWNOTE_* config
@@ -19041,7 +19123,7 @@ async fn start_discord_broker(
         loop_parser,
         wiki_root: cli.wiki_dir.clone(),
         journal_ops,
-        voice_socket_path,
+        voice_socket_path: None,
         interrupted_turns,
         conversations,
     })

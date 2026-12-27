@@ -371,7 +371,7 @@ fn read_state(path: &Path) -> AlertState {
     }
 }
 
-fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -442,6 +442,8 @@ where
     }
 
     let generated_at = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(chrono::Utc::now);
+    // Hourly, from the prune pass; missing or unreadable means none yet.
+    let scan = crate::disk_scan::read(dir);
     let status = serde_json::json!({
         "schema": 1,
         "generated_at": generated_at.to_rfc3339(),
@@ -451,14 +453,14 @@ where
         "autoship_intake_paused": paused,
         "swap": swap,
         "memory_offenders": offenders,
-        // Filled by later stages (#3494-#3497); present so readers need no
-        // version check.
+        // The first three are filled by later stages (#3494-#3497); present so
+        // readers need no version check.
         "reaped_sessions": [],
         "prune_steps": [],
         "registry_skips": [],
-        "top_consumers": [],
-        "unowned_growth": [],
-        "disk_scan_at": null,
+        "top_consumers": scan.as_ref().map(|s| s.top_consumers.as_slice()).unwrap_or_default(),
+        "unowned_growth": scan.as_ref().map(|s| s.unowned_growth.as_slice()).unwrap_or_default(),
+        "disk_scan_at": scan.as_ref().map(|s| s.at.as_str()),
     });
     let status_error = write_atomic(&dir.join(STATUS_FILE), &serde_json::to_string_pretty(&status).expect("status serializes"))
         .err()
@@ -756,6 +758,31 @@ mod tests {
 
     fn harness() -> (tempfile::TempDir, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         (tempfile::tempdir().unwrap(), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))
+    }
+
+    #[tokio::test]
+    async fn a_tick_copies_the_last_disk_scan_into_the_status() {
+        let (dir, _) = harness();
+        let status = || async {
+            tick(dir.path(), vec![vol("/", Role::Governed, 90.0)], None, vec![], 0, |_| async { true }, || {}).await;
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(dir.path().join(STATUS_FILE)).unwrap()).unwrap()
+        };
+        let none = status().await;
+        assert!(none["disk_scan_at"].is_null());
+        assert_eq!(none["unowned_growth"], serde_json::json!([]));
+
+        let growth = serde_json::json!([{"path": "/home/u/big", "bytes": 2, "delta": 1, "kind": "growth"}]);
+        let consumers = serde_json::json!([{"entry": "tool-caches", "path": "/home/u/.cache/x", "bytes": 3}]);
+        std::fs::write(
+            dir.path().join(crate::disk_scan::FILE),
+            serde_json::json!({"schema": 1, "at": "2026-12-27T00:00:00Z", "complete": true, "top_consumers": consumers, "unowned_growth": growth, "baseline": {}}).to_string(),
+        )
+        .unwrap();
+        let read = status().await;
+        assert_eq!(read["disk_scan_at"], "2026-12-27T00:00:00Z");
+        assert_eq!(read["unowned_growth"], growth);
+        assert_eq!(read["top_consumers"], consumers);
+        assert!(read.get("baseline").is_none(), "the baseline stays in the scan file");
     }
 
     #[tokio::test]

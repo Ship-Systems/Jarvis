@@ -62,6 +62,7 @@ per commit, because Linux runners are not the bottleneck.
 | `model-router.yml` | `installer-macos` (`installer (macos-latest)`) | 5 min | PR (installer paths, see `mac-paths`) and main (paths), nightly 09:23 UTC | job | `installer`, `mac-paths` |
 | `computer-use.yml` | `browser-macos` (`browser (macos-latest)`) | 15 min | PR (paths) only | job | `browser` |
 | `rust-cache.yml` | `warm (macos-latest)` | 90 min | main, nightly 07:23 UTC, dispatch | workflow (already batched) | nothing |
+| `full-suite.yml` | `full-suite (macos-latest)` | 120 min | nightly 09:23 UTC, dispatch | job | nothing |
 
 Before this change the last four validation jobs were the `macos-latest`
 entry of a matrix shared with Linux, every job started as soon as its run
@@ -177,6 +178,15 @@ file outside these paths, add the path to the filter.
 `macos.yml` keeps its nightly run. `dashboard-sessions.yml` and
 `model-router.yml` gain one. See "Where the goals
 are not met" for why they need it.
+
+### The full suite
+
+`full-suite.yml` runs every Rust, Python and shell test on macOS and Linux and
+uploads `summary.md`, which names the failed tests. It only reports. It is not
+a required check, and no pull request, merge group or push starts it. It runs
+nightly and by hand instead of on pushes to main, because a two-hour job on
+every batch would hold one of the five macOS runners almost all day. A test
+that no selected suite covers can therefore be red on main for up to a day.
 
 ## Which run covered a commit
 

@@ -52,6 +52,7 @@ pub mod ingest;
 pub mod mcp;
 pub mod memory_nudge;
 pub mod outbound_scrub;
+pub mod people_audit;
 pub mod prompt;
 pub mod public_net;
 pub mod safe_fetch;
