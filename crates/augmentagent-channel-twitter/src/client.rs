@@ -591,6 +591,7 @@ mod tests {
 
     #[tokio::test]
     async fn query_id_resolution_chain() {
+        let _env = crate::test_env::test_env_lock();
         let (store, _f) = tmp_store();
         let api = Arc::new(StubApi::ok());
         let c = CreateTweetClient::new(api, store.clone(), true);
@@ -612,23 +613,13 @@ mod tests {
     // Issue #32 — arming-gate tests.
     // -----------------------------------------------------------------------
 
-    /// Cargo runs `#[test]` fns concurrently per-process; the arming env var
-    /// is process-global so any test that reads or mutates it must hold this
-    /// guard for the duration to avoid races with peers. Poisoned-lock
-    /// recovery: another test panicking inside the section doesn't make a
-    /// later one falsely pass on a leaked env.
-    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
     /// Armed=true (sqlite `config` row written by the CLI's `arm` verb) ⇒
     /// the live path runs end-to-end: the stub API records the call and the
     /// quota log advances. Mirrors `live_send_posts_and_burns_quota` but
     /// states the arming dependency explicitly.
     #[tokio::test]
     async fn armed_via_sqlite_runs_live_send() {
-        let _g = env_lock();
+        let _env = crate::test_env::test_env_lock();
         let (store, _f) = tmp_store();
         arm_twitter(&store);
         // Belt-and-suspenders: env unset so the sqlite branch is what's
@@ -650,7 +641,7 @@ mod tests {
     /// shape so the main.rs publisher routes it to `PublishOutcome::DryRun`.
     #[tokio::test]
     async fn disarmed_skips_live_send_and_does_not_burn_quota() {
-        let _g = env_lock();
+        let _env = crate::test_env::test_env_lock();
         let (store, _f) = tmp_store();
         std::env::remove_var(ARMED_ENV_KEY);
         assert!(!twitter_armed(&store), "fresh store must not be armed");
@@ -675,7 +666,7 @@ mod tests {
     /// config row. Sqlite still wins on conflict — verified separately below.
     #[tokio::test]
     async fn armed_via_env_var_when_sqlite_row_missing() {
-        let _g = env_lock();
+        let _env = crate::test_env::test_env_lock();
         let (store, _f) = tmp_store();
         std::env::set_var(ARMED_ENV_KEY, "true");
         // No sqlite row in the fresh store.
@@ -690,7 +681,7 @@ mod tests {
     /// dashboard (`src/dashboard.ts:78`).
     #[tokio::test]
     async fn sqlite_disarm_overrides_env_arm() {
-        let _g = env_lock();
+        let _env = crate::test_env::test_env_lock();
         let (store, _f) = tmp_store();
         // Write `twitter_real_enabled = false` directly.
         store
