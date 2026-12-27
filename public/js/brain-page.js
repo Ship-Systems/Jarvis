@@ -217,11 +217,46 @@
     }).join("");
   }
 
+  // --- history and sources of the selected page, fetched when a section is opened (#3646) ---
+
+  var detailId = null;
+  function moreSections() {
+    return [["history", "History"], ["sources", "Sources"]].map(function (s) {
+      return '<details class="brain-more" data-section="' + s[0] + '"><summary>' + s[1] + "</summary><div data-body></div></details>";
+    }).join("");
+  }
+
+  function pageUrl(kind, id, version) {
+    // Node ids may leave out the extension; the server wants the file.
+    return "/web/brain/page/" + kind + "?id=" + encodeURIComponent(/\.md$/.test(id) ? id : id + ".md") + (version ? "&version=" + encodeURIComponent(version) : "");
+  }
+
+  // `toggle` does not bubble, so listen in the capture phase.
+  detailEl.addEventListener("toggle", function (e) {
+    var d = e.target, body = d.open && d.querySelector("[data-body]");
+    if (!body || d.dataset.loaded) return;
+    d.dataset.loaded = "1";
+    body.textContent = "Loading…";
+    var url = pageUrl(d.dataset.version ? "diff" : d.dataset.section, detailId, d.dataset.version);
+    fetch(url, { credentials: "same-origin" })
+      .then(function (r) {
+        if (!r.ok) throw new Error(r.status === 401 ? "Sign in again to see this." : "Could not load this.");
+        return r.text();
+      })
+      .then(function (html) { body.innerHTML = html; }) // escaped by the server
+      .catch(function (err) { body.textContent = err.message; delete d.dataset.loaded; });
+  }, true);
+
   function renderDetail() {
     var n = GS.selId ? state.byId.get(GS.selId) : null;
-    if (!n) { detailEl.hidden = true; detailEl.innerHTML = ""; return; }
+    if (!n) { detailEl.hidden = true; detailEl.innerHTML = ""; detailId = null; return; }
     var href = nodeHref(n.id, n.kind);
-    detailEl.innerHTML = '<div class="brain-detail-head"><h2>' + esc(n.title || n.id) + "</h2>" +
+    // The card redraws on every touch; the sections below it only when another page is selected.
+    if (detailId !== n.id) {
+      detailId = n.id;
+      detailEl.innerHTML = '<div id="brain-detail-card"></div>' + (n.kind === "page" ? moreSections() : "");
+    }
+    byId("brain-detail-card").innerHTML = '<div class="brain-detail-head"><h2>' + esc(n.title || n.id) + "</h2>" +
       (href ? '<a class="j-btn-text j-btn-solid" href="' + esc(href) + '">Open</a>' : "") + "</div><dl>" +
       cardRows(n, state.touches.get(n.id), Date.now(), cfg).map(function (r) { return "<dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd>"; }).join("") + "</dl>";
     detailEl.hidden = false;
