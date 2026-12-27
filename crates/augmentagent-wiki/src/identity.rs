@@ -292,7 +292,8 @@ impl IdentityIndex {
                     && matches!(fm.kind.as_deref(), None | Some("person")) => {
                     let household = fm.household.iter().map(|s| page_slug(s)).collect();
                     let keys = fm.identities.keys();
-                    let has_name_field = name_field(&fm).is_some();
+                    let has_name_field =
+                        matches!(&fm.name, Some(Value::String(s)) if !s.trim().is_empty());
                     people.push(PersonPage {
                         slug, path, identities: fm.identities, close: fm.close,
                         do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, has_name_field, keys,
@@ -416,12 +417,11 @@ fn page_slug(raw: &str) -> String {
 fn parse_front_matter(path: &Path) -> anyhow::Result<(FrontMatter, Option<String>)> {
     let raw = fs::read_to_string(path)?;
     let fm = front_matter(path, &raw)?;
-    let name = name_field(&fm).map(str::to_string).or_else(|| first_heading(&raw));
+    let name = match &fm.name {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => first_heading(&raw),
+    };
     Ok((fm, name))
-}
-
-fn name_field(fm: &FrontMatter) -> Option<&str> {
-    fm.name.as_ref()?.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// The first `# ` heading of a page, trimmed.
