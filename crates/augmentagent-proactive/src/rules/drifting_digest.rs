@@ -83,7 +83,7 @@ pub fn render_digest(entries: &[DigestEntry]) -> String {
             format!(" [{}]", e.tags.join(", "))
         };
         s.push_str(&format!(
-            "\n**{}**{} - strength {:.0}, {}d since last contact (`people/{}.md`)\n> {}\n",
+            "\n**{}**{} - strength {:.0}, {}d since you last heard from or met them (`people/{}.md`)\n> {}\n",
             e.name, tags, e.strength, e.days, e.slug, e.opener
         ));
     }
@@ -192,6 +192,8 @@ mod tests {
         assert!(!sig.detail.contains("romantic"), "{}", sig.detail);
         assert!(sig.detail.contains("How's trail running going?"));
         assert!(sig.detail.contains("Nothing has been sent"));
+        // The figure ignores what the owner wrote, so it says so (#3662).
+        assert!(sig.detail.contains("50d since you last heard from or met them"), "{}", sig.detail);
     }
 
     #[test]
