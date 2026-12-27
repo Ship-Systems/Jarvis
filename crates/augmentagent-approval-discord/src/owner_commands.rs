@@ -246,6 +246,18 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
         plain: PlainText::Sigil,
     },
+    // Discord answers this through `owner_text_command`, with `/search`.
+    OwnerCommand {
+        name: "text",
+        aliases: &["imessage"],
+        usage: "text <person or number>: <message>",
+        description: "Card a new iMessage for approval. Nothing is sent until you approve it. \
+             On Discord, `compose` asks which app you mean.",
+        discord: &["text"],
+        slack: SlackMapping::Blocked { issue: 1639, reason: "`text` is only on Discord; on Slack ask in a sentence, or use `compose` for a Slack message." },
+        whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
+        plain: PlainText::Sigil,
+    },
     OwnerCommand {
         name: "approvals",
         aliases: &[],
