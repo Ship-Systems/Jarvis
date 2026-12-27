@@ -26,6 +26,8 @@ use augmentagent_channel_core::code_mode::{
     self, handle_code_mode_failure, manifest_v1, report_classic_fallback, DefaultDispatcher,
     DraftOutcome, FailureCtx, FailureStage, GhCliIssueRunner, GhIssueRunner, MessageContext,
 };
+use augmentagent_channel_core::dm_alert;
+use augmentagent_channel_email::dm_assessment;
 use augmentagent_channel_core::decision::{parse as parse_decision, DecisionKind};
 use augmentagent_channel_core::ingest::{spawn_ingest, IngestTrigger};
 use augmentagent_channel_core::prompt::{
@@ -34,7 +36,7 @@ use augmentagent_channel_core::prompt::{
 use augmentagent_channel_core::reasoner::{draft_opts, triage_opts};
 use augmentagent_channel_core::trigger::{InboundSource, WorkItem};
 use augmentagent_channel_core::{HaltReason, Platform, RateGovernor, Reasoner, ReasonerOpts};
-use augmentagent_store::{ActionStatus, Store, TriageResult, NUDGE_INTERVAL_MS};
+use augmentagent_store::{ActionStatus, ConversationKind, Email, Store, TriageResult, NUDGE_INTERVAL_MS};
 
 use crate::api::{InstagramApi, InstagramError};
 use crate::failure::FailureKind;
@@ -261,6 +263,17 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
         );
     }
 
+    /// #2423 — the shared new-DM policy, once per message: the inbox is
+    /// re-read every poll, so a message already stored has had its turn. A
+    /// thread Instagram did not label counts as 1:1; a stated group never does.
+    fn evaluate_dm_alert(&self, email: &Email, kind: Option<ConversationKind>) -> anyhow::Result<()> {
+        if kind != Some(ConversationKind::Group) && !self.store.email_exists(&email.message_id)? {
+            let url = format!("https://www.instagram.com/direct/t/{}/", email.thread_id.as_deref().unwrap_or_default());
+            dm_alert::evaluate_stored(&self.store, email, "instagram", &url, self.config.wiki_root.as_deref());
+        }
+        Ok(())
+    }
+
     async fn handle_dm(&self, dm: Dm) -> anyhow::Result<Option<Dispatch>> {
         // #1721 — `into_email` consumes the DM; the thread's group/1:1
         // verdict is stamped on the stored row alongside it.
@@ -269,6 +282,7 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
         // text for the reasoner; the user opens Instagram if they care.
         if dm.media_only {
             let email = dm.into_email(&self.ds_user_id);
+            self.evaluate_dm_alert(&email, conversation_kind)?;
             self.store
                 .upsert_email_with_conversation_kind(&email, conversation_kind)?;
             if self.store.is_message_processed(&email.message_id)? {
@@ -299,6 +313,7 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
         }
 
         let email = dm.into_email(&self.ds_user_id);
+        self.evaluate_dm_alert(&email, conversation_kind)?;
         self.store
             .upsert_email_with_conversation_kind(&email, conversation_kind)?;
         if self.store.is_email_complete(&email.message_id)? {
@@ -312,7 +327,12 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
 
         // --- TRIAGE ---
         let triage_opts = triage_opts(self.config.wiki_root.clone());
-        let triage_prompt = triage_user_message(&email, "", "");
+        let mut triage_prompt = triage_user_message(&email, "", "");
+        let one_to_one = conversation_kind != Some(ConversationKind::Group);
+        let wiki = self.config.wiki_root.as_deref();
+        if one_to_one {
+            triage_prompt.push_str(&dm_assessment::prompt_context(&self.store, &email, wiki));
+        }
         let raw = self.reasoner.call(&triage_opts, &triage_prompt).await?;
         let decision = match parse_decision(&raw) {
             Ok(d) => d,
@@ -330,6 +350,9 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
                 return Err(e.into());
             }
         };
+        if one_to_one {
+            dm_assessment::assess(&self.store, &email, &raw, wiki);
+        }
 
         match decision.decision {
             DecisionKind::Skip => {
@@ -1233,5 +1256,59 @@ mod tests {
         for _ in 0..50 {
             assert!(jitter_secs() <= 2 * JITTER_SECS);
         }
+    }
+
+    // ---- #2406/#2423 owner alerts -----------------------------------------
+
+    /// Skips the message while claiming one supported urgent request.
+    const URGENT: &str = r#"{"decision":"skip","reason":"r","alert":{"action":"Send the signed lease",
+        "reason":"The office is closing","urgency":"high","request_evidence":"Can you send me the signed lease?",
+        "consequence_evidence":"The office closes for good tonight"}}"#;
+    const URGENT_TEXT: &str = "Can you send me the signed lease? The office closes for good tonight.";
+
+    fn owner_alerts(store: &Store) -> i64 {
+        store.with_conn(|c| c.query_row("SELECT COUNT(*) FROM owner_alerts", [], |r| r.get(0))).unwrap()
+    }
+
+    /// One test, because the policy is read from the environment.
+    #[tokio::test]
+    async fn new_and_urgent_dms_alert_once_and_groups_or_an_unset_policy_never_do() {
+        use augmentagent_channel_core::dm_alert::POLICY_ENV;
+        let (store, _f) = tmp_store();
+        let poll = |dms: Vec<Dm>, replies: Vec<&'static str>| {
+            let api = Arc::new(StubApi { dms, soft_block: false, challenge: false });
+            build(store.clone(), api, Arc::new(ScriptedReasoner::new(replies)), Arc::new(RecordingBroker::default()))
+        };
+        let dm = |id: &str, thread: &str, minute: i64| {
+            let mut dm = text_dm(id);
+            dm.thread_id = thread.into();
+            dm.timestamp_ms += minute * 60_000;
+            dm.text = URGENT_TEXT.into();
+            dm
+        };
+        const SKIP: &str = r#"{"decision":"skip","reason":"r"}"#;
+
+        std::env::remove_var(POLICY_ENV);
+        assert_eq!(poll(vec![dm("a1", "a", 0)], vec![URGENT]).poll_once().await.unwrap().skipped, 1);
+        assert_eq!(owner_alerts(&store), 0, "no policy, no alert");
+
+        std::env::set_var(POLICY_ENV, "instagram=first-contact");
+        poll(vec![dm("a1", "a", 0), dm("a2", "a", 1)], vec![SKIP]).poll_once().await.unwrap();
+        assert_eq!(owner_alerts(&store), 0, "an existing thread is not a first contact");
+        for _ in 0..2 {
+            poll(vec![dm("b1", "b", 2)], vec![SKIP]).poll_once().await.unwrap();
+        }
+        assert_eq!(owner_alerts(&store), 1, "one alert, and re-reading the inbox adds none");
+        let mut group = dm("g1", "g", 3);
+        group.conversation_kind = Some(ConversationKind::Group);
+        let mut photo = dm("c1", "c", 4);
+        photo.media_only = true;
+        poll(vec![group], vec![URGENT]).poll_once().await.unwrap();
+        assert_eq!(owner_alerts(&store), 1, "groups never alert");
+        poll(vec![photo], vec![]).poll_once().await.unwrap();
+        assert_eq!(owner_alerts(&store), 2, "a photo can be a first contact");
+        poll(vec![dm("a3", "a", 5)], vec![URGENT]).poll_once().await.unwrap();
+        assert_eq!(owner_alerts(&store), 3, "an urgent request from a known contact");
+        std::env::remove_var(POLICY_ENV);
     }
 }

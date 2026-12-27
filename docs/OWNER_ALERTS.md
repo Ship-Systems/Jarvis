@@ -126,14 +126,16 @@ with only messages at or before the newest iMessage already stored is a
 backfill, not a DM. An evaluation error is logged and skipped: a missed
 notification never delays or drops the inbound message itself.
 
-The iMessage poll, Telegram bot direct chats and WhatsApp personal chats
-evaluate this policy (`imessage`, `telegram`, `whatsapp`), each after its own
+The iMessage poll, Telegram bot direct chats, WhatsApp personal chats, SocialAPI,
+LinkedIn, Instagram and Slack DMs evaluate this policy (`imessage`, `telegram`,
+`whatsapp`, `socialapi`, `linkedin`, `instagram`, `slack`), each after its own
 allowlist, owner/control-chat and outbound checks and before triage or drafting,
-so alerts never widen who a channel reads. Telegram senders resolve through the
-wiki `telegram` user-id identities and WhatsApp senders through the `whatsapp`
-JIDs; a chat with earlier stored messages is not a first contact. The remaining
-channels are wired in a follow-up slice of #1643, so naming another platform has
-no effect until its channel calls the shared evaluator.
+so alerts never widen who a channel reads. Senders resolve through that
+platform's wiki identities; a SocialAPI sender through those of the network the
+DM arrived on. A chat with an earlier stored message, yours or theirs, is not a
+first contact. When Instagram or SocialAPI does not say whether a thread is a
+group, it counts as 1:1; a Slack channel or group DM never does. Discord DMs are
+not wired to this policy yet.
 
 A qualifying message creates one **High** owner alert per platform conversation
 per rolling hour; the claim lives in SQLite, so restarting mid-hour does not
@@ -145,7 +147,7 @@ the one-hour window is unaffected by either. Nothing reaches the DM's sender.
 
 ### Requests inside a DM
 
-Naming `imessage` or `whatsapp` with any mode but `off` also turns on the email
+Naming a platform other than `telegram` or `discord` with any mode but `off` also turns on the email
 evidence rules for that platform's 1:1 messages: the triage call that decides on a
 reply card also reports a request, deadline or consequence, quoted from what the
 contact wrote, and a supported one raises an owner alert. It costs no extra model
