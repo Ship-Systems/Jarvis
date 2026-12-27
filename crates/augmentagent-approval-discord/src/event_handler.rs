@@ -1158,8 +1158,11 @@ impl EventHandler for Handler {
                     "Only the configured owner can use /crm.".to_string()
                 } else {
                     match (self.state.wiki_root.clone(), crate::crm_cmd::parse_crm(&command)) {
+                        (_, Some(crate::crm_cmd::CrmSub::FollowUps)) => crate::crm_cmd::follow_ups_reply(
+                            self.state.store.as_deref(), audience, &crate::timeparse::owner_zone(),
+                        ),
                         (None, _) => "The CRM needs a wiki directory (--wiki-dir).".to_string(),
-                        (_, None) => "Use `/crm who`, `drifting`, `tag` or `stats`.".to_string(),
+                        (_, None) => "Use `/crm who`, `drifting`, `tag`, `stats` or `followups`.".to_string(),
                         (Some(root), Some(sub)) => {
                             let today = chrono::Local::now().date_naive();
                             // A tag edit holds the same per-page lock as wiki ingest.

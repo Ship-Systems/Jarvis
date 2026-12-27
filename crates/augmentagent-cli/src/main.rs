@@ -26,6 +26,7 @@ mod model_tool;
 mod event_draft;
 mod yolo_command;
 mod yolo_turn;
+mod follow_up_cmd;
 mod full_mode_turn;
 mod web;
 #[cfg(test)]
@@ -683,6 +684,11 @@ enum Cmd {
     Compose {
         #[command(subcommand)]
         op: ComposeOp,
+    },
+    /// Reminders to follow up with someone unless they reply first (#3675).
+    FollowUp {
+        #[command(subcommand)]
+        op: follow_up_cmd::FollowUpOp,
     },
     /// Proactive CRM scanner (#81): stale-contact / stale-commitment /
     /// event-reminder rules over wiki + sqlite. All ops stubs in
@@ -5064,6 +5070,27 @@ async fn main() -> Result<()> {
             } else {
                 info!("proactive runner disabled: --wiki-dir not set");
             }
+            // #3674 — "remind me about X unless they reply". Its own loop: the
+            // nudge switch, cap and quiet rules don't apply to what the owner
+            // asked for.
+            {
+                let mail: Arc<dyn augmentagent_proactive::follow_ups::ReplySearch> =
+                    match std::env::var("COMPOSIO_API_KEY") {
+                        Ok(key) if !no_email => Arc::new(follow_up_cmd::GmailReplySearch {
+                            store: Arc::clone(&store),
+                            gmail: Arc::new(ComposioClient::new(key)),
+                        }),
+                        _ => Arc::new(follow_up_cmd::NoMailbox),
+                    };
+                let runner = augmentagent_proactive::follow_ups::FollowUpRunner::new(
+                    Arc::clone(&store),
+                    Arc::clone(&broker),
+                    mail,
+                    dry_run,
+                );
+                let sd = shutdown.clone();
+                track(&mut tasks, tokio::spawn(async move { runner.run(sd).await }));
+            }
             // #1317 — heartbeat: a periodic open-ended check-in against
             // `<wiki>/HEARTBEAT.md`, silent unless something needs the
             // operator. Opt-in via AUGMENTAGENT_HEARTBEAT_ENABLED.
@@ -6820,6 +6847,7 @@ async fn main() -> Result<()> {
                 .await
             }
         },
+        Cmd::FollowUp { ref op } => follow_up_cmd::run(op, &store, cli.wiki_dir.as_deref()),
         Cmd::Proactive { ref op } => match op {
             ProactiveOp::ScanOnce { dry_run, force } => {
                 run_proactive_scan_once(
@@ -13543,7 +13571,12 @@ impl QueryHandler for WikiQuerier {
         if let Some(note) = event_draft::prompt_note() {
             opts.system_prompt.push_str(note);
         }
+        opts.allowed_tools.extend(follow_up_cmd::grants(
+            history_allowed,
+            &self.repo_root.join("target/release/augmentagent"),
+        ));
         if history_allowed {
+            opts.system_prompt.push_str(follow_up_cmd::PROMPT_NOTE);
             if let Some(store)=self.conversation_store.as_ref() {
                 let db=store.db_path();
                 let db=if db.is_absolute() {db.to_path_buf()} else {std::env::current_dir()?.join(db)};
