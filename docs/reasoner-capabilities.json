@@ -803,6 +803,19 @@
       "provider_conformance": "verified"
     },
     {
+      "callsite": "crates/augmentagent-heartbeat/src/runner.rs::read_promises",
+      "permission_profile": "text",
+      "output_contract": "Strict JSON naming at most one dated promise the owner made; anything malformed or past due records nothing.",
+      "model_tier": "fast",
+      "tier_rationale": "Short extraction from one message, run in bulk on a schedule; quality does not justify the quality tier.",
+      "conformance": [
+        "owner_message_with_a_dated_commitment_becomes_a_promise",
+        "malformed_or_past_due_reply_inserts_nothing",
+        "inbound_messages_are_never_read"
+      ],
+      "provider_conformance": "unverified"
+    },
+    {
       "callsite": "crates/augmentagent-heartbeat/src/runner.rs::heartbeat_opts",
       "permission_profile": "wiki-read",
       "output_contract": "One JSON decision object: {\"notify\": false} or {\"notify\": true, \"items\": [{\"id\": ..., \"note\": ...}]} naming known sweep candidates; anything else is recorded as an error and never delivered",
@@ -824,7 +837,7 @@
       ]
     },
     {
-      "callsite": "crates/augmentagent-cli/src/finance_link_tool.rs::configure",
+      "callsite": "crates/augmentagent-cli/src/finance_link_tool.rs::attach",
       "permission_profile": "finance-link-mcp",
       "output_contract": "Preserve the wrapped preset output contract; say a link is on its way, never show or ask for one.",
       "model_tier": "preserved",
@@ -834,7 +847,7 @@
         "finance_link_tool::tests::request_link_output_never_contains_url_or_link_token",
         "finance_link_tool::tests::subprocess_env_has_no_plaid_vars"
       ],
-      "provider_conformance": "verified"
+      "provider_conformance": "unverified"
     },
     {
       "callsite": "crates/augmentagent-cli/src/composio_auth_tool.rs::configure",
