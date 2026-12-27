@@ -820,6 +820,21 @@ mod tests {
         assert_eq!(status(&f.store, &id), "sending");
     }
 
+    /// #2861: the queued send names the surface the owner approved it on.
+    #[tokio::test]
+    async fn imessage_approval_records_the_surface_it_came_from() {
+        let f = fixture(true);
+        f.store.allow_imessage_outbound(PHONE).unwrap();
+        let id = seed(&f.store, PHONE, "yes! 8pm?");
+        let out = augmentagent_approval_discord::deciding(
+            "web",
+            crate::ApprovalActionHandler::approve(&f.approver, &id),
+        )
+        .await;
+        assert!(matches!(out, ApprovalActionOutcome::Approved), "{out:?}");
+        assert_eq!(f.store.action_status_source(&id).unwrap().as_deref(), Some("web"));
+    }
+
     // ---- #1640: scheduled iMessage sends ----
 
     fn in_an_hour() -> i64 {

@@ -32,11 +32,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use augmentagent_store::{redact::mask, Email};
 use augmentagent_wiki::{with_page_lock, IdentityIndex, WikiLayout};
 use tokio::sync::Semaphore;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::decision::DecisionKind;
 use crate::prompt::sanitize_untrusted;
-use crate::reasoner::{ingest_opts, Reasoner, ReasonerError};
+use crate::reasoner::{ingest_opts, Reasoner, ReasonerError, ReasonerOpts};
 
 mod durable;
 pub use durable::{
@@ -52,8 +52,12 @@ pub enum IngestTrigger {
     Drafted,       // draft created, awaiting approval (live mode)
     DryRunDrafted, // draft created in dry-run
     Sent,          // approved + sent
+    /// Gmail that may not touch `people/` (#3673 decides which is which).
     GmailBulk,
+    /// Gmail from someone the owner has written to: may create a person page.
     GmailOwnerReplied,
+    /// Any other Gmail: may update an existing person page, never create one.
+    GmailUpdateOnly,
     Rejected,      // approver skipped or timeout
     /// Voice memo / drop-folder transcript flowed straight to wiki ingest.
     /// Wave-A: voice channel.
@@ -75,13 +79,14 @@ pub enum IngestTrigger {
 }
 
 impl IngestTrigger {
-    pub const ALL: [IngestTrigger; 13] = [
+    pub const ALL: [IngestTrigger; 14] = [
         Self::Triaged,
         Self::Drafted,
         Self::DryRunDrafted,
         Self::Sent,
         Self::GmailBulk,
         Self::GmailOwnerReplied,
+        Self::GmailUpdateOnly,
         Self::Rejected,
         Self::VoiceMemo,
         Self::Meeting,
@@ -104,6 +109,7 @@ impl IngestTrigger {
             Self::Sent => "sent",
             Self::GmailBulk => "gmail-bulk",
             Self::GmailOwnerReplied => "gmail-owner-replied",
+            Self::GmailUpdateOnly => "gmail-update-only",
             Self::Rejected => "rejected",
             Self::VoiceMemo => "voice-memo",
             Self::Meeting => "meeting",
@@ -127,6 +133,7 @@ fn reply_block_tag(trigger: &IngestTrigger) -> &'static str {
         | IngestTrigger::Drafted
         | IngestTrigger::DryRunDrafted
         | IngestTrigger::GmailBulk
+        | IngestTrigger::GmailUpdateOnly
         | IngestTrigger::VoiceMemo
         | IngestTrigger::Meeting
         | IngestTrigger::Journal
@@ -134,6 +141,20 @@ fn reply_block_tag(trigger: &IngestTrigger) -> &'static str {
         | IngestTrigger::WhatsappHistory
         | IngestTrigger::AppleNotes => "unsent_draft",
     }
+}
+
+/// Give the guard script the limits that go with `trigger`. `None` when they
+/// cannot be enforced: without the script the limit would be prompt text only.
+fn with_people_limits(mut opts: ReasonerOpts, trigger: &IngestTrigger) -> Option<ReasonerOpts> {
+    let flag = match trigger {
+        IngestTrigger::GmailBulk => "AUGMENTAGENT_INGEST_BULK_MAIL",
+        IngestTrigger::GmailUpdateOnly => "AUGMENTAGENT_INGEST_UPDATE_ONLY",
+        _ => return Some(opts),
+    };
+    // `ingest_opts` wires the guard through `settings_json`.
+    opts.settings_json.as_ref()?;
+    opts.env.push((flag.into(), "1".into()));
+    Some(opts)
 }
 
 /// Build the user message for the ingest call.
@@ -709,11 +730,16 @@ struct Run {
 /// Call the model once, counting and logging a failure.
 async fn run_ingest<R: Reasoner>(pool: &IngestPool, reasoner: &R, run: Run) -> anyhow::Result<()> {
     let Run { wiki_root, schema, email, decision, reason, draft, trigger, session_id, note: extra } = run;
-    let mut opts = ingest_opts(schema, wiki_root.clone());
+    let Some(mut opts) = with_people_limits(ingest_opts(schema, wiki_root.clone()), &trigger) else {
+        error!(
+            message_id = %email.message_id,
+            trigger = trigger.label(),
+            "wiki ingest skipped: aa-journal-guard.sh is missing, so its limit on people/ cannot be enforced"
+        );
+        pool.failed.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("the script that limits edits to people/ is missing");
+    };
     opts.session_id = session_id;
-    if matches!(trigger, IngestTrigger::GmailBulk) {
-        opts.env.push(("AUGMENTAGENT_INGEST_BULK_MAIL".into(), "1".into()));
-    }
     let mut user_msg =
         ingest_user_message(&email, decision, reason.as_deref(), draft.as_deref(), &trigger);
     let (root, platform, from) = (wiki_root.clone(), email.platform.clone(), email.from.clone());
@@ -1029,6 +1055,35 @@ mod tests {
             account_entity_id: None,
             platform: "test".into(),
             kind: "email".into(),
+        }
+    }
+
+    /// #3673 — a limit nobody enforces is not a limit.
+    #[test]
+    fn restricted_ingest_does_not_run_without_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = |guard: bool| {
+            let mut o = ingest_opts("schema".into(), dir.path().to_path_buf());
+            o.settings_json = guard.then(|| "{}".to_string());
+            o
+        };
+        let flags = |guard, trigger| {
+            with_people_limits(opts(guard), &trigger).map(|o| {
+                o.env
+                    .into_iter()
+                    .filter(|(k, _)| k.starts_with("AUGMENTAGENT_INGEST"))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let one = |k: &str| Some(vec![(k.to_string(), "1".to_string())]);
+        assert_eq!(flags(true, IngestTrigger::GmailBulk), one("AUGMENTAGENT_INGEST_BULK_MAIL"));
+        assert_eq!(flags(true, IngestTrigger::GmailUpdateOnly), one("AUGMENTAGENT_INGEST_UPDATE_ONLY"));
+        assert_eq!(flags(false, IngestTrigger::GmailBulk), None);
+        assert_eq!(flags(false, IngestTrigger::GmailUpdateOnly), None);
+        // Ingests without a limit run as before, guard or not.
+        for guard in [true, false] {
+            assert_eq!(flags(guard, IngestTrigger::GmailOwnerReplied), Some(vec![]));
+            assert_eq!(flags(guard, IngestTrigger::Triaged), Some(vec![]));
         }
     }
 

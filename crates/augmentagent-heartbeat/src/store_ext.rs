@@ -44,6 +44,8 @@ pub struct Outcome<'a> {
 pub struct WarmTouchContact {
     pub slug: String,
     pub cadence_days: i64,
+    /// Newest `## Interactions` entry on their page.
+    pub last_logged_ms: Option<i64>,
 }
 
 /// An overdue row suitable for the relationship-gap collector.
@@ -55,8 +57,9 @@ pub struct OverdueWarmTouch {
 }
 
 pub trait HeartbeatStore {
-    /// Refresh eligible contacts from indexed messages, retaining their snoozes.
-    fn refresh_warm_touch(&self, contacts: &[WarmTouchContact]) -> StoreResult<()>;
+    /// Refresh eligible contacts' last contact as of `now_ms`, retaining their
+    /// snoozes. Someone with no contact on record is left out.
+    fn refresh_warm_touch(&self, contacts: &[WarmTouchContact], now_ms: i64) -> StoreResult<()>;
     /// Overdue, non-snoozed warm-touch rows, oldest interaction first.
     fn overdue_warm_touches(&self, now_ms: i64, limit: usize)
         -> StoreResult<Vec<OverdueWarmTouch>>;
@@ -180,7 +183,9 @@ fn run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HeartbeatRun> {
 }
 
 impl HeartbeatStore for Store {
-    fn refresh_warm_touch(&self, contacts: &[WarmTouchContact]) -> StoreResult<()> {
+    fn refresh_warm_touch(&self, contacts: &[WarmTouchContact], now_ms: i64) -> StoreResult<()> {
+        // Read first, so the write transaction stays short.
+        let messages = self.last_contacts(now_ms)?;
         self.with_conn(|c| {
             let tx = c.unchecked_transaction()?;
             let snoozes: HashMap<String, Option<i64>> = {
@@ -190,14 +195,14 @@ impl HeartbeatStore for Store {
                 rows
             };
             tx.execute("DELETE FROM warm_touch_state", [])?;
-            let mut latest = tx.prepare(
-                "SELECT MAX(m.ts_ms) FROM message_index m JOIN message_people p                  ON p.handle = m.sender_handle OR p.handle = m.counterpart_handle                  WHERE p.person_key = ?1",
-            )?;
             let mut insert = tx.prepare(
                 "INSERT INTO warm_touch_state                  (wiki_slug, last_interaction_ms, snoozed_until_ms, cadence_days)                  VALUES (?1, ?2, ?3, ?4)",
             )?;
             for contact in contacts.iter().filter(|c| c.cadence_days > 0) {
-                let last: Option<i64> = latest.query_row([&contact.slug], |r| r.get(0))?;
+                let last = messages
+                    .get(&contact.slug)
+                    .and_then(|m| m.any_contact())
+                    .max(contact.last_logged_ms.filter(|at| *at <= now_ms));
                 if let Some(last_interaction_ms) = last {
                     insert.execute(params![
                         contact.slug,
@@ -208,7 +213,6 @@ impl HeartbeatStore for Store {
                 }
             }
             drop(insert);
-            drop(latest);
             tx.commit()
         })
     }

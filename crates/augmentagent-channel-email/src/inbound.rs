@@ -27,7 +27,7 @@ use augmentagent_channel_core::{InboundSource, WorkItem};
 use augmentagent_store::Store;
 
 use crate::cooldown_log::{is_cooldown, CooldownLog};
-use crate::gmail::GmailApi;
+use crate::gmail::{GmailApi, UnreadFetch};
 
 /// Platform discriminator for Gmail rows / work items. Matches
 /// `Email::platform`'s default.
@@ -52,6 +52,22 @@ impl<G: GmailApi> GmailInbound<G> {
             cooldowns: CooldownLog::default(),
         }
     }
+}
+
+/// Most messages one catch-up poll fetches for an account (#3654). An outage
+/// that left more than this unread still loses the oldest, but says so.
+const CATCH_UP_LIMIT: u32 = 1_000;
+
+/// What to log when a poll could not fetch everything new, without any
+/// message content. A first connection leaves its backlog on purpose.
+fn shortfall(account: &str, since_ms: Option<i64>, fetched: &UnreadFetch) -> Option<String> {
+    let n = fetched.messages.len();
+    (since_ms.is_some() && fetched.more_remained).then(|| {
+        format!(
+            "gmail inbound: {account} has more new mail than one poll fetches; got the newest {n} message{}, the older rest will not be read",
+            if n == 1 { "" } else { "s" }
+        )
+    })
 }
 
 /// Build the `WorkItem` for one unread email. `payload` carries the fully
@@ -90,10 +106,30 @@ impl<G: GmailApi + 'static> InboundSource for GmailInbound<G> {
                     None
                 }
             };
-            let fetch_result = self
+            // A mailbox we have polled before catches up on everything since;
+            // a new one starts small, so its backlog is not triaged.
+            let limit = match since_ms {
+                Some(_) => self.per_account_limit.max(CATCH_UP_LIMIT),
+                None => self.per_account_limit,
+            };
+            // Recording the poll moves the cursor, so everything fetched is
+            // stored first: a restart mid-batch then loses nothing (#3655
+            // triages what was left waiting).
+            let fetched = self
                 .gmail
-                .fetch_unread_since(&account.entity_id, since_ms, self.per_account_limit)
+                .fetch_unread_since(&account.entity_id, since_ms, limit)
                 .await;
+            self.cooldowns.observe(&account.entity_id, &fetched);
+            let cooling_down = matches!(&fetched, Err(e) if is_cooldown(e));
+            let fetch_result = match fetched {
+                Ok(fetched) => fetched
+                    .messages
+                    .iter()
+                    .try_for_each(|email| self.store.upsert_email(email).map(|_| ()))
+                    .map(|()| fetched)
+                    .map_err(|e| anyhow::anyhow!("fetched mail could not be stored: {e}")),
+                Err(e) => Err(anyhow::Error::from(e)),
+            };
             // #179 — record liveness so the dashboard can show *actually
             // connected* instead of trusting the static `active` flag.
             // Failure to record is downgraded to a warn: a missed write
@@ -110,18 +146,20 @@ impl<G: GmailApi + 'static> InboundSource for GmailInbound<G> {
             ) {
                 warn!(account = %account.entity_id, "set_gmail_account_poll_outcome failed: {e}");
             }
-            self.cooldowns.observe(&account.entity_id, &fetch_result);
             match fetch_result {
-                Err(e) if is_cooldown(&e) => {}
-                Ok(emails) => {
-                    for email in &emails {
+                Err(_) if cooling_down => {}
+                Ok(fetched) => {
+                    if let Some(text) = shortfall(&account.entity_id, since_ms, &fetched) {
+                        error!("{text}");
+                    }
+                    for email in &fetched.messages {
                         items.push(email_to_work_item(email));
                     }
                 }
                 Err(e) => {
                     // Mirror poll_once: a single account's fetch failure is
                     // logged and skipped, never aborts the whole tick.
-                    error!(account = %account.entity_id, "gmail inbound fetch_unread failed: {e}");
+                    error!(account = %account.entity_id, "gmail inbound poll failed: {e:#}");
                 }
             }
         }
@@ -272,8 +310,11 @@ mod tests {
     }
 
     /// Records the cursor each account was polled with.
+    #[derive(Default)]
     struct CursorGmail {
         seen: Mutex<Vec<(String, Option<i64>)>>,
+        limits: Mutex<Vec<(String, u32)>>,
+        answer: Mutex<UnreadFetch>,
     }
 
     #[async_trait]
@@ -285,10 +326,11 @@ mod tests {
             &self,
             entity_id: &str,
             since_ms: Option<i64>,
-            _limit: u32,
-        ) -> Result<Vec<Email>, GmailError> {
+            limit: u32,
+        ) -> Result<UnreadFetch, GmailError> {
             self.seen.lock().unwrap().push((entity_id.to_string(), since_ms));
-            Ok(Vec::new())
+            self.limits.lock().unwrap().push((entity_id.to_string(), limit));
+            Ok(self.answer.lock().unwrap().clone())
         }
         async fn fetch_with_query(&self, _e: &str, _q: &str, _l: u32) -> Result<Vec<Email>, GmailError> {
             Ok(Vec::new())
@@ -316,7 +358,7 @@ mod tests {
             .set_gmail_account_poll_outcome("ent-1", false, 1_792_850_999_000)
             .unwrap();
 
-        let gmail = Arc::new(CursorGmail { seen: Mutex::new(Vec::new()) });
+        let gmail = Arc::new(CursorGmail::default());
         let inbound = GmailInbound::new(Arc::clone(&store), Arc::clone(&gmail), 50);
         inbound.fetch_new().await.unwrap();
 
@@ -332,6 +374,64 @@ mod tests {
         // The successful tick just recorded becomes the next cursor for both.
         assert!(store.gmail_inbound_cursor_ms("ent-2").unwrap().is_some());
         assert!(store.gmail_inbound_cursor_ms("ent-1").unwrap().unwrap() > 1_792_850_400_000);
+    }
+
+    #[tokio::test]
+    async fn first_poll_keeps_the_small_limit() {
+        let (store, _f) = mk_store(&["caught-up", "new"]);
+        store
+            .set_gmail_account_poll_outcome("caught-up", true, 1_792_850_400_000)
+            .unwrap();
+        let gmail = Arc::new(CursorGmail::default());
+        GmailInbound::new(store, Arc::clone(&gmail), 100).fetch_new().await.unwrap();
+        let limits = gmail.limits.lock().unwrap().clone();
+        assert_eq!(limits, [("caught-up".to_string(), 1_000), ("new".to_string(), 100)]);
+    }
+
+    /// The daemon may stop at any point after the fetch; the mail is already stored.
+    #[tokio::test]
+    async fn restart_after_fetch_keeps_unprocessed_mail() {
+        let (store, file) = mk_store(&["ent-1"]);
+        let gmail = Arc::new(CursorGmail::default());
+        gmail.answer.lock().unwrap().messages = (0..150).map(|i| mk_email(&format!("m{i}"), "ent-1")).collect();
+        let items = GmailInbound::new(Arc::clone(&store), gmail, 100).fetch_new().await.unwrap();
+        assert_eq!(items.len(), 150);
+        assert!(store.gmail_inbound_cursor_ms("ent-1").unwrap().is_some());
+        drop((items, store));
+        let reopened = Store::open(file.path()).unwrap();
+        for i in 0..150 {
+            assert!(reopened.email_first_seen_at(&format!("m{i}")).unwrap().is_some(), "m{i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_storage_failure_is_a_failed_poll() {
+        let (store, _f) = mk_store(&["ent-1"]);
+        store
+            .with_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER full BEFORE INSERT ON emails WHEN NEW.messageId = 'm1'
+                     BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+                )
+            })
+            .unwrap();
+        let gmail = Arc::new(CursorGmail::default());
+        gmail.answer.lock().unwrap().messages = vec![mk_email("m0", "ent-1"), mk_email("m1", "ent-1")];
+        let items = GmailInbound::new(Arc::clone(&store), gmail, 100).fetch_new().await.unwrap();
+        assert!(items.is_empty(), "the next poll fetches them all again");
+        assert_eq!(store.gmail_inbound_cursor_ms("ent-1").unwrap(), None, "the cursor did not move");
+    }
+
+    #[test]
+    fn a_shortfall_names_the_account_and_count_but_no_content() {
+        let full = UnreadFetch { messages: vec![mk_email("m1", "ent-1")], more_remained: true };
+        let text = shortfall("ent-1", Some(1), &full).unwrap();
+        assert!(text.contains("ent-1") && text.contains("1 message"), "{text}");
+        assert!(!text.contains("subject") && !text.contains("alice"), "{text}");
+        // A first connection leaves its backlog on purpose.
+        assert_eq!(shortfall("ent-1", None, &full), None);
+        let all = UnreadFetch { more_remained: false, ..full };
+        assert_eq!(shortfall("ent-1", Some(1), &all), None);
     }
 
     #[tokio::test]

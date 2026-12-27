@@ -145,6 +145,14 @@ pub fn owner_text(text: &str, attachments: &[WebAttachment]) -> String {
     }
 }
 
+/// Where a PDF or Word file the owner attached is kept so it can be signed
+/// (#2878): the wiki, and the record of files that may be signed.
+#[derive(Debug, Clone)]
+pub struct Signing {
+    pub wiki_root: PathBuf,
+    pub state: PathBuf,
+}
+
 /// A turn's attachments on disk; dropping it deletes them.
 #[derive(Default)]
 pub struct Prepared {
@@ -197,6 +205,7 @@ fn doc_ext(kind: DocKind) -> &'static str {
 pub async fn prepare(
     dir: &Path,
     tmp: &Path,
+    signing: Option<&Signing>,
     thread_id: &str,
     seq: u64,
     text: &str,
@@ -263,6 +272,11 @@ pub async fn prepare(
                         att.name,
                         original.display()
                     ));
+                    if let Some(s) = signing.filter(|_| matches!(doc, DocKind::Pdf | DocKind::Docx)) {
+                        notices.extend(augmentagent_approval_discord::signable_upload::stage_signable_upload(
+                            &s.wiki_root, &s.state, &att.name, &bytes,
+                        ));
+                    }
                     match augmentagent_docs::extract_text(doc, &original, ocr.as_ref()).await {
                         Ok(extracted) => {
                             let out = tmp.join(format!("aa-doc-{seq}-{idx}.txt"));
@@ -399,7 +413,7 @@ mod tests {
         stage(staging.path(), B, "notes.md", "text/markdown", b"# hi");
         stage(staging.path(), C, "k.pem", "application/x-pem-file", b"k");
         let atts = load(Some(staging.path()), &[A, B, C].map(String::from)).unwrap();
-        let prepared = prepare(staging.path(), tmp.path(), "t1", 42, "what is this?", &atts).await;
+        let prepared = prepare(staging.path(), tmp.path(), None, "t1", 42, "what is this?", &atts).await;
 
         let img = tmp.path().join("aa-img-42-0.png");
         let txt = tmp.path().join("aa-txt-42-1.md");
@@ -418,6 +432,35 @@ mod tests {
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "turn files are deleted with the turn");
     }
 
+    /// #2878: a document attached in the app can be signed, as in Discord.
+    #[tokio::test]
+    async fn an_attached_document_is_kept_unchanged_for_signing() {
+        let (staging, tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (wiki, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let signing = Signing { wiki_root: wiki.path().into(), state: state.path().join("signatures") };
+        let pdf = b"%PDF-1.4 synthetic lease";
+        let too_big = [b"%PDF-".as_slice(), &vec![b'x'; augmentagent_docs::pdf::MAX_PDF_BYTES]].concat();
+        stage(staging.path(), A, "lease.pdf", "application/pdf", pdf);
+        stage(staging.path(), B, "scan.pdf", "application/pdf", b"not a pdf");
+        stage(staging.path(), C, "big.pdf", "application/pdf", &too_big);
+        let load = |ids: &[&str]| load(Some(staging.path()), &ids.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let atts = load(&[A, B, C]);
+        let prepared = prepare(staging.path(), tmp.path(), Some(&signing), "t1", 42, "sign this", &atts).await;
+
+        let note = prepared.prompt.lines().find(|l| l.contains("saved unchanged at")).expect("a signing note");
+        assert_eq!(prepared.prompt.matches("saved unchanged at").count(), 1, "{}", prepared.prompt);
+        let saved = note.split("saved unchanged at ").nth(1).unwrap().split(';').next().unwrap().to_string();
+        assert!(note.contains(&format!("augmentagent doc sign {saved}")), "{note}");
+        drop(prepared);
+        assert_eq!(std::fs::read(wiki.path().join(&saved)).unwrap(), pdf, "kept after the turn, byte for byte");
+
+        // Without a wiki to keep it in, nothing is offered for signing.
+        stage(staging.path(), A, "lease.pdf", "application/pdf", pdf);
+        let atts = load(&[A]);
+        let prepared = prepare(staging.path(), tmp.path(), None, "t1", 43, "sign this", &atts).await;
+        assert!(!prepared.prompt.contains("saved unchanged at"));
+    }
+
     #[tokio::test]
     async fn prepare_notes_an_upload_that_vanished() {
         let staging = tempfile::tempdir().unwrap();
@@ -425,7 +468,7 @@ mod tests {
         stage(staging.path(), A, "shot.png", "image/png", b"png");
         let atts = load(Some(staging.path()), &[A.to_string()]).unwrap();
         std::fs::remove_file(staging.path().join(A)).unwrap();
-        let prepared = prepare(staging.path(), tmp.path(), "t1", 7, "", &atts).await;
+        let prepared = prepare(staging.path(), tmp.path(), None, "t1", 7, "", &atts).await;
         assert!(prepared.prompt.contains("\"shot.png\" could not be read"), "{}", prepared.prompt);
     }
 }

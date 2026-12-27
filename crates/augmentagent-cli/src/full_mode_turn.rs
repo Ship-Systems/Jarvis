@@ -97,6 +97,7 @@ impl crate::WikiQuerier {
         if let Some((service, grant)) = &voice_grant {
             crate::voice_tool::configure(&mut opts, grant, service, &std::env::current_exe()?)?;
         }
+        opts.system_prompt.push_str(crate::follow_up_cmd::PROMPT_NOTE);
         // #3491 (spec D6) — a turn in a card's rework thread is told which
         // card, where its context is, and how to post the revision back.
         if let (Some(store), Some(channel)) = (self.conversation_store.as_ref(), ctx.channel_id) {
@@ -130,7 +131,11 @@ impl crate::WikiQuerier {
         if defer_filing {
             question = format!("{}{question}", crate::deferred_filing::TURN_RULES);
         }
-        let prompt = crate::owner_prompt(&self.wiki_root, &question);
+        let prompt = format!(
+            "{}{}",
+            crate::surface_note(&ctx.session_id),
+            crate::owner_prompt(&self.wiki_root, &question)
+        );
         // Claude only: an exact pin, with no provider chain behind it.
         let answer = augmentagent_channel_core::model_selection::SELECTED_PROFILE
             .scope(

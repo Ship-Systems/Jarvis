@@ -4,7 +4,8 @@
 //! heads-up notice.
 //!
 //! Dispatch policy:
-//! - `Urgency::High` / `Normal` -> `post_flag_notice` immediately (one card).
+//! - `Urgency::High` / `Normal` -> one card, at most five in 24 hours. What
+//!   the cap or an outage holds back stays pending for the next pass.
 //! - `Urgency::Low` -> persisted only; surfaced later by the #57 daily
 //!   `## Relationships` digest section, never as its own card.
 //!
@@ -12,6 +13,7 @@
 //! injected [`SuppressionCheck`] so the #57 `proactive_user_actions` table can
 //! gate dispatch without this crate depending on the Express side.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,11 +24,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::call_proposal::{CallProposal, CallProposer};
-use crate::scan::{ProactiveSignal, ScanCtx, ScheduledScan, Urgency};
-use crate::store_ext::{now_ms, ProactiveGateStore, ProactiveStore};
+use crate::scan::{Cadence, ProactiveSignal, ScanCtx, ScheduledScan, Urgency};
+use crate::store_ext::{now_ms, ProactiveGateStore, ProactiveStore, StoredSignal};
 
 /// Default tick interval — issue #81 specifies a 30-minute loop.
 pub const DEFAULT_TICK: Duration = Duration::from_secs(30 * 60);
+
+/// How long a weekly rule's signal can still be posted after its window.
+const WEEKLY_GRACE_MS: i64 = 48 * 60 * 60 * 1000;
 
 /// Read-through suppression hook. Returns `true` if a freshly-built signal
 /// should NOT be dispatched. Default impl never suppresses; #57 wires the
@@ -120,83 +125,24 @@ impl ProactiveRunner {
         self
     }
 
-    /// Run every scan once. `dispatch=false` (dry-run) persists+dedups but
-    /// never posts a card. Idempotent across calls thanks to dedup.
+    /// Run every rule once. `dispatch = false` (a dry run) writes nothing.
     pub async fn run_once(&self, dispatch: bool) -> ScanReport {
-        let now = now_ms();
+        self.run_at(now_ms(), dispatch).await
+    }
+
+    /// [`Self::run_once`] at a given time.
+    ///
+    /// Two phases (#3671): store what every rule produced, then choose what to
+    /// post from everything still waiting. A card held back by the cap, the
+    /// opt-in or an outage stays pending and is considered again next pass.
+    pub async fn run_at(&self, now: i64, dispatch: bool) -> ScanReport {
         let mut report = ScanReport::default();
-
-        // #57 opt-in + rate-limit gate. When gated, we still persist signals
-        // (dashboard + digest need them) but never post a heads-up card.
-        let opted_in = !self.require_opt_in || self.store.proactive_opted_in();
-        let day_ago = now - 24 * 60 * 60 * 1000;
-        let dispatched_today = self.store.dispatched_since(day_ago).unwrap_or(0);
-        let cap_ok = self.daily_dispatch_cap == 0
-            || dispatched_today < self.daily_dispatch_cap;
-        let mut budget = if self.daily_dispatch_cap == 0 {
-            i64::MAX
+        let produced = self.store_pass(now, dispatch, &mut report).await;
+        let headlines = if dispatch {
+            self.post_pass(now, &produced, &mut report).await
         } else {
-            (self.daily_dispatch_cap - dispatched_today).max(0)
+            Vec::new()
         };
-
-        let mut headlines = Vec::new();
-        for scan in &self.scans {
-            let ctx = ScanCtx::new(Arc::clone(&self.store), self.wiki_root.clone(), now);
-            let signals = match scan.scan(&ctx).await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(scan = scan.id(), "proactive scan failed: {e:#}");
-                    continue;
-                }
-            };
-            report.emitted += signals.len();
-            let window = scan.cadence().dedup_window_ms();
-
-            for sig in signals {
-                match self.store.recent_signal_exists(&sig.dedup_key, now, window) {
-                    Ok(true) => {
-                        debug!(scan = scan.id(), dedup = %sig.dedup_key, "proactive: deduped");
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!("proactive dedup query failed: {e:#}");
-                        continue;
-                    }
-                }
-
-                if self.suppression.is_suppressed(&sig, now) {
-                    report.suppressed += 1;
-                    debug!(scan = scan.id(), "proactive: suppressed");
-                    continue;
-                }
-
-                let id = match self.store.insert_signal(&sig) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        warn!("proactive insert failed: {e:#}");
-                        continue;
-                    }
-                };
-                report.persisted += 1;
-
-                if matches!(sig.urgency, Urgency::Low) {
-                    continue;
-                }
-                if !dispatch || !opted_in || !cap_ok || budget <= 0 {
-                    continue;
-                }
-
-                if let Err(e) = self.dispatch(&sig).await {
-                    warn!(id = %id, "proactive dispatch failed: {e}");
-                    continue;
-                }
-                let _ = self.store.mark_signal_dispatched(&id, now);
-                report.dispatched += 1;
-                budget -= 1;
-                headlines.push(sig.headline.clone());
-            }
-        }
 
         // #1553 — one question per pass; the phone service applies quiet
         // hours and rate limits, so a refusal here is routine.
@@ -222,6 +168,146 @@ impl ProactiveRunner {
         report
     }
 
+    /// Phase one. Returns the dedup keys the rules produced this pass, and
+    /// expires waiting signals that no longer apply.
+    async fn store_pass(
+        &self,
+        now: i64,
+        write: bool,
+        report: &mut ScanReport,
+    ) -> HashSet<String> {
+        let mut produced = HashSet::new();
+        let mut healthy: Vec<&Arc<dyn ScheduledScan>> = Vec::new();
+        for scan in &self.scans {
+            let ctx = ScanCtx::new(Arc::clone(&self.store), self.wiki_root.clone(), now);
+            let signals = match scan.scan(&ctx).await {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(scan = scan.id(), "proactive scan failed: {e:#}");
+                    continue;
+                }
+            };
+            healthy.push(scan);
+            report.emitted += signals.len();
+            let window = scan.cadence().dedup_window_ms();
+            for sig in signals {
+                produced.insert(sig.dedup_key.clone());
+                if self.suppression.is_suppressed(&sig, now) {
+                    report.suppressed += 1;
+                    debug!(scan = scan.id(), "proactive: suppressed");
+                    continue;
+                }
+                if !write {
+                    continue;
+                }
+                let stored = match self.store.repeat_blocked(&sig.dedup_key, now, window) {
+                    Ok(true) => {
+                        debug!(scan = scan.id(), dedup = %sig.dedup_key, "proactive: posted recently");
+                        continue;
+                    }
+                    Ok(false) => self.store.record_signal(&sig, now),
+                    Err(e) => Err(e),
+                };
+                match stored {
+                    Ok(added) => report.persisted += usize::from(added),
+                    Err(e) => warn!("proactive store failed: {e:#}"),
+                }
+            }
+        }
+        if write {
+            self.expire_stale(now, &produced, &healthy);
+        }
+        produced
+    }
+
+    /// A waiting signal its rule no longer produces is out of date. A rule
+    /// that failed says nothing about its signals.
+    fn expire_stale(
+        &self,
+        now: i64,
+        produced: &HashSet<String>,
+        healthy: &[&Arc<dyn ScheduledScan>],
+    ) {
+        for row in self.pending() {
+            let key = &row.signal.dedup_key;
+            let gone = !produced.contains(key)
+                && !self.in_weekly_grace(&row, now)
+                && healthy.iter().any(|scan| scan.owns(key));
+            if gone {
+                if let Err(e) = self.store.expire_signal(&row.signal.id) {
+                    warn!("proactive expire failed: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// Weekly rules produce only inside a Sunday window, so their signal can
+    /// still be posted for two days after it was stored.
+    fn in_weekly_grace(&self, row: &StoredSignal, now: i64) -> bool {
+        now - row.created_at_ms <= WEEKLY_GRACE_MS
+            && self
+                .scans
+                .iter()
+                .any(|s| s.cadence() == Cadence::Weekly && s.owns(&row.signal.dedup_key))
+    }
+
+    fn pending(&self) -> Vec<StoredSignal> {
+        self.store.pending_signals().unwrap_or_else(|e| {
+            warn!("proactive pending query failed: {e:#}");
+            Vec::new()
+        })
+    }
+
+    /// Phase two: post what still applies, within the opt-in and the rolling
+    /// 24-hour cap. Returns the posted headlines.
+    async fn post_pass(
+        &self,
+        now: i64,
+        produced: &HashSet<String>,
+        report: &mut ScanReport,
+    ) -> Vec<String> {
+        let mut headlines = Vec::new();
+        if self.require_opt_in && !self.store.proactive_opted_in() {
+            return headlines;
+        }
+        if !self.broker.is_available() || !self.broker.can_post_notices() {
+            debug!("proactive: no notice surface is available; signals stay pending");
+            return headlines;
+        }
+        let mut budget = if self.daily_dispatch_cap == 0 {
+            i64::MAX
+        } else {
+            // An unreadable count must not lift the cap.
+            let used = self
+                .store
+                .dispatched_since(now - 24 * 60 * 60 * 1000)
+                .unwrap_or(self.daily_dispatch_cap);
+            self.daily_dispatch_cap - used
+        };
+        for row in self.pending() {
+            if budget <= 0 {
+                break;
+            }
+            let sig = &row.signal;
+            let applies = produced.contains(&sig.dedup_key) || self.in_weekly_grace(&row, now);
+            // Checked again: the owner may have muted it while it waited.
+            if sig.urgency == Urgency::Low || !applies || self.suppression.is_suppressed(sig, now) {
+                continue;
+            }
+            if let Err(e) = self.dispatch(sig).await {
+                warn!(id = %sig.id, "proactive dispatch failed, will retry next pass: {e}");
+                continue;
+            }
+            if let Err(e) = self.store.mark_signal_dispatched(&sig.id, now) {
+                warn!(id = %sig.id, "proactive: posted but not recorded: {e:#}");
+            }
+            report.dispatched += 1;
+            budget -= 1;
+            headlines.push(sig.headline.clone());
+        }
+        headlines
+    }
+
     async fn dispatch(&self, sig: &ProactiveSignal) -> anyhow::Result<()> {
         let pseudo = Email {
             attachments: Vec::new(),
@@ -241,8 +327,9 @@ impl ProactiveRunner {
         if let Some(a) = &sig.suggested_action {
             reason.push_str(&format!("\n\nSuggested: {}", a.label));
         }
+        // Keyed by row: a retry of this card is one Inbox entry.
         self.broker
-            .post_flag_notice(&pseudo, &reason)
+            .post_notice_once(&format!("proactive:{}", sig.id), &pseudo, &reason)
             .await
             .map_err(|e| anyhow::anyhow!("broker: {e}"))?;
         Ok(())
@@ -339,16 +426,6 @@ mod tests {
         assert_eq!(r2.dispatched, 0);
     }
 
-    #[tokio::test]
-    async fn dry_run_persists_but_never_dispatches() {
-        let (_dbd, store) = crate::testutil::test_store();
-        let (_wd, root) = seed_wiki();
-        let runner = ProactiveRunner::new(store, Arc::new(NoopBroker), root, default_scans());
-        let r = runner.run_once(false).await;
-        assert!(r.persisted >= 1);
-        assert_eq!(r.dispatched, 0);
-    }
-
     struct MuteAll;
     impl SuppressionCheck for MuteAll {
         fn is_suppressed(&self, _: &ProactiveSignal, _: i64) -> bool {
@@ -388,7 +465,7 @@ mod tests {
         let (_dbd, store) = crate::testutil::test_store();
         let (_wd, root) = seed_wiki();
         let proposer = Arc::new(SpyProposer::default());
-        let runner = ProactiveRunner::new(Arc::clone(&store), Arc::new(NoopBroker), root, default_scans())
+        let runner = ProactiveRunner::new(Arc::clone(&store), Arc::new(CountingBroker(Default::default())), root, default_scans())
             .with_opt_in_required(false)
             .with_call_proposer(proposer.clone());
         let r1 = runner.run_once(true).await;

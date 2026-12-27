@@ -140,12 +140,15 @@ leaves out anything already offered, surfaced or marked done.
    The model then picks only mail that records an outcome you would want to
    know: an acceptance or approval, money moved or owed, an account or
    security change, or an invitation still awaiting a response.
-3. **Open promises** (up to 60). When the feature is enabled, owner-sent
-   messages are asynchronously checked at ingest for one high-confidence,
-   explicit commitment with an unambiguous due date. A promise is eligible
-   only after its due date has had the same two-day grace as other candidates.
-   It remains open until it is explicitly marked done with `heartbeat done`;
-   later message text is never guessed to be follow-through.
+3. **Open promises** (up to 60). While the heartbeat is enabled, its loop reads
+   the direct messages you sent in the last 14 days, a few at a time all day,
+   for one high-confidence, explicit commitment with an unambiguous due date.
+   Each message is read once. One without a date or time word (English only)
+   is passed over without a model call. Email you write by hand is not covered.
+   A promise is eligible only after its due date has had the same two-day
+   grace as other candidates. It remains open until it is explicitly marked
+   done with `heartbeat done`; later message text is never guessed to be
+   follow-through.
 4. **Unanswered invitations** (up to 10). Calendar invitations you have
    neither accepted nor declined, first seen at least two days ago, for a
    meeting in the next 14 days. A repeating meeting counts once, and private

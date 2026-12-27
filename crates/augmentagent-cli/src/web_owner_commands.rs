@@ -136,7 +136,7 @@ impl WebCommand for WebOwnerCommands {
         if let Some(cmd) = parse_journal_command(trimmed) {
             return Some(self.journal(thread_id, text, cmd).await);
         }
-        web_crm_reply(self.wiki_root.clone(), trimmed, chrono::Local::now().date_naive()).await
+        web_crm_reply(self.wiki_root.clone(), Some(&self.store), trimmed, chrono::Local::now().date_naive()).await
     }
 }
 

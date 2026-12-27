@@ -66,6 +66,7 @@ fn web_with_uploads(root: &Path, uploads: PathBuf) -> Web {
             Arc::clone(&store), ready_yolo_facts,
         ))],
         Some(uploads),
+        None,
     );
     let thread = store.web_create_thread(None).unwrap().id;
     Web { store, runner, discord: querier(root, &provider), provider, thread }

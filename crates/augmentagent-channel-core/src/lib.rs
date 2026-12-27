@@ -150,6 +150,7 @@ pub mod surface_turn;
 pub mod chat_turn;
 
 pub mod page_guard;
+pub mod page_trace;
 pub mod phone_agent;
 pub mod phone_attention;
 mod phone_timing;

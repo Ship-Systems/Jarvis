@@ -40,7 +40,8 @@ fn refreshes_an_eligible_contact_and_collects_an_overdue_gap() {
         .refresh_warm_touch(&[WarmTouchContact {
             slug: "example-person".into(),
             cadence_days: 30,
-        }])
+            last_logged_ms: None,
+        }], now)
         .unwrap();
 
     let candidates = relationship_gaps(&store, Window { now_ms: now }, 5);
@@ -64,16 +65,19 @@ fn excludes_snoozed_and_unmapped_contacts_and_respects_bound() {
             WarmTouchContact {
                 slug: "example-one".into(),
                 cadence_days: 30,
+                last_logged_ms: None,
             },
             WarmTouchContact {
                 slug: "example-two".into(),
                 cadence_days: 30,
+                last_logged_ms: None,
             },
             WarmTouchContact {
                 slug: "example-no-history".into(),
                 cadence_days: 30,
+                last_logged_ms: None,
             },
-        ])
+        ], now)
         .unwrap();
     store
         .with_conn(|c| {
@@ -89,12 +93,14 @@ fn excludes_snoozed_and_unmapped_contacts_and_respects_bound() {
             WarmTouchContact {
                 slug: "example-one".into(),
                 cadence_days: 30,
+                last_logged_ms: None,
             },
             WarmTouchContact {
                 slug: "example-two".into(),
                 cadence_days: 30,
+                last_logged_ms: None,
             },
-        ])
+        ], now)
         .unwrap();
 
     let candidates = relationship_gaps(&store, Window { now_ms: now }, 1);
@@ -116,7 +122,8 @@ fn a_new_cadence_period_resurfaces_after_an_earlier_item() {
         .refresh_warm_touch(&[WarmTouchContact {
             slug: "example-person".into(),
             cadence_days: 30,
-        }])
+            last_logged_ms: None,
+        }], now)
         .unwrap();
     store.with_conn(|c| {
         c.execute(
@@ -135,4 +142,84 @@ fn a_new_cadence_period_resurfaces_after_an_earlier_item() {
         5,
     );
     assert_eq!(next[0].key, "gap:example-person:4");
+}
+
+// --- #3664: what counts as contact ---
+
+const NOW: i64 = 100 * DAY_MS;
+const ROBIN: &str = "email:robin@example.com";
+
+/// One indexed row between the owner and Robin.
+fn row(store: &Store, id: &str, kind: &str, conversation: &str, from_me: bool, at_ms: i64) {
+    store
+        .with_conn(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO message_people(handle, person_key) VALUES (?1, 'robin')",
+                [ROBIN],
+            )?;
+            c.execute(
+                "INSERT INTO message_index(message_id, platform, conv_kind, conversation_id,
+                    sender_handle, counterpart_handle, from_me, ts_ms, has_attachment, extractor_version)
+                 VALUES (?1, 'gmail', ?2, ?3, ?4, NULL, ?5, ?6, 0, 1)",
+                rusqlite::params![id, kind, conversation, if from_me { "me" } else { ROBIN }, from_me, at_ms],
+            )
+        })
+        .unwrap();
+}
+
+/// Whether Robin, close with a 30-day cadence, shows as a gap at `NOW`.
+fn robin_is_a_gap(store: &Store, last_logged_ms: Option<i64>) -> bool {
+    let contact = WarmTouchContact {
+        slug: "robin".into(),
+        cadence_days: 30,
+        last_logged_ms,
+    };
+    store.refresh_warm_touch(&[contact], NOW).unwrap();
+    !relationship_gaps(store, Window { now_ms: NOW }, 5).is_empty()
+}
+
+#[test]
+fn group_chatter_does_not_hide_a_gap() {
+    let (_dir, store) = store();
+    row(&store, "dm", "dm", "c1", false, NOW - 45 * DAY_MS);
+    row(&store, "group", "group", "g1", false, NOW - DAY_MS);
+    assert!(robin_is_a_gap(&store, None));
+}
+
+#[test]
+fn future_meeting_does_not_hide_a_gap() {
+    let (_dir, store) = store();
+    row(&store, "dm", "dm", "c1", false, NOW - 45 * DAY_MS);
+    row(&store, "next-week", "meeting", "e1", false, NOW + 7 * DAY_MS);
+    assert!(robin_is_a_gap(&store, None));
+    row(&store, "last-week", "meeting", "e2", false, NOW - 7 * DAY_MS);
+    assert!(!robin_is_a_gap(&store, None), "a held meeting is contact");
+}
+
+#[test]
+fn reply_by_email_closes_a_gap() {
+    let (_dir, store) = store();
+    row(&store, "mail", "email", "t1", false, NOW - 45 * DAY_MS);
+    assert!(robin_is_a_gap(&store, None));
+    // Gmail rows name no counterpart; the send ledger stores a bare address.
+    store
+        .record_owner_sent("gmail", "robin@example.com", NOW - 2 * DAY_MS)
+        .unwrap();
+    assert!(!robin_is_a_gap(&store, None));
+}
+
+#[test]
+fn logged_interaction_closes_a_gap() {
+    let (_dir, store) = store();
+    row(&store, "dm", "dm", "c1", false, NOW - 45 * DAY_MS);
+    assert!(!robin_is_a_gap(&store, Some(NOW - 3 * DAY_MS)));
+    assert!(robin_is_a_gap(&store, Some(NOW - 60 * DAY_MS)), "the newest wins");
+    // Someone with only a logged coffee is known too.
+    let (_dir, store) = store_with_nobody();
+    assert!(robin_is_a_gap(&store, Some(NOW - 40 * DAY_MS)));
+    assert!(!robin_is_a_gap(&store, None), "no contact on record: left out");
+}
+
+fn store_with_nobody() -> (tempfile::TempDir, Store) {
+    store()
 }

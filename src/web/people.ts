@@ -52,6 +52,7 @@ import {
   type FieldValue,
   type Person,
   type PersonActivity,
+  type StrengthRow,
 } from "./people.logic";
 import type { ReadDb } from "./readDb";
 import { webReadDb } from "./routes";
@@ -361,13 +362,23 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
     return value;
   };
 
+  const strengthRows = (): Map<string, StrengthRow> => {
+    try {
+      return db().crmStrength();
+    } catch (err) {
+      console.error("[people] crm_strength read failed:", err);
+      return new Map();
+    }
+  };
+
   const load = () => {
     const t = now();
     const s = snapshot();
     const activity = activityFor(s, t);
+    const strength = strengthRows();
     const people = [...s.pages.values()]
       .filter(isLive)
-      .map((p) => toPerson(p.slug, p.data, p.body, t, { theirLastMs: activity.get(p.slug)?.activity.theirLastMs }));
+      .map((p) => toPerson(p.slug, p.data, p.body, t, strength.get(p.slug)));
     return { t, s, activity, people };
   };
 
@@ -399,13 +410,14 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
   const edit = (slug: string, parse: (current: Person) => PersonEdit): Person => {
     const { page } = findPage(slug);
     if (!isLive(page)) throw notFound();
-    const current = toPerson(page.slug, page.data, page.body, now());
+    const row = strengthRows().get(page.slug);
+    const current = toPerson(page.slug, page.data, page.body, now(), row);
     const e = parse(current);
     const raw = fs.readFileSync(page.file, "utf8");
     writeAtomic(page.file, applyEdit(raw, e));
     snap = null;
     const fm = parseFrontmatter(fs.readFileSync(page.file, "utf8"));
-    return toPerson(page.slug, fm?.data ?? {}, fm?.body ?? "", now());
+    return toPerson(page.slug, fm?.data ?? {}, fm?.body ?? "", now(), row);
   };
 
   const sendJsonError = (res: Response, err: unknown) => {

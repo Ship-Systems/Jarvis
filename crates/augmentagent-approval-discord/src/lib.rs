@@ -51,6 +51,7 @@ mod presets;
 // #1289 — outcome copy and cross-surface card sync shared with Slack.
 pub mod outcome;
 pub mod source_review;
+pub mod signable_upload;
 pub mod sync;
 // #501 — deterministic send-time parsing. Public module: the event handler's
 // select/modal arms resolve here, and `augmentagent-channel-core` re-exports

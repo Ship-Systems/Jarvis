@@ -25,4 +25,5 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+augmentagent-messages = { path = "../augmentagent-messages" }
 tempfile = "3"

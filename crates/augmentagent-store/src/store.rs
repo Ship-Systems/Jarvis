@@ -1802,6 +1802,7 @@ impl Store {
         crate::ingest_jobs::migrate(conn)?;
         crm_strength::migrate(conn)?;
         crate::email_triage_retry::migrate(conn)?;
+        crate::follow_ups::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
         // migrate cleanly with `None` (run forever until manually stopped).
         if !column_exists(conn, "user_loops", "expires_at_ms")? {
@@ -1997,6 +1998,12 @@ impl Store {
                 ON proactive_signals(dedup_key, created_at_ms)",
             [],
         )?;
+        // #3677 — nothing raises these any more, so none may stay on the list.
+        conn.execute(
+            "UPDATE proactive_signals SET status = 'dismissed'
+              WHERE kind = 'stale_commitment' AND status <> 'dismissed'",
+            [],
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_proactive_signals_person \
                 ON proactive_signals(person_slug)",
@@ -2075,6 +2082,14 @@ impl Store {
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_heartbeat_promises_due \
                 ON heartbeat_promises(due_at_ms) WHERE resolved_at_ms IS NULL",
+            [],
+        )?;
+        // #3676 — owner messages already read for promises.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS heartbeat_promise_reads (\
+                 message_id TEXT PRIMARY KEY,\
+                 read_at_ms INTEGER NOT NULL\
+             )",
             [],
         )?;
 
@@ -7822,6 +7837,19 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(n == 1)
+    }
+
+    /// Record `source` as where a decided action was decided, unless its own
+    /// transition already did (#2861).
+    pub fn record_decision_source(&self, action_id: &str, source: &str) -> StoreResult<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "UPDATE actions SET status_source = ?2, status_updated_at = COALESCE(status_updated_at, ?3)
+                  WHERE id = ?1 AND status_source IS NULL AND status <> 'pending'",
+                params![action_id, source, now_millis()],
+            )
+        })?;
+        Ok(())
     }
 
     /// The surface that last resolved an action (NULL if still pending or

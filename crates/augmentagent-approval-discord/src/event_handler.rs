@@ -1158,8 +1158,11 @@ impl EventHandler for Handler {
                     "Only the configured owner can use /crm.".to_string()
                 } else {
                     match (self.state.wiki_root.clone(), crate::crm_cmd::parse_crm(&command)) {
+                        (_, Some(crate::crm_cmd::CrmSub::FollowUps)) => crate::crm_cmd::follow_ups_reply(
+                            self.state.store.as_deref(), audience, &crate::timeparse::owner_zone(),
+                        ),
                         (None, _) => "The CRM needs a wiki directory (--wiki-dir).".to_string(),
-                        (_, None) => "Use `/crm who`, `drifting`, `tag` or `stats`.".to_string(),
+                        (_, None) => "Use `/crm who`, `drifting`, `tag`, `stats` or `followups`.".to_string(),
                         (Some(root), Some(sub)) => {
                             let today = chrono::Local::now().date_naive();
                             // A tag edit holds the same per-page lock as wiki ingest.
@@ -3416,30 +3419,10 @@ fn signable_root(wiki_root: Option<&Path>, allowed_user_id: Option<UserId>) -> O
 /// as-is. Returns the prompt note naming the staged path, or `None` (logged)
 /// when staging fails; the text extraction still proceeds either way.
 fn stage_signable_upload(root: &Path, filename: &str, bytes: &[u8]) -> Option<String> {
-    let staged = augmentagent_docs::signing::state_root().and_then(|state| {
-        augmentagent_docs::signing::stage_owner_upload(root, &state, filename, bytes)
-    });
-    match staged {
-        Ok(path) if path.extension().and_then(|e| e.to_str()) == Some("docx") => {
-            info!(file = %filename, path = %path.display(), "owner Word document staged for signing");
-            Some(format!(
-                "original Word document saved unchanged at {}; to sign this exact file run `augmentagent doc sign-lines {}` then `augmentagent doc sign {} --out <new-signed.docx> --line <n>` (or --anchor-text \"<text of that line>\")",
-                path.display(),
-                path.display(),
-                path.display()
-            ))
-        }
-        Ok(path) => {
-            info!(file = %filename, path = %path.display(), "owner PDF staged for signing");
-            Some(format!(
-                "original PDF saved unchanged at {}; to sign this exact file run `augmentagent doc sign-lines {}` then `augmentagent doc sign {} --out <new-signed.pdf> --page <n> --anchor-text \"<text under the line>\"`",
-                path.display(),
-                path.display(),
-                path.display()
-            ))
-        }
+    match augmentagent_docs::signing::state_root() {
+        Ok(state) => crate::signable_upload::stage_signable_upload(root, &state, filename, bytes),
         Err(e) => {
-            warn!(file = %filename, "stage owner PDF for signing failed: {e:#}");
+            warn!(file = %filename, "stage owner document for signing failed: {e:#}");
             None
         }
     }

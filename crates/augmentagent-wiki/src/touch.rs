@@ -68,6 +68,15 @@ pub fn record(store: &Store, event: TouchEvent) {
     }
 }
 
+/// [`record`] for a dashboard turn, so its answer can be traced (#3647).
+pub fn record_for_turn(store: &Store, event: TouchEvent, turn_id: &str) {
+    if let Err(error) =
+        store.record_turn_wiki_touch(&event.path, event.kind.as_str(), &event.actor, turn_id)
+    {
+        tracing::debug!(target: "wiki.touch", %error, "wiki touch not recorded");
+    }
+}
+
 /// Wiki-relative `.md` pages under `root` modified at or after `since`,
 /// skipping `index.md`/`log.md`, dot directories and symlinks. Bounded by
 /// [`INGEST_WRITE_TOUCH_CAP`]; used to attribute an ingest pass's writes.

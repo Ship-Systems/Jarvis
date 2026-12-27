@@ -8,7 +8,7 @@ import type { PendingApprovalRow } from "./approvalPush";
 import Database from "better-sqlite3";
 import type { OwnerAlertRow } from "./alerts.logic";
 import type { TurnStatus, WebThread } from "./daemonClient";
-import type { IndexRow } from "./people.logic";
+import type { IndexRow, StrengthRow } from "./people.logic";
 
 export const DEFAULT_MESSAGE_LIMIT = 100;
 export const MAX_MESSAGE_LIMIT = 200;
@@ -93,6 +93,12 @@ export interface WikiTouch {
   at_ms: number;
 }
 
+/** A wiki page an answer touched, and how. */
+export interface TurnPage {
+  path: string;
+  kinds: WikiTouch["kind"][];
+}
+
 /** A message a wiki page cites: where it lives and when it was first seen, never its text. */
 export interface CitedMessage {
   platform: string;
@@ -115,7 +121,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|wiki_claim_reviews|owner_alerts|actions|emails)/.test(err.message);
+  return err instanceof Error && /no such table: (web_|crm_strength|message_index|wiki_touches|wiki_claim_reviews|owner_alerts|actions|emails)/.test(err.message);
 }
 
 export class ReadDb {
@@ -327,6 +333,27 @@ export class ReadDb {
     );
   }
 
+  /** Pages one answer touched (#3647), in order of first touch, each with how it was used. */
+  turnWikiPages(turnId: string): TurnPage[] {
+    let rows: Array<{ path: string; kind: WikiTouch["kind"] }>;
+    try {
+      rows = this.read([], () =>
+        this.db.prepare("SELECT path, kind FROM wiki_touches WHERE turn_id = ? ORDER BY at_ms, id").all(turnId) as typeof rows,
+      );
+    } catch (err) {
+      // The daemon has not added the column yet.
+      if (err instanceof Error && /no such column: turn_id/.test(err.message)) return [];
+      throw err;
+    }
+    const pages = new Map<string, TurnPage>();
+    for (const { path, kind } of rows) {
+      const page = pages.get(path) ?? { path, kinds: [] };
+      if (!page.kinds.includes(kind)) page.kinds.push(kind);
+      pages.set(path, page);
+    }
+    return [...pages.values()];
+  }
+
   /** The stored message a wiki page cites by id, or null when it is gone (#3646). */
   citedMessage(messageId: string): CitedMessage | null {
     return this.read(null, () => {
@@ -394,6 +421,21 @@ export class ReadDb {
     } catch {
       return null;
     }
+  }
+
+  /** Relationship strength by person key, the page's file name (#3667). */
+  crmStrength(): Map<string, StrengthRow> {
+    return this.read(new Map(), () => {
+      const rows = this.db
+        .prepare(
+          `SELECT person_key AS personKey, score, msgs_365d AS msgs365d, dm, email, group_msgs AS groupMsgs,
+                  shared_groups AS sharedGroups, days_since_their_last AS daysSinceTheirLast, responsiveness,
+                  unanswered_days AS unansweredDays, channels, computed_ms AS computedMs
+           FROM crm_strength`,
+        )
+        .all() as Array<Omit<StrengthRow, "channels"> & { personKey: string; channels: string }>;
+      return new Map(rows.map(({ personKey, channels, ...r }) => [personKey, { ...r, channels: channels.split(",").filter(Boolean) }]));
+    });
   }
 
   /**

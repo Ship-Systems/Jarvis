@@ -26,6 +26,7 @@ mod model_tool;
 mod event_draft;
 mod yolo_command;
 mod yolo_turn;
+mod follow_up_cmd;
 mod full_mode_turn;
 mod web;
 #[cfg(test)]
@@ -93,6 +94,9 @@ mod web_inbox_tests;
 mod wiki_reviews_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
+#[cfg(test)]
+mod revise_recipient_tests;
+
 #[cfg(test)]
 mod calendar_live_tests;
 #[cfg(test)]
@@ -687,7 +691,12 @@ enum Cmd {
         #[command(subcommand)]
         op: ComposeOp,
     },
-    /// Proactive CRM scanner (#81): stale-contact / stale-commitment /
+    /// Reminders to follow up with someone unless they reply first (#3675).
+    FollowUp {
+        #[command(subcommand)]
+        op: follow_up_cmd::FollowUpOp,
+    },
+    /// Proactive CRM scanner (#81): stale-contact /
     /// event-reminder rules over wiki + sqlite. All ops stubs in
     /// foundation/swarm-v1.
     Proactive {
@@ -4357,6 +4366,16 @@ async fn main() -> Result<()> {
             augmentagent_wiki::touch::record(&store, event)
         }));
     }
+    // #3647 — pages a dashboard answer opened, tied to its turn.
+    if let Some(wiki_root) = cli.wiki_dir.clone() {
+        let store = Arc::clone(&store);
+        augmentagent_channel_core::page_trace::install(
+            wiki_root,
+            Arc::new(move |event, turn: &str| {
+                augmentagent_wiki::touch::record_for_turn(&store, event, turn)
+            }),
+        );
+    }
 
     match cli.cmd {
         Cmd::Newsletter { .. } => unreachable!("newsletter dispatched before general store"),
@@ -5069,6 +5088,27 @@ async fn main() -> Result<()> {
                 track(&mut tasks, tokio::spawn(async move { runner.run(sd).await }));
             } else {
                 info!("proactive runner disabled: --wiki-dir not set");
+            }
+            // #3674 — "remind me about X unless they reply". Its own loop: the
+            // nudge switch, cap and quiet rules don't apply to what the owner
+            // asked for.
+            {
+                let mail: Arc<dyn augmentagent_proactive::follow_ups::ReplySearch> =
+                    match std::env::var("COMPOSIO_API_KEY") {
+                        Ok(key) if !no_email => Arc::new(follow_up_cmd::GmailReplySearch {
+                            store: Arc::clone(&store),
+                            gmail: Arc::new(ComposioClient::new(key)),
+                        }),
+                        _ => Arc::new(follow_up_cmd::NoMailbox),
+                    };
+                let runner = augmentagent_proactive::follow_ups::FollowUpRunner::new(
+                    Arc::clone(&store),
+                    Arc::clone(&broker),
+                    mail,
+                    dry_run,
+                );
+                let sd = shutdown.clone();
+                track(&mut tasks, tokio::spawn(async move { runner.run(sd).await }));
             }
             // #1317 — heartbeat: a periodic open-ended check-in against
             // `<wiki>/HEARTBEAT.md`, silent unless something needs the
@@ -6827,6 +6867,7 @@ async fn main() -> Result<()> {
                 .await
             }
         },
+        Cmd::FollowUp { ref op } => follow_up_cmd::run(op, &store, cli.wiki_dir.as_deref()),
         Cmd::Proactive { ref op } => match op {
             ProactiveOp::ScanOnce { dry_run, force } => {
                 run_proactive_scan_once(
@@ -13292,6 +13333,16 @@ fn set_text_request(socket: &Path, action_id: &str, text: &str) -> Result<()> {
     )
 }
 
+/// #2825 — where the owner sees approval cards, for a turn from the app.
+fn surface_note(session_id: &str) -> &'static str {
+    if session_id.starts_with("web:") {
+        "The owner is using the Jarvis app. Approval cards show in its Approvals panel: \
+         tell them to look in Approvals, not in Discord.\n\n"
+    } else {
+        ""
+    }
+}
+
 fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
     // #389 — prepend the owner's standing rules as a highest-priority
     // block so they apply on the first attempt, every turn.
@@ -13569,7 +13620,12 @@ impl QueryHandler for WikiQuerier {
         if let Some(note) = event_draft::prompt_note() {
             opts.system_prompt.push_str(note);
         }
+        opts.allowed_tools.extend(follow_up_cmd::grants(
+            history_allowed,
+            &self.repo_root.join("target/release/augmentagent"),
+        ));
         if history_allowed {
+            opts.system_prompt.push_str(follow_up_cmd::PROMPT_NOTE);
             if let Some(store)=self.conversation_store.as_ref() {
                 let db=store.db_path();
                 let db=if db.is_absolute() {db.to_path_buf()} else {std::env::current_dir()?.join(db)};
@@ -13696,7 +13752,7 @@ impl QueryHandler for WikiQuerier {
         } else {
             question
         };
-        let prompt = owner_prompt(&self.wiki_root, question);
+        let prompt = format!("{}{}", surface_note(&ctx.session_id), owner_prompt(&self.wiki_root, question));
         // #446 — see `wiki ask`: the Discord reply must carry every text block
         // the model emitted, not just the trailing wiki-filing receipt.
         // The dispatch override is resolved once, before the option set is
@@ -18150,7 +18206,7 @@ impl ReplyApprover {
                 .find(|a| a.entity_id == entity_id)
                 .map(|a| a.email),
         };
-        let to = match revise_recipient(
+        let mut to = match revise_recipient(
             envelope_to,
             &action.email.message_id,
             &action.email.from,
@@ -18179,8 +18235,9 @@ impl ReplyApprover {
         // `Subject:` line. Split it off before anything persists or sends the
         // text, so the header never lands in the body (#650) and the next
         // round's previous_draft stays clean.
-        let (new_subject, redraft) =
-            augmentagent_channel_core::prompt::split_redraft_subject(&redraft);
+        let (headers, redraft) =
+            augmentagent_channel_core::prompt::split_redraft_headers(&redraft, feedback);
+        let new_subject = headers.subject.clone();
 
         // 2. Create a fresh Gmail draft with the revised body, addressed with
         // the envelope resolved above.
@@ -18254,8 +18311,25 @@ impl ReplyApprover {
                 .map(augmentagent_channel_email::gmail::split_recipients)
                 .unwrap_or_default()
         };
-        let cc = envelope.as_ref().map(|env| split(&env.cc)).unwrap_or_default();
-        let bcc = envelope.as_ref().map(|env| split(&env.bcc)).unwrap_or_default();
+        let mut cc = envelope.as_ref().map(|env| split(&env.cc)).unwrap_or_default();
+        let mut bcc = envelope.as_ref().map(|env| split(&env.bcc)).unwrap_or_default();
+        // #2859 — recipients the owner's note named: To replaces, Cc and Bcc
+        // add. An address is listed once, in the strongest place.
+        let readdressed = !(headers.to.is_empty() && headers.cc.is_empty() && headers.bcc.is_empty());
+        if readdressed {
+            if !headers.to.is_empty() {
+                to = headers.to.join(", ");
+            }
+            cc.extend(headers.cc.iter().cloned());
+            bcc.extend(headers.bcc.iter().cloned());
+            let mut listed: std::collections::HashSet<String> =
+                augmentagent_channel_email::gmail::split_recipients(&to)
+                    .iter()
+                    .map(|a| a.to_lowercase())
+                    .collect();
+            cc.retain(|a| listed.insert(a.to_lowercase()));
+            bcc.retain(|a| listed.insert(a.to_lowercase()));
+        }
         // The redraft runs the same system prompt as the first draft, so it
         // may carry its own #785 assumes fence. Gmail gets the scrubbed body;
         // the persisted one keeps the fence so the reposted card can render
@@ -18334,6 +18408,20 @@ impl ReplyApprover {
                     );
                 }
                 return Self::resolved_outcome(&self.store, action_id);
+            }
+        }
+        // #2859 — the card must name who the new draft goes to. If that
+        // cannot be saved, the row keeps its old draft and old recipients.
+        if readdressed {
+            if let Err(e) = self.store.set_action_envelope(
+                action_id, Some(&to), Some(&cc.join(", ")), Some(&bcc.join(", ")),
+            ) {
+                if let Err(e) = self.gmail.delete_draft(entity_id, &new_draft_id).await {
+                    tracing::warn!(action_id, new_draft_id, "revise: cleanup of orphan redraft failed: {e}");
+                }
+                return ApprovalActionOutcome::Failed {
+                    message: format!("could not save the new recipient; press Revise again before approving: {e}"),
+                };
             }
         }
         // The subject override is only meaningful next to the draft id it
@@ -25025,7 +25113,7 @@ async fn run_proactive_scan_once(
     let runner = ProactiveRunner::new(store, broker, wiki_root, default_scans())
         .with_suppression(suppression)
         .with_opt_in_required(!force);
-    // dry_run=true ⇒ persist+dedup but never post a card.
+    // A dry run writes nothing and posts nothing.
     let report = runner.run_once(!dry_run).await;
     println!(
         "proactive scan: emitted={} persisted={} dispatched={} suppressed={} (dry_run={})",

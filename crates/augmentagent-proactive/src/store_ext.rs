@@ -21,6 +21,9 @@ pub enum SignalStatus {
     Dispatched,
     Snoozed,
     Dismissed,
+    /// #3671 — its rule stopped producing it before it was posted. Never
+    /// listed, and it does not block a new one.
+    Expired,
 }
 
 impl SignalStatus {
@@ -30,6 +33,7 @@ impl SignalStatus {
             Self::Dispatched => "dispatched",
             Self::Snoozed => "snoozed",
             Self::Dismissed => "dismissed",
+            Self::Expired => "expired",
         }
     }
 }
@@ -108,13 +112,18 @@ fn close_signal(
 
 /// Proactive-engine query surface, implemented for `Store`.
 pub trait ProactiveStore {
-    fn insert_signal(&self, sig: &ProactiveSignal) -> StoreResult<String>;
-    fn recent_signal_exists(
-        &self,
-        dedup_key: &str,
-        now_ms: i64,
-        window_ms: i64,
-    ) -> StoreResult<bool>;
+    /// Store what a rule produced. A row still waiting to be posted takes the
+    /// new text instead of gaining a duplicate; otherwise a new pending row is
+    /// added and any row whose snooze ran out is retired. Returns whether a
+    /// row was added.
+    fn record_signal(&self, sig: &ProactiveSignal, now_ms: i64) -> StoreResult<bool>;
+    /// Whether a repeat is blocked: the card was posted less than `window_ms`
+    /// ago, or the owner's snooze is still running.
+    fn repeat_blocked(&self, dedup_key: &str, now_ms: i64, window_ms: i64) -> StoreResult<bool>;
+    /// Every signal waiting to be posted, in posting order: people never
+    /// nudged about first, then urgency, then age.
+    fn pending_signals(&self) -> StoreResult<Vec<StoredSignal>>;
+    fn expire_signal(&self, id: &str) -> StoreResult<()>;
     fn mark_signal_dispatched(&self, id: &str, now_ms: i64) -> StoreResult<()>;
     fn list_signals(
         &self,
@@ -133,57 +142,90 @@ pub trait ProactiveStore {
 }
 
 impl ProactiveStore for Store {
-    fn insert_signal(&self, sig: &ProactiveSignal) -> StoreResult<String> {
-        let id = if sig.id.is_empty() {
-            Uuid::new_v4().to_string()
-        } else {
-            sig.id.clone()
-        };
+    fn record_signal(&self, sig: &ProactiveSignal, now_ms: i64) -> StoreResult<bool> {
         let action_json = sig
             .suggested_action
             .as_ref()
             .map(|a| serde_json::to_string(a).unwrap_or_default());
-        let now = now_ms();
         self.with_conn(|c| {
-            c.execute(
-                "INSERT INTO proactive_signals \
-                    (id, kind, person_slug, urgency, headline, detail, \
-                     suggested_action_json, status, snooze_until_ms, dedup_key, \
-                     created_at_ms, dispatched_at_ms) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',NULL,?8,?9,NULL)",
+            let tx = c.unchecked_transaction()?;
+            let updated = tx.execute(
+                "UPDATE proactive_signals \
+                    SET urgency = ?2, headline = ?3, detail = ?4, suggested_action_json = ?5 \
+                  WHERE dedup_key = ?1 AND status = 'pending'",
                 params![
-                    id,
-                    sig.kind.as_str(),
-                    sig.person_slug,
+                    sig.dedup_key,
                     sig.urgency.as_str(),
                     sig.headline,
                     sig.detail,
-                    action_json,
-                    sig.dedup_key,
-                    now,
+                    action_json
                 ],
             )?;
-            Ok(())
-        })?;
-        Ok(id)
+            if updated == 0 {
+                tx.execute(
+                    "INSERT INTO proactive_signals \
+                        (id, kind, person_slug, urgency, headline, detail, \
+                         suggested_action_json, status, snooze_until_ms, dedup_key, \
+                         created_at_ms, dispatched_at_ms) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',NULL,?8,?9,NULL)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        sig.kind.as_str(),
+                        sig.person_slug,
+                        sig.urgency.as_str(),
+                        sig.headline,
+                        sig.detail,
+                        action_json,
+                        sig.dedup_key,
+                        now_ms,
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE proactive_signals SET status = 'dismissed' \
+                      WHERE dedup_key = ?1 AND status = 'snoozed' \
+                        AND COALESCE(snooze_until_ms, 0) <= ?2",
+                    params![sig.dedup_key, now_ms],
+                )?;
+            }
+            tx.commit()?;
+            Ok(updated == 0)
+        })
     }
 
-    fn recent_signal_exists(
-        &self,
-        dedup_key: &str,
-        now_ms: i64,
-        window_ms: i64,
-    ) -> StoreResult<bool> {
-        let since = now_ms - window_ms;
+    fn repeat_blocked(&self, dedup_key: &str, now_ms: i64, window_ms: i64) -> StoreResult<bool> {
         self.with_conn(|c| {
-            let n: i64 = c.query_row(
-                "SELECT COUNT(*) FROM proactive_signals \
-                 WHERE dedup_key = ?1 AND created_at_ms >= ?2 \
-                   AND status != 'dismissed'",
-                params![dedup_key, since],
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM proactive_signals WHERE dedup_key = ?1 \
+                   AND ((status = 'dispatched' AND dispatched_at_ms >= ?2) \
+                     OR (status = 'snoozed' AND snooze_until_ms > ?3)))",
+                params![dedup_key, now_ms - window_ms, now_ms],
                 |r| r.get(0),
+            )
+        })
+    }
+
+    fn pending_signals(&self) -> StoreResult<Vec<StoredSignal>> {
+        self.with_conn(|c| {
+            c.prepare(&format!(
+                "SELECT {SIGNAL_COLUMNS} FROM proactive_signals p WHERE status = 'pending' \
+                  ORDER BY EXISTS(SELECT 1 FROM proactive_signals d \
+                                   WHERE d.dedup_key = p.dedup_key \
+                                     AND d.dispatched_at_ms IS NOT NULL), \
+                           CASE urgency WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, \
+                           created_at_ms, rowid"
+            ))?
+            .query_map([], stored_signal)?
+            .collect()
+        })
+    }
+
+    fn expire_signal(&self, id: &str) -> StoreResult<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "UPDATE proactive_signals SET status = 'expired' WHERE id = ?1 AND status = 'pending'",
+                params![id],
             )?;
-            Ok(n > 0)
+            Ok(())
         })
     }
 
@@ -207,9 +249,9 @@ impl ProactiveStore for Store {
     ) -> StoreResult<Vec<StoredSignal>> {
         self.with_conn(|c| {
             let filter = if include_terminal {
-                ""
+                "WHERE status != 'expired'"
             } else {
-                "WHERE status != 'dismissed' \
+                "WHERE status NOT IN ('dismissed', 'expired') \
                    AND (snooze_until_ms IS NULL OR snooze_until_ms <= ?2)"
             };
             let mut stmt = c.prepare(&format!(
@@ -349,10 +391,22 @@ mod tests {
         .with_person("jane_at_corp_example_com")
     }
 
+    /// Store `sig` now and return its row id.
+    fn add(s: &Store, sig: &ProactiveSignal) -> String {
+        assert!(s.record_signal(sig, now_ms()).unwrap());
+        s.pending_signals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.signal.dedup_key == sig.dedup_key)
+            .unwrap()
+            .signal
+            .id
+    }
+
     #[test]
     fn insert_and_list_roundtrip() {
         let (_d, s) = store();
-        let id = s.insert_signal(&sig("jane#stale")).unwrap();
+        let id = add(&s, &sig("jane#stale"));
         assert!(!id.is_empty());
         let rows = s.list_signals(10, now_ms(), false).unwrap();
         assert_eq!(rows.len(), 1);
@@ -365,19 +419,21 @@ mod tests {
     }
 
     #[test]
-    fn dedup_window_detects_recent() {
+    fn a_repeat_is_blocked_from_the_moment_it_was_posted() {
         let (_d, s) = store();
-        s.insert_signal(&sig("jane#stale")).unwrap();
+        let id = add(&s, &sig("jane#stale"));
         let now = now_ms();
-        assert!(s.recent_signal_exists("jane#stale", now, 60_000).unwrap());
-        assert!(!s.recent_signal_exists("bob#stale", now, 60_000).unwrap());
-        assert!(!s.recent_signal_exists("jane#stale", now, -1).unwrap());
+        assert!(!s.repeat_blocked("jane#stale", now, 60_000).unwrap(), "stored, not posted");
+        s.mark_signal_dispatched(&id, now).unwrap();
+        assert!(s.repeat_blocked("jane#stale", now + 60_000, 60_000).unwrap());
+        assert!(!s.repeat_blocked("jane#stale", now + 60_001, 60_000).unwrap());
+        assert!(!s.repeat_blocked("bob#stale", now, 60_000).unwrap());
     }
 
     #[test]
     fn dispatch_then_snooze_then_dismiss() {
         let (_d, s) = store();
-        let id = s.insert_signal(&sig("k")).unwrap();
+        let id = add(&s, &sig("k"));
         let now = now_ms();
         s.mark_signal_dispatched(&id, now).unwrap();
         let rows = s.list_signals(10, now, true).unwrap();
@@ -432,10 +488,10 @@ mod tests {
     async fn cli_dismissed_signal_does_not_return() {
         let (_d, s) = store();
         let (_w, runner) = runner(&s);
-        assert_eq!(runner.run_once(false).await.persisted, 1);
+        assert_eq!(runner.run_once(true).await.persisted, 1);
         let id = s.list_signals(1, now_ms(), false).unwrap()[0].signal.id.clone();
         assert!(s.dismiss_signal(&id).unwrap());
-        let again = runner.run_once(false).await;
+        let again = runner.run_once(true).await;
         assert_eq!((again.persisted, again.suppressed), (0, 1));
     }
 
@@ -443,16 +499,11 @@ mod tests {
     async fn cli_snoozed_signal_returns_only_after_expiry() {
         let (_d, s) = store();
         let (_w, runner) = runner(&s);
-        runner.run_once(false).await;
+        runner.run_once(true).await;
         let stored = s.list_signals(1, now_ms(), false).unwrap().remove(0).signal;
         let now = now_ms();
         assert!(s.snooze_signal(&stored.id, now, 7).unwrap());
-        // Past the rule's own 23-hour repeat window, still inside the snooze.
-        s.with_conn(|c| {
-            c.execute("UPDATE proactive_signals SET created_at_ms = created_at_ms - 172800000", [])
-        })
-        .unwrap();
-        let again = runner.run_once(false).await;
+        let again = runner.run_once(true).await;
         assert_eq!((again.persisted, again.suppressed), (0, 1));
         let suppression = crate::TableSuppression::new(std::sync::Arc::clone(&s));
         use crate::runner::SuppressionCheck;
@@ -465,7 +516,7 @@ mod tests {
     fn dashboard_and_cli_write_the_same_action() {
         use crate::suppress::{ProactiveActionsStore, UserAction};
         let (_d, s) = store();
-        let id = s.insert_signal(&sig("stale_contact:jane")).unwrap();
+        let id = add(&s, &sig("stale_contact:jane"));
         // What the dashboard records for "Stop tracking": action, dedup key, no expiry.
         s.record_user_action(UserAction::Dismiss, "stale_contact:jane", None)
             .unwrap();
@@ -494,7 +545,7 @@ mod tests {
     #[test]
     fn unknown_id_writes_nothing() {
         let (_d, s) = store();
-        s.insert_signal(&sig("k")).unwrap();
+        add(&s, &sig("k"));
         assert!(!s.dismiss_signal("nope").unwrap());
         assert!(!s.snooze_signal("nope", now_ms(), 7).unwrap());
         assert!(actions(&s).is_empty());
@@ -512,11 +563,12 @@ mod tests {
     }
 
     #[test]
-    fn dismissed_row_not_counted_as_recent() {
+    fn dismissed_row_does_not_block_a_repeat() {
         let (_d, s) = store();
-        let id = s.insert_signal(&sig("k")).unwrap();
+        let id = add(&s, &sig("k"));
         let now = now_ms();
+        s.mark_signal_dispatched(&id, now).unwrap();
         s.dismiss_signal(&id).unwrap();
-        assert!(!s.recent_signal_exists("k", now, 60_000).unwrap());
+        assert!(!s.repeat_blocked("k", now, 60_000).unwrap());
     }
 }

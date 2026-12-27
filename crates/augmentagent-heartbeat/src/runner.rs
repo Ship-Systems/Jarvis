@@ -7,11 +7,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use augmentagent_approval_discord::ApprovalBroker;
+use augmentagent_approval_discord::{timeparse, ApprovalBroker};
 use augmentagent_channel_core::providers::ModelTier;
 use augmentagent_channel_core::{Reasoner, ReasonerOpts};
 use augmentagent_store::{Email, Store};
@@ -25,6 +26,7 @@ use crate::checklist;
 use crate::config::HeartbeatConfig;
 use crate::decision::{self, Pick, Sweep};
 use crate::outreach::{Outreach, OutreachResult};
+use crate::promises::{self, PromiseStore};
 use crate::replies::{ReplyEvidence, StoreReplyEvidence};
 use crate::store_ext::{item_state, status, HeartbeatStore, ItemRecord, Outcome, WarmTouchContact};
 use crate::sweep::{self, Candidate, Source, Window};
@@ -242,6 +244,13 @@ enum CallError {
 /// eligible rather than guessed at.
 fn important_contacts(root: &Path, default_cadence_days: i64) -> Result<Vec<WarmTouchContact>> {
     let people = root.join("people");
+    let logged: HashMap<String, i64> = augmentagent_wiki::crm_contacts::load_contacts(&people)
+        .into_iter()
+        .filter_map(|c| {
+            let at = c.last_interaction?.and_hms_opt(0, 0, 0)?;
+            Some((c.slug, at.and_utc().timestamp_millis()))
+        })
+        .collect();
     let mut contacts = Vec::new();
     for entry in std::fs::read_dir(people)? {
         let entry = entry?;
@@ -284,6 +293,7 @@ fn important_contacts(root: &Path, default_cadence_days: i64) -> Result<Vec<Warm
         contacts.push(WarmTouchContact {
             slug: slug.to_string(),
             cadence_days,
+            last_logged_ms: logged.get(slug).copied(),
         });
     }
     Ok(contacts)
@@ -301,6 +311,8 @@ pub struct HeartbeatRunner<R: Reasoner + ?Sized> {
     outreach: Option<Arc<dyn Outreach>>,
     /// Whether the owner already answered a candidate (#2284 plugs in here).
     replies: Arc<dyn ReplyEvidence>,
+    /// Promise extraction waits until then after a provider failure.
+    promises_paused_until: AtomicI64,
 }
 
 impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
@@ -322,6 +334,7 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
             holder: format!("pid:{}", std::process::id()),
             outreach: None,
             replies,
+            promises_paused_until: AtomicI64::new(0),
         }
     }
 
@@ -372,6 +385,15 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
                 _ = shutdown.cancelled() => return Ok(()),
                 _ = ticker.tick() => {}
             }
+            // Before the due check: promises are read all day, not once.
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                read = self.read_promises() => match read {
+                    Ok(0) => {}
+                    Ok(n) => info!(recorded = n, "heartbeat: promises recorded"),
+                    Err(e) => warn!("heartbeat promise extraction failed: {e:#}"),
+                },
+            }
             let report = tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
                 report = self.run_once(RunOptions::default()) => report,
@@ -393,6 +415,61 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
                 warn!("heartbeat item prune failed: {e}");
             }
         }
+    }
+
+    /// Read the owner's recent direct messages for promises with a due date
+    /// (#3676). Bounded, so the daily sweep is not held up. Returns how many
+    /// promises were recorded.
+    pub async fn read_promises(&self) -> Result<usize> {
+        let now_ms = self.clock.now().timestamp_millis();
+        if now_ms < self.promises_paused_until.load(Ordering::Relaxed)
+            || self.reasoner.chain_latched_until().is_some()
+        {
+            return Ok(0);
+        }
+        self.store.prune_promise_reads(now_ms)?;
+        let zone = timeparse::owner_zone();
+        let opts = ReasonerOpts::pinned(ModelTier::Fast, promises::SYSTEM_PROMPT);
+        let (mut calls, mut recorded) = (0, 0);
+        for sent in self
+            .store
+            .unread_owner_messages(now_ms, promises::SCAN_LIMIT)?
+        {
+            if !promises::mentions_a_date(&sent.body) {
+                self.store.finish_promise_read(&sent, None, now_ms)?;
+                continue;
+            }
+            if calls == promises::CALL_LIMIT {
+                break;
+            }
+            calls += 1;
+            let prompt = promises::user_message(
+                &sent,
+                timeparse::at_in(sent.sent_ms, &zone),
+                &zone.to_string(),
+            );
+            let reply =
+                tokio::time::timeout(self.config.timeout, self.reasoner.call(&opts, &prompt)).await;
+            let failure = match reply {
+                Ok(Ok(raw)) => {
+                    let promise = promises::parse_reply(&raw, sent.sent_ms);
+                    recorded += usize::from(self.store.finish_promise_read(
+                        &sent,
+                        promise.as_ref(),
+                        now_ms,
+                    )?);
+                    continue;
+                }
+                Ok(Err(e)) => format!("{e:#}"),
+                Err(_) => "timed out".to_string(),
+            };
+            // Not marked read, so a later tick asks again.
+            self.promises_paused_until
+                .store(now_ms + promises::FAILURE_PAUSE_MS, Ordering::Relaxed);
+            warn!("promise extraction stopped, will retry: {failure}");
+            break;
+        }
+        Ok(recorded)
     }
 
     /// Due when today's sweep time has passed and no run since then settled
@@ -484,7 +561,7 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
                 &self.wiki_root,
                 self.config.relationship_gap_default_cadence_days,
             ) {
-                if self.store.refresh_warm_touch(&contacts).is_ok() {
+                if self.store.refresh_warm_touch(&contacts, now_ms).is_ok() {
                     candidates.extend(sweep::relationship_gaps(
                         &self.store,
                         window,
@@ -1009,6 +1086,38 @@ mod tests {
         broker: Arc<RecordingBroker>,
         clock: Arc<FixedClock>,
         runner: HeartbeatRunner<ScriptedReasoner>,
+    }
+
+    /// #3664 — the page's own log counts as contact, read by the wiki parser.
+    #[test]
+    fn important_contacts_carry_their_newest_logged_interaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = dir.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        let page = |slug: &str, close: &str, log: &str| {
+            std::fs::write(
+                people.join(format!("{slug}.md")),
+                format!("---\nkind: person\nclose: {close}\n---\n\n# {slug}\n{log}"),
+            )
+            .unwrap();
+        };
+        page("robin", "true", "\n## Interactions\n\n- 2026-01-05: call\n- 2026-02-10: coffee\n");
+        page("casey", "true", "");
+        page("avery", "false", "\n## Interactions\n\n- 2026-02-10: coffee\n");
+        let mut got = important_contacts(dir.path(), 30).unwrap();
+        got.sort_by(|a, b| a.slug.cmp(&b.slug));
+        let feb_10 = Utc.with_ymd_and_hms(2026, 2, 10, 0, 0, 0).unwrap();
+        let got: Vec<_> = got
+            .into_iter()
+            .map(|c| (c.slug, c.last_logged_ms))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("casey".to_string(), None),
+                ("robin".to_string(), Some(feb_10.timestamp_millis())),
+            ]
+        );
     }
 
     fn config() -> HeartbeatConfig {
