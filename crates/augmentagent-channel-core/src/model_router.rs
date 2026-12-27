@@ -283,24 +283,31 @@ impl RouterConfig {
             format!("model_providers.augmentagent_router.http_headers={{ \"{}\" = \"off\" }}", self.gateway.compression_header()),
         ]
     }
+    /// Environment entries for an interactive Claude gateway client.
+    pub fn claude_env(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("ANTHROPIC_BASE_URL", self.base_url.trim_end_matches("/v1").to_owned()),
+            ("ANTHROPIC_AUTH_TOKEN", self.api_key.clone()),
+            ("ANTHROPIC_CUSTOM_HEADERS", format!("{}: off", self.gateway.compression_header())),
+            ("CLAUDE_CODE_MAX_RETRIES", "2".into()),
+        ]
+    }
     pub fn configure_codex(&self, cmd: &mut tokio::process::Command) {
         cmd.env("AUGMENTAGENT_ROUTER_API_KEY", &self.api_key)
             .env_remove("CODEX_API_KEY");
     }
     pub fn configure_claude(&self, cmd: &mut tokio::process::Command) {
-        cmd.env("ANTHROPIC_BASE_URL", self.base_url.trim_end_matches("/v1"))
-            .env("ANTHROPIC_AUTH_TOKEN", &self.api_key)
-            .env("ANTHROPIC_CUSTOM_HEADERS", format!("{}: off", self.gateway.compression_header()))
-            // #1404 — a dead route should fail in seconds, not sit in the
-            // CLI's own retry loop; the caller has the direct CLI to fall to.
-            .env("CLAUDE_CODE_MAX_RETRIES", "2")
-            .env_remove("ANTHROPIC_API_KEY")
+        for (name, value) in self.claude_env() {
+            cmd.env(name, value);
+        }
+        cmd.env_remove("ANTHROPIC_API_KEY")
             .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
     use crate::providers::{ModelTier, ProviderKind};
     pub(crate) fn fixture() -> serde_json::Value {
@@ -323,6 +330,11 @@ pub(crate) mod tests {
             assert!(overrides.contains(&"model_providers.augmentagent_router.base_url=\"http://127.0.0.1:20128/v1\"".into()));
             assert!(overrides.contains(&"model_providers.augmentagent_router.requires_openai_auth=false".into()));
             assert!(!overrides.join(" ").contains("router-secret"));
+            let claude_env = config.claude_env().into_iter().collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(claude_env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:20128");
+            assert_eq!(claude_env["ANTHROPIC_AUTH_TOKEN"], "router-secret");
+            assert_eq!(claude_env["ANTHROPIC_CUSTOM_HEADERS"], format!("{header}: off"));
+            assert_eq!(claude_env["CLAUDE_CODE_MAX_RETRIES"], "2");
             let mut cmd=tokio::process::Command::new("claude");
             config.configure_claude(&mut cmd);
             let env=cmd.as_std().get_envs().map(|(k,v)|(k.to_string_lossy().into_owned(),v.map(|v|v.to_string_lossy().into_owned()))).collect::<std::collections::BTreeMap<_,_>>();
@@ -554,6 +566,7 @@ pub(crate) mod tests {
 
     #[test]
     fn explicitly_allowed_remote_router_requires_https_and_exact_host() {
+        let _env = test_env_lock();
         const NAME: &str = "model_router::tests::explicitly_allowed_remote_router_requires_https_and_exact_host";
         if std::env::var_os("JARVIS_TAILNET_ROUTER_CHILD").is_some() {
             let mut value = fixture();

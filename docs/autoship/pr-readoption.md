@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Explicit PR readoption
 
 An authorized owner can readopt an existing same-repository PR, regardless of

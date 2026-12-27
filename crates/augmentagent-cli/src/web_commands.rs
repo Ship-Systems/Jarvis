@@ -17,6 +17,9 @@ const WEB_COMMANDS: &[(&str, &str)] = &[
     ("/search [status | list | provider <id|auto> [scope:default] | fetch <id|auto> [scope:default] | reset [scope:default]]", "search"),
     ("!loops [stop <PID> [--force] | stop --all]", "processes"),
     ("!journal <text> | !journal done [title]", "journal"),
+    ("/crm [who <name> | drifting [days] | tag <name>: <tags> | stats]", "crm"),
+    ("/yolo [on | off | status]", "yolo"),
+    ("!autoship", "autoship"),
     ("help", "help"),
 ];
 
@@ -28,7 +31,14 @@ const WEB_COMMANDS: &[(&str, &str)] = &[
 /// whatever this accepts.
 pub(crate) fn is_command(text: &str) -> bool {
     let text = text.trim();
-    is_help(text) || is_model(text) || is_search(text) || is_loops(text)
+    is_help(text)
+        || is_model(text)
+        || is_search(text)
+        || is_loops(text)
+        || is_journal(text)
+        || is_crm(text)
+        || is_yolo(text)
+        || is_autoship(text)
 }
 
 /// The reply to an owner command typed in web thread `thread_id` as turn
@@ -80,6 +90,22 @@ fn is_loops(text: &str) -> bool {
     text == "!loops" || text.starts_with("!loops ")
 }
 
+fn is_journal(text: &str) -> bool {
+    text.split_whitespace().next() == Some("!journal")
+}
+
+fn is_crm(text: &str) -> bool {
+    text.split_whitespace().next() == Some("/crm")
+}
+
+fn is_yolo(text: &str) -> bool {
+    text.split_whitespace().next() == Some("/yolo")
+}
+
+fn is_autoship(text: &str) -> bool {
+    text.split_whitespace().next() == Some("!autoship")
+}
+
 /// `/model` for the thread. A thread bound to a native session refuses a
 /// switch exactly as a bound Discord conversation does.
 fn model(querier: &crate::WikiQuerier, thread_id: &str, scope: &str, text: &str) -> Option<String> {
@@ -111,11 +137,37 @@ fn help() -> String {
         let description = OWNER_COMMANDS
             .iter()
             .find(|command| command.name == *name)
-            .map_or("", |command| command.description);
+            .map_or_else(
+                || match *name {
+                    "crm" => "Look up, list or tag your contacts.",
+                    "yolo" => "Open or inspect an isolated yolo thread.",
+                    "autoship" => "Needs the verified owner login; starting from the app is not wired yet.",
+                    _ => "",
+                },
+                |command| command.description,
+            );
         lines.push(format!("• `{usage}` — {description}"));
     }
-    lines.push(format!("• `{CRM_USAGE}` — Look up, list or tag your contacts."));
     lines.join("\n")
 }
 
-const CRM_USAGE: &str = "/crm [who <name> | drifting [days] | tag <name>: <tags> | stats]";
+#[cfg(test)]
+mod tests {
+    use super::is_command;
+
+    #[test]
+    fn owner_commands_are_recognized_without_accepting_prefix_lookalikes() {
+        for command in [
+            "/yolo",
+            "/yolo status",
+            "!journal entry",
+            "/crm stats",
+            "!autoship",
+        ] {
+            assert!(is_command(command), "{command}");
+        }
+        for text in ["/yolox", "!journals entry", "!autoships", "/crmx stats"] {
+            assert!(!is_command(text), "{text}");
+        }
+    }
+}

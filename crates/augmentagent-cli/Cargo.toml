@@ -33,12 +33,14 @@ harness = false
 [dependencies]
 futures = { workspace = true }
 tempfile = "3"
+base64 = "0.22"
 syn = { version = "2.0.117", features = ["full", "visit"] }
 proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
 augmentagent-finance = { path = "../augmentagent-finance" }
 augmentagent-sd-listen = { path = "../augmentagent-sd-listen" }
 augmentagent-phone = { path = "../augmentagent-phone" }
 augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-trust = { path = "../augmentagent-trust" }
 augmentagent-autonomy = { path = "../augmentagent-autonomy" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
 augmentagent-channel-reddit = { path = "../augmentagent-channel-reddit" }
@@ -71,7 +73,6 @@ augmentagent-approval-discord = { path = "../augmentagent-approval-discord" }
 augmentagent-auth = { path = "../augmentagent-auth" }
 augmentagent-ccat = { path = "../augmentagent-ccat" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }
-augmentagent-browser-client = { path = "../augmentagent-browser-client" }
 augmentagent-renderer-client = { path = "../augmentagent-renderer-client" }
 augmentagent-proactive = { path = "../augmentagent-proactive" }
 augmentagent-heartbeat = { path = "../augmentagent-heartbeat" }
@@ -147,4 +148,3 @@ tokio-tungstenite = "0.21"
 # Phone callback signatures in the offline daemon adapter test.
 hmac = "0.12"
 sha1 = "0.10"
-base64 = "0.22"

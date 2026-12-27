@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Recover an issue after checkout continuity loss
 
 `augmentagent autopr readopt --list --json` includes `continuity_lost`

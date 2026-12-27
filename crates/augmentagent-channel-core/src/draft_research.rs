@@ -306,7 +306,7 @@ mod tests {
 
     #[tokio::test]
     async fn research_drafting_falls_back_to_the_classic_draft_when_it_cannot_run() {
-        let _guard = crate::reasoner::audit_env_guard();
+        let _env = crate::test_env::test_env_lock();
         let state = tempfile::tempdir().unwrap();
         std::env::set_var(crate::state_dir::STATE_HOME_ENV, state.path());
         let (_dir, wiki, _repo, _workspace) = fixture();

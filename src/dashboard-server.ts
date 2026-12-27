@@ -1,3 +1,5 @@
+import { installGracefulShutdown } from "./gracefulShutdown";
+import { installAssetUrls } from "./web/assetVersion";
 import dotenv from "dotenv";
 dotenv.config();
 
@@ -19,6 +21,7 @@ import path from "path";
 import { initDb, listPushSubscriptions, removePushSubscription } from "./db";
 import webpush from "web-push";
 import { startInboxPush } from "./web/inboxPush";
+import { startApprovalPush } from "./web/approvalPush";
 import { webReadDb } from "./web/routes";
 import dashboardRouter from "./dashboard";
 import apiV1Router from "./apiV1";
@@ -62,6 +65,7 @@ function main(): void {
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
   app.use(express.static(path.join(__dirname, "..", "public")));
+  installAssetUrls(app, path.join(__dirname, "..", "public"));
   app.set("view engine", "ejs");
   app.set("views", path.join(__dirname, "..", "views"));
 
@@ -86,10 +90,23 @@ function main(): void {
     remove: removePushSubscription,
   });
   console.log(inboxPush ? "Inbox push notifications on" : "Inbox push notifications off (no VAPID keys)");
+  // Approval cards push too, so a card is not seen only in Discord. A tap
+  // opens the app's approvals pane.
+  const approvalPush = startApprovalPush({
+    env: process.env,
+    webpush,
+    readDb: webReadDb(),
+    subscriptions: listPushSubscriptions,
+    remove: removePushSubscription,
+  });
+  console.log(approvalPush ? "Approval push notifications on" : "Approval push notifications off (no VAPID keys)");
 
   // Adopt the port held by augmentagent-dashboard.socket when systemd passes
   // it (restarts then queue requests instead of refusing them); else bind.
-  listen(http.createServer(app), DASHBOARD_PORT, DASHBOARD_HOST).then(
+  const server = http.createServer(app);
+  // A deploy's SIGTERM lets requests in flight finish (a message being sent).
+  installGracefulShutdown(server);
+  listen(server, DASHBOARD_PORT, DASHBOARD_HOST).then(
     ({ activated }) => {
       console.log(
         `Dashboard running at http://${DASHBOARD_HOST}:${DASHBOARD_PORT}` +

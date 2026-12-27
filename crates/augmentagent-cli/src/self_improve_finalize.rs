@@ -89,6 +89,25 @@ pub(super) fn heal_by_main_update(nightly: bool, checks_green: Option<bool>, sta
     nightly && checks_green == Some(false) && state == MergeState::Behind
 }
 
+/// PR #3564: a head whose CI ran before main's CI contract changed reads
+/// unknown with a stale-policy dependency, and only a main update re-runs CI
+/// under the current contract. Unlike the nightly heal above this holds in
+/// either review mode and any merge state: with strict protection off such a
+/// head reports CLEAN, never BEHIND, and would otherwise wait forever.
+pub(super) fn refresh_stale_policy(ci: gh_budget::SweepCi) -> bool {
+    ci.stale_policy && ci.verdict == Some(false)
+}
+
+/// How long a stale-policy main update requested at one head stands before
+/// the same head is asked again (a refused or racing update).
+pub(super) const STALE_POLICY_RETRY_MS: i64 = 60 * 60 * 1_000;
+
+/// Whether the sweep may request a stale-policy main update at this head,
+/// given when it last did (the durable request, if still pending).
+pub(super) fn stale_policy_update_due(requested_at: Option<i64>, now: i64) -> bool {
+    requested_at.is_none_or(|at| now.saturating_sub(at) >= STALE_POLICY_RETRY_MS)
+}
+
 /// A main update the sweep may finish for this PR: the approval recorded for
 /// `origin_head` reaches the current PR head through it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +285,69 @@ mod tests {
         }
         // A legacy inventory without the field keeps the existing merge path.
         assert_eq!(step(Some(true), merge_state(&serde_json::json!({"number": 1}))), Step::Merge);
+    }
+
+    /// PR #3564 (2026-12-15): required checks green on its own head, but CI
+    /// ran before main's CI contract changed, so hosted CI reads unknown with
+    /// a stale-policy dependency. Strict mode is off, so GitHub said CLEAN,
+    /// not BEHIND, and the nightly heal never fired. A stale-policy head takes
+    /// the main update whatever the review mode and merge state.
+    #[test]
+    fn a_stale_policy_head_updates_from_main_in_any_mode_and_state() {
+        let stale = gh_budget::SweepCi { verdict: Some(false), stale_policy: true };
+        for nightly in [true, false] {
+            for state in ["CLEAN", "BEHIND", "BLOCKED", "UNSTABLE", "DRAFT"] {
+                let state = merge_state(&serde_json::json!({"mergeStateStatus": state}));
+                assert!(refresh_stale_policy(stale), "{nightly} {state:?}");
+                assert!(heal_by_main_update(nightly, stale.verdict, state) || refresh_stale_policy(stale));
+            }
+        }
+        // Only the stale-policy reading: plain red, pending, unknown and green do not.
+        for ci in [(Some(false), false), (Some(true), false), (None, false), (Some(true), true), (None, true)] {
+            assert!(!refresh_stale_policy(gh_budget::SweepCi { verdict: ci.0, stale_policy: ci.1 }), "{ci:?}");
+        }
+    }
+
+    /// Once per head: a refused or racing update is not repeated every tick.
+    /// The same head is retried only after the retry interval.
+    #[test]
+    fn a_stale_policy_update_is_requested_once_per_head_per_retry_interval() {
+        assert!(stale_policy_update_due(None, 1_000_000));
+        assert!(!stale_policy_update_due(Some(1_000_000), 1_000_000));
+        assert!(!stale_policy_update_due(Some(1_000_000), 1_000_000 + STALE_POLICY_RETRY_MS - 1));
+        assert!(stale_policy_update_due(Some(1_000_000), 1_000_000 + STALE_POLICY_RETRY_MS));
+        assert!(STALE_POLICY_RETRY_MS >= 30 * 60 * 1_000, "longer than a few sweep ticks");
+    }
+
+    /// The durable request the update path already makes is the per-head
+    /// dedupe record: it is read back for the requested head only.
+    #[test]
+    fn the_pending_main_update_request_time_is_read_per_head() {
+        use crate::autoship_workflow::{Binding, NextAction, Review, Stage, WorkflowStore};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflow.db");
+        let (head, other, main) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let id = "owner/repo#3564";
+        let bound = Binding { head: head.clone(), contract: "contract".into(), evidence_hash: "evidence".into() };
+        let mut store = WorkflowStore::open(&path).unwrap();
+        assert_eq!(store.main_update_requested_at(id, &head).unwrap(), None, "no table, no request");
+        store.register(id, "agent-fix/issue-3550", bound.clone(), 1).unwrap();
+        let lease = store.claim(id, "publisher", 2, 1_000).unwrap().unwrap();
+        store.attach_pr_in_repo(&lease, "owner/repo", 3564, 3).unwrap();
+        store.record_review(&lease, &Review { reviewer: "publication-review".into(), binding: bound.clone(), approved: true,
+            evidence: "{}".into() }, 4).unwrap();
+        let mut cp = store.snapshot(id).unwrap().unwrap().checkpoint;
+        cp.stage = Stage::AwaitChecks;
+        cp.next = NextAction { reason: "ci_pending".into(), action: "reconcile_checks".into(), eligible_at_ms: 0 };
+        store.checkpoint(&lease, &cp, 5).unwrap();
+        store.release(&lease, 6).unwrap();
+        assert_eq!(store.main_update_requested_at(id, &head).unwrap(), None);
+        let sweep = store.claim_reconciliation(id, "sweep:1", 10, 60_000).unwrap().unwrap();
+        store.record_main_update_request(&sweep, &bound, &main, &main, 11).unwrap();
+        store.release(&sweep, 12).unwrap();
+        assert_eq!(store.main_update_requested_at(id, &head).unwrap(), Some(11));
+        assert_eq!(store.main_update_requested_at(id, &other).unwrap(), None, "another head is not deduped");
+        assert_eq!(store.main_update_requested_at("owner/repo#1", &head).unwrap(), None, "another workflow");
     }
 
     #[tokio::test]
@@ -462,6 +544,13 @@ mod tests {
         let routing = sweep[..update].rfind("manual_routing::allowed(").expect("routing check before update");
         assert!(routing > at("validate_for_main_update("), "routing is re-read at mutation time");
         assert!(at("carry_main_update(") < at("validate_remote("), "the carry precedes ready and merge");
+        // PR #3564: a stale-policy head takes the same guarded update, deduped
+        // per head under the lease and before any remote validation or request.
+        assert!(at("finalize::refresh_stale_policy(") < at("SweepGuard::acquire("), "stale policy feeds the heal decision");
+        let dedupe = at("main_update_requested_at(");
+        assert!(at("SweepGuard::acquire(") < dedupe && dedupe < at("validate_for_main_update("),
+            "the per-head dedupe is read under the lease, before the update is validated or requested");
+        assert!(sweep.contains("finalize::stale_policy_update_due("));
         for forbidden in ["claim_productive", "reasoner"] {
             assert!(!sweep.contains(forbidden), "finalizing must not need the worker slot: {forbidden}");
         }

@@ -13,7 +13,6 @@ obvious cause. Start small; this file will grow as Phases 2 and 3 land.
 | `dashboard.running=false` and `dashboard.installed=false` | The dashboard sidecar was never installed. | Tell the user the dashboard is optional in Phase 1. If they want it, run `./scripts/install-dashboard.sh` and re-run status. Do not flag this as a fault. |
 | Any channel reports `gates.<VAR>="unset"` for a var the user expects to be set | `.env` is missing the line, or the daemon was started before `.env` was edited. | Tell the user which env var to add, point them at the matching block in `.env.example`, then run `augmentagent service restart` so the daemon re-reads `.env`. |
 | Channel validation fails with a keyring error (e.g. "Cannot autolaunch D-Bus", "secret service not available") | The D-Bus session has no unlocked secret service. Common on SSH or freshly-rebooted headless boxes. | Have the user log into a graphical session once to unlock the keyring, or wrap the daemon start in `dbus-run-session` for fully headless flows. Re-run channel validate. |
-| Instagram or Twitter validate fails with "browser sidecar timeout" | The browser sidecar needs a display or a headed launch profile and there is none. | If the user is on pure SSH with no DISPLAY, this is expected; tell them to run the validation from a graphical session, or to enable the sidecar's headless profile if their channel build supports it. Do not retry. |
 | `service restart` succeeds but the unit drops back to `inactive` within seconds | A unit dependency is failing (typically a sidecar or the database). | Run `systemctl --user status augmentagent.service --no-pager` and surface verbatim. Look for "Failed to start" lines in the dependency chain. Route the user to the failing sub-unit's logs. |
 | `status --json` hangs or takes more than ten seconds | The CLI is trying to reach a live channel during status collection. | Should not happen with the Phase 1 aggregator; if it does, file a bug against issue #1. Interrupt with Ctrl+C and report the stderr. |
 | `auto-update` looks stale (binary built more than a week ago) | The auto-updater unit is not active, or has not picked up new commits. | Tell the user to run `scripts/check-for-updates.sh` once manually and check that `augmentagent-autoupdate.timer` is enabled via `systemctl --user list-timers`. |
@@ -100,8 +99,7 @@ or set `CLAUDE_CLI=/absolute/path/to/claude` in `.env` (then run
 
 ## python3_in_path
 
-What it means. The doctor ran `which python3` and got nothing. The browser
-sidecar (for instagram and twitter cookie-harvest fallbacks) and several
+What it means. The doctor ran `which python3` and got nothing. Several
 installer scripts shell out to `python3`.
 
 Fix. `apt-get install -y python3`. Re-run `augmentagent doctor --json`

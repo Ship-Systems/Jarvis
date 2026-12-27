@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Own a browser/fetch/renderer socket across exec and recover it safely."""
+"""Own a fetch/renderer socket across exec and recover it safely."""
 
 import fcntl
 import os
@@ -40,8 +40,8 @@ def load_fetch_credentials(path):
 
 
 def main():
-    if len(sys.argv) < 4 or sys.argv[1] not in {'browser', 'fetch', 'renderer'}:
-        raise SystemExit('usage: start-sidecar.py browser|fetch|renderer SOCKET COMMAND [ARG ...]')
+    if len(sys.argv) < 4 or sys.argv[1] not in {'fetch', 'renderer'}:
+        raise SystemExit('usage: start-sidecar.py fetch|renderer SOCKET COMMAND [ARG ...]')
     name, raw_socket, *command = sys.argv[1:]
     if name == 'fetch':
         os.environ['DOTENV_CONFIG_PATH'] = '/dev/null'

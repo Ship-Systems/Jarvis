@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Inactivity recovery lifecycle
 
 S owns the persisted inactivity policy and deadline in `WorkflowStore::activity_status`.

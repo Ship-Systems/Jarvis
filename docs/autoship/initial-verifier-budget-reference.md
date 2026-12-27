@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Initial verifier budgets across crashes and rollouts
 
 Issue [#2067](https://github.com/nolanmak/Jarvis/issues/2067) extends the

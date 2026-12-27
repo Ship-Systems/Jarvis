@@ -343,7 +343,7 @@ test("the CSP allows the panel's blob: images and nothing new for scripts", () =
 
 test("the app shell loads web-live.js from this origin", () => {
   const appEjs = fs.readFileSync(path.join(root, "views", "web", "app.ejs"), "utf8");
-  assert.match(appEjs, /<script src="\/web-live\.js" defer><\/script>/);
+  assert.match(appEjs, /<script src="<%= \(locals\.asset \|\| String\)\('\/web-live\.js'\) %>" defer><\/script>/);
 });
 
 // --- web-live.js in a fake DOM ---

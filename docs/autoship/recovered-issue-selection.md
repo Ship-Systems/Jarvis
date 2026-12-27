@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Recovered and eligible issue selection (#2086)
 
 After #2085 deployed, the normal inspector recovered ordinary #1830 at

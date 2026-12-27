@@ -11,9 +11,9 @@
   <link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="stylesheet" href="/tailwind.css">
+  <link rel="stylesheet" href="<%= (locals.asset || String)('/tailwind.css') %>">
   <link rel="stylesheet" href="/vendor/brain-graph/graph.css" integrity="sha384-s03tOo4zTpyEAblcUSPP/6bnTVqFrk1qZBwx3brAKvCYrU7myfP9oGTVp265v1Oq">
-  <link rel="stylesheet" href="/brain.css">
+  <link rel="stylesheet" href="<%= (locals.asset || String)('/brain.css') %>">
   <script src="/js/brain.js" defer></script>
   <script src="/vendor/brain-graph/graph.js" integrity="sha384-IybelFu7j6MEvrq3GumAvuqznu2NK7WsC3xtN90XxcEN634vdMJlCKvosxQQKML3" defer></script>
   <script src="/js/brain-page.js" defer></script>
