@@ -1,0 +1,66 @@
+name: Discord voice
+
+on:
+  # The merge queue (GitHub ignores path filters for merge groups).
+  merge_group:
+    types: [checks_requested]
+  pull_request:
+    paths:
+      - 'sidecars/discord-voice/**'
+      - 'docs/discord-voice/**'
+      - 'systemd/augmentagent-discord-voice.service'
+      - '.github/workflows/discord-voice.yml'
+      - "scripts/ci-contract.py"
+      - "scripts/ci-contract.json"
+      - "scripts/ci-contract-sync.py"
+      - "scripts/tests/ci_contract_test.py"
+      - "scripts/ci-pinned-tools.py"
+      - "scripts/tests/ci_pinned_tools_test.py"
+  push:
+    branches: [main]
+    paths:
+      - 'sidecars/discord-voice/**'
+      - 'docs/discord-voice/**'
+      - 'systemd/augmentagent-discord-voice.service'
+      - '.github/workflows/discord-voice.yml'
+
+      - "scripts/ci-contract.py"
+      - "scripts/ci-contract.json"
+      - "scripts/ci-contract-sync.py"
+      - "scripts/tests/ci_contract_test.py"
+      - "scripts/ci-pinned-tools.py"
+      - "scripts/tests/ci_pinned_tools_test.py"
+permissions:
+  contents: read
+
+# Superseded PR heads cancel; non-PR runs retain distinct queue slots.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}"
+  cancel-in-progress: "${{ github.event_name == 'pull_request' }}"
+
+jobs:
+  sidecar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: sidecars/discord-voice
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.17.0'
+          cache: npm
+          cache-dependency-path: sidecars/discord-voice/package-lock.json
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id discord-voice/sidecar/2"
+
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id discord-voice/sidecar/3"
+
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id discord-voice/sidecar/4"
+
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id discord-voice/sidecar/5"
+
+      # Live calls require a disposable guild and provider credentials. They
+      # remain explicit opt-in verification, never synthetic CI success.

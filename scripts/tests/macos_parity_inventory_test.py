@@ -34,7 +34,7 @@ class ParityInventoryTests(unittest.TestCase):
                          "scripts/uninstall-log-rotate.sh")
 
     def test_sidecar_without_readme_is_discovered(self):
-        self.assertIn("sidecar:computer-use", discover())
+        self.assertIn("sidecar:discord-voice", discover())
 
     def test_nested_route_is_discovered(self):
         with tempfile.TemporaryDirectory() as temporary:

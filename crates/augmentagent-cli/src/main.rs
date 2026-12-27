@@ -19171,12 +19171,34 @@ fn format_local_send_time(at_ms: i64) -> String {
     augmentagent_approval_discord::timeparse::format_local_send_time(at_ms)
 }
 
-/// #1496: phone calls replaced the Discord voice sidecar. The flag still turns
-/// on native sessions per Discord channel, so it is not an error.
-fn retired_discord_voice_notice(flag: Option<&str>) -> Option<&'static str> {
-    (flag == Some("1")).then_some(
-        "Discord voice was removed; ask Jarvis to call you to talk by phone (docs/phone/implementation.md). AUGMENTAGENT_DISCORD_VOICE_ENABLED now only keeps native sessions per channel",
-    )
+/// launchd gives macOS agents no `XDG_RUNTIME_DIR`, so there voice falls back
+/// to the owner-private runtime dir the other macOS sidecars already share
+/// (`scripts/install-sidecar.py`). Linux keeps erroring without a runtime dir.
+fn resolve_discord_voice_socket(
+    enabled: bool,
+    explicit: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+    os: &str,
+) -> Result<Option<PathBuf>> {
+    if !enabled { return Ok(None); }
+    let path = explicit.filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| runtime.filter(|value| !value.is_empty())
+            .map(|value| PathBuf::from(value).join("augmentagent/discord-voice.sock")))
+        .or_else(|| (os == "macos").then(|| {
+            // SAFETY: getuid(2) cannot fail and has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            PathBuf::from(format!("/tmp/augmentagent-{uid}/discord-voice.sock"))
+        }))
+        .context("Discord voice needs AUGMENTAGENT_DISCORD_VOICE_SOCKET or XDG_RUNTIME_DIR")?;
+    anyhow::ensure!(path.is_absolute(), "Discord voice socket path must be absolute");
+    // `sun_path` is a fixed-size buffer, so an over-long path would otherwise
+    // surface much later as an opaque connect failure.
+    let limit = if os == "macos" { 104 } else { 108 };
+    anyhow::ensure!(path.as_os_str().len() < limit,
+        "Discord voice socket path must be under {limit} bytes on {os}: {} bytes",
+        path.as_os_str().len());
+    Ok(Some(path))
 }
 
 async fn build_broker(
@@ -19446,9 +19468,10 @@ async fn start_discord_broker(
         .ok()
         .and_then(|s| s.parse().ok());
 
-    if let Some(notice) = retired_discord_voice_notice(std::env::var("AUGMENTAGENT_DISCORD_VOICE_ENABLED").ok().as_deref()) {
-        warn!("{notice}");
-    }
+    let voice_enabled = std::env::var("AUGMENTAGENT_DISCORD_VOICE_ENABLED").as_deref() == Ok("1");
+    let voice_socket_path = resolve_discord_voice_socket(voice_enabled,
+        std::env::var_os("AUGMENTAGENT_DISCORD_VOICE_SOCKET"), std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::consts::OS)?;
 
     let query_handler=shared_query;
     // #428 — `!journal` write-back bridge. Present iff SHADOWNOTE_* config
@@ -19473,7 +19496,7 @@ async fn start_discord_broker(
         loop_parser,
         wiki_root: cli.wiki_dir.clone(),
         journal_ops,
-        voice_socket_path: None,
+        voice_socket_path,
         interrupted_turns,
         conversations,
     })
