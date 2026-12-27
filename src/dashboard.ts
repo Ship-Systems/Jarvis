@@ -333,6 +333,7 @@ router.get("/settings", async (_req, res) => {
     configStatus,
     emailRetention,
     emailCount,
+    nudgesOn: nudgesOn(),
     socialApiKeyMasked: maskSecret(getConfig("socialapi_api_key")),
     socialApiAccounts: getSocialApiAccounts(),
     socialApiError: null,
@@ -728,8 +729,23 @@ router.patch("/api/senders/:id/toggle", (req, res) => {
 
 // --- Config API ---
 
+/** As `proactive_opted_in` in crates/augmentagent-proactive reads it. */
+function nudgesOn(): boolean {
+  return ["1", "true", "yes", "on"].includes(getConfig("proactive_enabled") ?? "");
+}
+
 router.post("/api/config", async (req, res) => {
   const { key, value } = req.body;
+  // #3672 — a switch, not a free value: no nudge cards unless it is "1".
+  if (key === "proactive_enabled") {
+    if (value !== "1" && value !== "0") {
+      res.status(400).send('<p class="text-red-400">Relationship nudges are either on or off</p>');
+      return;
+    }
+    setConfig(key, value);
+    res.render("partials/nudge-switch", { nudgesOn: nudgesOn() });
+    return;
+  }
   const allowedKeys = [
     "groq_api_key",
     "cerebras_api_key",
