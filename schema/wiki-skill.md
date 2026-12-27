@@ -113,8 +113,11 @@ Input you receive:
 Do exactly this, in order:
 
 1. **Entity page**, only when the inbound item adds a durable fact. Check existing pages and their identities first.
-   - For Gmail, `trigger: gmail-bulk` means the service recognized bulk mail. Keep it out of `people/` even if a display name or signature looks human. If no durable organization or project fact is present, record only the log entry.
-   - For other Gmail mail, update an existing active person only after an exact identity match and when the content is a direct interaction. Create a new person only for a documented personal introduction addressed to the owner or when `trigger: gmail-owner-replied` corroborates a personal exchange with that named sender. An automated or one-way commercial message, a draft, and a reply sent to someone else in a group thread are insufficient. When evidence is weak, keep the sender in the ingest log.
+   - For Gmail, the `trigger` says what this message may do in `people/`. The service decided it from who the sender is, and it blocks writes that break it:
+     - `gmail-bulk`: automated or list mail. Keep it out of `people/` even if a display name or signature looks human. If no durable organization or project fact is present, record only the log entry.
+     - `gmail-update-only`: the owner has never written to this sender. Update an existing active person after an exact identity match, when the content is a direct interaction. Do not create a person page, even if the sender claims an introduction; keep the sender in the ingest log.
+     - `gmail-owner-replied`: the owner has written to this sender, or replied in this thread. You may also create a page for that named sender when the mail shows a personal exchange, or for someone they personally introduce to the owner.
+   - Automated or one-way commercial messages, drafts, and replies sent to someone else in a group thread are never enough for a new person page. When evidence is weak, keep the sender in the ingest log.
    - For synthetic calendar, capture, or chat inputs, use their source-specific rules below. A masked number, group title, or contact address alone is not a new person's identity.
    - Put durable facts about a company or community in `orgs/<slug>.md`, even when the mail arrived from an individual. Link the organization from the person’s page when the connection is explicit.
    - Update `updated:` and cite the contributing message for every new fact. Respect deprecated pages and follow `superseded_by` or legacy `redirect` before editing.

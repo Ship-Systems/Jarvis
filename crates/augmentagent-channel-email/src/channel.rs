@@ -44,18 +44,46 @@ use crate::sigextract::{
 };
 use crate::verification_code::is_verification_code_email;
 
-fn gmail_ingest_trigger(store: &Store, email: &Email, fallback: IngestTrigger) -> IngestTrigger {
+/// Who may write `people/` from this email (#3673). First match wins:
+///
+/// | Sender | `people/` |
+/// |---|---|
+/// | automated | no |
+/// | the owner wrote to this address, or replied in this thread | create and update |
+/// | list mail (`List-Id`) or Gmail's Promotions | no |
+/// | anyone else | update an existing page |
+///
+/// `scripts/aa-journal-guard.sh` enforces it. Evidence that cannot be read
+/// never permits creating a page.
+fn gmail_ingest_trigger(store: &Store, email: &Email) -> IngestTrigger {
     if !is_human_sender(&email.from, &email.body) {
         return IngestTrigger::GmailBulk;
     }
+    let known = |what: &str, found: augmentagent_store::StoreResult<bool>| {
+        found.unwrap_or_else(|error| {
+            warn!(message_id = %email.message_id, %error, "could not check {what} for wiki ingest");
+            false
+        })
+    };
+    let sender = augmentagent_trust::handle::sender_handle("gmail", &email.from);
+    let wrote_to = store
+        .owner_sent_recipient("gmail", augmentagent_trust::handle::bare(&sender))
+        .map(|row| row.is_some());
+    if known("whether the owner wrote to this sender", wrote_to) {
+        return IngestTrigger::GmailOwnerReplied;
+    }
     if let (Some(account), Some(thread)) = (&email.account_entity_id, &email.thread_id) {
-        match store.gmail_thread_has_owner_send(account, thread) {
-            Ok(true) => return IngestTrigger::GmailOwnerReplied,
-            Ok(false) => {}
-            Err(error) => warn!(%error, "could not check owner reply evidence for wiki ingest"),
+        if known("owner replies in this thread", store.gmail_thread_has_owner_send(account, thread)) {
+            return IngestTrigger::GmailOwnerReplied;
         }
     }
-    fallback
+    let promotions = store
+        .email_labels(&email.message_id)
+        .map(|labels| labels.is_some_and(|l| l.iter().any(|x| x == "CATEGORY_PROMOTIONS")));
+    if known("the List-Id header", store.email_has_list_header(&email.message_id)) || known("Gmail labels", promotions) {
+        return IngestTrigger::GmailBulk;
+    }
+    IngestTrigger::GmailUpdateOnly
 }
 
 /// Default inbound poll cadence. Was 120s; raised to 300s in the Composio
@@ -274,7 +302,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             return;
         };
         // Classified on the message as received, before the gate edits it.
-        let trigger = gmail_ingest_trigger(&self.store, email, trigger);
+        let trigger = gmail_ingest_trigger(&self.store, email);
         // D14 — wiki ingest through the gate: quarantined mail is never
         // written, an unknown sender's links are removed first.
         let mut email = email.clone();
@@ -3450,13 +3478,13 @@ fn trust_fixture_email(id: &str, from: &str, body: &str) -> Email {
         assert_eq!(store.email_guard_history("m-reply").unwrap(), "", "a reply quoting the email is triaged normally");
     }
 
-    #[test]
-    fn wiki_contact_policy_requires_human_mail_and_account_scoped_reply() {
-        let (store, _file) = tmp_store();
-        let mut email = Email {
+    // --- #3673: who may get a person page from an email ---
+
+    fn cold_email() -> Email {
+        Email {
             message_id: "fixture-inbound".into(),
             thread_id: Some("fixture-thread".into()),
-            from: "Example Person <casey@example.com>".into(),
+            from: "Example Person <Casey@example.com>".into(),
             to: String::new(),
             cc: String::new(),
             attachments: Vec::new(),
@@ -3466,14 +3494,72 @@ fn trust_fixture_email(id: &str, from: &str, body: &str) -> Email {
             account_entity_id: Some("fixture-account".into()),
             platform: "gmail".into(),
             kind: "dm".into(),
-        };
-        let classify = |email: &Email| gmail_ingest_trigger(&store, email, IngestTrigger::Triaged);
+        }
+    }
+
+    #[test]
+    fn cold_sender_cannot_create_a_page() {
+        let (store, _file) = tmp_store();
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailUpdateOnly));
+        // A reply from another of the owner's accounts is not this thread.
         store.record_outbound_thread_event("other-account", "other-send", Some("fixture-thread"), 1).unwrap();
-        assert!(matches!(classify(&email), IngestTrigger::Triaged));
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailUpdateOnly));
+    }
+
+    #[test]
+    fn sender_the_owner_replied_to_in_this_thread_can_create_a_page() {
+        let (store, _file) = tmp_store();
         store.record_self_sent_message("fixture-send", Some("fixture-thread"), Some("fixture-account"), None).unwrap();
-        assert!(matches!(classify(&email), IngestTrigger::GmailOwnerReplied));
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailOwnerReplied));
+    }
+
+    #[test]
+    fn sender_the_owner_wrote_to_in_another_thread_can_create_a_page() {
+        let (store, _file) = tmp_store();
+        store.record_owner_sent("gmail", "casey@example.com", 1).unwrap();
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailOwnerReplied));
+        // Another platform's evidence is not an email address.
+        let (store, _file) = tmp_store();
+        store.record_owner_sent("imessage", "casey@example.com", 1).unwrap();
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailUpdateOnly));
+    }
+
+    #[test]
+    fn list_mail_from_a_human_looking_address_is_barred() {
+        let by_header = |s: &Store| s.record_email_list_header("fixture-inbound", 1).unwrap();
+        let by_label = |s: &Store| s.record_email_labels("fixture-inbound", &["INBOX".into(), "CATEGORY_PROMOTIONS".into()], 1).unwrap();
+        for mark in [&by_header as &dyn Fn(&Store), &by_label] {
+            let (store, _file) = tmp_store();
+            mark(&store);
+            assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailBulk));
+            // Unless the owner has written to the sender.
+            store.record_owner_sent("gmail", "casey@example.com", 1).unwrap();
+            assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailOwnerReplied));
+        }
+    }
+
+    #[test]
+    fn automated_sender_stays_barred_even_if_the_owner_wrote_to_it() {
+        let (store, _file) = tmp_store();
+        let mut email = cold_email();
         email.from = "Newsletter <noreply@example.com>".into();
-        assert!(matches!(classify(&email), IngestTrigger::GmailBulk));
+        store.record_owner_sent("gmail", "noreply@example.com", 1).unwrap();
+        store.record_self_sent_message("fixture-send", Some("fixture-thread"), Some("fixture-account"), None).unwrap();
+        assert!(matches!(gmail_ingest_trigger(&store, &email), IngestTrigger::GmailBulk));
+    }
+
+    #[test]
+    fn lookup_failure_denies_creation() {
+        for table in ["owner_sent_recipients", "email_list_headers", "email_labels"] {
+            let (store, _file) = tmp_store();
+            store.with_conn(|c| c.execute_batch(&format!("DROP TABLE {table}"))).unwrap();
+            assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailUpdateOnly), "{table}");
+        }
+        // What can still be read counts: list mail stays barred.
+        let (store, _file) = tmp_store();
+        store.record_email_list_header("fixture-inbound", 1).unwrap();
+        store.with_conn(|c| c.execute_batch("DROP TABLE owner_sent_recipients")).unwrap();
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailBulk));
     }
 
     /// #222: a Partiful "Registration Confirmed" event blast where the

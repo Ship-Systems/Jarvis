@@ -882,4 +882,9 @@ fn every_trigger_label_round_trips() {
         );
     }
     assert!(IngestTrigger::from_label("nope").is_none());
+    // #3673 — a stored cold email must keep its limit when it is replayed.
+    assert!(matches!(
+        IngestTrigger::from_label(IngestTrigger::GmailUpdateOnly.label()),
+        Some(IngestTrigger::GmailUpdateOnly)
+    ));
 }
