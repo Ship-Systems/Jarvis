@@ -64,18 +64,18 @@ fn the_card_names_the_place_and_never_the_claim() {
         })
         .collect();
     let (a, b) = (notice.reviews[0].id, notice.reviews[1].id);
+    // Ada's claim has another source, so it is not for one press to delete.
     // Bob's page only lists the source, so there is no claim to change.
     assert_eq!(
         ids,
         vec![
-            vec![
-                format!("wr:keep:{a}"),
-                format!("wr:edit:{a}"),
-                format!("wr:remove:{a}")
-            ],
+            vec![format!("wr:keep:{a}"), format!("wr:edit:{a}")],
             vec![format!("wr:keep:{b}")]
         ]
     );
+    let (_dir, _store, reviews) = fixture(&[("people/cy.md", format!("- X (m: C1:{TS})\n"))]);
+    let labels: Vec<_> = controls(&reviews[0]).into_iter().map(|(_, l)| l).collect();
+    assert_eq!(labels, ["Keep", "View or edit", "Remove"]);
 }
 
 #[test]
