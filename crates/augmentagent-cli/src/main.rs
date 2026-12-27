@@ -2012,7 +2012,8 @@ enum PersonOp {
     /// (fill-blanks via `merge_person_page`) and `do_not_contact`, delete the
     /// stub, and repoint `identity_phone` rows so future syncs resolve to the
     /// surviving page. Dry-run JSON report by default; `--apply` writes, and
-    /// refuses when `left_behind` names anything the stub holds beyond that.
+    /// refuses when `left_behind` names anything the stub holds beyond that,
+    /// unless `--discard-rest` says to delete it.
     Merge {
         /// Slug of the stub to fold in (must end in `_at_contact`).
         from: String,
@@ -2021,6 +2022,9 @@ enum PersonOp {
         /// Write the target page, delete the stub, repoint the phone index.
         #[arg(long)]
         apply: bool,
+        /// With --apply: merge even though everything in `left_behind` is lost.
+        #[arg(long, requires = "apply")]
+        discard_rest: bool,
     },
     /// Print and persist high-confidence person merge suggestions for review.
     SuggestMerges {
@@ -6194,8 +6198,9 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Person { ref op } => match op {
-            PersonOp::Merge { from, into, apply } => {
-                run_person_merge(&cli, store, from, into, *apply)?;
+            PersonOp::Merge { from, into, apply, discard_rest } => {
+                let discard = if *discard_rest { Discard::Everything } else { Discard::Nothing };
+                run_person_merge(&cli, store, from, into, *apply, discard)?;
                 Ok(())
             }
             PersonOp::Consolidate { slug, apply } => {
@@ -17504,7 +17509,8 @@ impl ReplyApprover {
             }
         };
         let (stub, into) = (&payload.stub_slug, &payload.candidate_slug);
-        match execute_person_merge(wiki_root, store, stub, into, true) {
+        let shown = payload.shown.as_ref().map_or(&[][..], |shown| &shown.left_behind);
+        match execute_person_merge_with(wiki_root, store, stub, into, true, Discard::Shown(shown)) {
             Ok(report) => {
                 let moved = report.moved.join(", ");
                 let filled = if moved.is_empty() { "nothing" } else { &moved };
@@ -17529,8 +17535,9 @@ impl ReplyApprover {
 
     /// #3656 — the answer on the card is for the pages it described. If they
     /// now say something else the card is retired (`superseded` is not
-    /// "settled", so the next scan raises a fresh one). If they still hold
-    /// something the merge would lose, the card stays up for when they don't.
+    /// "settled", so the next scan raises a fresh one). If what the merge would
+    /// lose did not fit on the card, the owner has not seen all of it: the card
+    /// stays up and the merge is left to the command it names.
     /// `None`: go ahead, or leave the failure to the merge itself to report.
     fn recheck_identity_merge(
         store: &Store,
@@ -17559,11 +17566,11 @@ impl ReplyApprover {
                 },
             );
         }
-        (!now.left_behind.is_empty()).then(|| ApprovalActionOutcome::Failed {
+        leftovers_for_card(&now.left_behind).is_none().then(|| ApprovalActionOutcome::Failed {
             message: format!(
-                "identity merge: nothing was changed. Deleting {from}.md would lose {}. Move that \
-                 to {into}.md or remove it from the stub, or Skip.",
-                now.left_behind.join(", "),
+                "identity merge: nothing was changed. Deleting {from}.md would lose more than the \
+                 card could list. See all of it with `augmentagent person merge {from} {into}`, \
+                 and merge with `--apply --discard-rest`, or Skip.",
             ),
         })
     }
@@ -19736,6 +19743,27 @@ fn execute_person_merge(
     into: &str,
     apply: bool,
 ) -> Result<PersonMergeReport> {
+    execute_person_merge_with(wiki_dir, store, from, into, apply, Discard::Nothing)
+}
+
+/// #3656 — what a merge may lose of the stub, by the names in `left_behind`.
+#[derive(Debug, Clone, Copy)]
+enum Discard<'a> {
+    Nothing,
+    /// Exactly what a card showed the owner, who approved it.
+    Shown(&'a [String]),
+    /// `--discard-rest`.
+    Everything,
+}
+
+fn execute_person_merge_with(
+    wiki_dir: Option<&Path>,
+    store: &Store,
+    from: &str,
+    into: &str,
+    apply: bool,
+    discard: Discard<'_>,
+) -> Result<PersonMergeReport> {
     let ok_slug =
         |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     anyhow::ensure!(ok_slug(from) && ok_slug(into), "slugs must be [A-Za-z0-9_-]+");
@@ -19774,11 +19802,23 @@ fn execute_person_merge(
 
     let mut repointed = 0usize;
     if apply {
+        // Nobody can agree to lose what cannot be read: a no-contact flag may
+        // be in there.
+        if let Err(problem) =
+            augmentagent_wiki::person_save::check_person_page(Some(&stub_src), &stub_src, true)
+        {
+            anyhow::bail!("refusing to merge '{from}': {problem}. Nothing was changed.");
+        }
+        let agreed = match discard {
+            Discard::Nothing => merged.left_behind.is_empty(),
+            Discard::Shown(shown) => merged.left_behind == shown,
+            Discard::Everything => true,
+        };
         anyhow::ensure!(
-            merged.left_behind.is_empty(),
+            agreed,
             "refusing to merge '{from}' into '{into}': deleting the stub would lose {}. Move \
-             that to people/{into}.md or remove it from the stub, then merge again. Nothing was \
-             changed.",
+             that to people/{into}.md or remove it from the stub, then merge again, or add \
+             --discard-rest to lose it. Nothing was changed.",
             merged.left_behind.join(", "),
         );
         if merged.changed || bumped {
@@ -19917,8 +19957,16 @@ struct MergeShown {
     left_behind: Vec<String>,
 }
 
-fn run_person_merge(cli: &Cli, store: Arc<Store>, from: &str, into: &str, apply: bool) -> Result<()> {
-    let report = execute_person_merge(cli.wiki_dir.as_deref(), &store, from, into, apply)?;
+fn run_person_merge(
+    cli: &Cli,
+    store: Arc<Store>,
+    from: &str,
+    into: &str,
+    apply: bool,
+    discard: Discard<'_>,
+) -> Result<()> {
+    let report =
+        execute_person_merge_with(cli.wiki_dir.as_deref(), &store, from, into, apply, discard)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
@@ -19953,6 +20001,13 @@ fn identity_merge_is_settled(status: &str) -> bool {
 const MAX_CARD_SOURCE_LINES: usize = 4;
 const MAX_CARD_IDENTITIES: usize = 3;
 const MAX_CARD_VALUE: usize = 64;
+
+/// What the merge would lose, as one line for the card. `None` when it is too
+/// long to show whole: the owner cannot approve losing what they cannot read.
+fn leftovers_for_card(left_behind: &[String]) -> Option<String> {
+    let line = left_behind.join(", ");
+    (line.chars().count() <= 8 * MAX_CARD_VALUE).then_some(line)
+}
 
 /// #927 — synthesize the card, as `(card, payload for originalBody, draft)`.
 /// `from` is the stub's display name and `body` its evidence — what the owner
@@ -20048,14 +20103,18 @@ fn build_identity_merge_card(
         report.into,
     );
     if !report.shown.left_behind.is_empty() {
-        draft = format!(
-            "Approve will refuse this merge for now: deleting the stub would lose {}. Move that \
-             to {into}.md or remove it from the stub first, or Skip to keep both pages.\n\
-             Full list: augmentagent person merge {} {into}",
-            truncate(&report.shown.left_behind.join(", "), 8 * MAX_CARD_VALUE),
-            report.from,
-            into = report.into,
-        );
+        let command = format!("augmentagent person merge {} {}", report.from, report.into);
+        draft = match leftovers_for_card(&report.shown.left_behind) {
+            Some(lost) => format!(
+                "{draft}\nApprove also DELETES what the merge cannot carry: {lost}. To keep any \
+                 of it, move it to {}.md first, or Skip to keep both pages.",
+                report.into,
+            ),
+            None => format!(
+                "Approve will not run this merge: deleting the stub would lose more than fits on \
+                 this card. Full list: {command}\nMerge anyway: {command} --apply --discard-rest",
+            ),
+        };
     }
     let email = augmentagent_store::Email {
         attachments: Vec::new(),
@@ -26879,7 +26938,8 @@ mod identity_merge_tests {
                     let args =
                         ["augmentagent", "--wiki-dir", dir, "person", "merge", STUB, TARGET, "--apply"];
                     let cli = Cli::try_parse_from(args).unwrap();
-                    run_person_merge(&cli, Arc::clone(&store), STUB, TARGET, true).unwrap();
+                    run_person_merge(&cli, Arc::clone(&store), STUB, TARGET, true, Discard::Nothing)
+                        .unwrap();
                 }
                 "card" => {
                     run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
@@ -26900,8 +26960,9 @@ mod identity_merge_tests {
         }
     }
 
-    /// A stub holding more than the merge carries: the CLI and an Approve click
-    /// refuse and touch nothing, and auto mode asks instead of merging.
+    /// A stub holding more than the merge carries: the CLI refuses, auto mode
+    /// asks instead of merging, and only an Approve on a card that named what
+    /// is lost goes through.
     #[tokio::test]
     async fn merge_with_uncarried_notes_changes_nothing() {
         let (store, _t, wiki) = seeded_env();
@@ -26940,7 +27001,7 @@ mod identity_merge_tests {
         assert_eq!((scan.raised, scan.merged.len()), (1, 0), "auto mode asks");
         assert!(discord.digests.lock().unwrap().is_empty());
         let (id, card) = discord.posts.lock().unwrap().remove(0);
-        assert!(card.contains("Approve will refuse"), "{card}");
+        assert!(card.contains("Approve also DELETES"), "{card}");
         assert!(card.contains("tags_user, body text under `## Commitments`"), "{card}");
         assert!(!card.contains("romantic") && !card.contains("deposit"), "names only: {card}");
         untouched();
@@ -26949,9 +27010,56 @@ mod identity_merge_tests {
 
         let row = store.get_action_with_email(&id).unwrap().unwrap();
         let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
-        assert!(matches!(out, ApprovalActionOutcome::Failed { message } if message.contains("tags_user")));
-        assert_eq!(status_of(&store, &id), "pending", "nothing decided: no new card each scan");
-        untouched();
+        assert!(matches!(out, ApprovalActionOutcome::Approved), "{out:?}");
+        assert!(!page_path(&wiki, STUB).exists());
+        assert_eq!(store.lookup_person_by_phone(PHONE).unwrap().unwrap().person_slug, TARGET);
+    }
+
+    /// #3656 — `--discard-rest` merges and loses the rest, but never the
+    /// no-contact flag, and never a stub nobody can read.
+    #[test]
+    fn discard_rest_merges_a_stub_with_leftovers() {
+        let merge = |store: &Store, wiki: &Path| {
+            execute_person_merge_with(Some(wiki), store, STUB, TARGET, true, Discard::Everything)
+        };
+        let (store, _t, wiki) = seeded_env();
+        add_front(&wiki, STUB, "do_not_contact: true\naliases: [Pat]");
+        let report = merge(&store, &wiki).unwrap();
+        assert_eq!(report.shown.left_behind, ["aliases"], "the report says what was lost");
+        assert!(!page_path(&wiki, STUB).exists());
+        let target = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        assert!(target.contains("do_not_contact: true"), "{target}");
+
+        let (store, _t, wiki) = seeded_env();
+        add_front(&wiki, STUB, "do_not_contact: true\n- id: x");
+        let before = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        let err = merge(&store, &wiki).unwrap_err().to_string();
+        assert!(err.contains("does not parse") && err.contains("Nothing was changed"), "{err}");
+        assert!(page_path(&wiki, STUB).exists());
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), before);
+    }
+
+    /// #3656 — a list that does not fit on the card cannot be approved there.
+    #[tokio::test]
+    async fn a_list_too_long_for_the_card_names_the_command_and_stays_pending() {
+        let (store, _t, wiki) = seeded_env();
+        let mut page = std::fs::read_to_string(page_path(&wiki, STUB)).unwrap();
+        for i in 0..40 {
+            page.push_str(&format!("\n## Section number {i}\n\nnote\n"));
+        }
+        std::fs::write(page_path(&wiki, STUB), &page).unwrap();
+        let discord = RecordingBroker::default();
+        run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+        let (id, card) = discord.posts.lock().unwrap().remove(0);
+        assert!(card.contains("--discard-rest") && card.contains("more than fits"), "{card}");
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+        assert!(
+            matches!(&out, ApprovalActionOutcome::Failed { message } if message.contains("--discard-rest")),
+            "{out:?}"
+        );
+        assert_eq!(status_of(&store, &id), "pending");
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, STUB)).unwrap(), page);
     }
 
     /// Leftovers cards share the scan's card limit; they are not extra.
@@ -27030,7 +27138,10 @@ mod identity_merge_tests {
     fn a_phone_number_slug_counts_as_front_matter_evidence() {
         let (store, _t, wiki) = seeded_env();
         std::fs::write(page_path(&wiki, "15550000001"), "---\nkind: person\n---\n\n# Old page\n").unwrap();
-        add_front(&wiki, STUB, "name: Pat Landlord");
+        let renamed = std::fs::read_to_string(page_path(&wiki, STUB))
+            .unwrap()
+            .replace("name: \"Landlord Philly\"", "name: Pat Landlord");
+        std::fs::write(page_path(&wiki, STUB), renamed).unwrap();
         let report = execute_person_merge(Some(&wiki), &store, STUB, "15550000001", false).unwrap();
         let (email, payload, _) = build_identity_merge_card(&report);
         let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
@@ -27142,8 +27253,8 @@ mod identity_merge_tests {
         let (store, _t, wiki) = seeded_env();
         let target = wiki.join("people").join(format!("{TARGET}.md"));
         let mut page = std::fs::read_to_string(&target).unwrap().replace(
-            "# Centra Associates",
-            &format!("# Centra Associates {}", "of Fishtown ".repeat(80)),
+            "Centra Associates",
+            &format!("Centra Associates {}", "of Fishtown ".repeat(80)),
         );
         page = page.replace(
             "  phone:",
