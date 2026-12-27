@@ -149,6 +149,12 @@ pub struct GmailChannel<G: GmailApi, R: Reasoner> {
     prefilter: Option<Arc<dyn crate::prefilter::TriagePrefilter>>,
 }
 
+/// The meeting transcript repository, when `AUGMENTAGENT_TRANSCRIPTS_DIR`
+/// names one: the variable the ask agent uses.
+fn transcripts_dir() -> Option<PathBuf> {
+    std::env::var_os("AUGMENTAGENT_TRANSCRIPTS_DIR").map(PathBuf::from).filter(|d| d.is_dir())
+}
+
 fn retry_failure_class(error: &str) -> String {
     let error = error.trim().strip_prefix("create_draft: ").or_else(|| error.trim().strip_prefix("post_approval: ")).unwrap_or(error.trim());
     error.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1175,7 +1181,9 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                     .as_ref()
                     .map(|root| {
                         let layout = augmentagent_wiki::WikiLayout::new(root.clone());
-                        augmentagent_wiki::WikiReader::new(&layout).draft_hint(&email)
+                        augmentagent_wiki::WikiReader::new(&layout)
+                            .with_transcripts(transcripts_dir().as_deref())
+                            .draft_hint(&email)
                     })
                     .unwrap_or_default();
                 let wiki_hint = with_notes_hint(&self.store, &email, &wiki_hint);
