@@ -3995,6 +3995,20 @@
     "test_plan": "Covered by sync_source_watchdog_test's uninstall case; confirm on a real Mac that the job is gone and the stores remain."
   },
   {
+    "id": "cli:outlook",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Device-code sign-in saves a grant only for the requested mailbox; status reports connected, revoked or missing.",
+    "macos_target": "Device-code sign-in saves a grant only for the requested mailbox; status reports connected, revoked or missing.",
+    "prerequisites": [
+      "Rust CLI",
+      "synthetic database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1474",
+    "test_plan": "Run cargo test -p augmentagent-cli --bin augmentagent outlook_cmd on native Linux and macOS; record OS, architecture and result.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:composio-auth-tool",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Owner-gated MCP start, live status, and verified completion of Composio consent; selected DB credentials and port reach the child.",

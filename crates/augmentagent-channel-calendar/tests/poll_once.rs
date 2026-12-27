@@ -193,7 +193,11 @@ async fn poll_once_includes_direct_google_accounts() {
     .unwrap();
     assert_eq!(outcome.accounts_polled, 2);
     assert_eq!(outcome.new_events, 2);
-    assert_eq!(*api.listed.lock().unwrap(), [DIRECT, COMPOSIO]);
+    // An account can be read twice in a row: the poll itself, and the throttled
+    // look-ahead for unanswered invitations.
+    let mut polled = api.listed.lock().unwrap().clone();
+    polled.dedup();
+    assert_eq!(polled, [DIRECT, COMPOSIO]);
 }
 
 #[tokio::test]

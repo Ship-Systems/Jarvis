@@ -778,6 +778,9 @@ pub struct SocialApiDmConfig {
     pub dry_run: bool,
     /// Wiki root passed into the triage/draft reasoner opts (grounding).
     pub wiki_root: Option<PathBuf>,
+    /// `schema/wiki-skill.md`. With it and `wiki_root`, a DM worth answering
+    /// is filed in the wiki (#1981).
+    pub wiki_schema: Option<String>,
     /// Skill dir whose `SKILL.md` seeds the draft system prompt.
     pub skill_dir: PathBuf,
 }
@@ -787,6 +790,7 @@ impl Default for SocialApiDmConfig {
         Self {
             dry_run: true,
             wiki_root: None,
+            wiki_schema: None,
             skill_dir: PathBuf::from("skills/email-triage"),
         }
     }
@@ -1077,7 +1081,37 @@ impl<R: Reasoner + 'static> SocialApiDmChannel<R> {
         }
         self.mark_seen(&dm)?;
         info!(action_id, dm = %email.message_id, "socialapi dm reply card posted");
+        self.file_in_wiki(&dm, email, decision.reason, draft).await;
         Ok(true)
+    }
+
+    /// #1981 — give the sender a person page and let ingest record the
+    /// exchange, as the other DM channels do. Only DMs that got a reply card
+    /// come here, so spam never becomes a person. Best effort: the card is
+    /// already up.
+    async fn file_in_wiki(
+        &self,
+        dm: &SocialApiDmPayload,
+        email: augmentagent_store::Email,
+        reason: Option<String>,
+        draft: String,
+    ) {
+        let (Some(root), Some(schema)) = (&self.config.wiki_root, &self.config.wiki_schema) else {
+            return;
+        };
+        if let Err(e) = crate::people::ensure_person(root, dm).await {
+            warn!(dm = %email.message_id, "socialapi dm: person page not written: {e:#}");
+        }
+        augmentagent_channel_core::ingest::spawn_ingest(
+            Arc::clone(&self.reasoner),
+            root.clone(),
+            schema.clone(),
+            email,
+            DecisionKind::Reply,
+            reason,
+            Some(draft),
+            augmentagent_channel_core::ingest::IngestTrigger::Drafted,
+        );
     }
 }
 
@@ -1260,6 +1294,7 @@ mod tests {
             config: SocialApiDmConfig {
                 dry_run,
                 wiki_root: None,
+                wiki_schema: None,
                 skill_dir: PathBuf::from("/tmp/nonexistent-skill"),
             },
         }
@@ -1930,6 +1965,25 @@ mod tests {
         assert!(posted);
         assert_eq!(broker.posts.lock().unwrap().len(), 1);
         assert!(store.is_socialapi_dm_seen("conv_1", "m1").unwrap());
+    }
+
+    /// #1981 — a DM worth a card files its sender; a skipped one does not.
+    #[tokio::test]
+    async fn a_carded_dm_files_its_sender_in_the_wiki() {
+        for (verdict, pages) in [
+            (r#"{"decision":"reply","reason":"genuine question"}"#, 1),
+            (r#"{"decision":"skip","reason":"spam"}"#, 0),
+        ] {
+            let (store, _f) = tmp_store();
+            let wiki = tempfile::tempdir().unwrap();
+            let reasoner = Arc::new(ScriptedReasoner::new([verdict, "Sure, Thursday?", "ingested"]));
+            let mut ch = channel(store, reasoner, Arc::new(RecordingBroker::default()), false);
+            ch.config.wiki_schema = Some("schema".into());
+            ch.config.wiki_root = Some(wiki.path().to_path_buf());
+            ch.handle_dm(dm_payload("instagram")).await.unwrap();
+            let people = std::fs::read_dir(wiki.path().join("people")).map_or(0, |d| d.count());
+            assert_eq!(people, pages, "{verdict}");
+        }
     }
 
     #[tokio::test]

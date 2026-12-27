@@ -823,7 +823,7 @@ fn utterance_messages(log: &CallLog, text: &str, take_interrupted: bool) -> Vec<
 }
 
 /// The first `max` bytes of `text`, on a character boundary.
-fn bounded_start(text: &str, max: usize) -> &str {
+pub(crate) fn bounded_start(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }

@@ -155,7 +155,7 @@ impl BargeIn {
     /// Speech shorter than `min_words` that matches a backchannel phrase is
     /// not an interruption. A goodbye phrase (#1557) never is, so the owner
     /// can always end the call over Jarvis.
-    fn is_backchannel(&self, text: &str) -> bool {
+    pub(crate) fn is_backchannel(&self, text: &str) -> bool {
         let normalized = normalize(text);
         normalized.split(' ').count() < self.min_words
             && self.backchannels.contains(&normalized)

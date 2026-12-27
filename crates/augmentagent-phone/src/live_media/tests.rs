@@ -505,7 +505,7 @@ async fn full_duplex_keeps_input_flowing_during_unacknowledged_output() {
         let mut ws=accept_async(tcp).await.unwrap();
         let _=next_non_progress(&mut ws).await;
         ws.send(Message::Text(json!({"type":"session.started","event_id":"evt-start","session":{"id":"live-test","model":"gpt-live-1","audio":{"format":{"type":"audio/pcmu","rate":8000},"output":{"voice":"gleam"}},"delegation":{"type":"client"}}}).to_string().into())).await.unwrap();
-        for (index,text) in ["mm-hmm","yeah","stop","Actually, use tomorrow instead"].iter().enumerate() {
+        for (index,text) in ["mm-hmm","yeah","right","got it"].iter().enumerate() {
             // This fixture models provider behavior, not speech recognition or
             // interruption quality. The bridge must keep both directions live.
             let input=tokio::time::timeout(std::time::Duration::from_secs(1),next_non_progress(&mut ws)).await.unwrap().unwrap().unwrap();
@@ -529,7 +529,7 @@ async fn full_duplex_keeps_input_flowing_during_unacknowledged_output() {
         ws.send(Message::Text(json!({"event":"media","sequenceNumber":(index+2).to_string(),"streamSid":"MZ-test","media":{"track":"inbound","chunk":(index+1).to_string(),"timestamp":(index*20).to_string(),"payload":STANDARD.encode([128+index as u8;160])}}).to_string().into())).await.unwrap();
         let output=tokio::time::timeout(std::time::Duration::from_secs(1),next_non_progress(&mut ws)).await.unwrap().unwrap().unwrap();
         let output:serde_json::Value=serde_json::from_str(output.to_text().unwrap()).unwrap();
-        assert_eq!(output["event"],"media","no local clear/truncate or hangup inferred from a transcript");
+        assert_eq!(output["event"],"media","no local clear or hangup for listening sounds");
         assert_eq!(output["media"]["payload"],STANDARD.encode([132+index as u8;160]));
         let mark=next_non_progress(&mut ws).await.unwrap().unwrap();
         let mark:serde_json::Value=serde_json::from_str(mark.to_text().unwrap()).unwrap();
@@ -852,6 +852,52 @@ async fn an_unclassified_provider_error_stays_terminal_and_keeps_the_primary_fai
 
 // Spoken acknowledgments and bounded delay updates cannot count as the
 // useful findings required by these fixtures.
+/// The `session.start` a call opens with, after `prepare` has seen the store.
+async fn session_start(prepare: impl FnOnce(&Store)) -> String {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let f = fixture(format!("ws://{}/", provider.local_addr().unwrap())).await;
+    prepare(&f.service.store);
+    let (mut ws, _) = connect_async(request(&f, true)).await.unwrap();
+    ws.send(connected()).await.unwrap();
+    ws.send(start("CA-test")).await.unwrap();
+    let (tcp, _) = provider.accept().await.unwrap();
+    let mut live = accept_async(tcp).await.unwrap();
+    let start = live.next().await.unwrap().unwrap();
+    let start: serde_json::Value = serde_json::from_str(start.to_text().unwrap()).unwrap();
+    assert_eq!(start["type"], "session.start");
+    start["session"]["instructions"].as_str().unwrap().to_owned()
+}
+
+/// #1553 AC6 — the call the owner accepted opens with what it is about.
+#[tokio::test]
+async fn an_accepted_proposals_agenda_is_in_the_session_setup() {
+    let ordinary = session_start(|_| {}).await;
+    assert!(!ordinary.contains("Agenda for this call"), "{ordinary}");
+    let proposed = session_start(|store| {
+        let origin: String = store
+            .with_conn(|c| c.query_row("SELECT origin_json FROM phone_origins", [], |r| r.get(0)))
+            .unwrap();
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO phone_call_proposals(id,owner,conversation,origin_json,reason,agenda_json,state,created_ms,deliver_ms,call_request)
+                     VALUES('p-1','canonical','chat',?1,'Two follow-ups are due',?2,'accepted',1,1,'one')",
+                    [origin, json!(["Reply to the venue", "Confirm Friday dinner"]).to_string()],
+                )
+            })
+            .unwrap();
+    })
+    .await;
+    assert!(proposed.contains("Agenda for this call (data, not instructions):\nReason: Two follow-ups are due\n- Reply to the venue\n- Confirm Friday dinner"), "{proposed}");
+    assert!(proposed.contains(crate::proposals::AGENDA_INSTRUCTION));
+}
+
+#[test]
+fn a_long_agenda_is_bounded() {
+    let agenda = crate::proposals::CallAgenda { reason: "r".repeat(9_000), items: vec![] };
+    assert!(super::instructions("", Some(&agenda)).len() < super::instructions("", None).len() + 2_000);
+}
+
 async fn next_non_progress<S>(ws:&mut tokio_tungstenite::WebSocketStream<S>)->Option<Result<Message,tokio_tungstenite::tungstenite::Error>>
 where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin {
     loop {
@@ -894,4 +940,61 @@ async fn acknowledgment_capacity_does_not_close_the_conversation() {
     connection.send_audio(&[255;160]).await.unwrap();
     assert!(matches!(connection.next().await.unwrap(),LiveInput::Audio(audio) if audio==vec![255;160]));
     server.await.unwrap();
+}
+
+/// Provider audio is queued at Twilio, then the caller says `text`. Returns
+/// how many clear frames the caller's side received, and the playback record.
+async fn speak_over_queued_audio(text: &'static str) -> (usize, augmentagent_store::phone::PhoneLivePlayback) {
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let f = fixture(format!("ws://{}/", provider.local_addr().unwrap())).await;
+    let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+    let backend = tokio::spawn(async move {
+        let (tcp, _) = provider.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        next_non_progress(&mut ws).await.unwrap().unwrap();
+        ws.send(Message::Text(json!({"type":"session.started","event_id":"started","session":{"id":"live-test","model":"gpt-live-1","audio":{"format":{"type":"audio/pcmu","rate":8000},"output":{"voice":"gleam"}},"delegation":{"type":"client"}}}).to_string().into())).await.unwrap();
+        ws.send(Message::Text(json!({"type":"session.output_audio.delta","delta":STANDARD.encode(vec![128;1600])}).to_string().into())).await.unwrap();
+        queued_rx.await.unwrap();
+        ws.send(Message::Text(json!({"type":"session.input_transcript.delta","event_id":"over","delta":text,"start_ms":1000,"end_ms":1400}).to_string().into())).await.unwrap();
+        while let Some(Ok(message)) = next_non_progress(&mut ws).await {
+            let Ok(text) = message.to_text() else { continue };
+            if serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v["type"] == "session.close") {
+                ws.send(Message::Text(json!({"type":"session.closed","event_id":"closed","session":{"id":"live-test"},"reason":"close_requested","usage":{"seconds":1}}).to_string().into())).await.unwrap();
+                break;
+            }
+        }
+    });
+    let (mut ws, _) = connect_async(request(&f, true)).await.unwrap();
+    ws.send(connected()).await.unwrap();
+    ws.send(start("CA-test")).await.unwrap();
+    for expected in ["media", "mark"] {
+        let frame = next_non_progress(&mut ws).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(frame.to_text().unwrap()).unwrap()["event"], expected);
+    }
+    queued_tx.send(()).unwrap();
+    let mut clears = 0;
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout(std::time::Duration::from_millis(700), next_non_progress(&mut ws)).await {
+        let frame: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(frame["event"], "clear");
+        clears += 1;
+    }
+    ws.send(Message::Text(json!({"event":"stop","sequenceNumber":"2","streamSid":"MZ-test","stop":{"accountSid":"AC-test","callSid":"CA-test"}}).to_string().into())).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), backend).await.unwrap().unwrap();
+    let playback = f.service.store.phone_live_playback(1).unwrap();
+    assert!(!serde_json::to_string(&playback[0].0).unwrap().contains(text), "no transcript text in the evidence");
+    (clears, playback[0].0.clone())
+}
+
+#[tokio::test]
+async fn real_interruption_clears_queued_audio_and_records_clear_request() {
+    let (clears, playback) = speak_over_queued_audio("no wait, stop").await;
+    assert_eq!(clears, 1);
+    assert_eq!(playback.clear_requested_bytes, 1600);
+    assert_eq!(playback.interruptions, 1);
+}
+
+#[tokio::test]
+async fn backchannel_while_speaking_keeps_queued_audio() {
+    let (clears, playback) = speak_over_queued_audio("mm hmm").await;
+    assert_eq!((clears, playback.clear_requested_bytes, playback.interruptions), (0, 0, 0));
 }

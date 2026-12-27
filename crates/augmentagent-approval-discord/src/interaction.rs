@@ -209,6 +209,10 @@ impl ApprovalActionHandler for Contextual {
     async fn back_to_queue(&self, id: &str) -> ApprovalActionOutcome {
         deciding(self.ctx.clone(), self.inner.back_to_queue(id)).await
     }
+    // Not a decision: nothing about the action changes.
+    async fn save_feedback_rule(&self, id: &str) -> Result<String, String> {
+        self.inner.save_feedback_rule(id).await
+    }
     async fn recompose(&self, id: &str) -> ApprovalActionOutcome {
         deciding(self.ctx.clone(), self.inner.recompose(id)).await
     }

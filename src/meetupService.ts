@@ -1,6 +1,9 @@
-// meetupService.ts — typed wrapper around scripts/meetup-events.mjs so the
-// agent and the standalone CLI share ONE implementation of the reverse-
-// engineered Meetup GraphQL client. See that file for endpoint/hash details.
+// meetupService.ts — typed wrapper around the Meetup readers in scripts/, so
+// the agent and the standalone CLIs share one implementation of each.
+// scripts/meetup-events-ssr.mjs reads the server-rendered page and is the
+// source (#1389). AUGMENTAGENT_MEETUP_GRAPHQL=1 selects the persisted-query
+// client in scripts/meetup-events.mjs, whose hashes rot with every Meetup
+// frontend release.
 
 import path from "path";
 import { pathToFileURL } from "url";
@@ -24,7 +27,8 @@ export interface MeetupEvent {
 
 export interface MeetupEventsResult {
   group: { id: string } | null;
-  totalCount: number;
+  /** null when the source cannot tell: there are at least `events.length`. */
+  totalCount: number | null;
   events: MeetupEvent[];
 }
 
@@ -35,18 +39,18 @@ type FetchGroupEvents = (
 
 // dist/meetupService.js and src/meetupService.ts are both one level under the
 // repo root, so ../scripts/ resolves the same in dev (ts-node) and prod (dist).
-const scriptUrl = pathToFileURL(
-  path.join(__dirname, "..", "scripts", "meetup-events.mjs")
-).href;
-
-let cached: FetchGroupEvents | null = null;
+function scriptUrl(): string {
+  const graphql = ["1", "true", "on"].includes(
+    (process.env.AUGMENTAGENT_MEETUP_GRAPHQL ?? "").trim().toLowerCase()
+  );
+  const script = graphql ? "meetup-events.mjs" : "meetup-events-ssr.mjs";
+  return pathToFileURL(path.join(__dirname, "..", "scripts", script)).href;
+}
 
 async function loadFetcher(): Promise<FetchGroupEvents> {
-  if (!cached) {
-    const mod = (await import(scriptUrl)) as { fetchGroupEvents: FetchGroupEvents };
-    cached = mod.fetchGroupEvents;
-  }
-  return cached;
+  // import() caches the module itself.
+  const mod = (await import(scriptUrl())) as { fetchGroupEvents: FetchGroupEvents };
+  return mod.fetchGroupEvents;
 }
 
 /**
