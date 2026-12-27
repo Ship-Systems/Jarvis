@@ -197,6 +197,8 @@ mod acceptance;
 mod plan_proof;
 #[path = "self_improve_alignment.rs"]
 mod alignment;
+#[path = "self_improve_lessons.rs"]
+mod lessons;
 #[path = "self_improve_push_destination.rs"]
 mod push_destination;
 #[path = "self_improve_repository_identity.rs"]
@@ -9318,7 +9320,11 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
         ));
     }
 
-    let mut scope = if let Some(scope)=replay_initial_scope(&saved_scope) {scope}else{match acceptance::scope_original(&worktree, &repository, &workflow_guard, &scope_prompt)
+    let mut scope = if let Some(scope)=replay_initial_scope(&saved_scope) {scope}else{
+    // #3642: a copy, because `scope_prompt` can become contract text below.
+    let advised_scope_prompt = lessons::with_advice(lessons::Stage::Scope, &repository, &worktree, issue.number,
+        &format!("{}\n{}", issue.title, issue.body), candidate_base, scope_prompt.clone()).await;
+    match acceptance::scope_original(&worktree, &repository, &workflow_guard, &advised_scope_prompt)
         .await
     {
         Ok(p) => Some(parse_scope_output(&p)),
@@ -9446,6 +9452,8 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
         serde_json::to_string(prepared_acceptance.baseline.registration.contract())?),
         None => format!("{}{}", build_fix_prompt_with_criteria(&issue, plan.as_deref(), prior_attempts.as_deref(), &criteria), plan_proof::BUILD_PROOF_POLICY),
     };
+    let prompt = lessons::with_advice(lessons::Stage::Build, &repository, &worktree, issue.number,
+        &format!("{}\n{}\n{}", issue.title, issue.body, plan.as_deref().unwrap_or_default()), candidate_base, prompt).await;
     workflow_guard.require_fresh_issue(repo_root).await?;
     let mut summary = match reasoner.call_with_storage(&opts, &prompt).await {
         Ok(s) => s,
