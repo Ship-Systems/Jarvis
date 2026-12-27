@@ -2495,7 +2495,7 @@ impl Store {
         // #57 — proactive-nudge user actions. One row per user gesture
         // (snooze a signal, dismiss it, mute a person, mute a rule). The
         // proactive runner read-throughs this before dispatch; the dashboard
-        // /relationships page writes it. `scope` is the target the action
+        // /people/signals page writes it. `scope` is the target the action
         // applies to: a signal id, a person slug, or a rule kind. NULL
         // expires_at = permanent.
         conn.execute(

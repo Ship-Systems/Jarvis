@@ -1,7 +1,7 @@
 //! Weekly relationship-review rule (#57).
 //!
 //! Fires once a week (target: Sunday ~18:00 local) with a single Low-urgency
-//! roll-up signal pointing the user at the `/relationships` dashboard. It
+//! roll-up signal pointing the user at the `/people/signals` page. It
 //! does NOT re-walk every person (the per-rule scans already do that and
 //! their signals carry the detail) — its job is the once-a-week "spend 10
 //! minutes on your network" nudge, batched, never a per-person card.
@@ -60,11 +60,11 @@ impl ScheduledScan for WeeklyReviewScan {
             "Weekly relationship review",
             "Your end-of-week network check-in. Open the dashboard to triage \
              stale contacts, overdue commitments, and upcoming events in one \
-             pass — see `/relationships`.",
+             pass — see `/people/signals`.",
             dedup,
         )
         .with_action(SuggestedAction {
-            label: "Open /relationships".into(),
+            label: "Open /people/signals".into(),
             draft_prompt: None,
         });
         Ok(vec![sig])

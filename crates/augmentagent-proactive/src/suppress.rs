@@ -1,6 +1,6 @@
 //! Read-through suppression backed by the `proactive_user_actions` table
 //! (#57). The proactive runner consults this before dispatching a freshly
-//! built signal; the dashboard `/relationships` page is the writer.
+//! built signal; the dashboard `/people/signals` page is the writer.
 //!
 //! Suppression dimensions:
 //! - `dismiss <signal_dedup_key>` — never resurface this exact signal.
