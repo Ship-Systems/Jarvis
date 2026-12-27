@@ -189,6 +189,7 @@ mod imessage_owner;
 mod whatsapp_owner;
 mod imessage_compose;
 mod whatsapp_compose;
+mod whatsapp_cli;
 mod owner_alerts;
 mod latch_notices;
 mod autopr_eval;
@@ -6117,25 +6118,14 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Whatsapp { op } => match op {
-            WhatsappOp::Login { .. }
-            | WhatsappOp::Status { .. }
-            | WhatsappOp::Devices { .. }
-            | WhatsappOp::Unlink { .. }
-            | WhatsappOp::ListChats { .. }
-            | WhatsappOp::Subscribe { .. }
-            | WhatsappOp::Subscriptions { .. }
-            | WhatsappOp::Unsubscribe { .. }
-            | WhatsappOp::AllowOutbound { .. }
-            | WhatsappOp::DenyOutbound { .. }
-            | WhatsappOp::AllowInbound { .. }
-            | WhatsappOp::DenyInbound { .. }
-            | WhatsappOp::PollOnce { .. } => {
-                unimplemented!("see issue #74 (whatsapp feature PR)")
-            }
             WhatsappOp::Compose(args) => {
                 whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
             }
             WhatsappOp::Outbox { op } => whatsapp_history::outbox_command(&store, &op),
+            op => {
+                println!("{}", whatsapp_cli::run(&store, &op)?);
+                Ok(())
+            }
         },
         Cmd::Journal { op } => match op {
             JournalOp::PollOnce { dry_run } => {
@@ -27110,6 +27100,9 @@ pub(crate) mod test_support {
         }
     }
 }
+
+#[cfg(test)]
+mod whatsapp_cli_tests;
 
 #[cfg(test)]
 mod whatsapp_approval_tests;

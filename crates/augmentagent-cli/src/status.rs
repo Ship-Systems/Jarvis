@@ -1373,7 +1373,7 @@ fn collect_channels_with(
                     .unwrap_or(0);
                 (bots > 0, false, bots)
             }
-            // Crate compiles but `Cmd::Whatsapp` is unimplemented and serve
+            // The CLI cannot pair a device yet (`whatsapp_cli.rs`) and serve
             // has no wiring — credential presence is all we can report.
             "whatsapp" => (has("whatsapp", DEFAULT_ACCOUNT), false, 0),
             // Driven by the external `augmentagent-calendar.timer`, not
