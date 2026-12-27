@@ -38,7 +38,7 @@ export function approvalPayload(r: PendingApprovalRow): PushPayload {
   return {
     title: h ? `Approve: ${h}` : "Approval pending",
     body,
-    url: APPROVALS_URL,
+    url: `${APPROVALS_URL}&action=${encodeURIComponent(r.id)}`,
     tag: `approval-${r.id}`,
     actionId: r.id,
   };
@@ -55,5 +55,6 @@ export function startApprovalPush(deps: ApprovalStartDeps): PushHandle | null {
     "approval-push",
     { maxSeq: () => deps.readDb.approvalsMaxSeq(), after: (seq) => deps.readDb.pendingApprovalsAfter(seq) },
     approvalPayload,
+    () => "approvals",
   );
 }

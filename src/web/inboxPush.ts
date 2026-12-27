@@ -6,6 +6,21 @@ export const INBOX_THREAD_ID = "00000000-0000-7000-8000-000000000001";
 
 export const BODY_MAX = 180;
 
+/** What a device can ask to be told about (#2879). */
+export const PUSH_KINDS = ["approvals", "alerts", "notices"] as const;
+export type PushKind = (typeof PUSH_KINDS)[number];
+
+export function parsePushKinds(value: unknown): PushKind[] | null {
+  if (!Array.isArray(value) || !value.every((k) => (PUSH_KINDS as readonly unknown[]).includes(k))) return null;
+  return PUSH_KINDS.filter((k) => value.includes(k));
+}
+
+/** The daemon mirrors an owner alert into the Inbox as "⏰ **action** (…)"
+ *  (owner_alert_inbox_text in crates/augmentagent-approval-discord/src/broker.rs). */
+export function inboxKind(text: string): PushKind {
+  return text.startsWith("⏰ **") ? "alerts" : "notices";
+}
+
 export interface PushPayload {
   title: string;
   body: string;
@@ -18,6 +33,8 @@ export interface PushPayload {
 export interface PushSubscriptionLike {
   endpoint: string;
   keys: { p256dh: string; auth: string };
+  /** The owner's choice for this device; absent means everything. */
+  kinds?: readonly PushKind[];
 }
 
 export function plain(line: string): string {
@@ -47,10 +64,12 @@ export interface PushDeps {
   send(sub: PushSubscriptionLike, payload: string): Promise<unknown>;
 }
 
-export async function pushToAll(deps: PushDeps, payload: PushPayload) {
+/** Sends to every device that wants `kind`. */
+export async function pushToAll(deps: PushDeps, payload: PushPayload, kind: PushKind) {
   const json = JSON.stringify(payload);
   const result = { sent: 0, removed: 0, failed: 0 };
-  for (const sub of deps.subscriptions()) {
+  for (const { kinds, ...sub } of deps.subscriptions()) {
+    if (kinds && !kinds.includes(kind)) continue;
     try {
       await deps.send(sub, json);
       result.sent++;
@@ -164,6 +183,7 @@ export function startSeqPush<R extends { seq: number }>(
   label: string,
   source: { maxSeq(): number; after(seq: number): R[] },
   toPayload: (row: R) => PushPayload,
+  kindOf: (row: R) => PushKind,
 ): PushHandle | null {
   const vapid = vapidFromEnv(deps.env);
   if (!vapid) return null;
@@ -180,6 +200,7 @@ export function startSeqPush<R extends { seq: number }>(
             send: (sub, json) => deps.webpush.sendNotification(sub, json, { TTL: PUSH_TTL_SECONDS }),
           },
           toPayload(row),
+          kindOf(row),
         );
         if (r.failed) console.warn(`[${label}] ${r.failed} device(s) failed; ${r.sent} sent`);
       },
@@ -206,5 +227,6 @@ export function startInboxPush(deps: StartDeps): PushHandle | null {
     "inbox-push",
     { maxSeq: () => deps.readDb.inboxMaxSeq(), after: (seq) => deps.readDb.inboxNoticesAfter(seq) },
     (row) => inboxPayload(row.text, `inbox-${row.seq}`),
+    (row) => inboxKind(row.text),
   );
 }

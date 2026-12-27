@@ -192,3 +192,47 @@ test("approval pushes still open the queue entry", async () => {
   await sw.fire("notificationclick", { notification: { data: sw.shown[0].data, close: () => {} } });
   assert.deepEqual(sw.opened, [["open", "/queue?action=a1"]]);
 });
+
+// --- #2879: each device picks what it is told about ---
+
+test("an owner alert is its own kind; everything else in the Inbox is a notice", () => {
+  assert.equal(push.inboxKind("⏰ **Review the brief** (critical urgency)\nFrom Sam: before the meeting"), "alerts");
+  assert.equal(push.inboxKind("🚩 **Important**: from `Sam`"), "notices");
+  assert.equal(push.inboxKind("Your reminder: ⏰ call Sam"), "notices");
+});
+
+test("a push goes only to the devices that want its kind; a device with no choice gets everything", async () => {
+  const device = (name, kinds) => ({ endpoint: `https://push.example/${name}`, keys: { p256dh: "p", auth: "a" }, kinds });
+  const subs = [device("all"), device("approvals", ["approvals"]), device("alerts", ["alerts", "notices"]), device("none", [])];
+  const sent = [];
+  const deps = { subscriptions: () => subs, remove: () => {}, send: async (s) => { sent.push(s.endpoint.split("/").pop()); } };
+  for (const [kind, want] of [["approvals", ["all", "approvals"]], ["alerts", ["all", "alerts"]], ["notices", ["all", "alerts"]]]) {
+    sent.length = 0;
+    await push.pushToAll(deps, { title: "t", body: "b", url: "/" }, kind);
+    assert.deepEqual(sent, want, kind);
+  }
+});
+
+test("the started pushers label what they send", async () => {
+  const approval = require("../dist/web/approvalPush");
+  const sent = [];
+  const deps = (readDb) => ({
+    env: { VAPID_PUBLIC_KEY: "pub", VAPID_PRIVATE_KEY: "priv" },
+    webpush: { setVapidDetails() {}, sendNotification: async (s, body) => { sent.push([s.endpoint, JSON.parse(body).title]); } },
+    readDb,
+    subscriptions: () => ["approvals", "alerts", "notices"].map((k) => ({ endpoint: k, keys: { p256dh: "p", auth: "a" }, kinds: [k] })),
+    remove() {},
+    intervalMs: 0,
+  });
+  let notices = [];
+  const inbox = push.startInboxPush(deps({ inboxMaxSeq: () => 0, inboxNoticesAfter: (seq) => notices.filter((r) => r.seq > seq) }));
+  await inbox.tick();
+  notices = [{ seq: 1, text: "⏰ **Call Sam** (critical urgency)" }, { seq: 2, text: "🚩 flag" }];
+  await inbox.tick();
+  let cards = [];
+  const cardsPush = approval.startApprovalPush(deps({ approvalsMaxSeq: () => 0, pendingApprovalsAfter: (seq) => cards.filter((r) => r.seq > seq) }));
+  await cardsPush.tick();
+  cards = [{ seq: 1, id: "a1", platform: "gmail", subject: "Lease", draftBody: "Ok" }];
+  await cardsPush.tick();
+  assert.deepEqual(sent.map((s) => s[0]), ["alerts", "notices", "approvals"]);
+});

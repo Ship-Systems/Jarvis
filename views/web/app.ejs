@@ -32,7 +32,7 @@
           <div class="j-menu-panel" role="menu">
             <% legacyPages.forEach((p) => { %><a role="menuitem" href="<%= p.href %>"><%= p.label %></a><% }) %>
             <% if (kbUrl) { %><a role="menuitem" href="<%= kbUrl %>" target="_blank" rel="noopener noreferrer">Knowledge base <%- include('icon', { name: 'external' }) %></a><% } %>
-            <button type="button" role="menuitem" data-action="enable-push">Turn on notifications</button>
+            <button type="button" role="menuitem" data-action="enable-push">Notifications</button>
           </div>
         </details>
         <button type="button" id="new-thread" class="j-btn j-btn-primary" hx-post="/web/threads" hx-target="#threads" hx-swap="outerHTML" aria-label="New thread (⌘N)" title="New thread (⌘N)"><%- include('icon', { name: 'plus' }) %></button>
@@ -126,5 +126,14 @@
     </form>
   </dialog>
   <% } %>
+  <dialog id="push-dialog" class="j-dialog" aria-labelledby="push-title">
+    <div class="j-form">
+      <h2 id="push-title" class="j-form-label">Notify this device about</h2>
+      <% [['approvals', 'Drafts to approve'], ['alerts', 'Urgent alerts'], ['notices', 'Everything else in the Inbox']].forEach(([value, label]) => { %>
+      <label class="j-check"><input type="checkbox" name="push-kind" value="<%= value %>"> <%= label %></label>
+      <% }) %>
+      <div class="j-form-actions"><button type="button" class="j-btn-text j-btn-solid" data-action="close-dialog">Done</button></div>
+    </div>
+  </dialog>
 </body>
 </html>
