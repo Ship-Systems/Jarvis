@@ -4229,6 +4229,30 @@ mod tests {
         }
     }
 
+    /// #1372 — a software defect the agent notices itself is filed in the same
+    /// turn, and its own mistakes are not. Prompt-only on purpose: code that
+    /// filed on every delivery warning reported correct checks as bugs.
+    #[test]
+    fn ask_opts_prompt_files_self_observed_defects_but_not_model_mistakes() {
+        let repo = tempfile::tempdir().expect("repo tmpdir");
+        let wiki = tempfile::tempdir().expect("wiki tmpdir");
+        let opts = ask_opts(wiki.path().to_path_buf(), repo.path().to_path_buf());
+        let section = opts
+            .system_prompt
+            .lines()
+            .find(|line| line.starts_with("**Also file defects you notice yourself**"))
+            .expect("wiki-ask.md lost the #1372 self-observed defect rule");
+        for needle in [
+            "in the same turn, without being asked",
+            "dedupe and public-data rules",
+            "URL",
+            "**Do not file your own mistakes**",
+            "worked correctly",
+        ] {
+            assert!(section.contains(needle), "#1372 rule lost {needle:?}: {section}");
+        }
+    }
+
     /// #994 — the prompt half of the fix lives in `wiki-ask.md`, which
     /// `ask_opts` embeds for every drafting entry point (Discord, `wiki
     /// ask`, `/loop`); the deterministic half is
