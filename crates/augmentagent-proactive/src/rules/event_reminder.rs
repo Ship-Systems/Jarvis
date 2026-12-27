@@ -155,6 +155,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fires_for_yearless_birthday_inside_window() {
+        let next = Utc::now().date_naive() + chrono::Duration::days(2);
+        for kind in ["birthday", "anniversary", "wedding", "work_anniversary"] {
+            let body = format!(
+                "---\nname: Jane\nevents:\n  - date: {:02}-{:02}\n    kind: {kind}\n---\n# Jane\n",
+                next.month(),
+                next.day()
+            );
+            let (_a, _b, ctx) = ctx_with(&body);
+            let sigs = EventReminderScan::default().scan(&ctx).await.unwrap();
+            assert_eq!(sigs.len(), 1, "{kind}");
+            assert!(sigs[0].headline.contains(&kind.replace('_', " ")), "{}", sigs[0].headline);
+            assert!(sigs[0].headline.contains("in 2 days"), "{}", sigs[0].headline);
+            assert!(sigs[0].dedup_key.ends_with(&format!(":{kind}:{}", next.year())), "{}", sigs[0].dedup_key);
+        }
+    }
+
+    #[test]
+    fn a_leap_day_birthday_is_kept_in_other_years() {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(next_occurrence(day(2000, 2, 29), day(2027, 2, 1)), Some(day(2027, 2, 28)));
+        assert_eq!(next_occurrence(day(2000, 2, 29), day(2028, 2, 1)), Some(day(2028, 2, 29)));
+    }
+
+    #[tokio::test]
     async fn silent_when_event_far_off() {
         let far = Utc::now().date_naive() + chrono::Duration::days(60);
         let body = format!(
