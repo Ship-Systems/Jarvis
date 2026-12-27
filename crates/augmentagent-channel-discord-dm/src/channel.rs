@@ -307,6 +307,12 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
             return Ok(());
         }
         let email = message_to_email(&msg, sub, &self.my_user_id);
+        // Shared new-DM policy (#2423), once per message.
+        if one_to_one_dm && !self.store.email_exists(&email.message_id)? {
+            augmentagent_channel_core::dm_alert::evaluate_stored(
+                &self.store, &email, PLATFORM, &dm_message_url(&email), self.config.wiki_root.as_deref(),
+            );
+        }
         self.store.upsert_email(&email)?;
         if self.store.is_email_complete(&email.message_id)? {
             return Ok(());
@@ -1575,5 +1581,33 @@ mod tests {
         assert!(store.owner_alert("discord:m-bad").unwrap().is_none());
         assert!(!assessed(&store, "m-bad"));
         assert_eq!(assessment_attempts(&store, "m-bad"), Some(1));
+    }
+
+    /// #2423 — one test, because the policy is read from the environment.
+    #[tokio::test]
+    async fn a_new_one_to_one_dm_alerts_once_and_only_when_opted_in() {
+        use augmentagent_channel_core::dm_alert::POLICY_ENV;
+        let (store, _file) = tmp_store();
+        let ch = build_channel(store.clone(), Arc::new(ScriptedReasoner::new([])), Arc::new(CountingBroker::default()));
+        let receive = |id: &'static str, channel_id: &'static str, minute: u32, one_to_one: bool| {
+            let (ch, store) = (&ch, store.clone());
+            async move {
+                let sub = ChannelSubscription { channel_id: channel_id.into(), ..sub_with_mode(SubscriptionMode::StoreOnly) };
+                let mut msg = sample_msg(id, "hello");
+                msg.channel_id = channel_id.into();
+                msg.timestamp = format!("2026-08-04T00:{minute:02}:00Z");
+                ch.handle_message(&sub, msg, one_to_one, &mut PollOutcome::default()).await.unwrap();
+                store.with_conn(|c| c.query_row("SELECT COUNT(*) FROM owner_alerts", [], |r| r.get::<_, i64>(0))).unwrap()
+            }
+        };
+        std::env::remove_var(POLICY_ENV);
+        assert_eq!(receive("a1", "a", 0, true).await, 0, "no policy, no alert");
+        std::env::set_var(POLICY_ENV, "discord=first-contact");
+        assert_eq!(receive("a2", "a", 1, true).await, 0, "an existing DM is not a first contact");
+        assert_eq!(receive("g1", "g", 2, false).await, 0, "a group or server channel");
+        assert_eq!(receive("b1", "b", 3, true).await, 1, "a first DM");
+        assert_eq!(receive("b1", "b", 3, true).await, 1, "seen again");
+        assert_eq!(receive("b2", "b", 4, true).await, 1);
+        std::env::remove_var(POLICY_ENV);
     }
 }

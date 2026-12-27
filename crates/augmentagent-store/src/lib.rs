@@ -47,6 +47,7 @@ pub mod owner_alert_gate;
 pub mod owner_alert_digest;
 // Durable wiki-ingest jobs: persisted before they are queued.
 pub mod ingest_jobs;
+pub mod alert_stats;
 pub mod recipients;
 pub mod redact;
 pub mod team_coverage;

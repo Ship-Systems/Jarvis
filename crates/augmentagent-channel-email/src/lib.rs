@@ -17,6 +17,7 @@ pub mod outlook;
 pub mod outlook_client;
 pub mod outbound;
 pub mod outlook_outbound;
+pub mod dm_assessment;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
 pub mod prefilter;

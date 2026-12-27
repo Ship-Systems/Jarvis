@@ -275,6 +275,10 @@ fn reconcile_texts(c: &Connection, now: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// How long the Mac sender may be silent before the owner is told. It checks
+/// in every 15 seconds, and one timed-out check-in alone costs a minute.
+pub const OWNER_TEXT_TIMEOUT_MS: i64 = 300_000;
+
 impl Store {
     pub fn reconcile_owner_alert_texts(&self, now: i64) -> StoreResult<()> {
         self.with_conn(|c| {
@@ -302,9 +306,12 @@ impl Store {
                 "SELECT heartbeat_at_ms,error FROM owner_text_sender_health WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
             let enabled = c.query_row("SELECT enabled FROM owner_alert_text_policy WHERE singleton=1", [], |r| r.get(0))?;
             let last_success = c.query_row("SELECT MAX(completed_at_ms) FROM imessage_outbox WHERE status='sent'", [], |r| r.get(0))?;
-            let healthy = heartbeat.is_some_and(|t| now.saturating_sub(t)<timeout_ms) && error.is_none();
+            // A confirmed send proves the sender is alive too: a check-in can
+            // time out against a busy database while texts keep going out.
+            let last_success: Option<i64> = last_success;
+            let healthy = heartbeat.max(last_success).is_some_and(|t| now.saturating_sub(t)<timeout_ms) && error.is_none();
             let detail = error.unwrap_or_else(|| if healthy { "Sender reachable; phone receipt is not verified by this heartbeat".into() }
-                else { "No sender heartbeat within two minutes. Check Mac power/sleep, Tailscale and SSH connectivity, and launchctl print gui/$(id -u)/org.augmentagent.imessage-send on the Mac".into() });
+                else { "No sender heartbeat or confirmed send within five minutes. Check Mac power/sleep, Tailscale and SSH connectivity, and launchctl print gui/$(id -u)/org.augmentagent.imessage-send on the Mac".into() });
             Ok(OwnerTextHealth { enabled,healthy,detail,heartbeat_at_ms:heartbeat,last_success_at_ms:last_success })
         })
     }

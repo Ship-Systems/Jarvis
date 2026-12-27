@@ -54,6 +54,9 @@ pub struct CalendarChannelConfig {
     /// Local hour (0-23) at/after which the once-per-day agenda posts
     /// (#396). `None` disables the agenda.
     pub agenda_local_hour: Option<u32>,
+    /// Minutes before start inside which a meeting also becomes an owner
+    /// alert, and so a text (#1649). `None`, the default, texts nothing.
+    pub meeting_text_lead_min: Option<i64>,
 }
 
 impl Default for CalendarChannelConfig {
@@ -66,6 +69,7 @@ impl Default for CalendarChannelConfig {
             dry_run: true,
             alert_lead_min: 60,
             agenda_local_hour: Some(8),
+            meeting_text_lead_min: None,
         }
     }
 }
@@ -330,6 +334,16 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
                         warn!("preparation meeting cancellation failed: {e}");
                     }},
                     None=>{},
+                }
+            }
+        }
+
+        if let (Some(lead), false) = (self.config.meeting_text_lead_min, self.config.dry_run) {
+            for ev in events {
+                if let Err(e) = crate::meeting_texts::sync(
+                    &self.store, ev, entity_id, &self.config.calendar_id, chrono::Duration::minutes(lead), now,
+                ) {
+                    warn!(event_id = %ev.id, "meeting text alert failed: {e}");
                 }
             }
         }
@@ -1175,4 +1189,105 @@ mod tests {
         assert!(store.owner_alert_meetings("acc1",now.timestamp_millis()).unwrap().is_empty());
     }
 
+    // ---- #1649 meeting texts ----------------------------------------------
+
+    fn text_store() -> (Arc<Store>, tempfile::NamedTempFile) {
+        let (store, file) = tmp_store();
+        store.configure_owner_alert_texts(Some("+15555550100"), true).unwrap();
+        (store, file)
+    }
+
+    /// Poll `events` once, queue whatever is due, and return the live texts.
+    async fn texts_after_poll(store: &Arc<Store>, events: &[CalendarEvent], lead: Option<i64>, now: DateTime<Utc>) -> Vec<String> {
+        // No Discord sink: texts do not depend on one.
+        let ch = CalendarChannel::new(store.clone(), Arc::new(StubApi { events: vec![] }), Arc::new(StubReasoner),
+            CalendarChannelConfig { meeting_text_lead_min: lead, ..alert_config() });
+        ch.run_alert_pass(events, "acc1", now).await;
+        store.enqueue_owner_alert_texts(now.timestamp_millis()).unwrap();
+        store.list_imessage_outbox(20).unwrap().into_iter()
+            .filter(|row| row.status == augmentagent_store::ImessageOutboxStatus::Queued)
+            .map(|row| row.body).collect()
+    }
+
+    #[tokio::test]
+    async fn a_meeting_inside_the_lead_texts_once_and_a_reschedule_texts_once_more() {
+        let (store, _f) = text_store();
+        let now = Utc::now();
+        let at = |minutes| {
+            let start = now + chrono::Duration::minutes(minutes);
+            let mut ev = event_at("soon", start, start + chrono::Duration::minutes(30));
+            ev.hangout_link = Some("https://meet.example.test/abc".into());
+            ev
+        };
+        assert!(texts_after_poll(&store, &[at(40)], Some(15), now).await.is_empty(), "outside the lead");
+        let first = texts_after_poll(&store, &[at(12)], Some(15), now).await;
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].contains("Join ") && first[0].contains("https://meet.example.test/abc"), "{}", first[0]);
+        assert!(first[0].contains("Sarah") && !first[0].contains("sarah@acme.example.com"), "{}", first[0]);
+        assert_eq!(texts_after_poll(&store, &[at(12)], Some(15), now).await, first, "a re-poll is silent");
+
+        let moved = texts_after_poll(&store, &[at(14)], Some(15), now).await;
+        assert_eq!(moved.len(), 1, "the old start's text is withdrawn: {moved:?}");
+        assert_ne!(moved, first);
+        assert_eq!(texts_after_poll(&store, &[at(14)], Some(15), now).await, moved);
+        assert!(texts_after_poll(&store, &[at(300)], Some(15), now).await.is_empty(), "moved out of the lead");
+    }
+
+    #[tokio::test]
+    async fn cancelled_declined_and_private_meetings_withdraw_the_queued_text() {
+        let now = Utc::now();
+        let start = now + chrono::Duration::minutes(12);
+        let event = event_at("gone", start, start + chrono::Duration::minutes(30));
+        let mut cancelled = event.clone();
+        cancelled.status = Some("cancelled".into());
+        cancelled.start = None;
+        let mut declined = event.clone();
+        declined.attendees.as_mut().unwrap().iter_mut().find(|a| a.self_ == Some(true)).unwrap().response_status = Some("declined".into());
+        let mut private = event.clone();
+        private.visibility = Some("private".into());
+        let mut free = event.clone();
+        free.transparency = Some("transparent".into());
+        for after in [cancelled, declined, private, free] {
+            let (store, _f) = text_store();
+            assert_eq!(texts_after_poll(&store, std::slice::from_ref(&event), Some(15), now).await.len(), 1);
+            assert!(texts_after_poll(&store, std::slice::from_ref(&after), Some(15), now).await.is_empty(), "{after:?}");
+            assert!(store.claim_owner_alert_text(now.timestamp_millis()).unwrap().is_none());
+        }
+        // An unreadable copy of the event is not a cancellation.
+        let (store, _f) = text_store();
+        texts_after_poll(&store, std::slice::from_ref(&event), Some(15), now).await;
+        let mut malformed = event;
+        malformed.start = None;
+        assert_eq!(texts_after_poll(&store, &[malformed], Some(15), now).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_real_meetings_text_and_only_when_asked() {
+        let now = Utc::now();
+        let start = now + chrono::Duration::minutes(12);
+        let event = event_at("e", start, start + chrono::Duration::minutes(30));
+        let mut all_day = event.clone();
+        all_day.start = Some(EventTime { date: Some(start.date_naive().to_string()), ..Default::default() });
+        let mut free = event.clone();
+        free.transparency = Some("transparent".into());
+        let mut started = event.clone();
+        started.start = Some(EventTime { date_time: Some((now - chrono::Duration::minutes(1)).to_rfc3339()), ..Default::default() });
+        for (events, lead) in [(vec![all_day, free, started], Some(15)), (vec![event], None)] {
+            let (store, _f) = text_store();
+            assert!(texts_after_poll(&store, &events, lead, now).await.is_empty(), "{lead:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn long_ids_titles_and_guest_lists_still_fit_an_alert() {
+        let (store, _f) = text_store();
+        let now = Utc::now();
+        let start = now + chrono::Duration::minutes(12);
+        let mut long = event_at(&"r".repeat(400), start, start + chrono::Duration::minutes(30));
+        long.summary = Some("\u{1F4C5}".repeat(300));
+        for a in long.attendees.as_mut().unwrap() { a.display_name = Some("N\u{e9}".repeat(200)); }
+        let mut solo = event_at("solo", start, start + chrono::Duration::minutes(30));
+        solo.attendees = None;
+        assert_eq!(texts_after_poll(&store, &[long, solo], Some(15), now).await.len(), 2);
+    }
 }

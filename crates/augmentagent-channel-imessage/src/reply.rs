@@ -17,6 +17,7 @@ use augmentagent_channel_core::decision::{parse as parse_decision, DecisionKind}
 use augmentagent_channel_core::prompt::{draft_user_message, triage_user_message};
 use augmentagent_channel_core::reasoner::{draft_opts, triage_opts};
 use augmentagent_channel_core::Reasoner;
+use augmentagent_channel_email::dm_assessment;
 use augmentagent_store::{ActionStatus, Email, Store, TriageResult, NUDGE_INTERVAL_MS};
 use tracing::{info, warn};
 
@@ -440,9 +441,19 @@ impl CardDrafter<'_> {
         let images = crate::draft_images::fetch(&email).await;
         let mut triage_prompt = triage_user_message(&email, &baseline, "");
         triage_prompt.push_str(&images.prompt_lines());
+        let wiki = self.config.wiki_root.as_deref();
+        if !group {
+            triage_prompt.push_str(&dm_assessment::prompt_context(self.store, &email, wiki));
+        }
         let raw = self.reasoner.call(&triage, &triage_prompt).await?;
         drop(images);
         let decision = parse_decision(&raw)?;
+        if !group {
+            // The card body also carries the owner's own lines; only what the
+            // contact wrote can support an alert.
+            let theirs = Email { body: recipient_samples(&email).join("\n\n"), ..email.clone() };
+            dm_assessment::assess(self.store, &theirs, &raw, wiki);
+        }
         match decision.decision {
             DecisionKind::Reply => {}
             DecisionKind::Flag => {
