@@ -561,12 +561,15 @@ ST_CFG=$(mktemp -d)
 XDG_CONFIG_HOME="$ST_CFG" ensure_stop_timeout augmentagent.service >/dev/null 2>&1
 check "returns 0" "$?" "0"
 ST_FILE="$ST_CFG/systemd/user/augmentagent.service.d/70-stop-timeout.conf"
-check "writes the drop-in" "$(cat "$ST_FILE" 2>/dev/null)" "$(printf '[Service]\nTimeoutStopSec=2400')"
+check "writes the drop-in" "$(cat "$ST_FILE" 2>/dev/null)" "$(printf '[Service]\nKillMode=mixed\nTimeoutStopSec=2400')"
 check "a second run changes nothing and says nothing" \
   "$(XDG_CONFIG_HOME="$ST_CFG" ensure_stop_timeout augmentagent.service 2>&1)" ""
 check "matches the daemon's own budget" \
   "$(grep -c "UNIT_STOP_TIMEOUT: Duration = Duration::from_secs(${STOP_TIMEOUT_SECS:-unset})" "$REPO_ROOT/crates/augmentagent-cli/src/main.rs")" "1"
 check "matches the installer" "$(grep -c "^TimeoutStopSec=${STOP_TIMEOUT_SECS:-unset}$" "$REPO_ROOT/scripts/install-autostart.sh")" "1"
+printf '[Service]\nTimeoutStopSec=2400\n' > "$ST_FILE"
+XDG_CONFIG_HOME="$ST_CFG" ensure_stop_timeout augmentagent.service >/dev/null 2>&1
+check "upgrades a drop-in that lacks KillMode" "$(grep -c '^KillMode=mixed$' "$ST_FILE")" "1"
 touch "$ST_CFG/file"
 XDG_CONFIG_HOME="$ST_CFG/file" ensure_stop_timeout augmentagent.service >/dev/null 2>&1
 check "an unwritable config never blocks a deploy" "$?" "0"

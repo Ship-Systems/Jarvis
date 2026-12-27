@@ -99,17 +99,20 @@ restart_unit() {
 
 # On SIGTERM the daemon first finishes the owner requests it is working on
 # (UNIT_STOP_TIMEOUT in crates/augmentagent-cli/src/main.rs). systemd's default
-# 90 s would kill it, and the request, part-way. Units installed before
+# 90 s would kill it, and the request, part-way. So would its default KillMode,
+# which signals every process of the unit at once, the model writing the answer
+# included; `mixed` signals only the daemon and kills leftovers after it exits.
+# Units installed before
 # install-autostart.sh wrote the setting get it as a drop-in. Never fails: a
 # deploy without it only falls back to the default.
 STOP_TIMEOUT_SECS=2400
 ensure_stop_timeout() {
   local dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$1.d" body
-  body=$(printf '[Service]\nTimeoutStopSec=%s' "$STOP_TIMEOUT_SECS")
+  body=$(printf '[Service]\nKillMode=mixed\nTimeoutStopSec=%s' "$STOP_TIMEOUT_SECS")
   [ "$(cat "$dir/70-stop-timeout.conf" 2>/dev/null)" = "$body" ] && return 0
   if mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$body" > "$dir/70-stop-timeout.conf" \
     && systemctl --user daemon-reload >>"${LOG:-/dev/null}" 2>&1; then
-    _sr_log "installed TimeoutStopSec=$STOP_TIMEOUT_SECS for $1"
+    _sr_log "installed KillMode=mixed and TimeoutStopSec=$STOP_TIMEOUT_SECS for $1"
   else
     _sr_log "could not install TimeoutStopSec for $1; a long owner request may be cut off"
   fi
