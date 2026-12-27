@@ -8,6 +8,8 @@
 //! an edit replaces the note's `emails` row (stable `message_id`), a
 //! tombstone in `notes/index.json` deletes it.
 use anyhow::{bail, Context, Result};
+use augmentagent_store::rusqlite::{Transaction, TransactionBehavior};
+use augmentagent_store::source_deletions::record_source_deletion;
 use augmentagent_store::{Email, Store};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -282,15 +284,23 @@ pub fn poll(root: &Path, store: &Store, dry_run: bool) -> Result<Report> {
             continue;
         }
         if !dry_run {
+            // Only the exporter's tombstone says the note was deleted. One that
+            // is just missing from the bundle is retired without an event.
+            let deleted = index.get(identifier).and_then(|e| e.deleted.as_deref());
             store.with_conn(|conn| {
-                conn.execute(
-                    "DELETE FROM emails WHERE messageId = ?1",
-                    [message_id(identifier)],
-                )?;
-                conn.execute(
+                let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                let id = message_id(identifier);
+                tx.execute("DELETE FROM emails WHERE messageId = ?1", [&id])?;
+                tx.execute(
                     "DELETE FROM apple_notes_sync_state WHERE identifier = ?1",
                     [identifier],
-                )
+                )?;
+                if let Some(stamp) = deleted {
+                    let at = DateTime::parse_from_rfc3339(stamp)
+                        .map_or(now_ms, |t| t.timestamp_millis());
+                    record_source_deletion(&tx, &id, "apple_notes", stamp, at)?;
+                }
+                tx.commit()
             })?;
         }
         report.deleted += 1;

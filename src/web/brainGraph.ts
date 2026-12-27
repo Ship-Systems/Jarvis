@@ -1,6 +1,6 @@
 // The Brain view's graph (#3095): `augmentagent wiki graph --json`, cached on
-// the wiki's git HEAD plus the newest page mtime. Concurrent requests while a
-// build runs share it. The JSON is served unchanged.
+// the wiki's git HEAD, the newest page mtime and the deleted-source reviews.
+// Concurrent requests while a build runs share it. The JSON is served unchanged.
 
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
@@ -96,11 +96,14 @@ export async function runGraphCli(wikiDir: string): Promise<unknown> {
 
 let defaultCache: BrainGraphCache | null = null;
 
-/** The process-wide cache over the configured wiki. */
-export function webBrainGraph(): BrainGraphCache {
+/**
+ * The process-wide cache over the configured wiki. `reviewStamp` moves when a
+ * deleted-source review (#3643) does, which marks pages without editing them.
+ */
+export function webBrainGraph(reviewStamp: () => string): BrainGraphCache {
   if (!defaultCache) {
     defaultCache = new BrainGraphCache({
-      key: () => wikiCacheKey(path.resolve(defaultWikiDir())),
+      key: async () => `${await wikiCacheKey(path.resolve(defaultWikiDir()))}:${reviewStamp()}`,
       build: () => runGraphCli(path.resolve(defaultWikiDir())),
     });
   }

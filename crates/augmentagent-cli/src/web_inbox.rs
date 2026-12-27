@@ -24,6 +24,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use augmentagent_approval_discord::autonomy::{self, AutonomyNotice, Control, TrustNotice};
 use augmentagent_approval_discord::interaction::{local_decision, DecisionContext};
+use augmentagent_approval_discord::source_review::{self, SourceReviewNotice};
 use augmentagent_approval_discord::{owner_alerts, ApprovalBroker, ApprovalError};
 use augmentagent_store::alert_schedule::AlertNotice;
 use augmentagent_store::owner_alerts::OwnerAlert;
@@ -317,6 +318,40 @@ impl ApprovalBroker for InboxBroker {
         write(&self.store, &row, now_ms());
         self.inner.post_autonomy_notice(notice).await
     }
+    /// #3643 — one row per claim, keyed by its review, so a card posted again
+    /// updates the row. Editing needs the private Discord editor or the CLI.
+    async fn post_source_review(&self, notice: &SourceReviewNotice) -> Result<(), ApprovalError> {
+        for review in &notice.reviews {
+            let key = format!("source_review:{}", review.id);
+            let body = format!(
+                "{}. {}",
+                source_review::describe(review),
+                source_review::EXPLANATION
+            );
+            let actions = source_review::controls(review)
+                .into_iter()
+                .filter_map(|(control, label)| {
+                    let verb = match control {
+                        source_review::Control::Keep(_) => "keep",
+                        source_review::Control::Remove(_) => "remove",
+                        _ => return None,
+                    };
+                    Some(WebNotificationAction::new(
+                        verb,
+                        label,
+                        &control.custom_id(),
+                    ))
+                })
+                .collect();
+            let row = NewWebNotification {
+                key: Some(&key),
+                actions,
+                ..plain("source_review", source_review::TITLE, &body)
+            };
+            write(&self.store, &row, now_ms());
+        }
+        self.inner.post_source_review(notice).await
+    }
     async fn post_trust_notice(&self, notice: &TrustNotice) -> Result<(), ApprovalError> {
         let body = notice.text();
         let row = NewWebNotification {
@@ -338,6 +373,14 @@ static CARDS: OnceLock<Arc<dyn ApprovalBroker>> = OnceLock::new();
 /// `serve`: install the surfaces broker (once; later calls are ignored).
 pub fn set_card_refresher(broker: Arc<dyn ApprovalBroker>) {
     let _ = CARDS.set(broker);
+}
+
+/// The wiki that deleted-source decisions (#3643) apply to.
+static WIKI_ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// `serve`: install the wiki directory (once; later calls are ignored).
+pub fn set_wiki_root(root: std::path::PathBuf) {
+    let _ = WIKI_ROOT.set(root);
 }
 
 fn bad_request(message: &str) -> OpError {
@@ -515,6 +558,9 @@ pub async fn act(
         text
     } else if control.starts_with(autonomy::CUSTOM_ID_PREFIX) {
         augmentagent_approval_discord::deciding("web", autonomy::handle_control(&control)).await
+    } else if let Some(control) = source_review::Control::parse(&control) {
+        let root = WIKI_ROOT.get().map(|p| p.as_path());
+        source_review::handle_control(store, root, &control, None).await
     } else {
         return Err(bad_request("this notification has no such action"));
     };

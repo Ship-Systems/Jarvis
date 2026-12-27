@@ -97,6 +97,13 @@ impl ApprovalBroker for Surfaces {
         self.calls.lock().unwrap().push("trust".into());
         Ok(())
     }
+    async fn post_source_review(
+        &self,
+        _: &augmentagent_approval_discord::source_review::SourceReviewNotice,
+    ) -> Result<(), ApprovalError> {
+        self.calls.lock().unwrap().push("source_review".into());
+        Ok(())
+    }
     async fn refresh_owner_alert(
         &self,
         url: &str,
@@ -508,6 +515,58 @@ async fn act_pauseall_runs_the_installed_autonomy_controls() {
         "{out}"
     );
     assert!(store.autonomy_global_pause().unwrap());
+}
+
+/// #3643: one row per claim, so each keeps its own decision. The claim itself
+/// is not in the row.
+#[tokio::test]
+async fn a_deleted_source_review_is_decided_from_the_inbox() {
+    let (dir, store) = store();
+    let wiki = dir.path().join("wiki");
+    std::fs::create_dir_all(wiki.join("people")).unwrap();
+    let page = wiki.join("people/ada.md");
+    std::fs::write(
+        &page,
+        "- SENTINEL (m: C1:1700000000.000100)\n- Stays\n- Two (m: C1:1700000000.000100)\n",
+    )
+    .unwrap();
+    let key =
+        augmentagent_store::slack_ingest::SlackMessageKey::new("T1", "C1", "1700000000.000100")
+            .unwrap();
+    store.apply_slack_delete(&key, T0).unwrap();
+    augmentagent_wiki::source_review::scan(&store, &wiki, T0).unwrap();
+    crate::web_inbox::set_wiki_root(wiki.clone());
+
+    let surfaces = Arc::new(Surfaces::default());
+    let broker = InboxBroker::new(surfaces.clone(), Arc::clone(&store));
+    let reviews = store.pending_claim_reviews().unwrap();
+    let notice = augmentagent_approval_discord::source_review::SourceReviewNotice { reviews };
+    broker.post_source_review(&notice).await.unwrap();
+    broker.post_source_review(&notice).await.unwrap();
+    assert_eq!(surfaces.calls(), ["source_review", "source_review"]);
+    let list = store.web_notifications(10, 0).unwrap();
+    assert_eq!(list.len(), 2, "a repeated card updates its rows");
+    assert!(list.iter().all(|n| !n.body.contains("SENTINEL")));
+    let verbs: Vec<&str> = list[0].actions.iter().map(|a| a.verb.as_str()).collect();
+    assert_eq!(verbs, ["keep", "remove"], "editing needs a private editor");
+
+    let first = list.iter().find(|n| n.body.contains("line 1")).unwrap().id;
+    // The page changed since: nothing is applied, the row says so and works again.
+    let text = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, text.replace("Stays", "Still stays")).unwrap();
+    let out = act(&store, None, first, "remove", T0).await.unwrap();
+    assert!(
+        out["summary"].as_str().unwrap().contains("press again"),
+        "{out}"
+    );
+    assert!(std::fs::read_to_string(&page).unwrap().contains("SENTINEL"));
+    let out = act(&store, None, first, "remove", T0).await.unwrap();
+    assert!(
+        out["summary"].as_str().unwrap().contains("people/ada.md"),
+        "{out}"
+    );
+    let left = std::fs::read_to_string(&page).unwrap();
+    assert_eq!(left, "- Still stays\n- Two (m: C1:1700000000.000100)\n");
 }
 
 // -- Socket ops ---------------------------------------------------------------

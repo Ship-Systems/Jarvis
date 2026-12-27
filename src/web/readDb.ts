@@ -106,7 +106,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|owner_alerts|actions|emails)/.test(err.message);
+  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|wiki_claim_reviews|owner_alerts|actions|emails)/.test(err.message);
 }
 
 export class ReadDb {
@@ -297,6 +297,16 @@ export class ReadDb {
         .prepare("SELECT id, changed_at FROM web_threads WHERE changed_at >= ?")
         .all(cursor) as Array<{ id: string; changed_at: number }>,
     );
+  }
+
+  /** Changes whenever a deleted-source review (#3643) is queued or decided; "" without any. */
+  sourceReviewStamp(): string {
+    return this.read("", () => {
+      const rows = this.db
+        .prepare("SELECT status, COUNT(*) AS n, MAX(updated_at_ms) AS at FROM wiki_claim_reviews GROUP BY status ORDER BY status")
+        .all() as Array<{ status: string; n: number; at: number }>;
+      return rows.map((r) => `${r.status}=${r.n}@${r.at}`).join(",");
+    });
   }
 
   /** Watcher query: wiki_touches rows at or after `cursor`, oldest first (#3095). */
