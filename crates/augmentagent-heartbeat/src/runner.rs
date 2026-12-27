@@ -7,11 +7,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use augmentagent_approval_discord::ApprovalBroker;
+use augmentagent_approval_discord::{timeparse, ApprovalBroker};
 use augmentagent_channel_core::providers::ModelTier;
 use augmentagent_channel_core::{Reasoner, ReasonerOpts};
 use augmentagent_store::{Email, Store};
@@ -25,6 +26,7 @@ use crate::checklist;
 use crate::config::HeartbeatConfig;
 use crate::decision::{self, Pick, Sweep};
 use crate::outreach::{Outreach, OutreachResult};
+use crate::promises::{self, PromiseStore};
 use crate::replies::{ReplyEvidence, StoreReplyEvidence};
 use crate::store_ext::{item_state, status, HeartbeatStore, ItemRecord, Outcome, WarmTouchContact};
 use crate::sweep::{self, Candidate, Source, Window};
@@ -301,6 +303,8 @@ pub struct HeartbeatRunner<R: Reasoner + ?Sized> {
     outreach: Option<Arc<dyn Outreach>>,
     /// Whether the owner already answered a candidate (#2284 plugs in here).
     replies: Arc<dyn ReplyEvidence>,
+    /// Promise extraction waits until then after a provider failure.
+    promises_paused_until: AtomicI64,
 }
 
 impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
@@ -322,6 +326,7 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
             holder: format!("pid:{}", std::process::id()),
             outreach: None,
             replies,
+            promises_paused_until: AtomicI64::new(0),
         }
     }
 
@@ -372,6 +377,15 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
                 _ = shutdown.cancelled() => return Ok(()),
                 _ = ticker.tick() => {}
             }
+            // Before the due check: promises are read all day, not once.
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                read = self.read_promises() => match read {
+                    Ok(0) => {}
+                    Ok(n) => info!(recorded = n, "heartbeat: promises recorded"),
+                    Err(e) => warn!("heartbeat promise extraction failed: {e:#}"),
+                },
+            }
             let report = tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
                 report = self.run_once(RunOptions::default()) => report,
@@ -393,6 +407,61 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
                 warn!("heartbeat item prune failed: {e}");
             }
         }
+    }
+
+    /// Read the owner's recent direct messages for promises with a due date
+    /// (#3676). Bounded, so the daily sweep is not held up. Returns how many
+    /// promises were recorded.
+    pub async fn read_promises(&self) -> Result<usize> {
+        let now_ms = self.clock.now().timestamp_millis();
+        if now_ms < self.promises_paused_until.load(Ordering::Relaxed)
+            || self.reasoner.chain_latched_until().is_some()
+        {
+            return Ok(0);
+        }
+        self.store.prune_promise_reads(now_ms)?;
+        let zone = timeparse::owner_zone();
+        let opts = ReasonerOpts::pinned(ModelTier::Fast, promises::SYSTEM_PROMPT);
+        let (mut calls, mut recorded) = (0, 0);
+        for sent in self
+            .store
+            .unread_owner_messages(now_ms, promises::SCAN_LIMIT)?
+        {
+            if !promises::mentions_a_date(&sent.body) {
+                self.store.finish_promise_read(&sent, None, now_ms)?;
+                continue;
+            }
+            if calls == promises::CALL_LIMIT {
+                break;
+            }
+            calls += 1;
+            let prompt = promises::user_message(
+                &sent,
+                timeparse::at_in(sent.sent_ms, &zone),
+                &zone.to_string(),
+            );
+            let reply =
+                tokio::time::timeout(self.config.timeout, self.reasoner.call(&opts, &prompt)).await;
+            let failure = match reply {
+                Ok(Ok(raw)) => {
+                    let promise = promises::parse_reply(&raw, sent.sent_ms);
+                    recorded += usize::from(self.store.finish_promise_read(
+                        &sent,
+                        promise.as_ref(),
+                        now_ms,
+                    )?);
+                    continue;
+                }
+                Ok(Err(e)) => format!("{e:#}"),
+                Err(_) => "timed out".to_string(),
+            };
+            // Not marked read, so a later tick asks again.
+            self.promises_paused_until
+                .store(now_ms + promises::FAILURE_PAUSE_MS, Ordering::Relaxed);
+            warn!("promise extraction stopped, will retry: {failure}");
+            break;
+        }
+        Ok(recorded)
     }
 
     /// Due when today's sweep time has passed and no run since then settled

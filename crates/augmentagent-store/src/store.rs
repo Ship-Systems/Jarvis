@@ -2077,6 +2077,14 @@ impl Store {
                 ON heartbeat_promises(due_at_ms) WHERE resolved_at_ms IS NULL",
             [],
         )?;
+        // #3676 — owner messages already read for promises.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS heartbeat_promise_reads (\
+                 message_id TEXT PRIMARY KEY,\
+                 read_at_ms INTEGER NOT NULL\
+             )",
+            [],
+        )?;
 
         // #79 — Twitter/X GraphQL queryId cache (rotated by X every 2-6 wk).
         conn.execute(

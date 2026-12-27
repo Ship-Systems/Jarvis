@@ -22,6 +22,7 @@ fn migrate_creates_heartbeat_tables_idempotently() {
         [
             "heartbeat_items",
             "heartbeat_lease",
+            "heartbeat_promise_reads",
             "heartbeat_promises",
             "heartbeat_runs",
         ]
@@ -34,6 +35,7 @@ fn migrate_creates_heartbeat_tables_idempotently() {
         [
             "heartbeat_items",
             "heartbeat_lease",
+            "heartbeat_promise_reads",
             "heartbeat_promises",
             "heartbeat_runs",
         ]

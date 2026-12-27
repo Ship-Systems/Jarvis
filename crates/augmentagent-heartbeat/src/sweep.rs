@@ -384,7 +384,7 @@ pub fn automated(store: &Store, w: Window) -> Vec<Candidate> {
     out
 }
 
-/// Source 3: explicit owner commitments persisted during owner-message ingest.
+/// Source 3: explicit owner commitments recorded by [`crate::promises`].
 /// A promise needs two days of grace after its due time and is only read from
 /// the bounded unresolved index; the sweep never inspects sent-message bodies.
 pub fn promises(store: &Store, w: Window) -> Vec<Candidate> {
