@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_number_is_only_unnamed_when_nothing_else_names_it() {
-        for (name, bare) in [("+1 555-010-0999", true), ("15550100999@s.whatsapp.net", true), ("Unit 42", false), ("1234", false), ("Sam", false)] {
+        for (name, bare) in [("+1 215-555-0199", true), ("12155550199@s.whatsapp.net", true), ("Unit 42", false), ("1234", false), ("Sam", false)] {
             assert_eq!(is_bare_handle(name), bare, "{name}");
         }
     }
