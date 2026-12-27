@@ -850,6 +850,7 @@ pub mod live_transport;
 
 pub mod live_session;
 
+mod live_barge;
 pub mod live_connection;
 
 pub mod live_context;

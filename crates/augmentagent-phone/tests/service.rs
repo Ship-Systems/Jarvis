@@ -1459,6 +1459,32 @@ async fn contradictory_unanswered_status_does_not_refund_a_locally_answered_call
     );
 }
 
+/// #1580 — a summary that used up its attempts was visible nowhere.
+#[tokio::test]
+async fn phone_status_reports_a_summary_that_ran_out_of_attempts() {
+    use augmentagent_store::phone::CallState;
+    let f = fixture("discord", true, true, false);
+    let grant = f.service.authorize(&f.owner, &f.conversation).unwrap();
+    let call = f.service.tool(&grant, "call_owner", json!({"request_id":"summary"})).await.unwrap();
+    let id = call["id"].as_str().unwrap();
+    f.store.phone_request_stop("canonical-owner", id).unwrap();
+    f.store.phone_provider_event(id, "CA-test", CallState::Canceled, 4000).unwrap();
+    f.store
+        .with_conn(|c| c.execute("INSERT INTO phone_call_summary_jobs(call_id,created_ms) VALUES(?1,1)", [id]))
+        .unwrap();
+    let mut now = 5_000;
+    for attempt in 1..=3 {
+        assert!(!f.store.phone_maintenance_status("canonical-owner", id).unwrap().summary_exhausted, "{attempt}");
+        assert!(f.store.phone_claim_call_summary(id, now).unwrap());
+        now += 86_400_000;
+    }
+    assert!(!f.store.phone_claim_call_summary(id, now).unwrap());
+    let reply = augmentagent_phone::commands::execute(&f.service, &f.owner, &f.conversation, "s", "phone status")
+        .await
+        .unwrap();
+    assert!(reply.contains("summary of this call failed"), "{reply}");
+}
+
 #[tokio::test]
 async fn ac09_status_exposes_persisted_retry_usage_without_provider_actions() {
     use augmentagent_store::phone::CallState;

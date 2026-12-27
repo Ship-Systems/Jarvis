@@ -619,6 +619,20 @@ pub fn approval_message(
     CreateMessage::new().embed(embed).components(rows)
 }
 
+/// #808 — the card a free-form Revise posts: [`approval_message`] under the
+/// Revise-result header, with a "Save as rule" button so a correction can
+/// become a standing rule. No other card offers it.
+pub fn revised_approval_message(
+    action_id: &str,
+    email: &Email,
+    draft: &str,
+    redraft_count: i64,
+) -> CreateMessage {
+    let public = crate::conversation_card::dashboard_public_base();
+    let (embed, rows) = card_parts(action_id, email, draft, redraft_count, public.as_deref(), true);
+    CreateMessage::new().embed(embed).components(rows).content(revise_result_prefix())
+}
+
 /// #1833 D6 — [`approval_message`] for an active trusted contact the
 /// autonomy gate held back: the same embed and buttons, plus a
 /// `Not auto-sent: <reason>` line as message content.
@@ -672,6 +686,18 @@ fn card_embed_and_rows(
     draft: &str,
     redraft_count: i64,
     public_base: Option<&str>,
+) -> (CreateEmbed, Vec<CreateActionRow>) {
+    card_parts(action_id, email, draft, redraft_count, public_base, false)
+}
+
+/// [`card_embed_and_rows`], with the "Save as rule" button of #808 or without.
+fn card_parts(
+    action_id: &str,
+    email: &Email,
+    draft: &str,
+    redraft_count: i64,
+    public_base: Option<&str>,
+    offer_save_rule: bool,
 ) -> (CreateEmbed, Vec<CreateActionRow>) {
     // Strip the needs-input marker BEFORE anything else so the human never
     // sees the raw `<!--aa:needs-input …-->` fence and the draft preview is
@@ -791,6 +817,14 @@ fn card_embed_and_rows(
             .label("Rework in full mode")
             .style(ButtonStyle::Secondary),
     ];
+    if offer_save_rule {
+        buttons.insert(
+            3,
+            CreateButton::new(CustomId::new(action_id, Verb::SaveRule).to_string())
+                .label("Save as rule")
+                .style(ButtonStyle::Secondary),
+        );
+    }
     buttons.extend(conversation_buttons(action_id, email, public_base));
 
     // Discord allows 5 buttons per row; the verbs plus the conversation
@@ -2910,6 +2944,21 @@ mod tests {
             !v.contains("\u{1F6A9}"),
             "revise notice must not use the 🚩 flag glyph: {v}"
         );
+    }
+
+    /// #808 — only a free-form Revise's own card offers to keep the feedback.
+    #[test]
+    fn revised_card_offers_save_as_rule_button() {
+        let json = |m| serde_json::to_value::<CreateMessage>(m).unwrap();
+        let revised = json(revised_approval_message("act-1", &email(), "d", 1));
+        let plain = json(approval_message("act-1", &email(), "d", 1));
+        assert_eq!(revised["content"], revise_result_prefix());
+        let row = revised["components"][0]["components"].as_array().unwrap();
+        let button = row.iter().find(|b| b["custom_id"] == "aa:act-1:save_rule").expect("save button in row 1");
+        assert_eq!(button["label"], "Save as rule");
+        assert!(!plain.to_string().contains("save_rule"));
+        assert_eq!(revised["embeds"], plain["embeds"]);
+        assert!(revised["components"].as_array().unwrap().len() <= 5, "Discord's row limit");
     }
 
     #[test]
