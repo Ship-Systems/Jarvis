@@ -151,6 +151,46 @@ async fn calendar_success_receipt_contains_handle_and_is_persisted() {
     }
 }
 
+/// #2861: where the decision was made is recorded for a calendar card too,
+/// also when the calendar refused the event.
+#[tokio::test]
+async fn calendar_approval_records_the_surface_it_came_from() {
+    for (body, status) in [
+        (r#"{"successful":true,"data":{"response_data":{"id":"event_2861"}}}"#, "sent"),
+        (r#"{"successful":false,"error":"try later","data":{}}"#, "error"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("qa.db")).unwrap());
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/api/v3/tools/execute/GOOGLECALENDAR_CREATE_EVENT")
+            .with_status(200)
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+        let mut approver = test_support::approver_with_store(store.clone());
+        approver.calendar =
+            Arc::new(ComposioCalendarClient::new("test".into()).with_base_url(server.url()));
+        let approver = Arc::new(approver);
+        let on = |surface| {
+            augmentagent_approval_discord::SyncingActionHandler::new(
+                surface,
+                approver.clone() as Arc<dyn ApprovalActionHandler>,
+                Default::default(),
+            )
+        };
+        let id = proposal(&store);
+        on("web").approve(&id).await;
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        assert_eq!(row.action.status, status);
+        assert_eq!(store.action_status_source(&id).unwrap().as_deref(), Some("web"));
+        // A later click elsewhere decides nothing.
+        on("discord").approve(&id).await;
+        assert_eq!(store.action_status_source(&id).unwrap().as_deref(), Some("web"));
+    }
+}
+
 fn assert_calendar_account_receipt(
     outcome: &ApprovalActionOutcome,
     account: &str,

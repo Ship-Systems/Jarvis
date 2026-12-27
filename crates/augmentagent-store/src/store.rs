@@ -7839,6 +7839,19 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Record `source` as where a decided action was decided, unless its own
+    /// transition already did (#2861).
+    pub fn record_decision_source(&self, action_id: &str, source: &str) -> StoreResult<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "UPDATE actions SET status_source = ?2, status_updated_at = COALESCE(status_updated_at, ?3)
+                  WHERE id = ?1 AND status_source IS NULL AND status <> 'pending'",
+                params![action_id, source, now_millis()],
+            )
+        })?;
+        Ok(())
+    }
+
     /// The surface that last resolved an action (NULL if still pending or
     /// pre-migration). Drives the Discord echo-suppression on the broadcast.
     pub fn action_status_source(
