@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use augmentagent_store::{CrmStrengthRow, Store, NEVER_HEARD_DAYS};
 use augmentagent_wiki::crm_contacts::Strength;
+use augmentagent_wiki::person_save::save_person_page_locked;
 use augmentagent_wiki::{IdentityIndex, WikiLayout};
 use serde::Serialize;
 use tracing::{info, warn};
@@ -234,12 +235,6 @@ fn excluded(page: &str) -> bool {
     })
 }
 
-fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("md.crm-strength.tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)
-}
-
 /// One full run: tally, score, materialize, mirror (when `opts.apply`).
 pub async fn run(
     store: &Store,
@@ -276,22 +271,25 @@ pub async fn run(
         store.replace_crm_strength(&rows)?;
         for (path, snap) in pages {
             let target = path.clone();
-            let changed = augmentagent_wiki::with_page_lock(&path, move || async move {
+            let saved = augmentagent_wiki::with_page_lock(&path, move || async move {
                 // Re-read under the lock: an ingest may have edited the page.
                 let fresh = std::fs::read_to_string(&target)?;
                 match augmentagent_wiki::strength::apply(&fresh, &snap) {
                     Some(next) => {
-                        write_atomic(&target, &next)?;
-                        anyhow::Ok(true)
+                        Ok(save_person_page_locked(&target, Some(&fresh), &next, false).map(|()| true))
                     }
-                    None => anyhow::Ok(false),
+                    None => Ok(Ok(false)),
                 }
             })
             .await?;
-            if changed {
-                report.pages_written += 1;
-            } else {
-                report.pages_unchanged += 1;
+            match saved {
+                Ok(true) => report.pages_written += 1,
+                Ok(false) => report.pages_unchanged += 1,
+                Err(e) if e.is_page_specific() => {
+                    warn!(page = ?path.file_stem(), problem = %e, "crm score: page skipped");
+                    report.pages_unchanged += 1;
+                }
+                Err(e) => return Err(e.into()),
             }
         }
     }

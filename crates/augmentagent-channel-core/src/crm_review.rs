@@ -17,6 +17,7 @@ use std::path::Path;
 
 use augmentagent_store::rusqlite::{params, OptionalExtension};
 use augmentagent_store::Store;
+use augmentagent_wiki::person_save::save_person_page;
 use augmentagent_wiki::{
     get_or_create_person, merge_person_page, normalize_identity, IdentityIndex, PersonPatch,
     WikiLayout,
@@ -291,12 +292,10 @@ async fn review_one(
     }
 
     let target = get_or_create_person(layout, index, &patch, &slug);
-    let merged = merge_person_page(std::fs::read_to_string(&target.path).ok().as_deref(), &patch);
+    let existing = std::fs::read_to_string(&target.path).ok();
+    let merged = merge_person_page(existing.as_deref(), &patch);
     if opts.apply && merged.changed {
-        std::fs::create_dir_all(layout.people_dir())?;
-        let tmp = target.path.with_extension("md.crm-review.tmp");
-        std::fs::write(&tmp, &merged.content)?;
-        std::fs::rename(&tmp, &target.path)?;
+        save_person_page(&target.path, existing.as_deref(), &merged.content, merged.unnamed)?;
     }
     info!(slug = %target.slug, "crm review: person page created");
     report.created.push(target.slug);
@@ -338,9 +337,9 @@ async fn refresh(
          <messages>\n{}\n</messages>\n\nWhen finished, reply with one line: \"refreshed\".\n",
         sanitize_untrusted(&block)
     );
-    let reply = reasoner
-        .call(&ingest_opts(schema.to_string(), wiki_root.to_path_buf()), &msg)
-        .await?;
+    let ingest = ingest_opts(schema.to_string(), wiki_root.to_path_buf());
+    let turn = reasoner.call(&ingest, &msg);
+    let reply = crate::page_guard::guard_person_pages(wiki_root, turn).await?;
     debug!(slug, reply = reply.lines().next().unwrap_or("").trim(), "crm review: refreshed");
     Ok(())
 }
@@ -440,6 +439,27 @@ mod tests {
 
     async fn review(f: &Fixture, r: &Stub, opts: &ReviewOpts) -> ReviewReport {
         run(&f.store, r, &f.wiki, Some("schema"), opts, T0, TODAY).await.unwrap()
+    }
+
+    /// #3659 — the refresh lets a model edit the page by hand.
+    #[tokio::test]
+    async fn a_refresh_that_breaks_the_page_is_undone() {
+        struct Breaks(PathBuf);
+        #[async_trait::async_trait]
+        impl Reasoner for Breaks {
+            async fn call(&self, _: &ReasonerOpts, _: &str) -> anyhow::Result<String> {
+                std::fs::write(&self.0, "---\nkind: person\nupdated: 2025-11-28\n- id: x\n---\n")?;
+                Ok("refreshed".into())
+            }
+        }
+        let f = fixture();
+        let page = "---\nkind: person\nidentities:\n  phone: [\"+14155550101\"]\n---\n# Pat Doe\n";
+        f.page("pat-doe", page);
+        f.thread(("q", "imessage", "dm"), "phone:+14155550101", None, (15, 5));
+        let model = Breaks(f.wiki.join("people/pat-doe.md"));
+        let report = run(&f.store, &model, &f.wiki, Some("schema"), &armed(), T0, TODAY).await.unwrap();
+        assert_eq!(report.refreshed, ["pat-doe"]);
+        assert_eq!(f.read("pat-doe"), page);
     }
 
     #[test]

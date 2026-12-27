@@ -15,6 +15,7 @@ use serde::Serialize;
 use tracing::warn;
 
 use augmentagent_store::{PhoneIdentity, Store};
+use augmentagent_wiki::person_save::{save_person_page, SaveError};
 use augmentagent_wiki::{
     get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, PersonPatch,
     WikiLayout,
@@ -63,7 +64,7 @@ pub trait ContactsSource: Send + Sync {
 pub struct ContactDiff {
     pub name: String,
     pub slug: String,
-    /// `create` | `update` | `noop`.
+    /// `create` | `update` | `noop` | `rejected`.
     pub action: String,
     pub filled: Vec<String>,
     /// E.164 phones indexed for reverse lookup.
@@ -77,6 +78,8 @@ pub struct ContactsReport {
     pub created: usize,
     pub updated: usize,
     pub noop: usize,
+    /// Pages left as they were because the result was not safe to save (#3658).
+    pub rejected: usize,
     pub phones_indexed: usize,
     pub applied: bool,
     pub diffs: Vec<ContactDiff>,
@@ -183,6 +186,9 @@ impl<'a> ContactsSyncer<'a> {
         };
 
         let mut index = IdentityIndex::build(self.layout)?;
+        // A page someone else was writing is retried on the next run, which
+        // sees it again only if the cursor stays where it is.
+        let mut retry = false;
         for card in &pull.cards {
             report.contacts_seen += 1;
             let e164: Vec<String> = card
@@ -204,6 +210,29 @@ impl<'a> ContactsSyncer<'a> {
             let existing = std::fs::read_to_string(&path).ok();
             let merged = merge_person_page(existing.as_deref(), &patch);
 
+            if self.apply && merged.changed {
+                let saved =
+                    save_person_page(&path, existing.as_deref(), &merged.content, merged.unnamed);
+                if let Err(e) = saved {
+                    if !e.is_page_specific() {
+                        return Err(ContactsError::Io(std::io::Error::other(e)));
+                    }
+                    // Nor is the phone indexed: it would point at a page that
+                    // does not list it.
+                    warn!(slug = %slug, problem = %e, "contacts: page skipped");
+                    retry |= matches!(e, SaveError::Changed | SaveError::Locked);
+                    report.rejected += 1;
+                    report.diffs.push(ContactDiff {
+                        name: card.full_name.clone(),
+                        slug,
+                        action: "rejected".to_string(),
+                        filled: Vec::new(),
+                        phones_indexed: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+
             let action = if !merged.changed {
                 "noop"
             } else if merged.created {
@@ -218,12 +247,6 @@ impl<'a> ContactsSyncer<'a> {
             }
 
             if self.apply {
-                if merged.changed {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&path, &merged.content)?;
-                }
                 // Reverse index every valid phone → this person, regardless
                 // of whether the page changed (the index is a separate
                 // concern and must stay fresh).
@@ -252,7 +275,7 @@ impl<'a> ContactsSyncer<'a> {
             });
         }
 
-        if self.apply {
+        if self.apply && !retry {
             if let Some(tok) = &pull.next_sync_token {
                 if let Err(e) =
                     self.store
@@ -459,5 +482,34 @@ mod tests {
     fn slug_prefers_email_for_shared_space() {
         let c = card("Jane Doe", "+1555", "jane@x.example.com");
         assert_eq!(contact_slug(&c), slug_from_email("jane@x.example.com"));
+    }
+
+    /// #3658 — a page with broken front matter is not in the index, so the
+    /// sync lands on its file by slug and could only write it broken again.
+    #[tokio::test]
+    async fn rejected_save_leaves_the_file_and_index_rows_untouched() {
+        let (_d, l, s) = env();
+        let first = card("Jane Doe", "+1 415 555 0123", "");
+        let broken = "---\nkind: person\nupdated: 2026-11-02\n- id: x\n---\n\n# Jane Doe\n";
+        let path = l.people_dir().join(format!("{}.md", contact_slug(&first)));
+        std::fs::write(&path, broken).unwrap();
+        let source = FakeSource {
+            cards: vec![first, card("Sam Roe", "+1 415 555 0124", "")],
+            token: Some("next".into()),
+        };
+        let syncer = ContactsSyncer {
+            source: &source,
+            layout: &l,
+            store: &s,
+            apply: true,
+            today: "2026-11-03".into(),
+        };
+        let report = syncer.run("acct").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        assert!(s.lookup_person_by_phone("+14155550123").unwrap().is_none());
+        // The rest of the batch is saved, and the cursor moves on.
+        assert!(s.lookup_person_by_phone("+14155550124").unwrap().is_some());
+        assert_eq!((report.created, report.updated, report.rejected), (1, 0, 1));
+        assert_eq!(s.get_contacts_sync_token("google_people", "acct").unwrap().as_deref(), Some("next"));
     }
 }

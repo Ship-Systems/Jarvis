@@ -451,6 +451,25 @@ pub fn identity_keys(page: &str) -> Vec<IdentityKey> {
     front_matter(Path::new("(page text)"), page).map(|fm| fm.identities.keys()).unwrap_or_default()
 }
 
+/// The front-matter facts a save must not lose (#3658).
+pub(crate) struct PageFacts {
+    pub has_kind: bool,
+    pub has_name: bool,
+    pub redirects: bool,
+    pub keys: Vec<IdentityKey>,
+}
+
+/// Fails exactly when [`IdentityIndex::build`] would skip the page as broken.
+pub(crate) fn page_facts(page: &str) -> anyhow::Result<PageFacts> {
+    let fm = front_matter(Path::new("(page text)"), page)?;
+    Ok(PageFacts {
+        has_kind: fm.kind.is_some(),
+        has_name: matches!(&fm.name, Some(Value::String(s)) if !s.trim().is_empty()),
+        redirects: fm.redirect.is_some(),
+        keys: fm.identities.keys(),
+    })
+}
+
 /// The first `# ` heading of a page, trimmed.
 fn first_heading(raw: &str) -> Option<String> {
     raw.lines()

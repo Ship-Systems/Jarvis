@@ -753,7 +753,8 @@ async fn run_ingest<R: Reasoner>(pool: &IngestPool, reasoner: &R, run: Run) -> a
     user_msg.push_str(note.as_deref().unwrap_or(""));
     user_msg.push_str(extra.as_deref().unwrap_or(""));
     let started = SystemTime::now();
-    match reasoner.call(&opts, &user_msg).await {
+    let turn = reasoner.call(&opts, &user_msg);
+    match crate::page_guard::guard_person_pages(&wiki_root, turn).await {
         Ok(reply) => {
             if let Some(sink) = TOUCH_SINK.get().cloned() {
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1179,6 +1180,39 @@ mod tests {
         assert_eq!(stats.completed, 2, "{stats:?}");
         assert_eq!(stats.failed, 2, "{stats:?}");
         assert_eq!(stats.provider_failed, 1, "{stats:?}");
+    }
+
+    /// #3659 — the turn that writes the wiki is the one that is checked.
+    #[tokio::test]
+    async fn an_ingest_that_breaks_a_person_page_is_undone() {
+        const PAGE: &str = "---\nkind: person\nupdated: 2026-11-02\n---\n# Pat Doe\n";
+        struct Breaks(PathBuf);
+        #[async_trait::async_trait]
+        impl Reasoner for Breaks {
+            async fn call(&self, _: &ReasonerOpts, _: &str) -> anyhow::Result<String> {
+                std::fs::write(&self.0, PAGE.replace("11-02\n", "11-02\n- id: x\n"))?;
+                anyhow::bail!("and then the turn failed")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("people")).unwrap();
+        let page = dir.path().join("people/pat-doe.md");
+        std::fs::write(&page, PAGE).unwrap();
+        let pool = pool(8, 1, 10);
+        spawn_ingest_on(
+            Arc::clone(&pool),
+            Arc::new(Breaks(page.clone())),
+            dir.path().to_path_buf(),
+            "schema".into(),
+            email("m1"),
+            DecisionKind::Skip,
+            None,
+            None,
+            IngestTrigger::Triaged,
+        );
+        drain(&pool).await;
+        assert_eq!(pool.stats().failed, 1);
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), PAGE);
     }
 
     #[tokio::test]

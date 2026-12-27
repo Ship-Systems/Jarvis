@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use augmentagent_channel_imessage::Conversation;
 use augmentagent_store::Store;
+use augmentagent_wiki::person_save::save_person_page_locked;
 use augmentagent_wiki::{
     merge_person_page, with_page_lock, IdentityIndex, PersonPatch, WikiLayout,
 };
@@ -109,10 +110,17 @@ pub async fn retain(
                     ..Default::default()
                 },
             );
-            if merged.changed {
-                std::fs::write(&target, merged.content)?;
+            if !merged.changed {
+                return anyhow::Ok(false);
             }
-            anyhow::Ok(merged.changed)
+            match save_person_page_locked(&target, Some(&page), &merged.content, false) {
+                Ok(()) => Ok(true),
+                Err(e) if e.is_page_specific() => {
+                    tracing::warn!(page = ?target.file_stem(), problem = %e, "whatsapp alias: page skipped");
+                    Ok(false)
+                }
+                Err(e) => Err(e.into()),
+            }
         })
         .await?;
         report.linked += usize::from(changed);
