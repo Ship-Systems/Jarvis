@@ -8,6 +8,7 @@
 //!
 //! Cost win: skips and flags never pay the Opus premium.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +61,11 @@ fn gmail_ingest_trigger(store: &Store, email: &Email, fallback: IngestTrigger) -
 /// cheap, but every tick still costs one fetch per connected mailbox, and
 /// five minutes is well inside the triage SLA.
 pub const DEFAULT_POLL_SECS: u64 = 300;
+
+/// #3655 — stored mail tried again per poll tick, and failures before a
+/// message is flagged for the owner instead.
+const UNTRIAGED_BATCH: usize = 20;
+const UNTRIAGED_MAX_ATTEMPTS: i64 = 5;
 
 #[derive(Clone, Debug)]
 pub struct GmailChannelConfig {
@@ -288,8 +294,9 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         );
     }
 
-    async fn retry_guard_email(&self, item: &RetryableReply, entity_id: &str) -> anyhow::Result<augmentagent_store::Email> {
-        let mut email = item.email.clone();
+    /// `stored` with the To, Cc and attachments its row alone does not carry.
+    async fn retry_guard_email(&self, stored: &Email, entity_id: &str) -> anyhow::Result<augmentagent_store::Email> {
+        let mut email = stored.clone();
         if let Some((to, cc, attachments)) = self.store.email_retry_guard_context(&email.message_id)? {
             email.to = to;
             email.cc = cc;
@@ -387,7 +394,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 "retrying reply"
             );
 
-            let email = match self.retry_guard_email(&item, &entity_id).await {
+            let email = match self.retry_guard_email(&item.email, &entity_id).await {
                 Ok(email) => email,
                 Err(error) => {
                     self.record_retry_failure(&item, &item.email, new_count, &error).await?;
@@ -415,6 +422,95 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             attempted += 1;
         }
         Ok(attempted)
+    }
+
+    /// #3655 — offer stored mail that was never triaged to the ordinary triage
+    /// path again. The poll loop calls this once its batch is done; `handled`
+    /// names that batch's messages, which already had their turn. Returns how
+    /// many messages were tried.
+    ///
+    /// Every message tried here is marked in the store first, and the autonomy
+    /// gate holds a marked message, so a reply always waits for the owner.
+    async fn retry_untriaged(&self, draft_skill: &str, learned: &str, handled: &HashSet<String>) -> anyhow::Result<usize> {
+        let now = now_millis();
+        let waiting = |rows: Vec<Email>| rows.into_iter().filter(|e| !handled.contains(&e.message_id)).collect::<Vec<_>>();
+        let expired = waiting(self.store.expired_untriaged_emails(now, 500)?);
+        let mut due = waiting(self.store.untriaged_emails(now, UNTRIAGED_BATCH + handled.len())?);
+        due.truncate(UNTRIAGED_BATCH);
+        if expired.is_empty() && due.is_empty() {
+            return Ok(0);
+        }
+        if let Some(until) = self.reasoner.chain_latched_until() {
+            info!("untriaged mail pass deferred: every reasoner provider latched until {until}");
+            return Ok(0);
+        }
+        self.flag_expired_untriaged(&expired).await?;
+
+        let mut tried = 0usize;
+        for stored in due {
+            let id = stored.message_id.clone();
+            let entity_id = stored.account_entity_id.clone().unwrap_or_default();
+            // Counted first, so a crash in the middle still counts.
+            let attempts = self.store.begin_triage_retry(&id)?;
+            tried += 1;
+            let result = match self.retry_guard_email(&stored, &entity_id).await {
+                Ok(email) => self.process_email(draft_skill, learned, &entity_id, email).await.map(|_| ()),
+                Err(e) => Err(e.context("recipients unavailable")),
+            };
+            let Err(error) = result else { continue };
+            if self.reasoner.chain_latched_until().is_some() {
+                // This attempt is what found the outage; it does not count.
+                self.store.forgive_triage_retry(&id)?;
+                warn!(message_id = %id, "untriaged mail pass stopped, provider is down: {error:#}");
+                break;
+            }
+            warn!(message_id = %id, attempts, "untriaged mail attempt failed: {error:#}");
+            // Past triage the failure has an action row, and the reply retry owns it.
+            if attempts >= UNTRIAGED_MAX_ATTEMPTS && !self.store.has_open_action(&id)? {
+                let reason = format!("Jarvis couldn't read this email after {attempts} attempts. Please check it in Gmail.");
+                self.flag_untriaged(&stored, &reason)?;
+                if let Err(e) = self.approvals.post_flag_notice(&stored, &reason).await {
+                    warn!(message_id = %id, "untriaged mail notice failed: {e}");
+                }
+            }
+        }
+        Ok(tried)
+    }
+
+    /// Mail still untriaged after seven days is flagged, never silently
+    /// dropped, with one notice for the whole pass.
+    async fn flag_expired_untriaged(&self, expired: &[Email]) -> anyhow::Result<()> {
+        if expired.is_empty() {
+            return Ok(());
+        }
+        for email in expired {
+            self.flag_untriaged(email, "Jarvis couldn't read this email within seven days.")?;
+        }
+        let count = match expired.len() {
+            1 => "1 email".to_string(),
+            n => format!("{n} emails"),
+        };
+        let listed: String = expired.iter().take(5).map(|e| format!("\n• {}: {}", e.from, e.subject)).collect();
+        let more = if expired.len() > 5 { "\n• and more" } else { "" };
+        let reason = format!("Jarvis couldn't read {count} within seven days. Please check in Gmail:{listed}{more}");
+        let summary = Email {
+            message_id: format!("untriaged-expired:{}", now_millis()),
+            thread_id: None, from: "Jarvis".into(), to: String::new(), cc: String::new(), attachments: Vec::new(),
+            subject: "Unread by Jarvis".into(), body: String::new(), date: String::new(),
+            account_entity_id: None, platform: "gmail".into(), kind: "notice".into(),
+        };
+        if let Err(e) = self.approvals.post_flag_notice(&summary, &reason).await {
+            warn!("expired mail notice failed: {e}");
+        }
+        Ok(())
+    }
+
+    fn flag_untriaged(&self, email: &Email, reason: &str) -> anyhow::Result<()> {
+        self.store.log_flagged_action(
+            &email.message_id, email.thread_id.as_deref(), &email.from, &email.subject, Some(&email.body), reason,
+        )?;
+        self.store.mark_email_processed(&email.message_id, TriageResult::Flag)?;
+        Ok(())
     }
 
     async fn sweep_due_composes(&self) -> anyhow::Result<()> {
@@ -2201,6 +2297,9 @@ pub struct GmailWorkHandler<G: GmailApi, R: Reasoner + 'static> {
     draft_skill: String,
     /// Learned-patterns text, loaded once (mirrors `poll_once`'s `learned`).
     learned: String,
+    /// Messages handled in the current tick, so the untriaged pass that
+    /// follows does not try one twice.
+    handled: std::sync::Mutex<HashSet<String>>,
 }
 
 impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailWorkHandler<G, R> {
@@ -2211,6 +2310,7 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailWorkHandler<G, R> {
             channel,
             draft_skill: skill.system,
             learned,
+            handled: Default::default(),
         }
     }
 }
@@ -2226,6 +2326,7 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> WorkItemHandler for GmailWork
         // empty string only if absent — `process_email`'s thread-fetch /
         // dispatch tolerate it the same way the loop would for a NULL.
         let entity_id = email.account_entity_id.clone().unwrap_or_default();
+        self.handled.lock().expect("handled ids poisoned").insert(email.message_id.clone());
         // Mirror poll_once's per-email error handling: log + swallow so one
         // bad message never aborts the tick (ChannelRunner also logs+counts).
         match self
@@ -2238,6 +2339,17 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> WorkItemHandler for GmailWork
                 error!("gmail handle (channel-runner): process_email failed: {e:#}");
                 Ok(())
             }
+        }
+    }
+
+    /// Runs in the poll loop, not the retry ticker, so it never picks up mail
+    /// still waiting in a long batch.
+    async fn batch_finished(&self) {
+        let handled = std::mem::take(&mut *self.handled.lock().expect("handled ids poisoned"));
+        match self.channel.retry_untriaged(&self.draft_skill, &self.learned, &handled).await {
+            Ok(0) => {}
+            Ok(n) => info!(tried = n, "untriaged mail pass complete"),
+            Err(e) => error!("untriaged mail pass failed: {e:#}"),
         }
     }
 }

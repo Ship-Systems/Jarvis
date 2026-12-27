@@ -1800,6 +1800,7 @@ impl Store {
         loop_options::migrate(conn)?;
         wiki_touches::migrate(conn)?;
         crm_strength::migrate(conn)?;
+        crate::email_triage_retry::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
         // migrate cleanly with `None` (run forever until manually stopped).
         if !column_exists(conn, "user_loops", "expires_at_ms")? {
