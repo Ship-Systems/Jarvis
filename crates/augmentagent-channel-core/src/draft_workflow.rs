@@ -638,10 +638,10 @@ pub async fn redraft_with_calendar(
     wiki_root: Option<&Path>,
     system_prompt: &str,
 ) -> anyhow::Result<String> {
-    crate::cli_gate::run_interactive(revise_inner(
+    recording_model(store, action_id, crate::cli_gate::run_interactive(revise_inner(
         &RevisionConfig::from_env(), calendar,
         store, reasoner, email, action_id, previous, feedback, wiki_root, system_prompt,
-    ))
+    )))
     .await
 }
 
@@ -690,10 +690,25 @@ pub async fn redraft_with(
 ) -> anyhow::Result<String> {
     // The owner is waiting on this card: every CLI call it makes may use the
     // gate's interactive reserve instead of queueing behind background work.
-    crate::cli_gate::run_interactive(revise_inner(
+    recording_model(store, action_id, crate::cli_gate::run_interactive(revise_inner(
         config, None, store, reasoner, email, action_id, previous, feedback, wiki_root, system_prompt,
-    ))
+    )))
     .await
+}
+
+/// #667 — keep the model that wrote the revision for the surface that records
+/// it. The last call of a revision is always the one that wrote the draft.
+async fn recording_model(
+    store: &Store,
+    action_id: &str,
+    revision: impl std::future::Future<Output = anyhow::Result<String>>,
+) -> anyhow::Result<String> {
+    let (draft, model) = crate::serving::observe(revision).await;
+    let model = model.filter(|_| draft.is_ok());
+    if let Err(error) = store.note_revision_model(action_id, model.as_deref()) {
+        tracing::warn!(action_id, "could not record the revision's model: {error}");
+    }
+    draft
 }
 
 #[allow(clippy::too_many_arguments)]

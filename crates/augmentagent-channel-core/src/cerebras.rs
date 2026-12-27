@@ -111,6 +111,7 @@ impl CerebrasHttpReasoner {
 
     async fn call_once(&self, opts: &ReasonerOpts, user_message: &str) -> anyhow::Result<String> {
         let model = model_for(ProviderKind::Cerebras, tier_of(opts));
+        crate::serving::note(ProviderKind::Cerebras, &model);
         let Some(key) = crate::secret_loader::load_provider_key("CEREBRAS_API_KEY") else {
             return Err(anyhow::Error::new(ReasonerError::Local {
                 message: "cerebras: CEREBRAS_API_KEY not in keyring or env".into(),
@@ -303,8 +304,10 @@ mod tests {
             let mut o = opts();
             o.model = Some(preset_model.into());
             let r = CerebrasHttpReasoner::with_base(base);
-            r.call(&o, "hi").await.unwrap();
+            let (answer, served) = crate::serving::observe(r.call(&o, "hi")).await;
+            answer.unwrap();
             let want = model_for(ProviderKind::Cerebras, tier);
+            assert_eq!(served, Some(format!("cerebras/{want}")));
             assert!(
                 seen.await.unwrap().contains(&format!(r#""model":"{want}""#)),
                 "cerebras must post model {want}"
