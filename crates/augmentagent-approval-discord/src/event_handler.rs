@@ -28,6 +28,7 @@ use augmentagent_docs::inbound::{self, InboundKind};
 use augmentagent_docs::{extract_text, DocKind, OcrClient};
 
 use crate::broker::BrokerState;
+use crate::owner_work::owner_work;
 use crate::custom_id::{CustomId, Verb};
 use crate::layout::{
     approval_message, extract_feedback, extract_fill_values, fill_ask_modal, fill_feedback,
@@ -118,6 +119,44 @@ pub struct Handler {
 }
 
 impl Handler {
+    /// Handle the owner messages no process took: sent during a restart, or
+    /// while this connection was down. See `catch_up`.
+    fn answer_missed_messages(&self, ctx: &Context) {
+        let (Some(owner), Some(store)) = (self.state.allowed_user_id, self.state.store.clone()) else { return };
+        if self.state.query_handler.is_none() {
+            return;
+        }
+        let handler = Handler { state: Arc::clone(&self.state) };
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let max_age = crate::catch_up::MAX_AGE.as_millis() as i64;
+            let since = match store.discord_catch_up_since(chrono::Utc::now().timestamp_millis(), max_age) {
+                Ok(since) => since,
+                Err(error) => return warn!("cannot look for missed Discord messages: {error}"),
+            };
+            let channels = handler.state.conversation_channels();
+            for attempt in 1..=5u32 {
+                // An unreadable receipt counts as taken: never answer twice.
+                let taken = |id| store.discord_message_taken(id).unwrap_or(true);
+                match crate::catch_up::missed_messages(&ctx.http, owner, &channels, since, taken).await {
+                    Ok(missed) => {
+                        if !missed.is_empty() {
+                            info!(count = missed.len(), "answering Discord messages sent while disconnected");
+                        }
+                        for message in missed {
+                            handler.message(ctx.clone(), message).await;
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        warn!(attempt, "could not look for missed Discord messages: {error}");
+                        tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt) * 5)).await;
+                    }
+                }
+            }
+        });
+    }
+
     async fn voice_command_reply(&self, ctx: &Context, command: &CommandInteraction) -> String {
         if !is_authorized(self.state.allowed_user_id, command.user.id) {
             return "Only the configured owner can control Discord voice.".into();
@@ -483,6 +522,8 @@ impl EventHandler for Handler {
             });
         }
 
+        self.answer_missed_messages(&ctx);
+
         // One-shot scrollback sweep: delete approval cards whose actions are
         // already resolved. Catches cards left from previous runs or from
         // sends that crashed before the active-path cleanup ran.
@@ -597,6 +638,22 @@ impl EventHandler for Handler {
         let in_query_channel = is_query_conversation(&ctx, &msg, &self.state.conversation_channels()).await;
         if !is_dm && !in_query_channel {
             return;
+        }
+
+        // From here the message is a request. While the daemon stops it is left
+        // untaken for the next process, which finds it (`catch_up`); a message
+        // both the gateway and the catch-up deliver is handled once.
+        let Some(_work) = owner_work().admit() else {
+            info!(channel_id = %msg.channel_id, msg_id = %msg.id, "stopping: message left for the next process");
+            return;
+        };
+        if let Some(store) = &self.state.store {
+            match store.discord_take_message(msg.id.get(), msg.channel_id.get(), chrono::Utc::now().timestamp_millis()) {
+                Ok(true) => {}
+                Ok(false) => return,
+                // Answering without a receipt beats not answering.
+                Err(error) => warn!(msg_id = %msg.id, "could not record a Discord message as taken: {error}"),
+            }
         }
 
         let user_text = msg.content.trim().to_string();
@@ -765,7 +822,7 @@ impl EventHandler for Handler {
             let msg_id = msg.id;
             let bot_user_id = self.state.bot_user_id.get().copied();
             let allowed_user_id = self.state.allowed_user_id;
-            tokio::spawn(async move {
+            owner_work().spawn(async move {
                 let reply = match (ops, cmd) {
                     (_, JournalCmd::Usage) => JOURNAL_USAGE.to_string(),
                     (None, _) => JOURNAL_NOT_CONFIGURED.to_string(),
@@ -820,7 +877,7 @@ impl EventHandler for Handler {
             let http = ctx.http.clone();
             let channel_id = msg.channel_id;
             let msg_id = msg.id;
-            tokio::spawn(async move {
+            owner_work().spawn(async move {
                 let reply = crate::process_loops::handle(&text, allowlist_active).await;
                 for chunk in chunk_for_discord(&reply) {
                     let builder = CreateMessage::new()
@@ -897,7 +954,7 @@ impl EventHandler for Handler {
         let store = self.state.store.clone();
 
         info!(%channel_id, %msg_id, "discord query received");
-        tokio::spawn(async move {
+        owner_work().spawn(async move {
             // #2914 — this turn's `aa-img-<msg_id>-*` files (images and their
             // `.name` sidecars) go when the turn ends, however it ends.
             let image_cleanup = crate::owner_images::TurnImageCleanup::new(
@@ -1123,6 +1180,8 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        // A click exists only on this connection: it is finished even while stopping.
+        let _work = owner_work().track();
         match interaction {
             Interaction::Command(command) if command.data.name == "voice" => {
                 let defer = CreateInteractionResponse::Defer(
@@ -1283,7 +1342,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = dispatch_component_approval(&comp_clone, allowed, handler).await;
                             match deliver_approval_outcome(&ctx_clone.http,&comp_clone,&outcome,&action_id).await {
                                 Ok(posted)=>mirror_interaction_output(&ctx_clone,posted,comp_clone.user.id,comp_clone.guild_id).await,
@@ -1304,7 +1363,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => h.skip(&action_id).await,
                                 None => ApprovalActionOutcome::Failed {
@@ -1401,7 +1460,7 @@ impl EventHandler for Handler {
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
 
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             // Enforce the iteration cap before doing the work.
                             let already = store_for_capture
                                 .as_ref()
@@ -1603,7 +1662,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => h.schedule(&action_id, at_ms).await,
                                 None => ApprovalActionOutcome::Failed {
@@ -1644,7 +1703,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => match verb {
                                     Verb::SendNow => h.send_now(&action_id).await,
@@ -1695,7 +1754,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => h.recompose(&action_id).await,
                                 None => ApprovalActionOutcome::Failed {
@@ -1781,7 +1840,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => h.calendar_decline(&action_id).await,
                                 None => ApprovalActionOutcome::Failed {
@@ -1822,7 +1881,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let text = show_conversation_text(reader.as_deref(), &action_id).await;
                             if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
                                 show_conversation_followup(&text)).await
@@ -1844,7 +1903,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let text = open_rework_thread(&ctx_clone.http, store.as_deref(), query, state, &action_id).await;
                             if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
                                 show_conversation_followup(&text)).await
@@ -1906,7 +1965,7 @@ impl EventHandler for Handler {
                     let action_id = cid.action_id.clone();
                     let ctx_clone = ctx.clone();
                     let modal_clone = modal.clone();
-                    tokio::spawn(async move {
+                    owner_work().spawn(async move {
                         let at_ms = match crate::timeparse::parse_send_at_in(
                             &input,
                             chrono::Utc::now().with_timezone(&crate::timeparse::owner_zone()),
@@ -1993,7 +2052,7 @@ impl EventHandler for Handler {
                 let ctx_clone = ctx.clone();
                 let modal_clone = modal.clone();
 
-                tokio::spawn(async move {
+                owner_work().spawn(async move {
                     // Snapshot the pre-Revise action BEFORE calling revise — the
                     // revise call mutates `actions.draftBody` in-place, so a
                     // post-call read would return the new draft. (#37) The email

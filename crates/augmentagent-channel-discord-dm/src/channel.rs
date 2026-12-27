@@ -179,8 +179,11 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
                         Ok(out) => info!(?out, "discord poll complete"),
                         Err(e) => error!("discord poll failed: {e:#}"),
                     }
-                    let jitter = jitter_secs();
-                    tokio::time::sleep(Duration::from_secs(jitter)).await;
+                    // Up to an hour: a stop must not wait it out.
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(jitter_secs())) => {}
+                    }
                 }
             }
         }
@@ -1302,6 +1305,28 @@ mod tests {
             },
             None,
         )
+    }
+
+    /// The pause between polls runs up to an hour. Slept through, it held
+    /// every daemon stop open for the whole 20 s drain budget.
+    #[tokio::test]
+    async fn a_stop_during_the_pause_between_polls_returns_at_once() {
+        let (store, _file) = tmp_store();
+        let broker: Arc<dyn ApprovalBroker> = Arc::new(CountingBroker::default());
+        let ch = build_channel(store, Arc::new(ScriptedReasoner::new([])), broker);
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move { ch.run(shutdown).await }
+        });
+        // No subscriptions: the first poll is done and the pause has begun.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("the pause must end when the daemon stops")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

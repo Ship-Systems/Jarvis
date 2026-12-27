@@ -555,6 +555,23 @@ check "AUGMENTAGENT_SELFIMPROVE_LOCK still wins over XDG_STATE_HOME" \
   "$(state_paths /synthetic/xdg AUGMENTAGENT_SELFIMPROVE_LOCK=/synthetic/lock/self-improve.lock | cut -d'|' -f1,2)" \
   "/synthetic/lock/self-improve.lock|/synthetic/lock/self-improve-resume.lock"
 
+echo "ensure_stop_timeout (a stop may finish the owner's request):"
+setup_stub
+ST_CFG=$(mktemp -d)
+XDG_CONFIG_HOME="$ST_CFG" ensure_stop_timeout augmentagent.service >/dev/null 2>&1
+check "returns 0" "$?" "0"
+ST_FILE="$ST_CFG/systemd/user/augmentagent.service.d/70-stop-timeout.conf"
+check "writes the drop-in" "$(cat "$ST_FILE" 2>/dev/null)" "$(printf '[Service]\nTimeoutStopSec=2400')"
+check "a second run changes nothing and says nothing" \
+  "$(XDG_CONFIG_HOME="$ST_CFG" ensure_stop_timeout augmentagent.service 2>&1)" ""
+check "matches the daemon's own budget" \
+  "$(grep -c "UNIT_STOP_TIMEOUT: Duration = Duration::from_secs(${STOP_TIMEOUT_SECS:-unset})" "$REPO_ROOT/crates/augmentagent-cli/src/main.rs")" "1"
+check "matches the installer" "$(grep -c "^TimeoutStopSec=${STOP_TIMEOUT_SECS:-unset}$" "$REPO_ROOT/scripts/install-autostart.sh")" "1"
+touch "$ST_CFG/file"
+XDG_CONFIG_HOME="$ST_CFG/file" ensure_stop_timeout augmentagent.service >/dev/null 2>&1
+check "an unwritable config never blocks a deploy" "$?" "0"
+rm -rf "$ST_CFG"
+
 echo "should_write_stamp:"
 should_write_stamp 0; check "writes the stamp when nothing failed" "$?" "0"
 should_write_stamp 1; check "withholds the stamp when a required restart failed" "$?" "1"
