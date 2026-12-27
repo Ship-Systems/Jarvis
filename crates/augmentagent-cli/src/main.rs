@@ -23452,12 +23452,13 @@ async fn run_calendar_poll_once(
     dry_run: bool,
 ) -> Result<()> {
     use augmentagent_channel_calendar::{
-        CalendarChannel, CalendarChannelConfig, ComposioCalendarClient,
+        finish_poll, CalendarChannel, CalendarChannelConfig, ComposioCalendarClient,
     };
 
-    let api_key =
-        std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let gcal = Arc::new(ComposioCalendarClient::new(api_key));
+    // Only accounts on Composio need the key; without it they fail alone.
+    let gcal = Arc::new(ComposioCalendarClient::with_optional_key(
+        std::env::var("COMPOSIO_API_KEY").ok(),
+    ));
     let rsvp_api = Arc::clone(&gcal);
     let rsvp_store = Arc::clone(&store);
     let reasoner = build_reasoner();
@@ -23510,8 +23511,15 @@ async fn run_calendar_poll_once(
         Ok(report) => println!("{report:#?}"),
         Err(e) => warn!("calendar auto-accept pass failed: {e:#}"),
     }
-    ingest?;
-    Ok(())
+    // The events are already marked processed, so the process must outlive
+    // their person-page ingests (#3651, as `transcripts sync` does, #922).
+    finish_poll(
+        ingest,
+        &augmentagent_channel_core::ingest::IngestPool::global(),
+        std::time::Duration::from_secs(15 * 60),
+        dry_run,
+    )
+    .await
 }
 
 /// #396/#397 — calendar alerts. #1295: routed to Discord (the shared
@@ -23571,9 +23579,8 @@ async fn run_calendar_list_events(
     };
     use chrono::{DateTime, Local, Utc};
 
-    let api_key =
-        std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let client = ComposioCalendarClient::new(api_key);
+    let client =
+        ComposioCalendarClient::with_optional_key(std::env::var("COMPOSIO_API_KEY").ok());
 
     let now = Utc::now();
     let parse = |label: &str, s: &str| -> Result<DateTime<Utc>> {
@@ -23660,6 +23667,10 @@ async fn run_calendar_list_events(
         }
     }
 
+    let failed = per_account.iter().filter(|a| a.result.is_err()).count();
+    // Printed first: the accounts that worked are still the answer.
+    let finish = || augmentagent_channel_calendar::require_all_accounts(failed, per_account.len());
+
     // The owner's response, unless they organize it (organizers don't RSVP).
     let my_response = |p: &MeetingPayload| -> Option<String> {
         let me = p.attendees.iter().find(|a| a.is_self)?;
@@ -23735,7 +23746,7 @@ async fn run_calendar_list_events(
                 "accounts": accounts_json,
             }))?
         );
-        return Ok(());
+        return finish();
     }
 
     println!("now: {}", Local::now().format("%A %Y-%m-%d %H:%M %Z"));
@@ -23792,7 +23803,7 @@ async fn run_calendar_list_events(
             Err(msg) => println!("\naccount {}: ERROR — {}", a.email, msg),
         }
     }
-    Ok(())
+    finish()
 }
 
 /// #398 — propose a calendar event. Prints a preview, or with `--post true`
