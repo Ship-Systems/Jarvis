@@ -42,6 +42,37 @@ fn receipts_outlive_the_look_back_but_not_forever() {
     assert!(store.discord_message_taken(2).unwrap());
 }
 
+/// A click exists only on the gateway connections open at that moment. The
+/// relay writes it down; whichever daemon takes it first answers it.
+#[test]
+fn a_recorded_click_is_offered_until_a_process_takes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("data.db")).unwrap();
+    let t0 = 1_800_000_000_000;
+    store.discord_record_click(9, "{\"a\":1}", t0).unwrap();
+    store.discord_record_click(9, "{\"a\":1}", t0).unwrap();
+    store.discord_record_click(10, "{\"a\":2}", t0 + 100).unwrap();
+    assert_eq!(store.discord_untaken_clicks(t0).unwrap(), ["{\"a\":1}", "{\"a\":2}"]);
+    assert!(store.discord_take_message(9, 7, t0).unwrap());
+    assert_eq!(store.discord_untaken_clicks(t0).unwrap(), ["{\"a\":2}"]);
+    // Discord gives up on a click after 3 s; older ones are not offered.
+    assert!(store.discord_untaken_clicks(t0 + 101).unwrap().is_empty());
+    // They hold what the owner saw and typed, so they are not kept.
+    store.discord_record_click(11, "{}", t0 + 3_600_101).unwrap();
+    assert!(store.discord_untaken_clicks(t0).unwrap().len() == 1);
+}
+
+#[test]
+fn the_relay_and_the_daemon_see_each_other_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("data.db")).unwrap();
+    assert!(!store.discord_gateway_ready_since("relay", 5).unwrap());
+    store.discord_gateway_ready("relay", 10).unwrap();
+    assert!(store.discord_gateway_ready_since("relay", 10).unwrap());
+    assert!(!store.discord_gateway_ready_since("relay", 11).unwrap());
+    assert!(!store.discord_gateway_ready_since("daemon", 0).unwrap());
+}
+
 /// #390 — a message waiting behind a running turn is given back, so a process
 /// that dies before answering it leaves it for the next one.
 #[test]

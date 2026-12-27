@@ -25,6 +25,7 @@ pub mod voice_bridge;
 pub mod voice_tool;
 mod broker;
 mod catch_up;
+pub mod click_relay;
 mod crm_cmd;
 mod custom_id;
 mod event_handler;

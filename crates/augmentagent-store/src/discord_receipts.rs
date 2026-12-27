@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::{Store, StoreResult};
 
 const KEEP_MS: i64 = 7 * 24 * 3_600_000;
+const KEEP_CLICKS_MS: i64 = 3_600_000;
 
 pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -19,11 +20,69 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS discord_receipts_start (
              id INTEGER PRIMARY KEY CHECK(id = 1),
              since_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS discord_recorded_clicks (
+             interaction_id TEXT PRIMARY KEY,
+             payload TEXT NOT NULL,
+             recorded_at_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS discord_gateway_ready (
+             role TEXT PRIMARY KEY,
+             ready_at_ms INTEGER NOT NULL
          );",
     )
 }
 
 impl Store {
+    /// The click relay saw this button, form or slash command.
+    pub fn discord_record_click(&self, interaction_id: u64, payload: &str, now_ms: i64) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM discord_recorded_clicks WHERE recorded_at_ms < ?1", [now_ms - KEEP_CLICKS_MS])?;
+            conn.execute(
+                "INSERT INTO discord_recorded_clicks (interaction_id, payload, recorded_at_ms)
+                 VALUES (?1, ?2, ?3) ON CONFLICT(interaction_id) DO NOTHING",
+                params![interaction_id.to_string(), payload, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Clicks recorded since `since_ms` that no process has taken
+    /// ([`Self::discord_take_message`] with the interaction's ID), oldest first.
+    pub fn discord_untaken_clicks(&self, since_ms: i64) -> StoreResult<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT payload FROM discord_recorded_clicks WHERE recorded_at_ms >= ?1
+                 AND interaction_id NOT IN (SELECT message_id FROM discord_message_receipts)
+                 ORDER BY recorded_at_ms, interaction_id",
+            )?;
+            let rows = stmt.query_map([since_ms], |row| row.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// The gateway connection of `role` ("daemon" or "relay") is up.
+    pub fn discord_gateway_ready(&self, role: &str, now_ms: i64) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO discord_gateway_ready (role, ready_at_ms) VALUES (?1, ?2)
+                 ON CONFLICT(role) DO UPDATE SET ready_at_ms = excluded.ready_at_ms",
+                params![role, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn discord_gateway_ready_since(&self, role: &str, since_ms: i64) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM discord_gateway_ready WHERE role = ?1 AND ready_at_ms >= ?2)",
+                params![role, since_ms],
+                |row| row.get(0),
+            )
+        })
+    }
+
     /// Take a message. `false` when it was already taken, by any process.
     pub fn discord_take_message(&self, message_id: u64, channel_id: u64, now_ms: i64) -> StoreResult<bool> {
         self.with_conn(|conn| {

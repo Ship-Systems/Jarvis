@@ -23,7 +23,7 @@ use augmentagent_channel_core::surface_conformance::{
 use augmentagent_channel_core::surface_turn::turn_env;
 use augmentagent_channel_slack::delivery::ProgressConfig;
 use augmentagent_channel_slack::harness::{
-    SlackConversationHarness, CANCELLED_REPLY, INTERRUPTED_REPLY, SESSION_UNCERTAIN_REPLY,
+    SlackConversationHarness, CANCELLED_REPLY, INTERRUPTED_REPLY,
     SLACK_INBOUND_DIR_ENV,
 };
 use augmentagent_channel_slack::inbound::InboundOptions;
@@ -1100,8 +1100,8 @@ async fn an_interrupted_answer_is_reported_without_a_retry_and_is_not_an_uncerta
         "a host signal must not latch the conversation"
     );
 
-    // A session the store did mark uncertain is the other arm, and it never
-    // reaches the agent.
+    // A session the store did mark uncertain is not continued: the next
+    // message is answered in a fresh one.
     h.store
         .bind_surface_conversation(&NativeConversation {
             conversation: dm,
@@ -1114,9 +1114,11 @@ async fn an_interrupted_answer_is_reported_without_a_retry_and_is_not_an_uncerta
     server
         .deliver(&owner_dm("e2", "and the memo?", "1700001000.000200"))
         .await;
-    eventually("uncertain reported", || h.answers(DM, None).len() == 2).await;
-    assert_eq!(h.answers(DM, None)[1], SESSION_UNCERTAIN_REPLY);
-    assert_eq!(agent.seen.lock().unwrap().len(), 1);
+    eventually("answered", || h.answers(DM, None).len() == 2).await;
+    assert_eq!(agent.seen.lock().unwrap().len(), 2);
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 1);
+    assert_ne!(calls[0].native_session_id, "stuck-session");
     running.stop().await;
 }
 

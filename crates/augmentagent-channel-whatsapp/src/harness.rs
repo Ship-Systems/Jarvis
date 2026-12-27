@@ -19,7 +19,7 @@ use crate::types::WaMessage;
 
 pub const INTERRUPTED_REPLY: &str = "Jarvis restarted while working on this, so it stopped part-way and was not run again. Reply here to carry on in the same conversation.";
 pub const FINISHED_BEFORE_RESTART_REPLY: &str = "This request finished just before Jarvis restarted, but its answer was lost. Ask again if you still need it.";
-pub const SESSION_UNCERTAIN_REPLY: &str = "An earlier request here stopped part-way inside the agent, so I won't continue this conversation automatically. Send reset to start a new session here.";
+pub const SESSION_UNCERTAIN_REPLY: &str = "This request stopped part-way inside the agent and was not run again (it may already have done some of the work). Send your next message to carry on: it starts a fresh session here.";
 
 pub type TurnReply = anyhow::Result<String>;
 

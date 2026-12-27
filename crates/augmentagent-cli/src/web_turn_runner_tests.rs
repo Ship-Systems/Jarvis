@@ -544,6 +544,42 @@ async fn web_turns_are_capped_at_three_concurrent() {
 
 struct Failing;
 
+struct SessionGone;
+
+#[async_trait]
+impl Reasoner for SessionGone {
+    async fn call(&self, _opts: &ReasonerOpts, _prompt: &str) -> anyhow::Result<String> {
+        Err(augmentagent_channel_core::ReasonerError::SessionMissing { provider: "claude".into() }.into())
+    }
+}
+
+/// Full mode reports a started turn's failure as its reply. A session the CLI
+/// does not have started nothing, so the error must reach the turn runner,
+/// which answers in a fresh session; and no other provider is tried or latched.
+#[tokio::test]
+async fn a_full_mode_turn_hands_a_missing_session_back_to_the_turn_runner() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::a_full_mode_turn_hands_a_missing_session_back_to_the_turn_runner",
+        "WEB_TURN_FULL_SESSION_GONE_ROOT",
+    ) else {
+        return;
+    };
+    std::env::set_var("AUGMENTAGENT_FULL_MODE", "on");
+    let (handler, codex_calls, latch) = chain_querier(&root, Arc::new(SessionGone));
+    let error = augmentagent_approval_discord::interaction::full_mode_turn(
+        true,
+        handler.answer(&discord_ctx(2), "hi"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        augmentagent_channel_core::ReasonerError::find_in(&error),
+        Some(augmentagent_channel_core::ReasonerError::SessionMissing { .. })
+    ), "{error:#}");
+    assert!(codex_calls.lock().unwrap().is_empty());
+    assert!(!latch.exists(), "claude is fine for every other conversation");
+}
+
 #[async_trait]
 impl Reasoner for Failing {
     async fn call(&self, _opts: &ReasonerOpts, _prompt: &str) -> anyhow::Result<String> {
@@ -574,10 +610,9 @@ async fn web_failures_are_classified_by_store_probe() {
     runner
         .submit(&thread, "u1", "after an uncertain turn")
         .unwrap();
-    let failed = terminal(&store, "u1").await;
-    assert_eq!(failed.status, WebTurnStatus::Failed);
-    assert_eq!(failed.error_code, Some(WebTurnErrorCode::UncertainSession));
-    assert!(provider.calls().is_empty());
+    // A session that broke off is replaced, not a reason to refuse.
+    assert_eq!(terminal(&store, "u1").await.status, WebTurnStatus::Done);
+    assert_ne!(provider.calls()[0].native_session_id, "s-uncertain");
 
     let mut handler = querier(&root, &provider);
     handler.reasoner = Arc::new(FallbackReasoner::for_tests(

@@ -89,12 +89,11 @@ pub const INTERRUPTED_REPLY: &str = "Jarvis restarted while working on this, so 
 pub const FINISHED_BEFORE_RESTART_REPLY: &str = "This request finished just before Jarvis \
      restarted, but its answer was lost. Ask again if you still need it.";
 
-/// The conversation's native session was left mid-turn by a provider
-/// failure (#1220 semantics): it is not continued automatically.
-pub const SESSION_UNCERTAIN_REPLY: &str = "An earlier request here stopped part-way inside the \
-     agent, so I won't continue this conversation automatically. Send `reset` to start a new \
-     session here, or start a new thread (or a new top-level message in the control channel) to \
-     go on.";
+/// The provider broke off mid-turn (#1220 semantics): the turn is not re-run.
+/// The next message is answered in a fresh session.
+pub const SESSION_UNCERTAIN_REPLY: &str = "This request stopped part-way inside the agent and was \
+     not run again (it may already have done some of the work). Send your next message to carry \
+     on: it starts a fresh session here.";
 
 /// Picks the provider for a conversation without a bound session: the
 /// owner's model selection. `None` means the default (Claude).

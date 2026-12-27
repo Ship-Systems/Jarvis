@@ -21,7 +21,7 @@ use augmentagent_channel_slack::commands::{
     SurfaceLoopPoster,
 };
 use augmentagent_channel_slack::harness::{
-    SlackConversationHarness, CANCELLED_REPLY, SESSION_UNCERTAIN_REPLY,
+    SlackConversationHarness, CANCELLED_REPLY,
 };
 use augmentagent_channel_slack::interactive::{
     SlackInteractiveSurface, SlackSurfaceConfig, SlackWorkspaceRuntime,
@@ -596,7 +596,7 @@ async fn reset_starts_a_new_native_session_for_the_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dm_left_uncertain_is_recovered_with_reset() {
+async fn a_dm_left_uncertain_is_answered_in_a_fresh_session_without_a_reset() {
     let h = Harness::new();
     h.store
         .bind_surface_conversation(&NativeConversation {
@@ -615,23 +615,8 @@ async fn a_dm_left_uncertain_is_recovered_with_reset() {
     server
         .deliver(&owner_dm("m1", "hello", "1700000001.000100"))
         .await;
-    eventually("refused", || h.answers(DM, None).len() == 1).await;
-    assert_eq!(h.answers(DM, None)[0], SESSION_UNCERTAIN_REPLY);
-    assert!(SESSION_UNCERTAIN_REPLY.contains("`reset`"));
-    server
-        .deliver(&owner_dm("m2", "reset", "1700000002.000100"))
-        .await;
-    eventually("reset", || h.answers(DM, None).len() == 2).await;
-    let reset = h.answers(DM, None)[1].clone();
-    assert!(
-        reset.contains("stuck-session") && reset.contains("part-way"),
-        "{reset}"
-    );
-    server
-        .deliver(&owner_dm("m3", "hello again", "1700000003.000100"))
-        .await;
-    eventually("answered", || h.answers(DM, None).len() == 3).await;
-    let answer = h.answers(DM, None)[2].clone();
+    eventually("answered", || h.answers(DM, None).len() == 1).await;
+    let answer = h.answers(DM, None)[0].clone();
     assert!(answer.contains("provider=claude"), "{answer}");
     assert_ne!(session_of(&answer), "stuck-session");
     running.stop().await;
