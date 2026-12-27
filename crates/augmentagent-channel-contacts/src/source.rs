@@ -123,11 +123,7 @@ pub fn contact_slug(c: &VCard) -> String {
 /// already-normalized numbers. Pure — unit-tested without IO.
 pub fn contact_patch(c: &VCard, e164_phones: &[String], today: &str) -> PersonPatch {
     let mut p = PersonPatch::new()
-        .with_display_name(if c.full_name.is_empty() {
-            "Unknown".to_string()
-        } else {
-            c.full_name.clone()
-        })
+        .with_display_name(c.full_name.clone())
         .source(format!("Imported from contacts on {today}"));
 
     for e in e164_phones {

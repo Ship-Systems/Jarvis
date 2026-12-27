@@ -245,6 +245,8 @@ pub struct PersonPage {
     pub household: Vec<String>,
     /// Display name: front-matter `name:`, else the page's first `# ` heading.
     pub name: Option<String>,
+    /// Whether the front matter itself has a usable `name:` (#3180).
+    pub has_name_field: bool,
     /// Normalized identity keys (#3183): the page's own identities plus any
     /// attached during this run by [`crate::resolve::get_or_create_person`].
     pub keys: Vec<IdentityKey>,
@@ -290,9 +292,11 @@ impl IdentityIndex {
                     && matches!(fm.kind.as_deref(), None | Some("person")) => {
                     let household = fm.household.iter().map(|s| page_slug(s)).collect();
                     let keys = fm.identities.keys();
+                    let has_name_field =
+                        matches!(&fm.name, Some(Value::String(s)) if !s.trim().is_empty());
                     people.push(PersonPage {
                         slug, path, identities: fm.identities, close: fm.close,
-                        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, keys,
+                        do_not_contact: fm.do_not_contact, aliases: fm.aliases, household, name, has_name_field, keys,
                     })
                 }
                 Ok(_) => {}
@@ -347,6 +351,7 @@ impl IdentityIndex {
                     aliases: Vec::new(),
                     household: Vec::new(),
                     name: name.map(str::to_string),
+                    has_name_field: name.is_some(),
                     keys: Vec::new(),
                 });
                 self.people.len() - 1
@@ -370,6 +375,11 @@ impl IdentityIndex {
 
     pub fn pages(&self) -> &[PersonPage] {
         &self.people
+    }
+
+    /// Slugs of the person pages without a `name:` (#3180).
+    pub fn unnamed(&self) -> Vec<&str> {
+        self.people.iter().filter(|p| !p.has_name_field).map(|p| p.slug.as_str()).collect()
     }
 
     /// Pages flagged `close: true` that also carry a `linkedin:` identity —

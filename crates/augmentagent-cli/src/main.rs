@@ -2039,6 +2039,9 @@ enum PersonOp {
         #[arg(long)]
         json: bool,
     },
+    /// #3180 — list the person pages without a `name:`, one slug per line.
+    /// Reads the wiki only and calls no model.
+    Unnamed,
     /// #3319 — fold `## Merged from <slug>` blocks on person pages back into
     /// one section per heading: the page's own text first, repeated
     /// paragraphs and bullets once, empty absorbed sections dropped, and a
@@ -6203,6 +6206,11 @@ async fn main() -> Result<()> {
             PersonOp::Duplicates { json } => {
                 let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
                 print!("{}", person_duplicates_report(wiki, *json)?);
+                Ok(())
+            }
+            PersonOp::Unnamed => {
+                let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
+                print!("{}", person_unnamed_report(wiki)?);
                 Ok(())
             }
             PersonOp::SuggestMerges { limit, window_days } => {
@@ -20007,6 +20015,17 @@ fn person_duplicates_report(wiki_dir: &Path, json: bool) -> Result<String> {
     Ok(out)
 }
 
+/// #3180 — `person unnamed`: the slugs, then a count.
+fn person_unnamed_report(wiki_dir: &Path) -> Result<String> {
+    let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
+    let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
+    let mut slugs = index.unnamed();
+    slugs.sort_unstable();
+    let mut out: String = slugs.iter().map(|slug| format!("{slug}\n")).collect();
+    out.push_str(&format!("{} page(s) without a name\n", slugs.len()));
+    Ok(out)
+}
+
 /// #927 — a first pass over a 1,300-page wiki must not bury the channel.
 const MAX_MERGE_CARDS_PER_SCAN: usize = 5;
 
@@ -26359,6 +26378,21 @@ mod linkedin_composed_card_dispatch_tests {
 #[cfg(test)]
 mod person_duplicates_tests {
     use super::*;
+
+    #[test]
+    fn person_unnamed_lists_pages_without_a_name() {
+        let wiki = tempfile::tempdir().unwrap();
+        let people = wiki.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        for (slug, name) in [("b", ""), ("a", ""), ("named", "name: Pat Doe\n")] {
+            let page = format!("---\nkind: person\n{name}---\n# Pat\n");
+            std::fs::write(people.join(format!("{slug}.md")), page).unwrap();
+        }
+        assert_eq!(
+            person_unnamed_report(wiki.path()).unwrap(),
+            "a\nb\n2 page(s) without a name\n"
+        );
+    }
 
     #[test]
     fn report_lists_strong_and_suggested_groups_and_writes_nothing() {
