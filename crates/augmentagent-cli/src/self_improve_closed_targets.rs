@@ -248,6 +248,27 @@ async fn recently_closed(repo: &Path, repository: &str, now: i64) -> Result<Hash
     closed_numbers(&serde_json::from_str(&out)?)
 }
 
+/// One closed-target pass, unthrottled. Bot PRs whose linked issue was
+/// resolved by another PR or commit are closed first, with their own comment,
+/// so the closed-source path below does not close them generically; then
+/// every row whose target is in the recent closed listing, or whose PR this
+/// pass just closed, is reconciled.
+pub(crate) async fn closed_pass(repo: &Path, path: &Path, repository: &str, now: i64) -> Result<usize> {
+    let superseded = super::superseded_prs::sweep(repo, path, repository, now).await.unwrap_or_else(|error| {
+        debug!("superseded bot PR pass deferred: {error:#}");
+        Vec::new()
+    });
+    let closed = match recently_closed(repo, repository, now).await {
+        Ok(closed) => closed,
+        Err(error) => {
+            debug!("closed target listing deferred: {error:#}");
+            HashSet::new()
+        }
+    };
+    let closed: HashSet<u64> = closed.into_iter().chain(superseded).collect();
+    settle_closed_with(path, repository, now, &closed, |id| async move { reconcile(repo, path, &id).await }).await
+}
+
 /// Closed targets are looked for this often; one listing call per pass.
 const CLOSED_INTERVAL_MS: i64 = 4 * 60 * 1000;
 /// How far back a pass looks. Older closures fall to the idle rotation.
@@ -277,15 +298,7 @@ pub(crate) async fn sweep(repo: &Path, path: &Path) -> Result<usize> {
     };
     if closed_due {
         let repository = super::workflow::canonical_repository(repo).await?;
-        match recently_closed(repo, &repository, now).await {
-            Ok(closed) => {
-                settled += settle_closed_with(path, &repository, now, &closed, |id| async move {
-                    reconcile(repo, path, &id).await
-                })
-                .await?;
-            }
-            Err(error) => debug!("closed target listing deferred: {error:#}"),
-        }
+        settled += closed_pass(repo, path, &repository, now).await?;
     }
     {
         let mut last = LAST_PASS.lock().unwrap_or_else(|e| e.into_inner());

@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Initial verifier correction feedback
 
 An original verifier can return behavior that differs from its oracle while its

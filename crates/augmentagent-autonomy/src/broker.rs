@@ -640,6 +640,19 @@ impl ApprovalBroker for AutonomyBroker {
     ) -> Result<String, ApprovalError> {
         self.inner.post_owner_alert(notice).await
     }
+    async fn post_owner_dm(
+        &self,
+        message: augmentagent_approval_discord::OwnerDm,
+    ) -> Result<(), ApprovalError> {
+        self.inner.post_owner_dm(message).await
+    }
+    async fn refresh_owner_alert(
+        &self,
+        message_url: &str,
+        alert: &augmentagent_store::owner_alerts::OwnerAlert,
+    ) -> Result<(), ApprovalError> {
+        self.inner.refresh_owner_alert(message_url, alert).await
+    }
     async fn post_approval(
         &self,
         action_id: &str,
@@ -657,6 +670,12 @@ impl ApprovalBroker for AutonomyBroker {
     }
     async fn post_flag_notice(&self, email: &Email, reason: &str) -> Result<(), ApprovalError> {
         self.inner.post_flag_notice(email, reason).await
+    }
+    async fn post_heartbeat_notice(
+        &self,
+        items: &[augmentagent_approval_discord::HeartbeatNoticeItem],
+    ) -> Result<(), ApprovalError> {
+        self.inner.post_heartbeat_notice(items).await
     }
     async fn post_digest(&self, title: &str, body: &str) -> Result<(), ApprovalError> {
         self.inner.post_digest(title, body).await

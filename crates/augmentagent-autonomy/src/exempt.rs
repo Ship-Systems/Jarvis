@@ -49,7 +49,7 @@ pub const EXEMPT_CARD_PATHS: &[(&str, &str, usize, Coverage)] = &[
     ("crates/augmentagent-autonomy/src/outreach.rs", PAN, 1, Coverage::Exempt("the proactive gate's own noted card for a held outreach compose")),
     // Channels: every one is handed serve's (wrapped) broker.
     ("crates/augmentagent-channel-discord-dm/src/channel.rs", PA, 2, W),
-    ("crates/augmentagent-channel-email/src/channel.rs", PA, 1, W),
+    ("crates/augmentagent-channel-email/src/channel.rs", PA, 2, W),
     ("crates/augmentagent-channel-email/src/scheduled.rs", PAC, 1, REPOST),
     ("crates/augmentagent-channel-github/src/channel.rs", PA, 1, W),
     ("crates/augmentagent-channel-imessage/src/reply.rs", PA, 1, W),
@@ -68,6 +68,11 @@ pub const EXEMPT_CARD_PATHS: &[(&str, &str, usize, Coverage)] = &[
     // Recompose repost an existing card.
     ("crates/augmentagent-cli/src/main.rs", PA, 1, W),
     ("crates/augmentagent-cli/src/main.rs", PAC, 3, REPOST),
+    // #2873 — the dashboard inbox broker wraps the surfaces broker inside the
+    // autonomy gate, so its card forwarding is below the decorator.
+    ("crates/augmentagent-cli/src/web_inbox.rs", PA, 1, BELOW),
+    ("crates/augmentagent-cli/src/web_inbox.rs", PAC, 1, BELOW),
+    ("crates/augmentagent-cli/src/web_inbox.rs", PAN, 1, BELOW),
 ];
 
 /// The markers that post a card.

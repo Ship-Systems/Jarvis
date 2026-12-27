@@ -14,6 +14,15 @@ use crate::custom_id::{CustomId, Verb};
 use crate::presets::{MAX_REDRAFT_ITERATIONS, PRESETS};
 
 const MAX_EMBED_DESCRIPTION: usize = 3800;
+
+/// Render an owner-DM link without exposing its target in message content.
+pub fn owner_dm_link_message(url: &str) -> CreateMessage {
+    CreateMessage::new()
+        .content("A private link is ready to open.")
+        .components(vec![CreateActionRow::Buttons(vec![
+            CreateButton::new_link(url).label("Open link"),
+        ])])
+}
 const SEPARATOR: &str = "\n\n— DRAFT —\n\n";
 
 /// Names of the display-only envelope markers the card carries as trailing
@@ -139,6 +148,60 @@ pub fn append_assumes_marker(draft: &str, facts: &[String]) -> String {
     out
 }
 
+/// Sentinel fencing the grounded evidence sources used for a revision. Sources
+/// are card-only metadata, just like assumptions, and never reach recipients.
+const SOURCES_OPEN: &str = "<!--aa:sources\n";
+const SOURCES_CLOSE: &str = "\n-->";
+const SOURCES_OPEN_PREFIX: &str = "<!--aa:sources";
+const MAX_SOURCES: usize = 5;
+
+/// Append card-only grounded source lines to a draft. Empty lines leave the
+/// draft unchanged so source-free revisions retain their exact output.
+pub fn append_sources_marker(draft: &str, sources: &[String]) -> String {
+    let lines: Vec<String> = sources
+        .iter()
+        .map(|source| {
+            source
+                .replace(['\n', '\r'], " ")
+                .replace("-->", "-- >")
+                .trim()
+                .to_string()
+        })
+        .filter(|source| !source.is_empty())
+        .take(MAX_SOURCES)
+        .collect();
+    if lines.is_empty() {
+        return draft.to_string();
+    }
+    format!("{}\n\n{SOURCES_OPEN}{}{SOURCES_CLOSE}", draft.trim_end(), lines.join("\n"))
+}
+
+/// Split a persisted draft into its human-facing text and grounded source
+/// lines. Empty and malformed markers are removed from the card as metadata,
+/// but yield no source field.
+pub fn split_sources(draft: &str) -> (String, Vec<String>) {
+    let Some(open_at) = draft.rfind(SOURCES_OPEN_PREFIX) else {
+        return (draft.to_string(), Vec::new());
+    };
+    let after_open = match draft[open_at..].strip_prefix(SOURCES_OPEN) {
+        Some(_) => open_at + SOURCES_OPEN.len(),
+        None => return (draft[..open_at].trim_end().to_string(), Vec::new()),
+    };
+    let Some(rel_close) = draft[after_open..].find(SOURCES_CLOSE) else {
+        return (draft[..open_at].trim_end().to_string(), Vec::new());
+    };
+    let sources: Vec<String> = draft[after_open..after_open + rel_close]
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .take(MAX_SOURCES)
+        .collect();
+    let before = draft[..open_at].trim_end();
+    let after = draft[after_open + rel_close + SOURCES_CLOSE.len()..].trim_start();
+    let human = if after.is_empty() { before.to_string() } else { format!("{before}\n\n{after}") };
+    (human, sources)
+}
+
 /// Sentinel fencing the register (casing) warning the delivery layer attaches
 /// to a drafted DM whose sentence starts contradict the register the recipient
 /// writes in (#2014). Same carrier discipline as [`ASSUMES_OPEN`]: an HTML
@@ -151,6 +214,31 @@ const REGISTER_CLOSE: &str = "\n-->";
 /// [`REGISTER_OPEN`] without its newline, so an unclosed fence is still
 /// scrubbed from a body bound for a recipient.
 const REGISTER_OPEN_PREFIX: &str = "<!--aa:register";
+
+const TIME_OPEN: &str = "<!--aa:time\n";
+const TIME_CLOSE: &str = "\n-->";
+const TIME_OPEN_PREFIX: &str = "<!--aa:time";
+
+/// Attach advisory stale-date lines for card rendering only.
+pub fn append_time_warning(draft: &str, lines: &[String]) -> String {
+    let lines: Vec<String> = lines.iter().map(|line| line.replace(['\n', '\r'], " ").trim().to_string())
+        .filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() { return draft.to_string(); }
+    format!("{}\n\n{}{}{}", draft.trim_end(), TIME_OPEN, lines.join("\n"), TIME_CLOSE)
+}
+
+/// Remove the card-only stale-date warning and return its advisory lines.
+pub fn split_time_warning(draft: &str) -> (String, Vec<String>) {
+    let Some(open_at) = draft.rfind(TIME_OPEN) else { return (draft.to_string(), Vec::new()); };
+    let after_open = open_at + TIME_OPEN.len();
+    let Some(rel_close) = draft[after_open..].find(TIME_CLOSE) else { return (draft.to_string(), Vec::new()); };
+    let lines: Vec<String> = draft[after_open..after_open + rel_close].lines().map(str::trim)
+        .filter(|line| !line.is_empty()).map(str::to_string).collect();
+    if lines.is_empty() { return (draft.to_string(), lines); }
+    let before = draft[..open_at].trim_end();
+    let after = draft[after_open + rel_close + TIME_CLOSE.len()..].trim_start();
+    (if after.is_empty() { before.to_string() } else { format!("{before}\n\n{after}") }, lines)
+}
 
 /// Attach the register warning to a draft body. An empty warning returns the
 /// draft unchanged, keeping the matching-register path byte-identical. Append
@@ -198,7 +286,8 @@ pub fn split_assumes(draft: &str) -> (String, Vec<String>) {
     // #2014 — the register warning is a separate concern, read by
     // [`split_register`]. Splice it out here too so a surface that renders
     // only the assumes payload shows a clean draft instead of raw markup.
-    let without_register = split_register(draft).0;
+    let without_time = split_time_warning(draft).0;
+    let without_register = split_register(&without_time).0;
     let draft: &str = &without_register;
     let Some(open_at) = draft.rfind(ASSUMES_OPEN) else {
         return (draft.to_string(), Vec::new());
@@ -269,15 +358,19 @@ pub fn unwrap_code_fence(text: &str) -> Option<String> {
 /// reply is not wrapped whole in a fence.
 pub fn unwrap_fenced_draft(draft: &str) -> String {
     let (human, needs) = split_needs_input(draft);
+    let (human, time_warnings) = split_time_warning(&human);
     let (human, register) = split_register(&human);
+    let (human, sources) = split_sources(&human);
     let (prose, assumes) = split_assumes(&human);
     let Some(reply) = unwrap_code_fence(&prose) else {
         return draft.to_string();
     };
-    let mut out = append_assumes_marker(&reply, &assumes);
+    let mut out = append_sources_marker(&reply, &sources);
+    out = append_assumes_marker(&out, &assumes);
     if let Some(warning) = register {
         out = append_register_warning(&out, &warning);
     }
+    out = append_time_warning(&out, &time_warnings);
     let asks: Vec<(String, String)> = needs.into_iter().map(|n| (n.kind, n.text)).collect();
     append_needs_input_marker(&out, &asks)
 }
@@ -288,7 +381,7 @@ fn strip_markers_for_send(body: &str) -> String {
     // A complete marker comment anywhere (the model sometimes writes a
     // one-line `<!--aa:assumes …-->` before the reply) is spliced out; only
     // an unclosed one truncates, since everything after it is marker text.
-    while let Some(at) = [ASSUMES_OPEN_PREFIX, REGISTER_OPEN_PREFIX, "<!--aa:needs-input"].iter()
+    while let Some(at) = [ASSUMES_OPEN_PREFIX, SOURCES_OPEN_PREFIX, REGISTER_OPEN_PREFIX, TIME_OPEN_PREFIX, "<!--aa:needs-input"].iter()
         .filter_map(|marker| clean.find(marker)).min()
     {
         touched = true;
@@ -356,6 +449,18 @@ mod unwrap_code_fence_tests {
         // Not fenced: the stored draft is untouched, metadata and all.
         let plain = append_needs_input_marker("See you at 7.", &asks);
         assert_eq!(unwrap_fenced_draft(&plain), plain);
+    }
+
+    #[test]
+    fn a_fenced_reply_keeps_its_time_warning() {
+        let warning = "draft says \"tomorrow\" (= Tue 2026-11-24); it is now Thu 2026-11-26";
+        let carded = append_time_warning("```
+Tomorrow works.
+```", &[warning.to_string()]);
+        let unwrapped = unwrap_fenced_draft(&carded);
+
+        assert_eq!(split_time_warning(&unwrapped).1, [warning]);
+        assert_eq!(strip_assumes_for_send(&unwrapped), "Tomorrow works.");
     }
 }
 
@@ -431,6 +536,25 @@ fn label_for(kind: &str) -> &'static str {
         "intro" => "Introduction",
         _ => "Detail",
     }
+}
+
+/// Dedicated heartbeat card. Unlike a flag notice, each item carries controls
+/// targeted at the displayed short ref.
+pub fn heartbeat_notice_message(items: &[crate::HeartbeatNoticeItem]) -> CreateMessage {
+    let mut content = String::from("💓 **Heartbeat: slipped through the cracks**");
+    let mut rows = Vec::new();
+    for item in items.iter().take(5) {
+        content.push_str(&format!("\n• {} ({})", truncate(&item.note, 300), item.item_ref));
+        rows.push(CreateActionRow::Buttons(vec![
+            CreateButton::new(CustomId::new(&item.item_ref, Verb::HeartbeatDone).to_string())
+                .label("Done").style(ButtonStyle::Success),
+            CreateButton::new(CustomId::new(&item.item_ref, Verb::HeartbeatSnooze3d).to_string())
+                .label("Snooze 3d").style(ButtonStyle::Secondary),
+            CreateButton::new(CustomId::new(&item.item_ref, Verb::HeartbeatSnooze1w).to_string())
+                .label("Snooze 1w").style(ButtonStyle::Secondary),
+        ]));
+    }
+    CreateMessage::new().content(content).components(rows)
 }
 
 /// Plain-text "heads up" card for triage-flagged emails. No buttons, no draft.
@@ -556,7 +680,9 @@ fn card_embed_and_rows(
     // #2014 — then the register warning, so a casing mismatch with the
     // recipient's own messages is visible on the card without touching the
     // draft the owner approves.
+    let (human_draft, time_warnings) = split_time_warning(&human_draft);
     let (human_draft, register) = split_register(&human_draft);
+    let (human_draft, sources) = split_sources(&human_draft);
     // #785 — then lift out the assumed facts, so the preview is the reply the
     // recipient would get and the assumptions get their own field.
     let (human_draft, assumes) = split_assumes(&human_draft);
@@ -610,6 +736,12 @@ fn card_embed_and_rows(
     }
     if !assumes.is_empty() {
         embed = embed.field("⚠ Assumes", truncate(&format_assumes(&assumes), 1024), false);
+    }
+    if !time_warnings.is_empty() {
+        embed = embed.field("⏰ Time check", truncate(&time_warnings.join("\n"), 1024), false);
+    }
+    if !sources.is_empty() {
+        embed = embed.field("Sourced from:", truncate(&sources.join("\n"), 1024), false);
     }
     if let Some(warning) = &register {
         embed = embed.field("⚠️ Register", truncate(warning, 1024), false);
@@ -1680,6 +1812,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owner_dm_link_layout_serializes_url_only_in_button() {
+        let url = "https://portal.example/open?token=unusual%26value";
+        let message = owner_dm_link_message(url);
+        let value = serde_json::to_value(message).expect("owner DM serializes");
+        let content = value["content"].as_str().expect("owner DM has content");
+        assert!(!content.contains(url), "URL leaked into content: {content}");
+        assert_eq!(value["components"][0]["components"][0]["url"], url);
+    }
+
+    #[test]
     fn reminder_action_id_packs_and_unpacks_the_cycle_marker() {
         // #1135 — the loop id + cycle marker survive packing so the click
         // handler can resolve the exact cycle a button was minted for.
@@ -1920,6 +2062,21 @@ mod tests {
     }
 
     #[test]
+    fn time_warning_shows_on_card_without_changing_approve_revision() {
+        let draft = "Tomorrow works.";
+        let line = "draft says \"tomorrow\" (= Tue 2026-11-24); it is now Thu 2026-11-26".to_string();
+        let warned = append_time_warning(draft, &[line.clone()]);
+        let card = json(&approval_message("act-1", &email(), &warned, 0));
+        assert!(card.contains("⏰ Time check"));
+        // The card is compared as serialized JSON, where the quotes are escaped.
+        let encoded_line = serde_json::to_string(&line).unwrap();
+        assert!(card.contains(encoded_line.trim_matches('"')), "{card}");
+        assert_eq!(crate::interaction::draft_revision(&warned), crate::interaction::draft_revision(draft));
+        assert_eq!(strip_assumes_for_send(&warned), draft);
+        assert_eq!(split_assumes(&warned).0, draft);
+    }
+
+    #[test]
     fn approval_card_without_marker_is_byte_identical_to_legacy() {
         // The whole off-path guarantee: a marker-free draft must produce the
         // exact same card bytes as before #35 (no extra field, no extra row).
@@ -2003,6 +2160,59 @@ mod tests {
         // Row-1 verbs untouched — the annotation is display-only.
         assert!(v.contains("aa:act-a1:approve"));
         assert!(v.contains("aa:act-a1:revise"));
+    }
+
+    #[test]
+    fn sources_block_renders_as_sourced_from_field() {
+        let draft = "Hi.\n\n<!--aa:sources\ncalendar:abc123 — join URL for Tue 10:00 sync\nwiki:plan — launch date\n-->";
+        let v = json(&approval_message("act-source", &email(), draft, 0));
+        assert!(v.contains("Sourced from:"), "missing sources field: {v}");
+        assert!(v.contains("calendar:abc123"));
+        assert!(v.contains("wiki:plan"));
+        assert!(!v.contains("aa:sources"), "raw fence leaked: {v}");
+    }
+
+    #[test]
+    fn empty_or_malformed_sources_blocks_are_not_card_fields() {
+        for draft in [
+            "Hi.\n\n<!--aa:sources\n-->",
+            "Hi.\n\n<!--aa:sources\ncalendar:abc123 — join URL",
+        ] {
+            let v = json(&approval_message("act-empty-source", &email(), draft, 0));
+            assert!(!v.contains("Sourced from:"), "unexpected sources field: {v}");
+            assert!(!v.contains("aa:sources"), "raw fence leaked: {v}");
+        }
+    }
+
+    #[test]
+    fn sources_marker_caps_at_five_non_empty_lines() {
+        let sources: Vec<_> = (0..9).map(|n| format!("calendar:{n} — fact {n}")).collect();
+        let (_, sources) = split_sources(&append_sources_marker("Hi.", &sources));
+        assert_eq!(sources.len(), 5);
+    }
+
+    #[test]
+    fn source_text_cannot_terminate_its_card_only_marker() {
+        let draft = append_sources_marker(
+            "Hello.",
+            &["calendar:abc123 — join URL --> card-only".to_string()],
+        );
+        let (human, sources) = split_sources(&draft);
+        assert_eq!(human, "Hello.");
+        assert_eq!(sources, ["calendar:abc123 — join URL -- > card-only"]);
+        assert_eq!(strip_assumes_for_send(&draft), "Hello.");
+    }
+
+    #[test]
+    fn strip_for_send_removes_sources_block() {
+        assert_eq!(
+            strip_assumes_for_send("Hello.\n\n<!--aa:sources\ncalendar:abc123 — join URL\n-->"),
+            "Hello."
+        );
+        assert_eq!(
+            strip_assumes_for_send("Hello.\n\n<!--aa:sources\ncalendar:abc123 — join URL"),
+            "Hello."
+        );
     }
 
     #[test]

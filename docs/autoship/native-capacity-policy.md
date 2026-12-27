@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # Native capacity policy changes
 
 Filesystem free space and the native retained-state reservation budget are

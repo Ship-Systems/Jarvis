@@ -317,6 +317,22 @@ async fn needs_context_escalates_to_retrieval_once() {
 }
 
 #[tokio::test]
+async fn revision_with_grounded_facts_appends_sources_block() {
+    let f = fixture();
+    let agent = Recorder::default()
+        .edit("NEEDS_CONTEXT: the meeting link")
+        .evidence(json!({
+            "action":"ready",
+            "facts":[{"text":"join URL for Tue 10:00 sync","source_ids":["m01"]}],
+            "gaps":[]
+        }))
+        .full("Here is the link.");
+    let draft = revise(&f, &agent, "include the meeting link", config()).await;
+    let (_, sources) = augmentagent_approval_discord::split_sources(&draft);
+    assert!(sources.iter().any(|source| source.contains("m01 — join URL")), "{sources:?}");
+}
+
+#[tokio::test]
 async fn malformed_edit_response_retries_then_falls_back_to_full_path() {
     let f = fixture();
     let agent = Recorder::default()
@@ -489,6 +505,62 @@ fn edit_response_fixture_table() {
     for (raw, expected) in rows {
         assert_eq!(ok(raw), expected, "row {raw:?}");
     }
+}
+
+#[tokio::test]
+async fn propose_event_answer_stages_one_pending_calendar_card() {
+    let mut f = fixture();
+    let entity = f.store.upsert_google_gmail_account("owner@example.invalid").unwrap();
+    f.email.platform = "gmail".into();
+    f.email.account_entity_id = Some(entity);
+    let start = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+    let reply = format!(
+        r#"PROPOSE_EVENT: {{"summary":"Planning","start_datetime":"{start}","duration_minutes":30,"attendees":["peer@example.invalid"],"create_meeting_room":true}}"#
+    );
+    let agent = Recorder::default().edit(&reply);
+    let error = redraft_with(
+        &config(), &f.store, &agent, &f.email, &f.action, PREVIOUS,
+        "schedule a meeting", Some(&f.wiki), "Write a reply",
+    ).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("calendar event proposal staged for approval as action"));
+    assert_eq!(agent.kinds(), vec![Kind::Edit]);
+    let pending = f.store.oldest_pending_actions(10).unwrap();
+    assert_eq!(pending.len(), 2);
+    let staged = pending
+        .into_iter()
+        .find(|(id, _, _, _)| id != &f.action)
+        .unwrap()
+        .0;
+    let row = f.store.get_action_with_email(&staged).unwrap().unwrap();
+    assert_eq!(row.email.platform, "gcal");
+    assert_eq!(row.email.kind, "create_event");
+    // The emails row carries the machine payload approve executes; the human
+    // summary is the card text. See channel-calendar's revise_proposal_payload.
+    let payload: Value = serde_json::from_str(&row.email.body).unwrap();
+    assert_eq!(payload["summary"], "Planning");
+    assert_eq!(payload["duration_minutes"], 30);
+    assert_eq!(payload["attendees"], json!(["peer@example.invalid"]));
+    assert!(row
+        .action
+        .draft_body
+        .as_deref()
+        .unwrap()
+        .starts_with("Create calendar event (invites go out on Approve):"));
+}
+
+#[test]
+fn propose_event_parser_only_recognizes_the_first_line() {
+    let payload = r#"{"summary":"Planning","start_datetime":"2027-01-02T10:00:00+00:00","duration_minutes":30,"attendees":["peer@example.invalid"]}"#;
+    assert!(matches!(
+        parse_edit_response(&format!("propose_event: {payload}")),
+        Ok(EditResponse::ProposeEvent(_))
+    ));
+    assert!(matches!(
+        parse_edit_response(&format!("Draft text\nPROPOSE_EVENT: {payload}")),
+        Ok(EditResponse::Revised(_))
+    ));
 }
 
 #[test]

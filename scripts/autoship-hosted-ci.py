@@ -146,7 +146,10 @@ class Cache:
     another. The controller passes prior answers in and
     keeps `updates`; mutable state (PR identity, run inventory, required
     branch checks) is always read fresh. Policy hashes are still compared on
-    every observation, so a cached read never certifies anything by itself."""
+    every observation, so a cached read never certifies anything by itself.
+    It also holds the ETag of the last mutable read per endpoint (`etag:`
+    keys, see `CONDITIONAL`): that read is still asked of GitHub every time,
+    and the kept body is used only when GitHub answers 304 Not Modified."""
     def __init__(self, known=None):
         self.known = dict(known or {})
         self.updates = {}
@@ -166,21 +169,97 @@ class Cache:
             self.updates[key] = value
 
 
+def pick(value, shape):
+    """Only the fields of `value` that `shape` names; a list keeps the shape
+    for each element. Kept bodies stay small in the controller's cache."""
+    if shape is None:
+        return value
+    if isinstance(value, list):
+        return [pick(item, shape) for item in value]
+    if isinstance(value, dict):
+        return {key: pick(value[key], inner) for key, inner in shape.items() if key in value}
+    return value
+
+
+_REPO = r'repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
+_RUN = {'id': None, 'run_attempt': None, 'status': None, 'head_sha': None, 'head_branch': None, 'event': None,
+        'path': None, 'repository': {'full_name': None}, 'pull_requests': {'number': None}}
+_JOB = {key: None for key in ('id', 'name', 'status', 'conclusion', 'html_url', 'run_id', 'head_sha', 'run_attempt')}
+# Mutable reads that are polled again and again. Each is read conditionally:
+# GitHub answers an unchanged one with 304, which does not count against the
+# rate limit. Only the fields the evidence uses are kept with the validator.
+CONDITIONAL = [
+    (re.compile(_REPO + r'/pulls/[0-9]+'), {'state': None, 'changed_files': None, 'head': {'sha': None},
+                                           'base': {'sha': None, 'ref': None, 'repo': {'full_name': None}}}),
+    (re.compile(_REPO + r'/branches/main'), {'commit': {'sha': None}}),
+    (re.compile(_REPO + r'/actions/runs\?.*'), {'total_count': None, 'workflow_runs': _RUN}),
+    (re.compile(_REPO + r'/actions/runs/[0-9]+/jobs\?.*'), {'total_count': None, 'jobs': _JOB}),
+]
+
+
+def split_response(stdout):
+    """`gh api -i` output: status, headers and body. A reply without a status
+    line (an older or scripted gh) is all body."""
+    if not stdout.startswith('HTTP/'):
+        return None, {}, stdout
+    # Text-mode pipes have already turned gh's CRLF header lines into LF.
+    head, _, body = stdout.replace('\r\n', '\n').partition('\n\n')
+    lines = head.split('\n')
+    try:
+        status = int(lines[0].split()[1])
+    except (IndexError, ValueError):
+        status = None
+    headers = {}
+    for line in lines[1:]:
+        name, sep, value = line.partition(':')
+        if sep:
+            headers[name.strip().casefold()] = value.strip()
+    return status, headers, body
+
+
 class GitHub:
-    def __init__(self, binary):
+    def __init__(self, binary, cache=None):
         self.binary = binary
-        # Every request made, reported so the controller can budget them.
+        # Billed requests made, reported so the controller can budget them.
+        # A 304 is not billed.
         self.calls = 0
+        # Validators and kept bodies for conditional reads; none without it.
+        self.cache = cache
 
     def api(self, endpoint):
+        shape = next((shape for pattern, shape in CONDITIONAL if pattern.fullmatch(endpoint)), None)
+        if self.cache is None or shape is None:
+            self.calls += 1
+            done = subprocess.run([self.binary, 'api', endpoint], capture_output=True, text=True, timeout=30)
+            self.check(done)
+            return json.loads(done.stdout)
+        key = 'etag:' + endpoint
+        kept = self.cache.get(key)
+        if not (isinstance(kept, dict) and isinstance(kept.get('etag'), str) and 'body' in kept):
+            kept = None
+        command = [self.binary, 'api', endpoint, '-i']
+        if kept:
+            command += ['-H', 'If-None-Match: ' + kept['etag']]
+        done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        status, headers, body = split_response(done.stdout)
+        if status == 304:
+            if kept is None:
+                raise ValueError('GitHub evidence unavailable')
+            return kept['body']
         self.calls += 1
-        done = subprocess.run([self.binary, 'api', endpoint], capture_output=True, text=True, timeout=30)
+        self.check(done)
+        value = pick(json.loads(body), shape)
+        if headers.get('etag'):
+            self.cache.put(key, {'etag': headers['etag'], 'body': value})
+        return value
+
+    @staticmethod
+    def check(done):
         if done.returncode:
             # A spent quota is not evidence about the PR: the caller defers.
             if rate_limited(done.stderr):
                 raise ValueError(RATE_LIMITED)
             raise ValueError('GitHub evidence unavailable')
-        return json.loads(done.stdout)
 
     def pages(self, endpoint, key=None):
         rows = []
@@ -461,7 +540,7 @@ def main():
     try:
         request = json.load(sys.stdin)
         cache = Cache(request.get('cache') if isinstance(request.get('cache'), dict) else {})
-        github = GitHub(request['gh'])
+        github = GitHub(request['gh'], cache)
         result = evaluate(request, github, cache)
     except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:
         result = {'state': 'unknown', 'reason': str(error)}

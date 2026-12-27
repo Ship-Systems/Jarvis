@@ -503,6 +503,7 @@ pub fn format_report(days: &[DayTotals]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_env::test_env_lock;
     use super::*;
 
     /// The shape the `claude` CLI actually emits on its terminal event.
@@ -791,6 +792,7 @@ mod tests {
 
     #[test]
     fn the_log_path_is_outside_the_repo_and_overridable() {
+        let _env = test_env_lock();
         let prev = std::env::var("AUGMENTAGENT_TOKEN_USAGE_LOG").ok();
         std::env::remove_var("AUGMENTAGENT_TOKEN_USAGE_LOG");
         let p = default_usage_log_path();

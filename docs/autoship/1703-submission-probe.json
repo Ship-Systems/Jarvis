@@ -12,7 +12,7 @@
   "verified_behavior": [
     "Authorized admission uses one immediate SQLite transaction; accepted requests create one durable job without fabricating an executing workflow.",
     "Request ID retries replay the original admission; payload/principal conflicts reject. Rejected joins retain their original result after policy changes.",
-    "Joining preserves provider and merge ceiling. A PR observer cannot downgrade merge-enabled work; a merged observer cannot upgrade PR-only work.",
+    "Joining preserves provider and merge ceiling. A PR observer cannot downgrade merge-enabled work. A merged request from any principal the channel authorized for the repository (original submitter, another owner login, or the GitHub App [bot]) raises PR-only work to merged with a durable command_authority_upgrade receipt (request id, principal, previous principal, time); owner-paused, closed, busy or autoship-manual work is refused. Milestone-parked work moves to AwaitChecks/reconcile_checks for the merge sweep, which still requires the approved head binding, green required checks and manual-routing clearance.",
     "Existing PR aliases join their original workflow. Late conflicting aliases hold rather than bypass the submitted policy.",
     "PR-only policy is checked inside both merge reservation and dispatch transactions; all other merge guards remain required."
   ],

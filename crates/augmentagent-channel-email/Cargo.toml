@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 regex = "1"
 augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-trust = { path = "../augmentagent-trust" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
 augmentagent-approval-discord = { path = "../augmentagent-approval-discord" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }
@@ -38,6 +39,7 @@ futures = { workspace = true }
 # Dangercat git dep deferred: repo is private; see root Cargo.toml note.
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 augmentagent-test-support = { path = "../augmentagent-test-support" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core", features = ["test-isolation"] }
 tempfile = "3"

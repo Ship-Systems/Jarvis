@@ -211,6 +211,12 @@
         "WebFetch",
         "memory MCP (read-only)"
       ]
+    },
+    "inbound-trust-guard": {
+      "scope": "Wraps an acting agent's preset: adds its session id, owner presence and database path to the environment and one PreToolUse hook (`augmentagent inbound hook`) that refuses WebFetch, outbound sends and Write/Edit carrying links this session saw from a sender ranked unknown or lower; removes no tool",
+      "operations": [
+        "PreToolUse(WebFetch|Bash|Write|Edit) -> augmentagent inbound hook"
+      ]
     }
   },
   "presets": [
@@ -336,6 +342,17 @@
         "provider_output_contracts::claude_wiki_mutation_contracts"
       ],
       "provider_conformance": "verified"
+    },
+    {
+      "callsite": "crates/augmentagent-channel-core/src/reasoner.rs::install_trust_guard",
+      "permission_profile": "inbound-trust-guard",
+      "output_contract": "Preserve the wrapped preset output contract",
+      "model_tier": "preserved",
+      "tier_rationale": "Builds nothing itself: adds the inbound-trust session environment and PreToolUse hook to the wrapped preset and keeps its model.",
+      "conformance": [
+        "reasoner::tests::install_trust_guard_adds_session_env_and_the_inbound_hook"
+      ],
+      "provider_conformance": "Deterministic environment and hook coverage; the hook's live refusal through each provider is not provider-verified."
     },
     {
       "callsite": "crates/augmentagent-channel-core/src/reasoner.rs::lint_opts",

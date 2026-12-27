@@ -84,10 +84,6 @@ full operator runbook.
 - 403 with "missing csrf token". The `ct0` cookie and the `x-csrf-token`
   header must match. Re-grab `ct0` and retry; do not paste from two
   different sessions.
-- "browser sidecar timeout" on a posting flow. X's posting path uses the
-  browser sidecar; on a pure SSH host without DISPLAY the sidecar
-  cannot launch. Run validation from a graphical session, or enable the
-  sidecar's headless profile. See `reference/troubleshooting.md`.
 - `validate --allow-live` returns "REQUIRES LIVE OPERATOR VALIDATION"
   without an HTTP call. The harness is in mock mode (default). Pass
   `--allow-live true` explicitly.

@@ -1,3 +1,5 @@
+<!-- AUTOSHIP-HISTORICAL: superseded current-state note; see [current-state-registry.md](current-state-registry.md). -->
+
 # CI diagnosis and bounded source repair (#1710)
 
 This delivery advances the first two original acceptance bullets: replay the

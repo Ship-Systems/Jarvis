@@ -2,6 +2,7 @@
 import hashlib
 import io
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -67,7 +68,9 @@ class PdfRuntimeTests(unittest.TestCase):
             repaired = active.resolve()
             self.assertNotEqual(first, repaired)
             pins = worker_dir / 'requirements.txt'
-            pins.write_text(pins.read_text().replace('Markdown==3.5.2', 'Markdown==0.0.0'))
+            broken, count = re.subn(r'(?m)^Markdown==\S+$', 'Markdown==0.0.0', pins.read_text())
+            self.assertEqual(count, 1, 'requirements.txt must pin Markdown')
+            pins.write_text(broken)
             run(success=False, extra_env={'PIP_NO_INDEX': '1'})
             self.assertEqual(active.resolve(), repaired)
             # The previously published environment is intact after a failed deploy.
