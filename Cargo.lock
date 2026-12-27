@@ -1248,6 +1248,7 @@ dependencies = [
  "async-trait",
  "augmentagent-approval-discord",
  "augmentagent-channel-core",
+ "augmentagent-messages",
  "augmentagent-store",
  "augmentagent-wiki",
  "chrono",

@@ -10,6 +10,7 @@ pub mod autonomy;
 pub mod email_guards;
 mod email_triage_retry;
 pub mod event_drafts;
+pub mod follow_ups;
 pub mod conversation_context;
 pub mod draft_context_receipts;
 pub mod approval_cards;
