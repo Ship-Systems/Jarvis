@@ -38,7 +38,8 @@ use crate::normalize::normalize_identity;
 /// imports legitimately each leave a line, deduped on exact text).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PersonPatch {
-    /// Display name — only used when creating a brand-new stub (`# <name>`).
+    /// Display name — only used when creating a brand-new stub (`name:` and
+    /// the `# ` heading).
     pub display_name: Option<String>,
     /// `platform -> id` identity pairs for the frontmatter `identities:` map.
     /// `email` is multi-valued; everything else is single-valued (matches
@@ -139,6 +140,9 @@ pub struct MergeResult {
     /// Human-readable list of what was filled, for the dry-run JSON dump and
     /// the Discord summary card ("Role, Company, linkedin").
     pub filled: Vec<String>,
+    /// True iff a stub was created for someone whose name is not known: it has
+    /// no `name:`, and its heading is their handle (#3180).
+    pub unnamed: bool,
 }
 
 /// Fill-blanks-only merge of `patch` into `existing` page text.
@@ -161,10 +165,40 @@ pub fn merge_person_page(existing: Option<&str>, patch: &PersonPatch) -> MergeRe
     }
 }
 
+/// The patch's display name when it names a person (#3180), on one line and
+/// without control characters. `None` when the source only had a phone
+/// number, an address, one of the handles, or a stand-in for "no name".
+fn known_name(patch: &PersonPatch) -> Option<String> {
+    let raw: String = patch
+        .display_name
+        .as_deref()?
+        .chars()
+        .filter(|c| c.is_whitespace() || !c.is_control())
+        .collect();
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one_word = !name.contains(' ');
+    let is_handle = (one_word && name.contains('@'))
+        || patch.identities.iter().any(|(_, id)| *id == name);
+    let names_someone = name.chars().any(char::is_alphabetic)
+        && !is_handle
+        && !name.eq_ignore_ascii_case("unknown");
+    names_someone.then_some(name)
+}
+
 fn create_stub(patch: &PersonPatch) -> MergeResult {
-    let name = patch.display_name.as_deref().unwrap_or("Unknown");
+    let name = known_name(patch);
+    let handle = patch.identities.iter().find(|(kind, _)| kind != "address");
+    let heading = match (&name, handle) {
+        (Some(name), _) => name.as_str(),
+        (None, Some((_, handle))) => handle.as_str(),
+        (None, None) => "No name yet",
+    };
 
     let mut fm = String::from("---\nkind: person\n");
+    if let Some(name) = &name {
+        let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+        fm.push_str(&format!("name: \"{quoted}\"\n"));
+    }
     if !patch.identities.is_empty() {
         fm.push_str("identities:\n");
         for (plat, id) in collapse_identities(&patch.identities) {
@@ -180,7 +214,7 @@ fn create_stub(patch: &PersonPatch) -> MergeResult {
     }
     fm.push_str("---\n");
 
-    let mut body = format!("\n# {name}\n\n## Profile\n\n");
+    let mut body = format!("\n# {heading}\n\n## Profile\n\n");
     let mut filled: Vec<String> = Vec::new();
     for (k, v) in dedupe_profile(&patch.profile) {
         body.push_str(&format!("- **{k}:** {v}\n"));
@@ -199,6 +233,7 @@ fn create_stub(patch: &PersonPatch) -> MergeResult {
         changed: true,
         created: true,
         filled,
+        unnamed: name.is_none(),
     }
 }
 
@@ -227,6 +262,7 @@ fn merge_into_existing(src: &str, patch: &PersonPatch) -> MergeResult {
         changed,
         created: false,
         filled,
+        unnamed: false,
     }
 }
 
@@ -605,6 +641,7 @@ pub fn reconcile_rebased_page(base: Option<&str>, daemon: &str, rebased: &str) -
             changed: false,
             created: false,
             filled: Vec::new(),
+            unnamed: false,
         };
     }
 
@@ -641,6 +678,7 @@ pub fn reconcile_rebased_page(base: Option<&str>, daemon: &str, rebased: &str) -
         changed,
         created: false,
         filled,
+        unnamed: false,
     }
 }
 
