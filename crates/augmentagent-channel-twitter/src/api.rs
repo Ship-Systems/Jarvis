@@ -1027,6 +1027,7 @@ mod tests {
 
     #[test]
     fn query_id_env_override_wins() {
+        let _env = crate::test_env::test_env_lock();
         std::env::set_var("AUGMENTAGENT_TWITTER_CREATE_TWEET_QUERY_ID", "OVERRIDE123");
         assert_eq!(
             TwitterClient::query_id_for("CREATE_TWEET", DEFAULT_CREATE_TWEET_QUERY_ID),

@@ -126,14 +126,16 @@ with only messages at or before the newest iMessage already stored is a
 backfill, not a DM. An evaluation error is logged and skipped: a missed
 notification never delays or drops the inbound message itself.
 
-The iMessage poll, Telegram bot direct chats and WhatsApp personal chats
-evaluate this policy (`imessage`, `telegram`, `whatsapp`), each after its own
+The iMessage poll, Telegram bot direct chats, WhatsApp personal chats, Discord,
+SocialAPI, LinkedIn, Instagram and Slack DMs evaluate this policy (`imessage`,
+`telegram`, `whatsapp`, `discord`, `socialapi`, `linkedin`, `instagram`,
+`slack`), each after its own
 allowlist, owner/control-chat and outbound checks and before triage or drafting,
-so alerts never widen who a channel reads. Telegram senders resolve through the
-wiki `telegram` user-id identities and WhatsApp senders through the `whatsapp`
-JIDs; a chat with earlier stored messages is not a first contact. The remaining
-channels are wired in a follow-up slice of #1643, so naming another platform has
-no effect until its channel calls the shared evaluator.
+so alerts never widen who a channel reads. Senders resolve through that
+platform's wiki identities; a SocialAPI sender through those of the network the
+DM arrived on. A chat with an earlier stored message, yours or theirs, is not a
+first contact. When Instagram or SocialAPI does not say whether a thread is a
+group, it counts as 1:1; a Slack channel or group DM never does.
 
 A qualifying message creates one **High** owner alert per platform conversation
 per rolling hour; the claim lives in SQLite, so restarting mid-hour does not
@@ -142,6 +144,15 @@ Discord schedule, and text escalation only behind the existing `imessage alerts
 configure --enabled` opt-in. **Mark as seen** cancels the queued text escalation
 and the ten-minute follow-up, **Mark done / stop reminders** ends the alert, and
 the one-hour window is unaffected by either. Nothing reaches the DM's sender.
+
+### Requests inside a DM
+
+Naming a platform other than `telegram` or `discord` with any mode but `off` also turns on the email
+evidence rules for that platform's 1:1 messages: the triage call that decides on a
+reply card also reports a request, deadline or consequence, quoted from what the
+contact wrote, and a supported one raises an owner alert. It costs no extra model
+call and never changes the card. Groups, and the owner's own lines in the thread,
+are not assessed. Discord 1:1 DMs are assessed without the policy.
 
 ### Platform source identifiers
 
@@ -162,6 +173,18 @@ resolves to one conversation without keeping owner data in the repository:
 The handle inside a source ID is also the key the wiki identity index is matched
 on — a `whatsapp` JID, a `telegram` user id, an iMessage address — matched
 exactly, never fuzzily, so an unlisted sender is a stranger rather than a guess.
+
+## Meeting texts
+
+Off by default. `AUGMENTAGENT_ALERT_MEETINGS=<minutes>` in the calendar poller's
+environment turns a meeting about to start into one **Critical** owner alert with
+its join link and guest names, and so into a text when `imessage alerts configure
+--enabled` is on. The lead is raised to `AUGMENTAGENT_CALENDAR_INTERVAL_MIN`
+(default 30) when shorter, since a meeting starting between two polls would
+otherwise be missed; poll more often for a tighter lead. A reschedule withdraws
+the old alert and raises one more. Cancelling, declining, or marking the meeting
+free or private withdraws it. All-day, declined, free and private events never
+text. Conflicts and the morning agenda stay on Discord.
 
 ## Offline calibration
 
@@ -185,6 +208,22 @@ than a reconstruction of historical wiki state. It does not replay model calls
 or measure phone delivery, and cannot recover emails no longer retained. Delete
 the private input after use. Record only the report on the issue; the owner can
 then enable `AUGMENTAGENT_ALERT_EMAIL_GATES` and/or choose digest times.
+
+## Statistics
+
+```sh
+augmentagent imessage alerts stats --days 7
+augmentagent imessage alerts stats --days 30 --json
+```
+
+One row per local day (`AUGMENTAGENT_ALERT_TIMEZONE`) and source: messages
+assessed, alerts by urgency, how many were texted, cancelled, seen, done or
+expired, and how many messages were declined and why. Reasons are fixed
+categories (`no_request`, `unsupported_evidence`, `not_urgent`,
+`deadline_passed`, `muted_sender`), never model prose. Alert columns count alerts
+created that day with their current state. A message assessed twice counts on the
+later day. Assessments made before this was recorded show as having no recorded
+outcome. Output has counts only: no text, senders or message IDs.
 
 ## Controls and recovery
 

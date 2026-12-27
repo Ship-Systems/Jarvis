@@ -8,12 +8,13 @@
 //! existing schedule and the opted-in owner-text destination already deliver.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use augmentagent_store::{
     owner_alert_gate::person_is_priority, owner_alerts::NewDmAlert, surface::SurfacePlatform,
-    Store, StoreResult,
+    Email, Store, StoreResult,
 };
-use augmentagent_wiki::IdentityIndex;
+use augmentagent_wiki::{IdentityIndex, WikiLayout};
 
 pub const POLICY_ENV: &str = "AUGMENTAGENT_ALERT_DM_POLICY";
 
@@ -83,6 +84,9 @@ pub struct DmEvent<'a> {
     pub platform: &'a str,
     pub conversation_id: &'a str,
     pub handle: &'a str,
+    /// Which wiki identity `handle` is: the platform itself, except where one
+    /// channel carries several networks.
+    pub identity_platform: &'a str,
     /// Concise sender label for the alert, when the channel knows a name.
     pub display_name: &'a str,
     pub source_url: &'a str,
@@ -96,7 +100,7 @@ pub struct DmEvent<'a> {
 impl<'a> DmEvent<'a> {
     /// An inbound 1:1 DM from a human: the only shape that can ever qualify.
     pub fn inbound_dm(platform: &'a str, conversation_id: &'a str, handle: &'a str, source_url: &'a str) -> Self {
-        Self { platform, conversation_id, handle, display_name: handle, source_url, inbound: true,
+        Self { platform, conversation_id, handle, identity_platform: platform, display_name: handle, source_url, inbound: true,
             direct_message: true, from_self: false, from_bot: false, prior_inbound: false }
     }
 }
@@ -118,7 +122,7 @@ pub fn evaluate(
     let mode = policy.mode(event.platform);
     let allow_first_contact = matches!(mode, DmAlertMode::FirstContact | DmAlertMode::All);
     let resolvable = matches!(mode, DmAlertMode::Priority | DmAlertMode::All);
-    let person = index.lookup(event.platform, event.handle).filter(|_| resolvable);
+    let person = index.lookup(event.identity_platform, event.handle).filter(|_| resolvable);
     let allow_priority = match person {
         Some(p) => person_is_priority(&store.owner_alert_priorities()?, &p.slug, &p.identities.email),
         None => false,
@@ -196,4 +200,74 @@ fn thread_has_history(store: &Store, platform: &str, thread_id: &str) -> bool {
         .with_conn(|c| c.query_row(sql, [platform, thread_id], |r| r.get(0)))
         .inspect_err(|e| tracing::warn!(platform, error = %e, "DM history lookup failed"))
         .unwrap_or(true)
+}
+
+/// [`evaluate_inbound`] for a channel that keeps each DM as an [`Email`] in a
+/// thread named after its conversation (#2423). `email.from` ends in
+/// `<…:handle>`; `identity_platform` says which wiki identity that handle is.
+/// The verdict is the same before or after the message is stored: only a
+/// message in the thread older than this one makes it an existing contact.
+pub fn evaluate_stored(
+    store: &Store, email: &Email, identity_platform: &str, source_url: &str, wiki_root: Option<&Path>,
+) -> Option<String> {
+    let platform = email.platform.as_str();
+    if DmAlertPolicy::from_env().mode(platform) == DmAlertMode::Off {
+        return None;
+    }
+    let index = match wiki_root.map(|root| IdentityIndex::build(&WikiLayout::new(root.to_path_buf()))) {
+        None => None,
+        Some(Ok(index)) => Some(index),
+        Some(Err(error)) => {
+            // Never call a known person a stranger.
+            tracing::warn!(platform, %error, "wiki index unavailable; skipping DM alert");
+            return None;
+        }
+    };
+    let thread = email.thread_id.as_deref()?;
+    let (name, handle) = match email.from.rsplit_once(" <") {
+        Some((name, tag)) => {
+            let tag = tag.trim_end_matches('>');
+            let rest = tag.strip_prefix(platform).and_then(|rest| rest.strip_prefix(':')).unwrap_or(tag);
+            // A multi-network channel writes `<network>:<handle>`. Elsewhere
+            // the handle is all of it: LinkedIn's are URNs, colons included.
+            let handle = match rest.rsplit_once(':') {
+                Some((_, handle)) if identity_platform != platform => handle,
+                _ => rest,
+            };
+            (name, handle)
+        }
+        None => (email.from.as_str(), email.from.as_str()),
+    };
+    let mut event = DmEvent::inbound_dm(platform, thread, handle, source_url);
+    event.identity_platform = identity_platform;
+    event.display_name = name;
+    event.prior_inbound = has_older_message(store, email, thread);
+    evaluate_inbound(store, event, None, index.as_ref())
+}
+
+/// A missing time or a failed lookup counts as history, as in
+/// [`thread_has_history`].
+fn has_older_message(store: &Store, email: &Email, thread: &str) -> bool {
+    use augmentagent_store::conversation_context::conversation_timestamp_ms;
+    let at = |raw: &str| conversation_timestamp_ms(&email.platform, raw);
+    let sql = "SELECT receivedAt FROM emails WHERE platform=?1 AND threadId=?2 AND messageId<>?3
+        ORDER BY receivedAt LIMIT 200";
+    let others = store.with_conn(|c| {
+        let mut q = c.prepare(sql)?;
+        let rows = q.query_map([email.platform.as_str(), thread, &email.message_id], |r| r.get::<_, Option<String>>(0))?;
+        rows.collect::<augmentagent_store::rusqlite::Result<Vec<_>>>()
+    });
+    match others {
+        Ok(others) => {
+            let this = at(&email.date);
+            others.iter().any(|other| match (other.as_deref().and_then(at), this) {
+                (Some(other), Some(this)) => other < this,
+                _ => true,
+            })
+        }
+        Err(error) => {
+            tracing::warn!(platform = %email.platform, %error, "DM history lookup failed");
+            true
+        }
+    }
 }

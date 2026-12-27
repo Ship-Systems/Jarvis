@@ -550,6 +550,8 @@ aa-gh issue view <number> --repo nolanmak/MyAgentAssistant
 
 Summarize title, state, and the latest activity in your reply.
 
+**Also file defects you notice yourself**, in the same turn, without being asked: a warning, error or wrong output from AugmentAgent's own software that you can describe as a software defect. Same dedupe and public-data rules; give the URL with your answer. **Do not file your own mistakes**: a check that caught your bad path, draft or command worked correctly.
+
 ### What counts as "file-worthy"
 
 - Bug reports about AugmentAgent's own behavior (Discord, email triage, wiki, dashboard).

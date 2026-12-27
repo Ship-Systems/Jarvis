@@ -45,6 +45,7 @@ use augmentagent_channel_core::prompt::{
     code_mode_system, code_mode_user_message, draft_user_message, triage_user_message,
 };
 use augmentagent_channel_core::reasoner::{draft_opts, triage_opts};
+use augmentagent_channel_email::dm_assessment;
 use augmentagent_channel_core::trigger::{InboundSource, Trigger, WorkItem};
 use augmentagent_channel_core::Reasoner;
 use augmentagent_store::{
@@ -394,6 +395,7 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
         // already run, and nothing durable has happened to this message yet.
         self.evaluate_dm_alert(&msg);
 
+        let personal = msg.chat.is_personal();
         let mut email = msg.into_email(&self.config.phone);
         email.body = body;
         self.store.upsert_email(&email)?;
@@ -419,7 +421,11 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
 
         // --- TRIAGE ---
         let triage = triage_opts(self.config.wiki_root.clone());
-        let triage_prompt = triage_user_message(&email, "", "");
+        let mut triage_prompt = triage_user_message(&email, "", "");
+        let wiki = self.config.wiki_root.as_deref();
+        if personal {
+            triage_prompt.push_str(&dm_assessment::prompt_context(&self.store, &email, wiki));
+        }
         let raw = self.reasoner.call(&triage, &triage_prompt).await?;
         let decision = match parse_decision(&raw) {
             Ok(d) => d,
@@ -437,6 +443,9 @@ impl<R: Reasoner + 'static> WhatsappChannel<R> {
                 return Err(e.into());
             }
         };
+        if personal {
+            dm_assessment::assess(&self.store, &email, &raw, wiki);
+        }
 
         match decision.decision {
             DecisionKind::Skip => {

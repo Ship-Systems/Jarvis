@@ -39,6 +39,8 @@
 //! being probed fail-closed (#664).
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -57,7 +59,7 @@ pub fn gemini_bin() -> String {
 pub struct GeminiCliReasoner {
     bin: String,
     /// #898 — shared cap on concurrent CLI children.
-    gate: std::sync::Arc<crate::cli_gate::CliGate>,
+    gate: Arc<crate::cli_gate::CliGate>,
 }
 
 impl Default for GeminiCliReasoner {
@@ -85,7 +87,13 @@ impl GeminiCliReasoner {
         let caller = caller_tag(opts);
         let acquire = self.gate.acquire_timed("gemini", &caller, dur);
         let _permit = acquire.await.map_err(ReasonerError::from)?;
-        match tokio::time::timeout(dur, self.call_once(opts, user_message)).await {
+        let clean = Arc::new(AtomicBool::new(true));
+        let outcome = tokio::time::timeout(dur, self.call_once(opts, user_message, clean.clone())).await;
+        // A process that may still be running must not race a second provider.
+        if !clean.load(Ordering::SeqCst) {
+            return Err(ReasonerError::CleanupUncertain { provider: "gemini".into() }.into());
+        }
+        match outcome {
             // Post-classify untyped failures (stdin EPIPE, read/wait IO) as
             // provider-side Unavailable (#655 review) so they fail over
             // instead of aborting the whole chain.
@@ -103,7 +111,12 @@ impl GeminiCliReasoner {
         }
     }
 
-    async fn call_once(&self, opts: &ReasonerOpts, user_message: &str) -> anyhow::Result<String> {
+    async fn call_once(
+        &self,
+        opts: &ReasonerOpts,
+        user_message: &str,
+        clean: Arc<AtomicBool>,
+    ) -> anyhow::Result<String> {
         let model = model_for(ProviderKind::Gemini, tier_of(opts));
 
         // `IMAGE:` markers can't be viewed here (json headless mode, file
@@ -179,8 +192,7 @@ impl GeminiCliReasoner {
             .current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
 
         // Clean env + JIT key (#128 posture). HOME stays: the CLI keeps
         // caches under ~/.gemini. NB the CLI auto-loads .env files from the
@@ -200,8 +212,24 @@ impl GeminiCliReasoner {
         // the full-agentic ask preset's sub-CLI secrets, and no preset
         // eligible to route here needs any of it.
 
-        let mut child = cmd.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+        let launch_audit = opts.audit_logger.clone().or_else(crate::reasoner::default_audit_logger);
+        crate::run_resources::check_requirement("gemini", launch_audit.as_ref())?;
+        let run_policy =
+            crate::run_resources::declared_policy_for(crate::run_resources::run_kind_for(opts))?;
+        // #2675 — like claude and codex: the supervisor owns the CLI's process
+        // group and reaps every descendant however this call ends.
+        let (mut child, process_group) = crate::process_tree::spawn_admitted_with_policy(
+            &cmd,
+            true,
+            clean,
+            opts.handoff_path.as_deref(),
+            false,
+            run_policy.as_ref(),
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                anyhow::Error::new(ReasonerError::CleanupUncertain { provider: "gemini".into() })
+            } else if e.kind() == std::io::ErrorKind::NotFound {
                 anyhow::Error::new(ReasonerError::Local {
                     message: format!("gemini: binary {:?} not found on PATH", self.bin),
                 })
@@ -212,6 +240,8 @@ impl GeminiCliReasoner {
                 })
             }
         })?;
+
+        process_group.admit_model("gemini", launch_audit.as_ref()).await?;
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(user_message.as_bytes()).await?;
@@ -351,6 +381,7 @@ mod tests {
             session_id: None,
             handoff_path: None,
             full_mode: false,
+            caller: None,
         }
     }
 
@@ -420,6 +451,50 @@ echo '{{"response":"a fine summary","stats":{{}}}}'
                 "gemini must spawn with `-m {want}`, got {argv:?}"
             );
         }
+    }
+
+    /// #2675 — a helper the CLI left in the background: writes `marker` after
+    /// `delay` seconds unless something reaps it first.
+    fn leaves_a_helper(dir: &tempfile::TempDir, delay: &str, then: &str) -> (GeminiCliReasoner, std::path::PathBuf) {
+        let marker = dir.path().join("escaped.txt");
+        let body = format!(
+            "(sleep {delay}; printf escaped > '{}') >/dev/null 2>&1 </dev/null &\n{then}\n",
+            marker.display()
+        );
+        let bin = stub(dir, "fake-gemini-helper", &body);
+        (GeminiCliReasoner { bin, gate: crate::cli_gate::CliGate::global() }, marker)
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_reaps_backgrounded_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, marker) = leaves_a_helper(&dir, "3", "exec sleep 600");
+        let call = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            r.call(&opts(vec![]), "hi").await
+        });
+        assert!(call.await.is_err(), "the stub never answers");
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "a helper outlived the cancelled call");
+    }
+
+    #[tokio::test]
+    async fn successful_call_reaps_detached_background_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, marker) =
+            leaves_a_helper(&dir, "2", "cat >/dev/null\necho '{\"response\":\"ok\"}'");
+        assert_eq!(r.call(&opts(vec![]), "hi").await.unwrap(), "ok");
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "a helper outlived the finished call");
+    }
+
+    #[tokio::test]
+    async fn a_missing_binary_is_a_local_failure() {
+        let r = GeminiCliReasoner {
+            bin: "/nonexistent/gemini-cli".into(),
+            gate: crate::cli_gate::CliGate::global(),
+        };
+        let err = r.call(&opts(vec![]), "hi").await.unwrap_err();
+        assert!(matches!(ReasonerError::find_in(&err), Some(ReasonerError::Local { .. })), "{err:#}");
     }
 
     #[tokio::test]

@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use augmentagent_approval_discord::ApprovalBroker;
+use augmentagent_channel_core::images::PromptImages;
 use augmentagent_channel_core::decision::{parse as parse_decision, DecisionKind};
 use augmentagent_channel_core::ingest::{spawn_ingest, IngestTrigger};
 use augmentagent_channel_core::prompt::{draft_user_message, triage_user_message};
@@ -345,10 +346,9 @@ impl<R: Reasoner + 'static> TelegramBotChannel<R> {
             }
         };
 
-        let body = msg.body_text();
-        if body.is_empty() && msg.voice.is_none() {
-            // Pure-media (no text, no caption, not a voice memo) — nothing
-            // useful to feed the reasoner. Skip without an error.
+        if msg.body_with_media().is_empty() && msg.voice.is_none() {
+            // Other media with no text or caption — nothing useful to feed
+            // the reasoner. Skip without an error.
             return Ok(());
         }
 
@@ -379,14 +379,17 @@ impl<R: Reasoner + 'static> TelegramBotChannel<R> {
 
     async fn handle_priority(
         &self,
-        _handle: &BotHandle,
-        _msg: &Message,
+        handle: &BotHandle,
+        msg: &Message,
         email: Email,
         outcome: &mut PollOutcome,
     ) -> anyhow::Result<()> {
         let wiki_hint = self.wiki_hint_for_sender(&email);
         let triage = triage_opts(self.config.wiki_root.clone());
-        let triage_prompt = triage_user_message(&email, &wiki_hint, "");
+        // Kept until the draft is done: dropping it deletes the files.
+        let images = photo(handle, msg).await;
+        let mut triage_prompt = triage_user_message(&email, &wiki_hint, "");
+        triage_prompt.push_str(&images.prompt_lines());
         let raw = self.reasoner.call(&triage, &triage_prompt).await?;
         let decision = match parse_decision(&raw) {
             Ok(d) => d,
@@ -464,7 +467,8 @@ impl<R: Reasoner + 'static> TelegramBotChannel<R> {
                     "Draft a response using relevant conversation and cross-platform evidence.",
                     self.config.wiki_root.as_deref(),
                 ).await?;
-                let draft_prompt = draft_user_message(&email, &shared_draft_context.prompt(), "", "", "", "");
+                let mut draft_prompt = draft_user_message(&email, &shared_draft_context.prompt(), "", "", "", "");
+                draft_prompt.push_str(&images.prompt_lines());
                 let drafted = match self.reasoner.call(&draft, &draft_prompt).await {
                     Ok(s) => s.trim().to_string(),
                     Err(e) => {
@@ -732,7 +736,7 @@ pub fn message_to_email(
         thread_id: Some(msg.chat.id.to_string()),
         from,
         subject: String::new(),
-        body: msg.body_text().to_string(),
+        body: msg.body_with_media(),
         date: msg.date.to_string(),
         account_entity_id: Some(format!(
             "{ACCOUNT_ENTITY_ID_PREFIX}:bot:{}",
@@ -741,6 +745,27 @@ pub fn message_to_email(
         platform: PLATFORM.to_string(),
         kind: kind.to_string(),
     }
+}
+
+/// The message's photo, for the triage and draft prompts (#2332), in the
+/// largest size within the prompt limit. Best effort: without it the models
+/// still see the `[photo]` marker, and a draft never waits on a failure.
+async fn photo(handle: &BotHandle, msg: &Message) -> PromptImages {
+    let mut images = PromptImages::default();
+    let fits = |size: &&crate::types::PhotoSize| size.file_size.is_none_or(|n| n <= PromptImages::MAX_BYTES as i64);
+    let Some(size) = msg.photo.iter().rev().find(fits) else {
+        return images;
+    };
+    let fetched = async {
+        let path = handle.client.get_file(&size.file_id).await?.file_path.unwrap_or_default();
+        handle.client.download_file(&path, PromptImages::MAX_BYTES).await
+    };
+    match fetched.await {
+        Ok(bytes) if images.push_bytes("jpg", &bytes) => {}
+        Ok(_) => debug!(message_id = msg.message_id, "telegram photo not usable"),
+        Err(e) => debug!(message_id = msg.message_id, "telegram photo not fetched: {e}"),
+    }
+    images
 }
 
 /// Synthesize a Priority subscription on the fly for the bot owner's DM.
@@ -870,6 +895,7 @@ mod tests {
             text: Some(text.into()),
             caption: None,
             voice: None,
+            photo: vec![],
             reply_to_message_id: None,
             reply_to_message: None,
         }
@@ -1207,5 +1233,67 @@ mod tests {
         ch.handle_priority(&h, &m, e, &mut out).await.unwrap();
         assert_eq!(out.priority_flagged, 1);
         assert_eq!(*counting.flags.lock().unwrap(), 1);
+    }
+
+    /// Records each prompt, and the bytes of any image it points at.
+    struct Looking(std::sync::Mutex<Vec<(String, Vec<u8>)>>, &'static str);
+    #[async_trait::async_trait]
+    impl Reasoner for Looking {
+        async fn call(&self, opts: &ReasonerOpts, prompt: &str) -> anyhow::Result<String> {
+            if opts.system_prompt.starts_with("You select evidence for a messaging draft") {
+                return Ok(r#"{"action":"ready","facts":[],"gaps":[]}"#.into());
+            }
+            let image = prompt.lines().find_map(|line| line.strip_prefix("IMAGE: ")).map(|path| std::fs::read(path.trim()).unwrap());
+            let first = { let mut seen = self.0.lock().unwrap(); seen.push((prompt.to_string(), image.unwrap_or_default())); seen.len() == 1 };
+            Ok(if first { self.1.into() } else { "Looks great.".into() })
+        }
+    }
+
+    /// #2332: triage and the draft both see the photo; without the download
+    /// the message is still handled, with a marker instead of the picture.
+    #[tokio::test]
+    async fn a_photo_reaches_triage_and_the_draft_or_leaves_a_marker() {
+        let mut server = mockito::Server::new_async().await;
+        let file = server.mock("POST", "/bot123:ABC/getFile")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({"file_id":"medium"})))
+            .with_body(r#"{"ok":true,"result":{"file_id":"medium","file_path":"photos/file_1.jpg"}}"#)
+            .create_async().await;
+        let download = server.mock("GET", "/file/bot123:ABC/photos/file_1.jpg").with_body("JPEGBYTES").create_async().await;
+        let mut handle = handle();
+        handle.client = Arc::new(TelegramBotClient::with_base_url("123:ABC", server.url()).unwrap());
+        let size = |id: &str, bytes: i64| crate::types::PhotoSize { file_id: id.into(), width: 1, height: 1, file_size: Some(bytes) };
+        let run = |handle: BotHandle, message_id: i64, caption: Option<&str>| {
+            let caption = caption.map(str::to_string);
+            async move {
+                let (store, _f) = tmp_store();
+                let reasoner = Arc::new(Looking(Default::default(), r#"{"decision":"reply","reason":"r"}"#));
+                let ch = build_channel(Arc::clone(&store), Arc::clone(&reasoner), Arc::new(CountingBroker::default()));
+                let mut msg = sample_msg(message_id, 12345, "");
+                msg.text = None;
+                msg.caption = caption;
+                // The largest rendition is over the prompt limit.
+                msg.photo = vec![size("small", 10), size("medium", 1000), size("large", 9 * 1024 * 1024)];
+                let mut out = PollOutcome::default();
+                ch.dispatch_message(&handle, &msg, &HashMap::new(), &mut out).await.unwrap();
+                assert_eq!(out.priority_awaiting_approval, 1);
+                let seen = reasoner.0.lock().unwrap().clone();
+                assert_eq!(seen.len(), 2, "triage, then the draft");
+                seen
+            }
+        };
+        let client = Arc::clone(&handle.client);
+        for (prompt, image) in run(handle, 1, Some("the new kitchen")).await {
+            assert!(prompt.contains("the new kitchen\n[photo]"), "{prompt}");
+            assert_eq!(image, b"JPEGBYTES");
+            let path = prompt.lines().find_map(|line| line.strip_prefix("IMAGE: ")).unwrap().trim().to_string();
+            assert!(!std::path::Path::new(&path).exists(), "the file is removed afterwards");
+        }
+        file.assert_async().await;
+        download.remove_async().await;
+        let mut handle = super::tests::handle();
+        handle.client = client;
+        for (prompt, image) in run(handle, 2, None).await {
+            assert!(prompt.contains("[photo]") && !prompt.contains("IMAGE: ") && image.is_empty(), "{prompt}");
+        }
     }
 }

@@ -26,6 +26,7 @@ use tracing::{error, warn};
 use augmentagent_channel_core::{InboundSource, WorkItem};
 use augmentagent_store::Store;
 
+use crate::cooldown_log::{is_cooldown, CooldownLog};
 use crate::gmail::GmailApi;
 
 /// Platform discriminator for Gmail rows / work items. Matches
@@ -39,6 +40,7 @@ pub struct GmailInbound<G: GmailApi> {
     pub gmail: Arc<G>,
     /// Per-account fetch cap — same knob as `GmailChannelConfig::per_account_limit`.
     pub per_account_limit: u32,
+    cooldowns: CooldownLog,
 }
 
 impl<G: GmailApi> GmailInbound<G> {
@@ -47,6 +49,7 @@ impl<G: GmailApi> GmailInbound<G> {
             store,
             gmail,
             per_account_limit,
+            cooldowns: CooldownLog::default(),
         }
     }
 }
@@ -107,7 +110,9 @@ impl<G: GmailApi + 'static> InboundSource for GmailInbound<G> {
             ) {
                 warn!(account = %account.entity_id, "set_gmail_account_poll_outcome failed: {e}");
             }
+            self.cooldowns.observe(&account.entity_id, &fetch_result);
             match fetch_result {
+                Err(e) if is_cooldown(&e) => {}
                 Ok(emails) => {
                     for email in &emails {
                         items.push(email_to_work_item(email));
@@ -134,6 +139,7 @@ mod tests {
     struct FakeGmail {
         by_entity: Mutex<std::collections::HashMap<String, Vec<Email>>>,
         fail_entities: Mutex<std::collections::HashSet<String>>,
+        limited_entities: Mutex<std::collections::HashSet<String>>,
     }
 
     impl FakeGmail {
@@ -141,6 +147,7 @@ mod tests {
             Self {
                 by_entity: Mutex::new(std::collections::HashMap::new()),
                 fail_entities: Mutex::new(std::collections::HashSet::new()),
+                limited_entities: Mutex::new(std::collections::HashSet::new()),
             }
         }
     }
@@ -154,6 +161,13 @@ mod tests {
         ) -> Result<Vec<Email>, GmailError> {
             if self.fail_entities.lock().unwrap().contains(entity_id) {
                 return Err(GmailError::Composio { message: "boom".into() });
+            }
+            if self.limited_entities.lock().unwrap().contains(entity_id) {
+                return Err(GmailError::RateLimited {
+                    retry_after_ms: 1,
+                    retry_after: "2026-07-09T20:48:03Z".into(),
+                    log_id: "cached".into(),
+                });
             }
             Ok(self
                 .by_entity
@@ -363,6 +377,47 @@ mod tests {
         let items = inbound.fetch_new().await.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].external_id, "ok");
+    }
+
+    /// Counts tracing events at ERROR and INFO level that mention Gmail.
+    #[derive(Clone, Default)]
+    struct Levels(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl tracing::Subscriber for Levels {
+        fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+            m.target().starts_with("augmentagent_channel_email")
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            self.0.lock().unwrap().push(*e.metadata().level());
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// #416 — two ticks inside one window say so once, and the other account
+    /// keeps being read.
+    #[tokio::test]
+    async fn a_rate_limited_account_logs_once_per_window_and_never_as_an_error() {
+        let (store, _f) = mk_store(&["ent-1", "ent-2"]);
+        let gmail = Arc::new(FakeGmail::new());
+        gmail.limited_entities.lock().unwrap().insert("ent-1".into());
+        gmail.by_entity.lock().unwrap().insert("ent-2".into(), vec![mk_email("ok", "ent-2")]);
+        let inbound = GmailInbound::new(store, Arc::clone(&gmail), 50);
+
+        let levels = Levels::default();
+        let _guard = tracing::subscriber::set_default(levels.clone());
+        for _ in 0..2 {
+            assert_eq!(inbound.fetch_new().await.unwrap().len(), 1);
+        }
+        assert_eq!(*levels.0.lock().unwrap(), [tracing::Level::INFO]);
+        gmail.limited_entities.lock().unwrap().clear();
+        inbound.fetch_new().await.unwrap();
+        assert_eq!(*levels.0.lock().unwrap(), [tracing::Level::INFO, tracing::Level::INFO]);
     }
 
     #[tokio::test]

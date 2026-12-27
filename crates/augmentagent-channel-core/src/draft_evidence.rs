@@ -18,6 +18,7 @@ pub const BUDGET_DEFAULT: std::time::Duration = BUDGET;
 const MAX_CHARS: usize = 64_000;
 const PAGE_CHARS: usize = 8_000;
 const MAX_CALENDAR_EVENTS: usize = 20;
+const MAX_CALENDAR_ERROR: usize = 160;
 const MAX_CALENDAR_WINDOW: ChronoDuration = ChronoDuration::days(14);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,7 +258,11 @@ async fn calendar_events(
                 .collect();
             (json!({"events":events}), citations)
         }
-        Err(_) => (json!({"error":"calendar not available"}), Vec::new()),
+        Err(error) => {
+            let why: String =
+                augmentagent_store::redact::mask(&error.to_string()).chars().take(MAX_CALENDAR_ERROR).collect();
+            (json!({"error":format!("calendar unavailable: {why}")}), Vec::new())
+        }
     }
 }
 
@@ -438,8 +443,10 @@ pub async fn gather_within_with_calendar(
             } => {
                 let (result, citations) =
                     calendar_events(calendar_lookup, &after, &before, &query).await;
-                if result["error"] == "calendar not available" {
-                    out.gaps.push("calendar not available".into());
+                if let Some(error) = result["error"].as_str().filter(|e| {
+                    *e == "calendar not available" || e.starts_with("calendar unavailable: ")
+                }) {
+                    out.gaps.push(error.to_string());
                 }
                 cited.extend(citations);
                 ("calendar_events".to_string(), reason, result)

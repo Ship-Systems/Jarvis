@@ -1,8 +1,16 @@
 # Discord voice implementation record (issue #1220)
 
-Status: in progress. This record distinguishes observed evidence from required live gates.
+Status: retired. [Phone calls](../phone/implementation.md) replaced in-app Discord voice (#1496). The sidecar, its service and its workflow were removed; this record and the probes stay as history.
 
-The current AC01–AC12 coverage and missing proof are tracked in [acceptance-map.md](acceptance-map.md).
+A host that installed the service should remove it:
+
+```sh
+systemctl --user disable --now augmentagent-discord-voice.service
+rm ~/.config/systemd/user/augmentagent-discord-voice.service
+systemctl --user daemon-reload
+```
+
+`AUGMENTAGENT_DISCORD_VOICE_ENABLED=1` no longer starts voice. It still keeps one native agent session per Discord channel, so leave it set on hosts that use that. Slack voice clips and spoken replies are unaffected: they have their own speech code and still read `DEEPGRAM_API_KEY` and `ELEVENLABS_API_KEY`.
 
 ## Baseline at start of issue
 

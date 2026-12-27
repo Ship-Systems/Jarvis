@@ -234,6 +234,15 @@ pub struct Checkpoint {
     pub evidence: Vec<String>,
     pub next: NextAction,
 }
+impl Checkpoint {
+    /// Held by a resume run that stopped early, with its work kept for the
+    /// next one. Every other hold waits for the owner or for evidence.
+    fn resume_parked(&self) -> bool {
+        self.stage == Stage::Held
+            && self.next.reason == "resume_deferred"
+            && self.next.action == "resume_preserved_work"
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Lease {
@@ -1167,10 +1176,10 @@ impl WorkflowStore {
     }
 
     /// Why a productive claim would be refused for something no resume pass
-    /// can provide: an owner pause, or a command workflow that is held, has a
-    /// merge in flight, or sits at checks/merge, where only the owner (an
-    /// `--until pr` milestone) or the merge sweep can act. Mirrors those
-    /// refusals in `claim_inner`. Read-only.
+    /// can provide: an owner pause, or a command workflow that is held (other
+    /// than by an earlier resume, #1896), has a merge in flight, or sits at
+    /// checks/merge, where only the owner (an `--until pr` milestone) or the
+    /// merge sweep can act. Mirrors those refusals in `claim_inner`. Read-only.
     pub(crate) fn productive_wait(&self, workflow: &str) -> Result<Option<&'static str>> {
         let Some(raw) = self.conn.query_row("SELECT checkpoint FROM workflow WHERE id=?1", [workflow],
             |r| r.get::<_, String>(0)).optional()? else { return Ok(None) };
@@ -1189,7 +1198,7 @@ impl WorkflowStore {
             params![workflow, serde_json::to_string(&OperationKind::MergePr)?], |r| r.get(0))?;
         Ok(if pending_merge {
             Some("merge_pending")
-        } else if cp.stage == Stage::Held {
+        } else if cp.stage == Stage::Held && !cp.resume_parked() {
             Some("command_held")
         } else if matches!(cp.stage, Stage::AwaitChecks | Stage::Merge) {
             Some(if until == submission::Milestone::Pr { "pr_milestone_reached" } else { "merge_reconciliation" })
@@ -1282,7 +1291,8 @@ impl WorkflowStore {
                 let until: submission::Milestone = serde_json::from_str(&policy)?;
                 let pending_merge: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM operation o LEFT JOIN merge_allowance_dispatch d ON d.operation=o.id WHERE o.workflow=?1 AND o.kind=?2 AND (o.receipt IS NULL OR d.state='dispatched'))",
                     params![workflow, serde_json::to_string(&OperationKind::MergePr)?], |r| r.get(0))?;
-                if cp.stage == Stage::Held || pending_merge
+                let held = cp.stage == Stage::Held && !(purpose == ClaimPurpose::Productive && cp.resume_parked());
+                if held || pending_merge
                     || (purpose == ClaimPurpose::Productive && matches!(cp.stage, Stage::AwaitChecks | Stage::Merge))
                     || (purpose == ClaimPurpose::MergeReconciliation && !qualification_inspection && until == submission::Milestone::Pr) {
                     return Ok(None);
@@ -2888,6 +2898,34 @@ mod tests {
             assert!(command.claim_productive(&lease.workflow,"command",40,1000).unwrap().is_none(), "command bypassed {stage:?}");
             let after=command.snapshot(&lease.workflow).unwrap().unwrap();
             assert_eq!(after.checkpoint,before.checkpoint);assert_eq!(after.generation,before.generation);
+        }
+    }
+
+    /// #1896: only the park a resume leaves behind may be claimed again; the
+    /// merge sweep still leaves it alone.
+    #[test]
+    fn command_claim_retakes_a_deferred_resume_but_no_other_hold() {
+        for (reason,action,pause,merge,wait) in [
+            ("resume_deferred","resume_preserved_work",false,false,None),
+            ("resume_deferred","resume_preserved_work",true,false,Some("owner_paused")),
+            ("resume_deferred","resume_preserved_work",false,true,Some("merge_pending")),
+            ("resume_deferred","await_owner_approval",false,false,Some("command_held")),
+            ("late-owner-hold","resume_preserved_work",false,false,Some("command_held")),
+        ] {
+            let case=format!("{reason}/{action} pause={pause} merge={merge}");
+            let dir=tempfile::tempdir().unwrap();let path=dir.path().join("state.db");
+            let (mut store,lease)=setup(&path);
+            store.submit_authorized("command","owner",&submission::Request {repository:"owner/repo".into(),target:submission::Target::Issue(1),provider:None,until:submission::Milestone::Merged},21).unwrap();
+            let mut checkpoint=store.snapshot(&lease.workflow).unwrap().unwrap().checkpoint;
+            checkpoint.stage=Stage::Held;
+            checkpoint.next=NextAction {reason:reason.into(),action:action.into(),eligible_at_ms:0};
+            store.checkpoint(&lease,&checkpoint,30).unwrap();
+            if merge {store.begin_operation(&lease,OperationKind::MergePr,&binding(),31).unwrap();}
+            store.release(&lease,32).unwrap();
+            if pause {store.set_owner_pause(&lease.workflow,"github:owner",0,true,33).unwrap();}
+            assert_eq!(store.productive_wait(&lease.workflow).unwrap(),wait,"{case}");
+            assert!(store.claim_reconciliation(&lease.workflow,"sweep",40,1000).unwrap().is_none(),"sweep took {case}");
+            assert_eq!(store.claim_productive(&lease.workflow,"resume",40,1000).unwrap().is_some(),wait.is_none(),"{case}");
         }
     }
 

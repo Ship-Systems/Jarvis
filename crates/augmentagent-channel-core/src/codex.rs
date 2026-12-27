@@ -481,7 +481,7 @@ impl CodexCliReasoner {
         let call_started = std::time::Instant::now();
         let mut unfinished = crate::token_usage::UnfinishedCallGuard::new(
             self.usage_log.clone(),self.kind,model.as_str(),capability,call_started,
-        );
+        ).with_caller(opts.caller.as_deref());
         let mut observed_usage: Option<crate::token_usage::TokenUsage> = None;
         while let Some(line) = lines.next_line().await? {
             let line = line.trim();
@@ -571,7 +571,7 @@ impl CodexCliReasoner {
                 capability,
                 usage,
                 call_started,
-            ));
+            ).with_caller(opts.caller.as_deref()));
         }
 
         let status = child.wait().await?;
@@ -684,6 +684,7 @@ mod tests {
             session_id: None,
             handoff_path: None,
             full_mode: false,
+            caller: None,
         }
     }
 

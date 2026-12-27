@@ -409,7 +409,7 @@ pub(crate) fn run_outbox(store: &Store, op: &OutboxOp) -> anyhow::Result<()> {
         }
         OutboxOp::Health => {
             let now = chrono::Utc::now().timestamp_millis();
-            let health = store.owner_text_health(now, 120_000)?;
+            let health = store.owner_text_health(now, augmentagent_store::owner_alerts::OWNER_TEXT_TIMEOUT_MS)?;
             let threshold = std::env::var("AUGMENTAGENT_ALERT_STARVED_MIN_TRIAGED")
                 .ok()
                 .and_then(|value| value.parse::<i64>().ok())
@@ -601,7 +601,7 @@ pub(crate) async fn notify_outbox_failures(
 ) -> anyhow::Result<usize> {
     let mut posted = 0;
     let now = chrono::Utc::now().timestamp_millis();
-    let health = store.owner_text_health(now, 120_000)?;
+    let health = store.owner_text_health(now, augmentagent_store::owner_alerts::OWNER_TEXT_TIMEOUT_MS)?;
     if health.enabled && !health.healthy && store.claim_owner_text_health_notice(now, 600_000)? {
         broker.post_digest("Owner text delivery degraded", &format!(
             "{}. Discord alert reminders remain active. Last confirmed send: {}.",

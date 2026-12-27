@@ -143,6 +143,10 @@ pub struct UsageRecord {
     /// absent on completed calls, so their rows keep the old shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// The call site (`ReasonerOpts::caller`, #1003); absent on older rows
+    /// and unlabelled calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 impl UsageRecord {
@@ -164,7 +168,13 @@ impl UsageRecord {
             usage,
             duration_ms: started.elapsed().as_millis() as u64,
             outcome: None,
+            caller: None,
         }
+    }
+
+    pub fn with_caller(mut self, caller: Option<&str>) -> Self {
+        self.caller = caller.map(str::to_string);
+        self
     }
 
     pub fn day(&self) -> &str {
@@ -295,6 +305,7 @@ pub struct UnfinishedCallGuard {
     started: std::time::Instant,
     armed: bool,
     observed_usage: Option<TokenUsage>,
+    caller: Option<String>,
 }
 
 impl UnfinishedCallGuard {
@@ -305,7 +316,12 @@ impl UnfinishedCallGuard {
         class: crate::providers::CapabilityClass,
         started: std::time::Instant,
     ) -> Self {
-        Self { logger, provider, model: model.into(), class, started, armed: true, observed_usage: None }
+        Self { logger, provider, model: model.into(), class, started, armed: true, observed_usage: None, caller: None }
+    }
+
+    pub fn with_caller(mut self, caller: Option<&str>) -> Self {
+        self.caller = caller.map(str::to_string);
+        self
     }
 
     /// Retain the latest cumulative report if execution later yields or aborts.
@@ -330,7 +346,8 @@ impl Drop for UnfinishedCallGuard {
             self.class,
             self.observed_usage.unwrap_or_default(),
             self.started,
-        );
+        )
+        .with_caller(self.caller.as_deref());
         record.outcome = Some("unfinished".into());
         self.logger.append(&record);
     }
@@ -346,6 +363,16 @@ pub struct DayTotals {
     pub by_model: Vec<(String, u64, u64)>,
     /// Per-provider calls and usage, biggest total first (#1047).
     pub by_provider: Vec<ProviderTotals>,
+    /// Per call site, biggest total first (#1003).
+    pub by_caller: Vec<CallerTotals>,
+}
+
+/// One call site's share of a day. `-` is every call without a label.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CallerTotals {
+    pub caller: String,
+    pub calls: u64,
+    pub total: u64,
 }
 
 /// One provider's share of a day (#1047). A struct rather than a tuple so
@@ -357,13 +384,14 @@ pub struct ProviderTotals {
     pub usage: TokenUsage,
 }
 
-/// `(calls, totals, per-model (calls, tokens), per-provider (calls, usage))`
-/// while accumulating one day.
+/// `(calls, totals, per-model (calls, tokens), per-provider (calls, usage),
+/// per-caller (calls, tokens))` while accumulating one day.
 type DayAccumulator = (
     u64,
     TokenUsage,
     std::collections::BTreeMap<String, (u64, u64)>,
     std::collections::BTreeMap<String, (u64, TokenUsage)>,
+    std::collections::BTreeMap<String, (u64, u64)>,
 );
 
 /// Roll NDJSON records up per day, newest day last. Unparsable lines are
@@ -393,9 +421,17 @@ pub fn rollup(ndjson: &str) -> Vec<DayTotals> {
         let p = entry.3.entry(rec.provider.clone()).or_default();
         p.0 += 1;
         p.1.add(&rec.usage);
+        let c = entry.4.entry(rec.caller.unwrap_or_else(|| "-".into())).or_default();
+        c.0 += 1;
+        c.1 += rec.usage.total();
     }
     days.into_iter()
-        .map(|(day, (calls, usage, models, providers))| {
+        .map(|(day, (calls, usage, models, providers, callers))| {
+            let mut by_caller: Vec<CallerTotals> = callers
+                .into_iter()
+                .map(|(caller, (calls, total))| CallerTotals { caller, calls, total })
+                .collect();
+            by_caller.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.caller.cmp(&b.caller)));
             let mut by_model: Vec<(String, u64, u64)> = models
                 .into_iter()
                 .map(|(m, (c, t))| (m, c, t))
@@ -408,6 +444,7 @@ pub fn rollup(ndjson: &str) -> Vec<DayTotals> {
                 usage,
                 by_model,
                 by_provider: rank_providers(providers),
+                by_caller,
             }
         })
         .collect()
@@ -449,6 +486,12 @@ pub fn format_report(days: &[DayTotals]) -> String {
             d.usage.cache_read,
             d.usage.total()
         ));
+        // A day of unlabelled rows only (before #1003) has nothing to split.
+        if d.by_caller.iter().any(|c| c.caller != "-") {
+            for c in &d.by_caller {
+                s.push_str(&format!("  {:<28} {:>4} calls  {:>10} tokens\n", c.caller, c.calls, c.total));
+            }
+        }
         grand.add(&d.usage);
         calls += d.calls;
     }
@@ -553,6 +596,7 @@ mod tests {
             },
             duration_ms: 1234,
             outcome: None,
+            caller: None,
         })
         .unwrap()
     }
@@ -641,6 +685,50 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&rec(ts, model, input, output)).unwrap();
         v["provider"] = serde_json::json!(provider);
         v.to_string()
+    }
+
+    fn rec_by(caller: Option<&str>, input: u64) -> String {
+        let rec: UsageRecord = serde_json::from_str(&rec("2026-09-14T01:00:00Z", "m", input, 0)).unwrap();
+        serde_json::to_string(&rec.with_caller(caller)).unwrap()
+    }
+
+    #[test]
+    fn rollup_groups_by_caller() {
+        let days = rollup(&[rec_by(Some("triage"), 10), rec_by(None, 15), rec_by(Some("triage"), 20)].join("\n"));
+        let row = |caller: &str, calls, total| CallerTotals { caller: caller.into(), calls, total };
+        assert_eq!(days[0].by_caller, [row("triage", 2, 30), row("-", 1, 15)]);
+        let report = format_report(&days);
+        let line = |caller: &str| report.lines().position(|l| l.trim_start().starts_with(caller)).unwrap();
+        assert!(line("2026-09-14") < line("triage") && line("triage") < line("- "), "{report}");
+    }
+
+    #[test]
+    fn record_without_caller_still_parses() {
+        let old = r#"{"ts":"2026-09-15T01:00:00Z","provider":"claude","model":"m","class":"TextOnly","input":10,"output":5,"cache_creation":0,"cache_read":7,"duration_ms":3}"#;
+        let rec: UsageRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(rec.caller, None);
+        assert!(!serde_json::to_string(&rec).unwrap().contains("caller"));
+        let days = rollup(old);
+        assert_eq!((days[0].calls, days[0].by_caller[0].caller.as_str()), (1, "-"));
+        assert!(!format_report(&days).contains("  -"), "nothing to split before callers were logged");
+    }
+
+    #[test]
+    fn an_unfinished_call_keeps_its_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        drop(
+            UnfinishedCallGuard::new(
+                Arc::new(UsageLogger::new(path.clone())),
+                crate::providers::ProviderKind::Codex,
+                "m",
+                crate::providers::CapabilityClass::TextOnly,
+                std::time::Instant::now(),
+            )
+            .with_caller(Some("ingest")),
+        );
+        let rec: UsageRecord = serde_json::from_str(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        assert_eq!((rec.caller.as_deref(), rec.outcome.as_deref()), (Some("ingest"), Some("unfinished")));
     }
 
     /// #1047 C1 — the report splits usage by provider, so calls the fallback
