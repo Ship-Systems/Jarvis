@@ -2991,6 +2991,7 @@ impl Store {
         crate::draft_context_receipts::migrate(conn)?;
         crate::owner_alerts::migrate(conn)?;
         crate::alert_schedule::migrate(conn)?;
+        crate::calendar_invitations::migrate(conn)?;
         crate::slack_contact::migrate(conn)?;
         crate::address_book::migrate(conn)?;
         // #1296 — one record per Slack message across live/poll/catch-up.

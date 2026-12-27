@@ -19,6 +19,7 @@ pub mod guest;
 pub mod recurrence;
 pub mod repeat;
 pub mod reschedule;
+pub mod invitations;
 pub mod rsvp;
 pub mod trigger;
 pub mod types;

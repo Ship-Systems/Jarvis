@@ -144,12 +144,16 @@ leaves out anything already offered, surfaced or marked done.
    only after its due date has had the same two-day grace as other candidates.
    It remains open until it is explicitly marked done with `heartbeat done`;
    later message text is never guessed to be follow-through.
-4. **Snoozed items** whose snooze ran out come back on their own, ahead of
+4. **Unanswered invitations** (up to 10). Calendar invitations you have
+   neither accepted nor declined, first seen at least two days ago, for a
+   meeting in the next 14 days. A repeating meeting counts once, and private
+   events are left out. The calendar poller refreshes the list every six hours,
+   for the accounts it polls, and drops an invitation once you answer.
+5. **Snoozed items** whose snooze ran out come back on their own, ahead of
    new candidates, without a model call.
 
-Not built yet (seams, each with a follow-up issue): calendar invites never
-answered, relationship gaps with people marked important, and money (unpaid
-invoices, failed payments).
+Not built yet (seams, each with a follow-up issue): relationship gaps with
+people marked important, and money (unpaid invoices, failed payments).
 
 ## What one sweep does
 

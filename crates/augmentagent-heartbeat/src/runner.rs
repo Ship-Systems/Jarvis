@@ -478,6 +478,7 @@ impl<R: Reasoner + ?Sized + 'static> HeartbeatRunner<R> {
         let mut candidates = sweep::unanswered(&self.store, self.replies.as_ref(), window);
         candidates.extend(sweep::automated(&self.store, window));
         candidates.extend(sweep::promises(&self.store, window));
+        candidates.extend(sweep::invitations(&self.store, window));
         if self.config.relationship_gaps_enabled {
             if let Ok(contacts) = important_contacts(
                 &self.wiki_root,

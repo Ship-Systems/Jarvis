@@ -190,6 +190,14 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
         let time_max = now + chrono::Duration::hours(HOT_LOOKAHEAD_HOURS);
 
         for account in accounts {
+            // #2292 — for the heartbeat sweep; never holds up the poll.
+            if !self.config.dry_run {
+                if let Err(e) = crate::invitations::check(
+                    &self.store, self.gcal.as_ref(), &account.entity_id, &self.config.calendar_id, now,
+                ).await {
+                    debug!(account = %account.entity_id, "invitation check failed: {e:#}");
+                }
+            }
             match self
                 .gcal
                 .list_events(
@@ -780,6 +788,37 @@ mod tests {
         let outcome2 = ch2.poll_once().await.unwrap();
         assert_eq!(outcome2.events_seen, 1);
         assert_eq!(outcome2.new_events, 0);
+    }
+
+    /// #2292 — the poll records what is unanswered, rarely, and drops an
+    /// invitation once it is answered.
+    #[tokio::test]
+    async fn poll_records_unanswered_invitations_a_few_times_a_day() {
+        let (store, _f) = tmp_store();
+        let open = |store: &Store| store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM calendar_invitations", [], |r| r.get::<_, i64>(0)))
+            .unwrap();
+        let start = Utc::now() + chrono::Duration::hours(5);
+        let mut event = event_at("invite", start, start + chrono::Duration::hours(1));
+        let respond = |event: &mut CalendarEvent, status: &str| {
+            event.attendees.as_mut().unwrap().iter_mut().find(|a| a.self_ == Some(true)).unwrap().response_status = Some(status.into());
+        };
+        respond(&mut event, "needsAction");
+        let poll = |event: &CalendarEvent| {
+            let ch = CalendarChannel::new(store.clone(), Arc::new(StubApi { events: vec![event.clone()] }), Arc::new(StubReasoner), alert_config());
+            async move { ch.poll_once().await.unwrap() }
+        };
+        poll(&event).await;
+        assert_eq!(open(&store), 1);
+        respond(&mut event, "accepted");
+        poll(&event).await;
+        assert_eq!(open(&store), 1, "checked again too soon");
+        store.with_conn(|c| c.execute("UPDATE calendar_invitation_checks SET checked_at_ms=0", [])).unwrap();
+        let failing = CalendarChannel::new(store.clone(), Arc::new(ForbiddenApi), Arc::new(StubReasoner), alert_config());
+        failing.poll_once().await.unwrap();
+        assert_eq!(open(&store), 1, "a failed listing proves nothing");
+        poll(&event).await;
+        assert_eq!(open(&store), 0);
     }
 
     #[tokio::test]
