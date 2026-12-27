@@ -268,6 +268,8 @@ mod repo_docs;
 mod wiki_attach;
 mod wiki_reviews;
 mod finance;
+mod finance_link_tool;
+mod finance_links;
 mod text_command;
 mod handoff_prune;
 mod heartbeat_cmd;
@@ -996,6 +998,12 @@ enum Cmd {
     /// Internal owner-authorized MCP server for Composio hosted consent links.
     #[command(hide = true)]
     ComposioAuthTool,
+    /// Internal MCP server that files a bank-link request for the owner.
+    #[command(hide = true)]
+    FinanceLinkTool {
+        #[arg(long)]
+        environment: String,
+    },
     /// Internal conversation-bound MCP server for Discord speech.
     #[command(hide = true)]
     VoiceTool,
@@ -4010,6 +4018,9 @@ async fn main() -> Result<()> {
     if let Cmd::ComposioAuthTool = cli.cmd {
         return composio_auth_tool::serve().await;
     }
+    if let Cmd::FinanceLinkTool { ref environment } = cli.cmd {
+        return finance_link_tool::serve(environment);
+    }
     if let Cmd::Crm { op: CrmOp::Mcp { owner } } = cli.cmd {
         // Before the tracing init below would matter: stdout is the MCP
         // channel, and nothing here logs to it.
@@ -4994,7 +5005,7 @@ async fn main() -> Result<()> {
             // accounts without a CLI step. Each tick skips while a `finance`
             // command holds the lock, and costs nothing with no live session.
             track(&mut tasks, tokio::spawn(finance::worker_loop(
-                db_path.clone(), cli.wiki_dir.clone(), shutdown.clone(),
+                db_path.clone(), cli.wiki_dir.clone(), Arc::clone(&store), Arc::clone(&broker), shutdown.clone(),
             )));
 
             // #1434 — task leases recover at startup and at most 30 seconds
@@ -7053,6 +7064,7 @@ async fn main() -> Result<()> {
         Cmd::TabagentTool { ref session, ref tools } => tabagent_tool::serve(session, tools).await,
         Cmd::TabagentHandoffUrl => tabagent_handoff::print_url(),
         Cmd::ComposioAuthTool => composio_auth_tool::serve().await,
+        Cmd::FinanceLinkTool { ref environment } => finance_link_tool::serve(environment),
         Cmd::Gateway { ref op } => gateway_cmd::run(op.clone()),
         Cmd::VoiceTool => voice_tool::serve(),
         Cmd::PhoneTool => Ok(augmentagent_phone::mcp::serve()?),
@@ -13578,6 +13590,12 @@ impl QueryHandler for WikiQuerier {
             &auth_bin,
             self.conversation_store.as_ref().map(|store| store.db_path()),
         )?;
+        finance_link_tool::configure(
+            &mut opts,
+            ctx,
+            &auth_bin,
+            self.conversation_store.as_ref().map(|store| store.db_path()),
+        )?;
         let compute_turn = match compute_tool::attach(&mut opts, ctx, &std::env::current_exe()?).await {
             Ok(turn) => turn,
             Err(_) => {
@@ -17370,6 +17388,9 @@ impl ReplyApprover {
         }
         if action.email.platform == "document-signing" {
             return self.approve_document_signature(action_id, action).await;
+        }
+        if action.email.platform == finance_links::PLATFORM {
+            return finance_links::approve(&self.store, action_id, &action);
         }
         // A card is retained when Discord fails to deliver the first receipt.
         // Recover that receipt on a repeated click without creating/nudging again.

@@ -341,6 +341,7 @@ impl ApprovalBroker for DiscordApprovalBroker {
             .map_err(|error| ApprovalError::Discord(error.to_string()))?;
         let message = match message {
             OwnerDm::Link { url } => owner_dm_link_message(&url),
+            OwnerDm::Text { body } => crate::layout::owner_dm_text_message(&body),
         };
         channel
             .id

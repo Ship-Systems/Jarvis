@@ -248,6 +248,8 @@ pub trait HeartbeatActionHandler: Send + Sync {
 pub enum OwnerDm {
     /// Deliver a link as a Discord link button rather than in message content.
     Link { url: String },
+    /// A plain message.
+    Text { body: String },
 }
 
 /// Post a fresh approval card to Discord. Non-blocking: returns once the
