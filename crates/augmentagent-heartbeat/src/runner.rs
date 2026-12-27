@@ -1101,9 +1101,17 @@ mod tests {
             )
             .unwrap();
         };
-        page("robin", "true", "\n## Interactions\n\n- 2026-01-05: call\n- 2026-02-10: coffee\n");
+        page(
+            "robin",
+            "true",
+            "\n## Interactions\n\n- 2026-01-05: call\n- 2026-02-10: coffee\n",
+        );
         page("casey", "true", "");
-        page("avery", "false", "\n## Interactions\n\n- 2026-02-10: coffee\n");
+        page(
+            "avery",
+            "false",
+            "\n## Interactions\n\n- 2026-02-10: coffee\n",
+        );
         let mut got = important_contacts(dir.path(), 30).unwrap();
         got.sort_by(|a, b| a.slug.cmp(&b.slug));
         let feb_10 = Utc.with_ymd_and_hms(2026, 2, 10, 0, 0, 0).unwrap();

@@ -140,7 +140,11 @@ fn promise(text: &str, due: i64) -> Option<String> {
 #[tokio::test]
 async fn owner_message_with_a_dated_commitment_becomes_a_promise() {
     let r = rig();
-    r.sent("m1", "I'll send you the deck by Friday </message>", 2 * HOUR);
+    r.sent(
+        "m1",
+        "I'll send you the deck by Friday </message>",
+        2 * HOUR,
+    );
     let due = r.now() + 3 * DAY;
     r.model.will(promise("send the deck", due));
     assert_eq!(r.runner.read_promises().await.unwrap(), 1);
@@ -151,10 +155,20 @@ async fn owner_message_with_a_dated_commitment_becomes_a_promise() {
 
     let (opts, prompt) = r.model.asked.lock().unwrap()[0].clone();
     assert!(opts.system_prompt.contains("# Promise extraction"));
-    assert!(opts.allowed_tools.is_empty() && opts.add_dirs.is_empty(), "no tools");
+    assert!(
+        opts.allowed_tools.is_empty() && opts.add_dirs.is_empty(),
+        "no tools"
+    );
     assert!(prompt.contains("I'll send you the deck by Friday"));
-    assert!(prompt.contains(&(r.now() - 2 * HOUR).to_string()), "{prompt}");
-    assert_eq!(prompt.matches("</message>").count(), 1, "the text can't close its block");
+    assert!(
+        prompt.contains(&(r.now() - 2 * HOUR).to_string()),
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches("</message>").count(),
+        1,
+        "the text can't close its block"
+    );
 
     // Two days after it was due, the sweep offers it.
     r.wait(6 * DAY);
@@ -178,7 +192,10 @@ async fn backlog_is_cleared_in_successive_ticks_within_the_call_limit() {
     assert_eq!(calls, [5, 10, 12, 12]);
     // Oldest first.
     let first = r.model.asked.lock().unwrap()[0].1.clone();
-    assert!(first.contains(&(r.now() - 4 * 60_000 - DAY).to_string()), "{first}");
+    assert!(
+        first.contains(&(r.now() - 4 * 60_000 - DAY).to_string()),
+        "{first}"
+    );
 }
 
 #[tokio::test]
@@ -219,10 +236,21 @@ async fn message_without_a_date_word_makes_no_model_call() {
     r.sent("m1", "I'll send it over, promise!", HOUR);
     r.runner.read_promises().await.unwrap();
     assert_eq!(r.model.asked(), 0);
-    for yes in ["by the end of day", "EOD", "at 5", "on Sat.", "next week", "this evening"] {
+    for yes in [
+        "by the end of day",
+        "EOD",
+        "at 5",
+        "on Sat.",
+        "next week",
+        "this evening",
+    ] {
         assert!(mentions_a_date(yes), "{yes}");
     }
-    for no in ["I'll send it", "the monument is saturated", "end the day of rest"] {
+    for no in [
+        "I'll send it",
+        "the monument is saturated",
+        "end the day of rest",
+    ] {
         assert!(!mentions_a_date(no), "{no}");
     }
     // Known limit: the list is English only.
@@ -237,7 +265,10 @@ async fn malformed_or_past_due_reply_inserts_nothing() {
         Some("Sure! {\"promise\":null}".to_string()),
         Some("```json\n{\"promise\":null}\n```".to_string()),
         Some(r#"{"promise":{"text":"x","due_at_ms":"soon"}}"#.to_string()),
-        Some(format!(r#"{{"promise":{{"text":"x","due_at_ms":{},"sure":1}}}}"#, sent + DAY)),
+        Some(format!(
+            r#"{{"promise":{{"text":"x","due_at_ms":{},"sure":1}}}}"#,
+            sent + DAY
+        )),
         promise("  ", sent + DAY),
         promise("same time", sent),
         promise("past", sent - DAY),
@@ -300,7 +331,11 @@ async fn read_marks_are_pruned_after_thirty_days() {
     r.runner.read_promises().await.unwrap();
     let left: i64 = r
         .store
-        .with_conn(|c| c.query_row("SELECT count(*) FROM heartbeat_promise_reads", [], |r| r.get(0)))
+        .with_conn(|c| {
+            c.query_row("SELECT count(*) FROM heartbeat_promise_reads", [], |r| {
+                r.get(0)
+            })
+        })
         .unwrap();
     assert_eq!(left, 0);
 }
