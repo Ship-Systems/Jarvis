@@ -636,9 +636,16 @@ pub fn merge_stub_into(target_src: &str, stub_src: &str, stub_slug: &str) -> Stu
         content = set_do_not_contact(&content);
         moved.push(DO_NOT_CONTACT.to_string());
     }
+    // The identity index reads such front matter, but nothing here does: it
+    // would end up in the body, `do_not_contact` included.
+    let left_behind = if [target_src, stub_src].iter().any(|p| p.starts_with("---\r\n")) {
+        vec!["front matter with Windows line endings".to_string()]
+    } else {
+        lost_by_merge(stub_src, &content)
+    };
     StubMergeResult {
         changed: content != target_src,
-        left_behind: lost_by_merge(stub_src, &content),
+        left_behind,
         content,
         moved,
     }
@@ -889,16 +896,31 @@ pub fn reconcile_rebased_page(base: Option<&str>, daemon: &str, rebased: &str) -
     }
     let identities = merge_person_page(Some(rebased), &patch);
 
-    let base_sources = base.map(top_level_sources).unwrap_or_default();
-    let rebased_sources = top_level_sources(&identities.content);
-    let fresh_sources: Vec<String> = top_level_sources(daemon)
-        .into_iter()
-        .filter(|source| !base_sources.contains(source) && !rebased_sources.contains(source))
+    let sources_of = |page: &str| {
+        split_frontmatter(page).map_or_else(Vec::new, |(fm, _)| crate::page_sources::entries(fm))
+    };
+    let mut known: Vec<String> = base.map(sources_of).unwrap_or_default().into_iter()
+        .chain(sources_of(&identities.content))
+        .map(|source| source.id)
         .collect();
-    let content = extend_top_level_sources(&identities.content, &fresh_sources);
+    let mut fresh_sources = sources_of(daemon);
+    fresh_sources.retain(|source| {
+        let fresh = !known.contains(&source.id);
+        known.push(source.id.clone());
+        fresh
+    });
+    let content = match split_frontmatter(&identities.content) {
+        Some((fm, close_off)) if !fresh_sources.is_empty() => {
+            match crate::page_sources::extend(fm, &fresh_sources) {
+                Some(fm) => format!("---\n{fm}{}", &identities.content[close_off..]),
+                None => identities.content.clone(),
+            }
+        }
+        _ => identities.content.clone(),
+    };
     let changed = content != rebased;
     let mut filled = identities.filled;
-    if !fresh_sources.is_empty() && changed {
+    if content != identities.content {
         filled.push("sources".to_string());
     }
     MergeResult {
@@ -908,52 +930,6 @@ pub fn reconcile_rebased_page(base: Option<&str>, daemon: &str, rebased: &str) -
         filled,
         unnamed: false,
     }
-}
-
-fn top_level_sources(page: &str) -> Vec<String> {
-    let Some((fm, _)) = split_frontmatter(page) else {
-        return Vec::new();
-    };
-    let lines: Vec<&str> = fm.lines().collect();
-    let Some(index) = lines.iter().position(|line| line.starts_with("sources:")) else {
-        return Vec::new();
-    };
-    let rest = lines[index]["sources:".len()..].trim();
-    if !rest.is_empty() {
-        return if rest.starts_with('[') {
-            split_flow_list(rest)
-        } else {
-            vec![unquote(rest).to_string()]
-        };
-    }
-    let mut values = Vec::new();
-    for line in &lines[index + 1..] {
-        let Some(value) = line.trim_start().strip_prefix("- ") else {
-            break;
-        };
-        values.push(unquote(value).to_string());
-    }
-    values
-}
-
-fn extend_top_level_sources(page: &str, fresh: &[String]) -> String {
-    if fresh.is_empty() {
-        return page.to_string();
-    }
-    let Some((fm, close_off)) = split_frontmatter(page) else {
-        return page.to_string();
-    };
-    let fm_new = match extend_list_key(fm, "sources", fresh) {
-        Some(fm) => fm,
-        None => {
-            let mut fm = fm.to_string();
-            fm.push_str("sources: ");
-            fm.push_str(&flow_list(fresh));
-            fm.push('\n');
-            fm
-        }
-    };
-    format!("---\n{}{}", fm_new, &page[close_off..])
 }
 
 /// YAML-quote a scalar only when it could be misparsed (`:` `#` leading `-`,
@@ -1541,6 +1517,40 @@ mod tests {
         // Not in the classifier's vocabulary: someone else wrote it.
         let r = merge_stub_into(CANON, &stub_with("tags: [climber]\n", ""), "jane_at_contact");
         assert_eq!(r.left_behind, ["tags"]);
+    }
+
+    /// Rewriting the target's tags keeps vocabulary words only, so a target
+    /// with any other tag is left alone and the merge refuses instead.
+    #[test]
+    fn stub_merge_never_drops_the_targets_own_tags() {
+        let front = "tags: [friend]\ntag_evidence:\n  friend: [\"m-1\"]\n";
+        for own in [
+            "tags: [climber]\n",
+            "tags: [climber, coworker]\ntag_evidence:\n  coworker: [\"m-8\"]\n",
+            "tags: [coworker]\ntag_evidence:\n  climber: [\"m-8\"]\n",
+        ] {
+            let target = CANON.replace("---\n\n#", &format!("{own}---\n\n#"));
+            let r = merge_stub_into(&target, &stub_with(front, ""), "jane_at_contact");
+            assert!(r.content.contains(own), "{}", r.content);
+            assert_eq!(r.left_behind, ["tags"], "{own}");
+        }
+        // Nothing to carry: the odd tag stays and nothing blocks the merge.
+        let target = CANON.replace("---\n\n#", "tags: [climber, friend]\n---\n\n#");
+        let r = merge_stub_into(&target, &stub_with("tags: [friend]\n", ""), "jane_at_contact");
+        assert!(r.content.contains("tags: [climber, friend]\n"), "{}", r.content);
+        assert!(r.left_behind.is_empty(), "{:?}", r.left_behind);
+    }
+
+    /// The identity index reads CRLF front matter and this module does not, so
+    /// a merge would push a flag such as `do_not_contact` into the body.
+    #[test]
+    fn stub_merge_refuses_front_matter_with_windows_line_endings() {
+        let flagged = CANON.replace("---\n\n#", "do_not_contact: true\n---\n\n#");
+        let refused = ["front matter with Windows line endings"];
+        let r = merge_stub_into(&flagged.replace('\n', "\r\n"), &stub_with("", ""), "j_at_contact");
+        assert_eq!(r.left_behind, refused);
+        let r = merge_stub_into(CANON, &stub_with("", "").replace('\n', "\r\n"), "j_at_contact");
+        assert_eq!(r.left_behind, refused);
     }
 
     #[test]

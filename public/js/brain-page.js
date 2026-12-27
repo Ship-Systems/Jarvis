@@ -41,7 +41,48 @@
     });
   }
 
-  function toRenderer(graph, cfg) {
+  // --- colour by recency (#3645) ---
+
+  /** Pages ranked by the calendar day they are current as of, not scaled by date, so one very old page
+   *  does not flatten the rest. `bands[i]` is nodes[i]'s colour, 0 oldest to 4 newest, -1 with no date. */
+  function recency(nodes) {
+    var DAY = 86400000, TOP = 4;
+    var days = nodes.map(function (n) {
+      return n.kind !== "ghost" && typeof n.as_of_ms === "number" && n.as_of_ms > 0 ? Math.floor(n.as_of_ms / DAY) : null;
+    });
+    var dated = Array.from(new Set(days.filter(function (d) { return d !== null; }))).sort(function (a, b) { return a - b; });
+    var rank = new Map(dated.map(function (d, i) { return [d, dated.length > 1 ? Math.round((i / (dated.length - 1)) * TOP) : TOP]; }));
+    return {
+      bands: days.map(function (d) { return d === null ? -1 : rank.get(d); }),
+      oldest: dated.length ? dated[0] * DAY : null,
+      newest: dated.length ? dated[dated.length - 1] * DAY : null,
+      undated: nodes.filter(function (n, i) { return n.kind !== "ghost" && days[i] === null; }).length,
+    };
+  }
+
+  function recencyLegend(scale, cfg) {
+    var item = function (color, name, extra) {
+      return '<span><i style="background:' + esc(color) + '" aria-hidden="true"></i><b>' + esc(name) + "</b>" + (extra ? " " + esc(extra) : "") + "</span>";
+    };
+    var bands = cfg.recency, last = bands.length - 1, out = "";
+    if (scale.oldest !== null && scale.oldest === scale.newest) out = item(bands[last].color, "All dated pages", day(scale.newest));
+    else if (scale.oldest !== null) out = bands.map(function (b, i) { return item(b.color, b.name, i === 0 ? day(scale.oldest) : i === last ? day(scale.newest) : ""); }).join(" ");
+    if (scale.undated) out += " " + item(cfg.noDateColor, "No date", scale.undated + (scale.undated === 1 ? " page" : " pages"));
+    return out;
+  }
+
+  /** `scale` (from recency(whole.nodes)) colours pages by age instead of by section. It is made from the
+   *  whole graph, so filtering does not shift the colours. */
+  function toRenderer(graph, cfg, scale, whole) {
+    var data = bySection(graph, cfg);
+    if (!scale) return data;
+    var band = new Map(whole.nodes.map(function (n, i) { return [n.id, scale.bands[i]]; }));
+    data.groups = cfg.recency.map(function (b) { return { name: b.name, prefixes: [], color: b.color }; });
+    data.notes.forEach(function (n) { n.group = band.has(n.id) ? band.get(n.id) : -1; });
+    return data;
+  }
+
+  function bySection(graph, cfg) {
     var groups = groupsOf(graph, cfg);
     var groupIndex = new Map(groups.map(function (g, i) { return [g.name, i]; }));
     var index = new Map();
@@ -125,7 +166,8 @@
     return rows;
   }
 
-  window.BrainPage = { toRenderer: toRenderer, filterGraph: filterGraph, pushTouch: pushTouch, tickerLine: tickerLine, resolveId: resolveId, cardRows: cardRows };
+  window.BrainPage = { toRenderer: toRenderer, filterGraph: filterGraph, pushTouch: pushTouch, tickerLine: tickerLine, resolveId: resolveId, cardRows: cardRows,
+    recency: recency, recencyLegend: recencyLegend };
 
   // --- wiring (only on the Brain page) ---
 
@@ -133,12 +175,20 @@
   if (!root || !window.Brain || typeof GS !== "object") return;
   var cfg = JSON.parse(root.dataset.config || "{}");
   var byId = function (id) { return document.getElementById(id); };
-  var statusEl = byId("g-status"), nowEl = byId("brain-now"), detailEl = byId("brain-detail");
+  var statusEl = byId("g-status"), nowEl = byId("brain-now"), detailEl = byId("brain-detail"), legendEl = byId("brain-legend");
   var state = { raw: null, byId: new Map(), touches: new Map(), ticker: [], focus: root.dataset.focus || "", filter: { staleOnly: false, off: [] } };
   var has = function (id) { return state.byId.has(id); };
 
+  // Remembered in the browser; storage can be blocked, and then it lasts for this visit.
+  var COLOUR_KEY = "brain.colourBy";
+  try { state.byAge = localStorage.getItem(COLOUR_KEY) === "recency"; } catch (err) { state.byAge = false; }
+
   function render() {
-    if (state.raw) window.Brain.setData(toRenderer(filterGraph(state.raw, state.filter), cfg));
+    if (!state.raw) return;
+    var scale = state.byAge ? recency(state.raw.nodes) : null;
+    legendEl.hidden = !scale;
+    legendEl.innerHTML = scale ? recencyLegend(scale, cfg) : "";
+    window.Brain.setData(toRenderer(filterGraph(state.raw, state.filter), cfg, scale, state.raw));
   }
 
   function load() {
@@ -182,6 +232,19 @@
   function extendPanel() {
     var el = byId("g-panel"), unres = byId("g-unres");
     if (unres && unres.previousElementSibling) unres.previousElementSibling.textContent = "Ghosts";
+    // Undated pages have no recency group, so the renderer files them under "Other".
+    if (state.byAge) el.querySelectorAll('[data-g="Other"] .lbl').forEach(function (l) { l.textContent = "No date"; });
+    el.insertAdjacentHTML("afterbegin", '<div class="g-sub" id="brain-colour-label">Colour by</div><div class="g-chips" role="group" aria-labelledby="brain-colour-label">' +
+      [["section", "Section"], ["recency", "Recency"]].map(function (c) {
+        return '<button type="button" class="g-chip" data-colour="' + c[0] + '" aria-pressed="' + ((c[0] === "recency") === state.byAge) + '"><span>' + c[1] + "</span></button>";
+      }).join("") + "</div>");
+    el.querySelectorAll("[data-colour]").forEach(function (b) {
+      b.onclick = function () {
+        state.byAge = b.dataset.colour === "recency";
+        try { localStorage.setItem(COLOUR_KEY, b.dataset.colour); } catch (err) { /* this visit only */ }
+        render();
+      };
+    });
     el.insertAdjacentHTML("beforeend", '<div class="g-sub brain-panel-sub">Edges</div><div class="g-chips">' +
       EDGE_KINDS.map(function (k) {
         return '<button type="button" class="g-chip" data-edge="' + k + '" aria-pressed="' + (state.filter.off.indexOf(k) < 0) + '"><span class="lbl">' + EDGE_LABELS[k] + "</span></button>";

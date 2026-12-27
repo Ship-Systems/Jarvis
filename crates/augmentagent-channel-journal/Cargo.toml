@@ -30,7 +30,8 @@ http = "1"
 aws-config = "1"
 aws-credential-types = "1"
 aws-sigv4 = "1"
-aws-sdk-kms = "1"
+# `rustls` (a default feature) links the legacy hyper 0.14 + rustls 0.21 stack.
+aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 
 # CryptoJS/OpenSSL-EVP compatible entry-content crypto (pure Rust, no
 # openssl linkage): Salted__ header, MD5 EVP_BytesToKey, AES-256-CBC.

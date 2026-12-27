@@ -229,6 +229,14 @@ fn any_ok<T>(
 
 #[async_trait]
 impl ApprovalBroker for MultiSurfaceBroker {
+    fn is_available(&self) -> bool {
+        self.surfaces.iter().any(|(_, b)| b.is_available())
+    }
+    fn can_post_notices(&self) -> bool {
+        self.surfaces
+            .iter()
+            .any(|(_, b)| b.is_available() && b.can_post_notices())
+    }
     async fn post_imessage_owner_health(&self,id:i64,status:&str)->Result<(),ApprovalError> {
         let mut results=Vec::new();
         for (name,broker) in &self.surfaces {

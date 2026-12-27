@@ -1153,22 +1153,25 @@ fn check_embeddings_provider() -> Finding {
 }
 
 /// #376 — the calendar channel is deliberately not spawned by `serve`; an
-/// external timer drives `calendar poll-once`. Its prerequisites (Composio
-/// key + ≥1 gmail account as the entity list) are often satisfied long
+/// external timer drives `calendar poll-once`. Its prerequisites (≥1 gmail
+/// account it can reach) are often satisfied long
 /// before anyone schedules it, leaving the feature silently dead. Surface
 /// that state. Linux-only probe: the timer is a systemd user unit.
 fn check_calendar_scheduled(store: &Store) -> Finding {
     let composio = std::env::var("COMPOSIO_API_KEY")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
+    // Accounts connected through Google directly need no Composio key (#3652).
     let gmail_accounts = store
         .get_active_gmail_accounts()
-        .map(|v| v.len())
-        .unwrap_or(0);
-    if !composio || gmail_accounts == 0 {
+        .unwrap_or_default()
+        .iter()
+        .filter(|a| composio || a.entity_id.starts_with("google:"))
+        .count();
+    if gmail_accounts == 0 {
         return Finding::ok(
             "calendar_scheduled",
-            "calendar not configured (needs COMPOSIO_API_KEY + a connected gmail account) — skipped".to_string(),
+            "calendar not configured (needs a mailbox connected through Google, or COMPOSIO_API_KEY and one connected through Composio) — skipped".to_string(),
         );
     }
     if cfg!(target_os = "macos") {
@@ -1190,7 +1193,7 @@ fn check_calendar_scheduled(store: &Store) -> Finding {
             Finding::warn(
                 "calendar_scheduled",
                 format!(
-                    "calendar ingest is configured ({gmail_accounts} gmail entity(ies), Composio key set) but nothing schedules it"
+                    "calendar ingest is configured ({gmail_accounts} gmail entity(ies)) but nothing schedules it"
                 ),
                 Some("augmentagent install calendar"),
             )
@@ -1217,7 +1220,7 @@ fn check_calendar_scheduled(store: &Store) -> Finding {
         Finding::warn(
             "calendar_scheduled",
             format!(
-                "calendar ingest is configured ({gmail_accounts} gmail entity(ies), Composio key set) but nothing schedules it"
+                "calendar ingest is configured ({gmail_accounts} gmail entity(ies)) but nothing schedules it"
             ),
             Some("augmentagent install calendar"),
         )

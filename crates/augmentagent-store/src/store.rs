@@ -1801,6 +1801,7 @@ impl Store {
         wiki_touches::migrate(conn)?;
         crate::ingest_jobs::migrate(conn)?;
         crm_strength::migrate(conn)?;
+        crate::email_triage_retry::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
         // migrate cleanly with `None` (run forever until manually stopped).
         if !column_exists(conn, "user_loops", "expires_at_ms")? {
@@ -2496,7 +2497,7 @@ impl Store {
         // #57 — proactive-nudge user actions. One row per user gesture
         // (snooze a signal, dismiss it, mute a person, mute a rule). The
         // proactive runner read-throughs this before dispatch; the dashboard
-        // /relationships page writes it. `scope` is the target the action
+        // /people/signals page writes it. `scope` is the target the action
         // applies to: a signal id, a person slug, or a rule kind. NULL
         // expires_at = permanent.
         conn.execute(
@@ -5105,6 +5106,10 @@ impl Store {
         tx.execute("INSERT INTO actions(id,messageId,threadId,fromEmail,subject,originalBody,draftBody,status,createdAt,updatedAt,nudgeCount,nextNudgeAtMs)
             VALUES(?1,?2,?3,?4,?5,NULL,?6,'pending',?7,?7,1,?7+60000)",
             params![id,email.message_id,thread,email.from,email.subject,redact::mask(body).as_ref(),now])?;
+        // #3485 — the replacement is this conversation's draft now, so the
+        // evidence receipts the owner linked to the cards it just superseded
+        // move with it instead of being stranded on a dead card.
+        crate::draft_context_receipts::reassign(&tx, &superseded, &id)?;
         record_action_origin(&tx, &id, now)?;
         tx.commit()?;
         Ok((id,superseded))

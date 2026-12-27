@@ -19,6 +19,7 @@ mod loop_spec;
 mod test_env;
 #[cfg(test)]
 mod provider_migration_tests;
+mod owner_reply_check;
 mod model_tool;
 mod yolo_command;
 mod yolo_turn;
@@ -5725,11 +5726,11 @@ async fn main() -> Result<()> {
                 json,
                 include_memory,
             } => run_wiki_graph(&cli, Arc::clone(&store), *json, *include_memory),
-            WikiOp::Jobs { retry, limit } => ingest_jobs_cmd::run(&store, *retry, *limit),
             WikiOp::Reviews { op } => {
                 let root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki reviews")?;
                 wiki_reviews::run(&store, &root, op.clone()).await
             }
+            WikiOp::Jobs { retry, limit } => ingest_jobs_cmd::run(&store, *retry, *limit),
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
@@ -17236,6 +17237,15 @@ impl ReplyApprover {
             );
         }
 
+        match owner_reply_check::retire_if_owner_replied(&self.store, self.gmail.as_ref(), entity_id, &action).await {
+            owner_reply_check::Verdict::Send => {}
+            owner_reply_check::Verdict::Retired(message) => {
+                self.trigger_next_nudge().await;
+                return ApprovalActionOutcome::Failed { message };
+            }
+            owner_reply_check::Verdict::Resolved => return Self::resolved_outcome(&self.store, action_id),
+        }
+
         // #500 — claim the row (`pending → sending`) before the multi-second
         // Composio round-trip. The status read at the top of this fn is not a
         // gate: a Schedule pick, a second Approve click, or the dashboard can
@@ -19909,6 +19919,7 @@ fn execute_person_merge_with(
     };
     let stub_identities = augmentagent_wiki::crm::identity_summary(&stub_src);
     let target_identities = augmentagent_wiki::crm::identity_summary(&target_src);
+    let (stub_title, target_title) = (display_name(&stub_src, from), display_name(&target_src, into));
     Ok(PersonMergeReport {
         from: from.to_string(),
         into: into.to_string(),
@@ -19917,8 +19928,8 @@ fn execute_person_merge_with(
         updated_bumped: bumped,
         moved: merged.moved,
         phone_rows_repointed: repointed,
-        stub_title: display_name(&stub_src, from),
-        target_title: display_name(&target_src, into),
+        stub_title: stub_title.clone(),
+        target_title: target_title.clone(),
         last_message: stub_updated,
         evidence: augmentagent_wiki::crm::source_lines(&stub_src),
         target_evidence: augmentagent_wiki::crm::source_lines(&target_src),
@@ -19929,6 +19940,8 @@ fn execute_person_merge_with(
             match_evidence,
             matched,
             stub_keys: as_text(keys(&stub_src)),
+            target_keys: as_text(keys(&target_src)),
+            titles: [stub_title, target_title],
             left_behind: merged.left_behind,
         },
     })
@@ -20010,6 +20023,9 @@ struct MergeShown {
     match_evidence: Option<MatchEvidence>,
     matched: Vec<String>,
     stub_keys: Vec<String>,
+    target_keys: Vec<String>,
+    /// The names on the card, stub first.
+    titles: [String; 2],
     /// What deleting the stub would lose; a merge refuses unless empty.
     left_behind: Vec<String>,
 }
@@ -23760,12 +23776,13 @@ async fn run_calendar_poll_once(
     dry_run: bool,
 ) -> Result<()> {
     use augmentagent_channel_calendar::{
-        CalendarChannel, CalendarChannelConfig, ComposioCalendarClient,
+        finish_poll, CalendarChannel, CalendarChannelConfig, ComposioCalendarClient,
     };
 
-    let api_key =
-        std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let gcal = Arc::new(ComposioCalendarClient::new(api_key));
+    // Only accounts on Composio need the key; without it they fail alone.
+    let gcal = Arc::new(ComposioCalendarClient::with_optional_key(
+        std::env::var("COMPOSIO_API_KEY").ok(),
+    ));
     let rsvp_api = Arc::clone(&gcal);
     let rsvp_store = Arc::clone(&store);
     let reasoner = build_reasoner();
@@ -23818,8 +23835,15 @@ async fn run_calendar_poll_once(
         Ok(report) => println!("{report:#?}"),
         Err(e) => warn!("calendar auto-accept pass failed: {e:#}"),
     }
-    ingest?;
-    Ok(())
+    // The events are already marked processed, so the process must outlive
+    // their person-page ingests (#3651, as `transcripts sync` does, #922).
+    finish_poll(
+        ingest,
+        &augmentagent_channel_core::ingest::IngestPool::global(),
+        std::time::Duration::from_secs(15 * 60),
+        dry_run,
+    )
+    .await
 }
 
 /// #396/#397 — calendar alerts. #1295: routed to Discord (the shared
@@ -23879,9 +23903,8 @@ async fn run_calendar_list_events(
     };
     use chrono::{DateTime, Local, Utc};
 
-    let api_key =
-        std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let client = ComposioCalendarClient::new(api_key);
+    let client =
+        ComposioCalendarClient::with_optional_key(std::env::var("COMPOSIO_API_KEY").ok());
 
     let now = Utc::now();
     let parse = |label: &str, s: &str| -> Result<DateTime<Utc>> {
@@ -23968,6 +23991,10 @@ async fn run_calendar_list_events(
         }
     }
 
+    let failed = per_account.iter().filter(|a| a.result.is_err()).count();
+    // Printed first: the accounts that worked are still the answer.
+    let finish = || augmentagent_channel_calendar::require_all_accounts(failed, per_account.len());
+
     // The owner's response, unless they organize it (organizers don't RSVP).
     let my_response = |p: &MeetingPayload| -> Option<String> {
         let me = p.attendees.iter().find(|a| a.is_self)?;
@@ -24043,7 +24070,7 @@ async fn run_calendar_list_events(
                 "accounts": accounts_json,
             }))?
         );
-        return Ok(());
+        return finish();
     }
 
     println!("now: {}", Local::now().format("%A %Y-%m-%d %H:%M %Z"));
@@ -24100,7 +24127,7 @@ async fn run_calendar_list_events(
             Err(msg) => println!("\naccount {}: ERROR — {}", a.email, msg),
         }
     }
-    Ok(())
+    finish()
 }
 
 /// #398 — propose a calendar event. Prints a preview, or with `--post true`
@@ -24766,17 +24793,20 @@ fn run_proactive_snooze(store: Arc<Store>, id: String, days: u32) -> Result<()> 
     if store.snooze_signal(&id, now_ms(), days).context("snooze")? {
         println!("signal {id} snoozed {days}d");
     } else {
-        println!("no signal with id {id}");
+        println!("no signal with id {id}; nothing changed");
     }
     Ok(())
 }
 
 fn run_proactive_dismiss(store: Arc<Store>, id: String) -> Result<()> {
     use augmentagent_proactive::store_ext::ProactiveStore;
+    let signal = store.get_signal(&id).context("dismiss")?;
     if store.dismiss_signal(&id).context("dismiss")? {
+        let person = signal.and_then(|s| s.signal.person_slug);
         println!("signal {id} dismissed");
+        println!("{}", augmentagent_proactive::store_ext::dismissed_note(person.as_deref()));
     } else {
-        println!("no signal with id {id}");
+        println!("no signal with id {id}; nothing changed");
     }
     Ok(())
 }
@@ -27193,6 +27223,33 @@ mod identity_merge_tests {
                 assert_eq!(again.raised, 1, "{what}: the next scan asks again");
             }
         }
+    }
+
+    /// The card names the target and lists its identities, so a target that
+    /// has become someone else since then is not the one the owner approved.
+    #[tokio::test]
+    async fn approve_refuses_when_the_target_changed_after_the_card() {
+        for (what, front, outdated) in [
+            ("renamed", "name: Karen Other", true),
+            ("nightly score", "strength:\n  score: 9", false),
+        ] {
+            let (store, _t, wiki) = seeded_env();
+            let discord = RecordingBroker::default();
+            run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+            let (id, _) = discord.posts.lock().unwrap().remove(0);
+            add_front(&wiki, TARGET, front);
+            let row = store.get_action_with_email(&id).unwrap().unwrap();
+            let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+            assert_eq!(matches!(out, ApprovalActionOutcome::Approved), !outdated, "{what}: {out:?}");
+            assert_eq!(page_path(&wiki, STUB).exists(), outdated, "{what}");
+            assert_eq!(status_of(&store, &id), if outdated { "superseded" } else { "sent" }, "{what}");
+        }
+        let (store, _t, wiki) = seeded_env();
+        let before = dry_run(&store, &wiki).shown;
+        let page = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        let page = page.replacen("identities:\n", "identities:\n  email: [other@example.com]\n", 1);
+        std::fs::write(page_path(&wiki, TARGET), page).unwrap();
+        assert_ne!(before, dry_run(&store, &wiki).shown, "another identity on the target");
     }
 
     /// A page named after a phone number names that person's number, so it

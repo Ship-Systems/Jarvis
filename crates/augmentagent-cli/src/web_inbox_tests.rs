@@ -239,6 +239,88 @@ async fn each_broker_notice_writes_exactly_one_row_and_still_reaches_the_surface
     );
 }
 
+/// Surfaces that refuse flag notices until `up`.
+#[derive(Default)]
+struct Flaky {
+    up: std::sync::atomic::AtomicBool,
+    posts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ApprovalBroker for Flaky {
+    async fn post_approval(&self, _: &str, _: &Email, _: &str) -> Result<(), ApprovalError> {
+        Ok(())
+    }
+    async fn post_flag_notice(&self, _: &Email, reason: &str) -> Result<(), ApprovalError> {
+        self.posts.lock().unwrap().push(reason.into());
+        if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(ApprovalError::Discord("offline".into()))
+        }
+    }
+}
+
+/// #3670: a caller that retries a notice leaves one inbox entry, even when the
+/// daemon restarts between tries.
+#[tokio::test]
+async fn retried_notice_writes_one_inbox_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let surfaces = Arc::new(Flaky::default());
+    let id = {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let broker = InboxBroker::new(surfaces.clone(), store.clone());
+        for _ in 0..2 {
+            assert!(broker.post_notice_once("follow_up:1", &email(), "no reply").await.is_err());
+        }
+        assert_eq!(rows(&store), 1);
+        let id = store.web_notifications(1, 0).unwrap()[0].id;
+        store.web_notifications_mark_read(None, T0).unwrap();
+        id
+    };
+    let store = Arc::new(Store::open(&path).unwrap());
+    let broker = InboxBroker::new(surfaces.clone(), store.clone());
+    surfaces.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    broker.post_notice_once("follow_up:1", &email(), "no reply").await.unwrap();
+    assert_eq!(rows(&store), 1);
+    let row = store.web_notification(id).unwrap().unwrap();
+    assert_eq!(row.read_at, Some(T0), "a retry does not reopen what the owner read");
+    assert_eq!(surfaces.posts.lock().unwrap().len(), 3, "every try reached the surface");
+    // Another key is another notice.
+    broker.post_notice_once("follow_up:2", &email(), "no reply").await.unwrap();
+    assert_eq!(rows(&store), 2);
+}
+
+#[tokio::test]
+async fn discord_failure_is_returned_after_the_inbox_entry_exists() {
+    let (_dir, store) = store();
+    let broker = InboxBroker::new(Arc::new(Flaky::default()), store.clone());
+    let error = broker.post_notice_once("k", &email(), "why").await.unwrap_err();
+    assert!(error.to_string().contains("offline"), "{error}");
+    let row = store.web_notifications(1, 0).unwrap().remove(0);
+    assert_eq!((row.kind.as_str(), row.title.as_str()), ("flag", "Quarterly numbers"));
+    assert!(row.body.contains("why"));
+    // The inbox alone is not delivery.
+    let noop = InboxBroker::new(Arc::new(augmentagent_approval_discord::NoopBroker), store.clone());
+    assert!(!noop.is_available() && !noop.can_post_notices());
+    assert!(noop.post_notice_once("k2", &email(), "why").await.is_err());
+}
+
+#[tokio::test]
+async fn post_flag_notice_is_unchanged() {
+    let (_dir, store) = store();
+    let surfaces = Arc::new(Surfaces::default());
+    let broker = InboxBroker::new(surfaces.clone(), store.clone());
+    broker.post_flag_notice(&email(), "a").await.unwrap();
+    broker.post_flag_notice(&email(), "a").await.unwrap();
+    assert_eq!(rows(&store), 2, "one row per call, as before");
+    assert_eq!(surfaces.calls(), ["flag", "flag"]);
+    let down = InboxBroker::new(Arc::new(Flaky::default()), store.clone());
+    assert!(down.post_flag_notice(&email(), "b").await.is_err());
+    assert_eq!(rows(&store), 3);
+}
+
 #[tokio::test]
 async fn an_owner_alert_is_one_row_with_its_controls_even_when_it_escalates_again() {
     let (_d, store) = store();

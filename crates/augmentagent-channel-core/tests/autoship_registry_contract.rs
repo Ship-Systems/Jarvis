@@ -1,3 +1,10 @@
+//! #3458 — `docs/autoship/current-state-registry.md` is the checked-in contract
+//! for autoship current-state descriptions. The parser below is deliberately
+//! dependency-free and offline so the registry stays plain readable Markdown and
+//! this test never reaches the network, the environment or production data. It
+//! reads checked-in text only and runs no controller code, so it constrains the
+//! document rather than the binaries built from those sources.
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -52,6 +59,56 @@ fn registered_stages(document: &str) -> Result<BTreeSet<String>, String> {
     Ok(stages)
 }
 
+/// The controller `Stage` vocabulary in its serialized snake-case form, read
+/// out of `autoship_workflow::Stage` rather than copied here: a hand-kept list
+/// would let a new variant land with no registry row and still pass.
+fn stage_vocabulary(source: &str) -> Result<BTreeSet<String>, String> {
+    let start = source
+        .find("pub enum Stage {")
+        .ok_or("missing Stage declaration")?;
+    let body = &source[start..];
+    let open = body.find('{').expect("the matched declaration opens a body");
+    let end = body.find('}').ok_or("unterminated Stage declaration")?;
+    let stages = body[open + 1..end]
+        .split(',')
+        .map(str::trim)
+        .filter(|variant| !variant.is_empty())
+        .map(|variant| {
+            if !variant.chars().all(|character| character.is_ascii_alphanumeric()) {
+                return Err(format!("unexpected Stage variant: {variant}"));
+            }
+            Ok(snake_case(variant))
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if stages.is_empty() {
+        return Err("Stage declares no variants".into());
+    }
+    Ok(stages)
+}
+
+fn snake_case(variant: &str) -> String {
+    let mut name = String::new();
+    for (index, character) in variant.char_indices() {
+        if character.is_ascii_uppercase() && index > 0 {
+            name.push('_');
+        }
+        name.push(character.to_ascii_lowercase());
+    }
+    name
+}
+
+/// Every `Stage` variant needs its own legal-next-stage row; an undocumented
+/// stage is a state no reader can place.
+fn require_stage_vocabulary(
+    stages: &BTreeSet<String>,
+    vocabulary: &BTreeSet<String>,
+) -> Result<(), String> {
+    if stages != vocabulary {
+        return Err(format!("stage table does not match the controller stages: {stages:?}"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry {
     reason: String,
@@ -99,6 +156,37 @@ fn table_rows(document: &str) -> Result<Vec<Entry>, String> {
     Ok(rows)
 }
 
+/// An unsigned count of seconds, minutes or hours (`30s`, `15m`, `1h`).
+fn valid_duration(value: &str) -> bool {
+    value.strip_suffix(['s', 'm', 'h']).is_some_and(|count| {
+        !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// `none`, `fixed polling` (observation, not retry), or an exponential range
+/// written as `exponential <from>-<to>` (`exponential 5m-60m`).
+fn valid_backoff(value: &str) -> bool {
+    value == "none"
+        || value == "fixed polling"
+        || value
+            .strip_prefix("exponential ")
+            .and_then(|range| range.split_once('-'))
+            .is_some_and(|(from, to)| valid_duration(from) && valid_duration(to))
+}
+
+/// `none`, or an unsigned budget with its unit (`bounded 8 attempts`).
+fn valid_spend_limit(value: &str) -> bool {
+    value == "none"
+        || value
+            .strip_prefix("bounded ")
+            .and_then(|budget| budget.split_once(' '))
+            .is_some_and(|(count, unit)| {
+                !count.is_empty()
+                    && count.bytes().all(|byte| byte.is_ascii_digit())
+                    && !unit.is_empty()
+            })
+}
+
 fn validate(entries: &[Entry], stages: &BTreeSet<String>) -> Result<(), String> {
     let mut pairs = BTreeSet::new();
     let mut owners = BTreeMap::new();
@@ -114,13 +202,10 @@ fn validate(entries: &[Entry], stages: &BTreeSet<String>) -> Result<(), String> 
                 return Err(format!("duplicate component ownership for {}", entry.reason));
             }
         }
-        if entry.backoff != "none"
-            && entry.backoff != "fixed polling"
-            && !entry.backoff.starts_with("exponential ")
-        {
+        if !valid_backoff(&entry.backoff) {
             return Err(format!("invalid backoff {}", entry.backoff));
         }
-        if entry.spend != "none" && !entry.spend.starts_with("bounded ") {
+        if !valid_spend_limit(&entry.spend) {
             return Err(format!("invalid spend limit {}", entry.spend));
         }
     }
@@ -172,14 +257,17 @@ fn emitted_pairs(source: &str, declaration: &str) -> Result<BTreeSet<(String, St
     Ok(pairs)
 }
 
-fn source_emitted_pairs() -> Result<BTreeSet<(String, String)>, String> {
-    let source = fs::read_to_string(
+fn controller_source() -> String {
+    fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../augmentagent-cli/src/autoship_workflow.rs"),
     )
-    .map_err(|error| error.to_string())?;
-    let mut pairs = emitted_pairs(&source, "const TERMINAL_PARK_RECOVERY_REASONS")?;
-    pairs.extend(emitted_pairs(&source, "const INITIAL_INPUT_WAITS")?);
+    .expect("controller source is readable")
+}
+
+fn source_emitted_pairs(source: &str) -> Result<BTreeSet<(String, String)>, String> {
+    let mut pairs = emitted_pairs(source, "const TERMINAL_PARK_RECOVERY_REASONS")?;
+    pairs.extend(emitted_pairs(source, "const INITIAL_INPUT_WAITS")?);
     Ok(pairs)
 }
 
@@ -196,13 +284,34 @@ fn require_coverage(entries: &[Entry], emitted: &BTreeSet<(String, String)>) -> 
     Ok(())
 }
 
+/// Fixtures are built from `REQUIRED_COLUMNS` so a header change cannot leave a
+/// "valid" fixture that the parser silently rejects.
+fn fixture(rows: &[&str]) -> String {
+    let mut lines = vec![
+        format!("| {} |", REQUIRED_COLUMNS.join(" | ")),
+        format!("|{}", " --- |".repeat(REQUIRED_COLUMNS.len())),
+    ];
+    lines.extend(rows.iter().map(|row| (*row).to_owned()));
+    lines.join("\n")
+}
+
+const VALID_ROW: &str =
+    "| known | continue | scope | scope-controller | completion | none | bounded 1 attempt |";
+
+fn fixture_stages() -> BTreeSet<String> {
+    BTreeSet::from([String::from("scope")])
+}
+
 #[test]
 fn registry_is_complete_and_historical_documents_link_to_it() {
     let registry = registry();
+    let source = controller_source();
     let stages = registered_stages(&registry).expect("stage registry parses");
+    let vocabulary = stage_vocabulary(&source).expect("controller stages parse");
+    require_stage_vocabulary(&stages, &vocabulary).expect("every controller stage is documented");
     let entries = table_rows(&registry).expect("registry parses");
     validate(&entries, &stages).expect("registry is internally consistent");
-    require_coverage(&entries, &source_emitted_pairs().expect("autoship sources parse"))
+    require_coverage(&entries, &source_emitted_pairs(&source).expect("autoship sources parse"))
         .expect("every emitted pair is registered");
 
     for path in fs::read_dir(docs_root()).unwrap().map(Result::unwrap) {
@@ -223,23 +332,97 @@ fn registry_is_complete_and_historical_documents_link_to_it() {
 
 #[test]
 fn registry_rejects_unregistered_pair_duplicate_owner_and_malformed_rows() {
-    let valid = "| Reason | Action | Stage | Owner | Automatic exit | Backoff | Spend limit |\n| --- | --- | --- | --- | --- | --- | --- |\n| known | continue | scope | scope-controller | completion | none | bounded 1 attempt |";
-    let entries = table_rows(valid).unwrap();
-    let stages = BTreeSet::from([String::from("scope")]);
+    let valid = fixture(&[VALID_ROW]);
+    let entries = table_rows(&valid).unwrap();
+    let stages = fixture_stages();
     validate(&entries, &stages).unwrap();
 
     let emitted = BTreeSet::from([(String::from("unknown"), String::from("continue"))]);
     assert!(require_coverage(&entries, &emitted).is_err());
 
-    let duplicate_owner = valid.replace(
-        "| known | continue | scope | scope-controller | completion | none | bounded 1 attempt |",
-        "| known | continue | scope | scope-controller | completion | none | bounded 1 attempt |\n| known | wait | scope | recovery-sweep | completion | none | bounded 1 attempt |",
-    );
+    let duplicate_owner = fixture(&[
+        VALID_ROW,
+        "| known | wait | scope | recovery-sweep | completion | none | bounded 1 attempt |",
+    ]);
     assert!(validate(&table_rows(&duplicate_owner).unwrap(), &stages).is_err());
-    assert!(table_rows("| Reason | Action | Stage | Owner | Automatic exit | Backoff | Spend limit |\n| --- | --- | --- | --- | --- | --- |\n| broken |").is_err());
+    assert!(table_rows(&fixture(&["| broken |"])).is_err());
 
     let original_stage_table = "| From | Legal next stages |\n| --- | --- |\n| intake | scope, held, retired |\n| scope | held, retired |\n| held | intake, scope, retired |\n| retired | retired |";
     assert!(registered_stages(original_stage_table).is_ok());
     assert!(registered_stages(&original_stage_table.replace("scope, held, retired", "scope, unregistered")).is_err());
     assert!(registered_stages(&format!("{original_stage_table}\n| scope | held |")).is_err());
+}
+
+#[test]
+fn the_stage_table_must_cover_every_controller_variant() {
+    let declaration = "pub enum Stage {\n    Intake,\n    Scope,\n    AwaitChecks,\n}";
+    let vocabulary = stage_vocabulary(declaration).unwrap();
+    assert_eq!(
+        vocabulary,
+        BTreeSet::from([
+            String::from("intake"),
+            String::from("scope"),
+            String::from("await_checks"),
+        ])
+    );
+
+    let short_table = "| From | Legal next stages |\n| --- | --- |\n| intake | scope |\n| scope | intake |";
+    assert!(require_stage_vocabulary(&registered_stages(short_table).unwrap(), &vocabulary).is_err());
+    let full_table = format!("{short_table}\n| await_checks | scope |");
+    assert!(require_stage_vocabulary(&registered_stages(&full_table).unwrap(), &vocabulary).is_ok());
+
+    assert!(stage_vocabulary("pub enum Other {\n    Intake,\n}").is_err());
+    assert!(stage_vocabulary("pub enum Stage {\n}").is_err());
+    assert!(stage_vocabulary("pub enum Stage {\n    Intake(String),\n}").is_err());
+}
+
+#[test]
+fn missing_required_fields_are_rejected() {
+    let blank_owner = fixture(&[&VALID_ROW.replace("| scope-controller |", "|  |")]);
+    assert!(table_rows(&blank_owner).is_err());
+
+    let missing_column = [
+        "| Reason | Action | Stage | Owner | Automatic exit | Backoff |",
+        "| --- | --- | --- | --- | --- | --- |",
+        "| known | continue | scope | scope-controller | completion | none |",
+    ]
+    .join("\n");
+    assert!(table_rows(&missing_column).is_err());
+
+    let extra_column = fixture(&[&VALID_ROW.replace("bounded 1 attempt |", "bounded 1 attempt | extra |")]);
+    assert!(table_rows(&extra_column).is_err());
+
+    assert!(table_rows(&fixture(&[])).is_err());
+}
+
+#[test]
+fn unknown_stages_and_duplicate_pairs_are_rejected() {
+    let unknown_stage = fixture(&[&VALID_ROW.replace("| scope |", "| triage |")]);
+    assert!(validate(&table_rows(&unknown_stage).unwrap(), &fixture_stages()).is_err());
+
+    let duplicate_pair = fixture(&[VALID_ROW, VALID_ROW]);
+    assert!(validate(&table_rows(&duplicate_pair).unwrap(), &fixture_stages()).is_err());
+}
+
+#[test]
+fn invalid_backoff_and_spend_limit_formats_are_rejected() {
+    for backoff in ["soon", "15 minutes", "exponential 5-60", "exponential 5m", "polling"] {
+        let entries =
+            table_rows(&fixture(&[&VALID_ROW.replace("| none |", &format!("| {backoff} |"))]))
+                .unwrap();
+        assert!(
+            validate(&entries, &fixture_stages()).is_err(),
+            "accepted backoff {backoff}"
+        );
+    }
+    for spend in ["many", "bounded attempts", "bounded 4", "4 attempts"] {
+        let entries = table_rows(&fixture(&[
+            &VALID_ROW.replace("| bounded 1 attempt |", &format!("| {spend} |"))
+        ]))
+        .unwrap();
+        assert!(
+            validate(&entries, &fixture_stages()).is_err(),
+            "accepted spend limit {spend}"
+        );
+    }
 }

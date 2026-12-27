@@ -69,6 +69,8 @@ struct Fx {
     daily_cap: u32,
     gmail_auth: Option<SenderAuth>,
     list_header: bool,
+    /// The untriaged-mail pass picked this message up (#3655).
+    triaged_late: bool,
     /// Admit the ready plan a second time (the duplicate row).
     admit_twice: bool,
 }
@@ -99,6 +101,7 @@ impl Fx {
             daily_cap: 10,
             gmail_auth: None,
             list_header: false,
+            triaged_late: false,
             admit_twice: false,
         }
     }
@@ -164,6 +167,9 @@ impl Fx {
             store
                 .record_email_list_header(&self.email.message_id, now)
                 .unwrap();
+        }
+        if self.triaged_late {
+            store.begin_triage_retry(&self.email.message_id).unwrap();
         }
         if self.global_pause {
             store.set_autonomy_global_pause(true, now).unwrap();
@@ -267,6 +273,7 @@ async fn gate_check_order_table() {
             f.email = imessage_email(OTHER_PHONE, 1, "hi", &minutes_ago(5));
             f
         }, Reason::NotTrusted),
+        ("3b triaged late", Fx { triaged_late: true, ..Fx::new().gmail() }, Reason::TriagedLate),
         ("4 gmail without auth", Fx { gmail_auth: None, ..Fx::new().gmail() }, Reason::SenderUnauthenticated),
         ("4 gmail auth failed", Fx {
             gmail_auth: Some(SenderAuth { dmarc_pass: false, dkim_aligned: false }),

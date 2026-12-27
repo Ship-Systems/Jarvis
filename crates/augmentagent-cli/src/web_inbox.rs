@@ -178,7 +178,7 @@ impl InboxBroker {
         Self { inner, store }
     }
 
-    fn flag(&self, email: &Email, reason: &str) {
+    fn flag(&self, key: Option<&str>, email: &Email, reason: &str) {
         let title = if email.subject.trim().is_empty() {
             email.from.clone()
         } else {
@@ -189,7 +189,15 @@ impl InboxBroker {
         } else {
             format!("{reason}\nFrom {}", email.from)
         };
-        write(&self.store, &plain("flag", &title, &body), now_ms());
+        let row = NewWebNotification {
+            key,
+            ..plain("flag", &title, &body)
+        };
+        if key.is_none() {
+            write(&self.store, &row, now_ms());
+        } else if let Err(error) = self.store.web_notify_once(&row, now_ms()) {
+            tracing::warn!("dashboard inbox row not written: {error}");
+        }
     }
 }
 
@@ -249,14 +257,26 @@ impl ApprovalBroker for InboxBroker {
         email: &Email,
     ) -> Result<(), ApprovalError> {
         self.flag(
+            None,
             email,
             "You texted this person since composing. Approve still sends the composed text.",
         );
         self.inner.note_compose_activity(action_id, email).await
     }
     async fn post_flag_notice(&self, email: &Email, reason: &str) -> Result<(), ApprovalError> {
-        self.flag(email, reason);
+        self.flag(None, email, reason);
         self.inner.post_flag_notice(email, reason).await
+    }
+    /// One inbox row per key, however often delivery is retried; the result
+    /// is the other surfaces' alone.
+    async fn post_notice_once(
+        &self,
+        key: &str,
+        email: &Email,
+        reason: &str,
+    ) -> Result<(), ApprovalError> {
+        self.flag(Some(&format!("notice:{key}")), email, reason);
+        self.inner.post_notice_once(key, email, reason).await
     }
     async fn post_digest(&self, title: &str, body: &str) -> Result<(), ApprovalError> {
         write(&self.store, &plain("digest", title, body), now_ms());

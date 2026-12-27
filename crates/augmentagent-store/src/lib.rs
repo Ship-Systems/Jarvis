@@ -8,6 +8,7 @@
 pub mod autonomy;
 // #1289 — durable approval-card pointers per surface.
 pub mod email_guards;
+mod email_triage_retry;
 pub mod conversation_context;
 pub mod draft_context_receipts;
 pub mod approval_cards;
@@ -18,6 +19,8 @@ pub mod document_signatures;
 pub mod alert_schedule;
 pub mod daemon_report;
 pub mod delivery;
+// #2924 — tells a composed draft from a message.
+pub mod draft_rows;
 pub mod imessage;
 pub mod inbound_trust;
 pub mod imessage_owner;

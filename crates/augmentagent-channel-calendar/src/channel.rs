@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use augmentagent_channel_core::decision::DecisionKind;
-use augmentagent_channel_core::ingest::{spawn_ingest, IngestTrigger};
+use augmentagent_channel_core::ingest::{spawn_ingest_on, IngestPool, IngestTrigger};
 use augmentagent_channel_core::Reasoner;
 use augmentagent_store::{Email, Store, TriageResult};
 
@@ -97,6 +97,8 @@ pub struct CalendarChannel<C: CalendarApi, R: Reasoner> {
     /// Operator alert transport (#396/#397). `None` disables live alert
     /// delivery; dry-run still prints would-send lines.
     alert_sink: Option<Arc<dyn AlertSink>>,
+    /// Pool the person-page ingests run on.
+    ingest_pool: Arc<IngestPool>,
 }
 
 impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
@@ -139,7 +141,14 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
             wiki_schema,
             forbidden_warned: tokio::sync::Mutex::new(Default::default()),
             alert_sink: None,
+            ingest_pool: IngestPool::global(),
         }
+    }
+
+    /// Run ingests on `pool` instead of the process-wide one.
+    pub fn with_ingest_pool(mut self, pool: Arc<IngestPool>) -> Self {
+        self.ingest_pool = pool;
+        self
     }
 
     /// Attach an operator alert transport (#396/#397). Without one, live
@@ -169,16 +178,9 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
 
     pub async fn poll_once(&self) -> anyhow::Result<PollOutcome> {
         let mut outcome = PollOutcome::default();
-        // #1573 — `google:<address>` entities are connected through the
-        // operator's own OAuth client and have no Composio connection to
-        // call Calendar with. They are skipped here (not errored per tick)
-        // until the direct Calendar client reuses that grant.
-        let accounts: Vec<_> = self
-            .store
-            .get_active_gmail_accounts()?
-            .into_iter()
-            .filter(|a| !a.entity_id.starts_with("google:"))
-            .collect();
+        // Every active account, however it is connected: the client routes
+        // `google:<address>` entities straight to Google (#3652).
+        let accounts = self.store.get_active_gmail_accounts()?;
         outcome.accounts_polled = accounts.len();
         if accounts.is_empty() {
             warn!("no active gmail accounts; calendar polling skipped");
@@ -189,6 +191,7 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
         let time_min = now - chrono::Duration::hours(HOT_LOOKBACK_HOURS);
         let time_max = now + chrono::Duration::hours(HOT_LOOKAHEAD_HOURS);
 
+        let mut missing_key_logged = false;
         for account in accounts {
             match self
                 .gcal
@@ -253,10 +256,16 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
                     if warned.insert(account.entity_id.clone()) {
                         warn!(
                             account = %account.entity_id,
-                            "calendar 403 — re-consent calendar.readonly scope: {message}"
+                            "no calendar access — reconnect this account to grant it: {message}"
                         );
                     }
                     outcome.forbidden_accounts += 1;
+                }
+                Err(e @ CalendarError::MissingComposioKey) => {
+                    outcome.errors += 1;
+                    if !std::mem::replace(&mut missing_key_logged, true) {
+                        error!("calendar accounts on Composio were not polled: {e}");
+                    }
                 }
                 Err(e) => {
                     outcome.errors += 1;
@@ -483,7 +492,8 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
             // shape so a partial-fanout retry can complete missing
             // attendees without re-firing ingest for those already done.
             self.store.upsert_email(&synthetic)?;
-            spawn_ingest(
+            spawn_ingest_on(
+                Arc::clone(&self.ingest_pool),
                 Arc::clone(&self.reasoner),
                 root.clone(),
                 schema.clone(),

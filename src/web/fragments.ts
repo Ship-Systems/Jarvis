@@ -6,7 +6,7 @@
 import { inboxSeenSeq, markInboxSeen } from "../db";
 import { INBOX_THREAD_ID } from "./inboxPush";
 import { Router, type Request, type Response } from "express";
-import { getThreadApprovals, type ThreadApproval } from "../db";
+import { getActionById, getThreadApprovals, type ThreadApproval } from "../db";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
@@ -43,7 +43,7 @@ export const LEGACY_PAGES: readonly PaletteAction[] = [
   { id: "queue", label: "Queue", href: "/queue" },
   { id: "history", label: "History", href: "/history" },
   { id: "subscriptions", label: "Subscriptions", href: "/subscriptions" },
-  { id: "relationships", label: "Relationships", href: "/relationships" },
+  { id: "relationships", label: "Relationship signals", href: "/people/signals" },
   { id: "repos", label: "Repos", href: "/repos" },
   { id: "sessions", label: "Sessions", href: "/sessions" },
   { id: "audit", label: "Activity", href: "/audit" },
@@ -134,6 +134,12 @@ export function cardSubject(a: { platform?: string; subject?: string | null }): 
   const platform = a.platform || "gmail";
   if (platform === "gmail" || platform === "email" || platform === "outlook") return subject;
   return /^[A-Za-z][\w .-]{0,30}: /.test(subject) && subject.length <= 120 ? subject : null;
+}
+
+/** Whether a card is still in the rail for the owner to act on. */
+function isWaiting(actionId: string): boolean {
+  const { actions, scheduled, autoRsvps } = listApprovals();
+  return [...actions, ...scheduled, ...autoRsvps].some((a) => a.id === actionId) || getActionById(actionId)?.status === "pending";
 }
 
 function approvalsLocals(freshId?: string) {
@@ -256,7 +262,10 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     const requested = query(req, "thread");
     const thread = requested ? db().getThread(requested) : null;
     const asked = query(req, "pane");
-    const pane = asked === "approvals" || asked === "inbox" ? asked : requested ? "chat" : "threads";
+    // #3107 — /?pane=approvals&action=<id>&view=conversation opens one card.
+    const action = query(req, "action");
+    const pane = asked === "approvals" || asked === "inbox" ? asked : requested ? "chat" : action ? "approvals" : "threads";
+    const waiting = action !== "" && isWaiting(action);
     res.render("web/app", {
       ...sidebarLocals(db(), false, thread?.id ?? ""),
       ...(thread ? logLocals(db(), thread.id) : { rows: [], clockTime }),
@@ -266,6 +275,9 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
       thread,
       missing: Boolean(requested && !thread),
       pane,
+      openAction: waiting ? action : "",
+      openView: query(req, "view") === "conversation" ? "conversation" : "",
+      alreadyHandled: action !== "" && !waiting,
       legacyPages: LEGACY_PAGES,
       kbUrl: res.locals.kbUrl ?? "",
     });
