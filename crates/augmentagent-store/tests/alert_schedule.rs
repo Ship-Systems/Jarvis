@@ -433,3 +433,113 @@ fn alert_starved_threshold_boundaries() {
     assert_eq!(assessed.assessed, 1);
     assert!(!assessed.starved);
 }
+
+// #1649 — the 60 and 15 minute preparation reminders also text the owner.
+const PHONE: &str = "+12155550123";
+const MEETING: i64 = 100_000_000;
+const HOUR_BEFORE: i64 = MEETING - 3_600_000;
+const QUARTER_BEFORE: i64 = MEETING - 900_000;
+
+fn texting(dir: &tempfile::TempDir, received: i64) -> Store {
+    let store = Store::open(dir.path().join("test.db")).unwrap();
+    store.configure_owner_alert_texts(Some(PHONE), true).unwrap();
+    seed(&store, received, Some(MEETING));
+    store
+}
+
+/// One tick of the daemon: post what is due, then queue texts.
+fn tick(store: &Store, now: i64) {
+    while let Some(n) = store.claim_owner_alert_notice(now).unwrap() {
+        store.complete_owner_alert_notice(n.id, Some("https://discord.com/channels/1/2/3"), None, now).unwrap();
+    }
+    store.enqueue_owner_alert_texts(now).unwrap();
+}
+
+/// What the Mac sends now, if anything.
+fn send(store: &Store, now: i64) -> Option<String> {
+    let item = store.claim_owner_alert_text(now).unwrap()?;
+    store.complete_imessage_outbox(item.id, &augmentagent_store::ImessageSendOutcome::Sent { message_guid: None }).unwrap();
+    Some(item.body)
+}
+
+#[test]
+fn an_unacknowledged_preparation_alert_is_texted_again_at_sixty_and_fifteen_minutes() {
+    let dir = tempfile::tempdir().unwrap();
+    let received = MEETING - 86_400_000;
+    let store = texting(&dir, received);
+    tick(&store, received);
+    tick(&store, received + 600_000);
+    assert!(send(&store, received + 600_000).is_some(), "the first text");
+    tick(&store, HOUR_BEFORE - 1);
+    assert_eq!(send(&store, HOUR_BEFORE - 1), None);
+    for (at, left) in [(HOUR_BEFORE, "in 60 min"), (QUARTER_BEFORE, "in 15 min")] {
+        tick(&store, at);
+        let body = send(&store, at).expect("a reminder text");
+        assert!(body.contains(left) && body.contains("Review the brief"), "{body}");
+        tick(&store, at + 15_000);
+        assert_eq!(send(&store, at + 15_000), None, "once per reminder");
+    }
+    let days = store.owner_alert_stats(MEETING, 30, "UTC").unwrap();
+    let texted: u64 = days.iter().flat_map(|d| &d.sources).map(|source| source.texted).sum();
+    assert_eq!(texted, 1, "one alert was texted, however often");
+}
+
+#[test]
+fn a_seen_alert_or_disabled_texts_get_no_reminder_text() {
+    for seen in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let received = MEETING - 86_400_000;
+        let store = texting(&dir, received);
+        tick(&store, received + 600_000);
+        assert!(send(&store, received + 600_000).is_some());
+        if seen {
+            store.set_owner_alert_state("prep", AlertState::Acknowledged, received + 700_000).unwrap();
+        } else {
+            store.configure_owner_alert_texts(None, false).unwrap();
+        }
+        tick(&store, HOUR_BEFORE);
+        store.configure_owner_alert_texts(Some(PHONE), true).unwrap();
+        assert_eq!(send(&store, HOUR_BEFORE), None, "seen: {seen}");
+    }
+}
+
+#[test]
+fn a_text_the_mac_has_not_sent_yet_is_not_doubled() {
+    let dir = tempfile::tempdir().unwrap();
+    let received = MEETING - 86_400_000;
+    let store = texting(&dir, received);
+    tick(&store, received + 600_000);
+    tick(&store, HOUR_BEFORE);
+    tick(&store, QUARTER_BEFORE);
+    assert!(send(&store, QUARTER_BEFORE).unwrap().contains("in 15 min"), "the waiting text is current");
+    assert_eq!(send(&store, QUARTER_BEFORE), None);
+}
+
+/// An alert first raised inside the hour was just posted; its text still waits
+/// for the owner to see that post first.
+#[test]
+fn a_late_alert_keeps_its_normal_text_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let received = MEETING - 3_000_000;
+    let store = texting(&dir, received);
+    tick(&store, received);
+    assert_eq!(send(&store, received), None);
+    tick(&store, received + 600_000);
+    assert!(send(&store, received + 600_000).is_some());
+}
+
+/// Resolving the alert withdraws a reminder that has not gone out.
+#[test]
+fn resolving_cancels_a_queued_reminder_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let received = MEETING - 86_400_000;
+    let store = texting(&dir, received);
+    tick(&store, received + 600_000);
+    let first = store.claim_owner_alert_text(received + 600_000).unwrap().unwrap();
+    store.complete_imessage_outbox(first.id, &augmentagent_store::ImessageSendOutcome::Sent { message_guid: None }).unwrap();
+    tick(&store, HOUR_BEFORE);
+    store.set_owner_alert_state("prep", AlertState::Resolved, HOUR_BEFORE + 1).unwrap();
+    assert_eq!(send(&store, HOUR_BEFORE + 2), None);
+    assert_eq!(store.owner_alert_for_outbox(first.id).unwrap().map(|a| a.id).as_deref(), Some("prep"),
+        "the first text still belongs to its alert");
+}

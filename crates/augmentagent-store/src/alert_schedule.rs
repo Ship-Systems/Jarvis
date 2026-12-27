@@ -476,6 +476,12 @@ impl Store {
                 tx.execute("INSERT INTO owner_alert_notices(alert_id,generation,triggers,status,attempts,claimed_at_ms,next_attempt_ms)
                     VALUES(?1,?2,?3,'claimed',1,?4,?4)",params![alert.id,generation,pending,now])?;
                 let id=tx.last_insert_rowid();
+                // #1649 — a preparation reminder also goes to the phone while the
+                // alert is unseen. One posted together with the first notice
+                // does not: that text waits its normal delay.
+                if pending & 12 != 0 && pending & 1 == 0 && alert.state==AlertState::Open {
+                    crate::owner_alerts::queue_reminder_text(&tx,&alert,now)?;
+                }
                 tx.execute("UPDATE owner_alert_schedule SET consumed=consumed|?2,notice_count=notice_count+1 WHERE alert_id=?1",params![alert.id,due])?;
                 tx.commit()?;
                 return Ok(Some(AlertNotice{id,alert,details:metadata,triggers:pending,attempt:1}));

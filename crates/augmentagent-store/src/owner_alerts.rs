@@ -218,6 +218,10 @@ pub(crate) fn migrate(c: &Connection) -> StoreResult<()> {
             alert_id TEXT PRIMARY KEY REFERENCES owner_alerts(id),
             outbox_id INTEGER NOT NULL UNIQUE REFERENCES imessage_outbox(id),
             disposition TEXT CHECK(disposition IN ('cancelled','expired')));
+        CREATE TABLE IF NOT EXISTS owner_alert_earlier_texts (
+            outbox_id INTEGER PRIMARY KEY REFERENCES imessage_outbox(id),
+            alert_id TEXT NOT NULL REFERENCES owner_alerts(id));
+        CREATE INDEX IF NOT EXISTS owner_alert_earlier_texts_alert ON owner_alert_earlier_texts(alert_id);
         CREATE TABLE IF NOT EXISTS owner_text_sender_health (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), heartbeat_at_ms INTEGER,
             error TEXT, notified_at_ms INTEGER);
@@ -262,6 +266,52 @@ pub(crate) fn row(r: &Row<'_>) -> rusqlite::Result<OwnerAlert> {
         updated_at_ms: r.get("updated_at_ms")?,
         snoozed_until_ms: r.get("snoozed_until_ms")?,
     })
+}
+
+fn queue_text(c: &Connection, a: &OwnerAlert, target: &str, now: i64) -> rusqlite::Result<i64> {
+    // Random internal action namespace cannot collide with imported source IDs.
+    let action_id = format!("owner-alert:{}", uuid::Uuid::new_v4());
+    c.execute(
+        "INSERT INTO imessage_outbox(action_id,target,target_kind,service,body,created_at_ms)
+         VALUES (?1,?2,'handle','iMessage',?3,?4)",
+        params![action_id, target, a.text_summary(now), now],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Text an open alert again (#1649). A text the Mac has not sent yet serves:
+/// its wording is brought up to date when it goes out. `owner_alert_texts`
+/// always holds the latest text; the one it replaces moves to
+/// `owner_alert_earlier_texts`.
+pub(crate) fn queue_reminder_text(c: &Connection, a: &OwnerAlert, now: i64) -> rusqlite::Result<()> {
+    let latest: Option<(i64, String)> = c
+        .query_row(
+            "SELECT o.id,o.status FROM owner_alert_texts t JOIN imessage_outbox o ON o.id=t.outbox_id
+             WHERE t.alert_id=?1",
+            [&a.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((earlier, status)) = latest else {
+        // Never texted: stop waiting, and the ordinary queue takes it.
+        c.execute("UPDATE owner_alerts SET text_after_ms=MIN(text_after_ms,?2) WHERE id=?1", params![a.id, now])?;
+        return Ok(());
+    };
+    let target: Option<String> = c
+        .query_row("SELECT destination FROM owner_alert_text_policy WHERE enabled=1", [], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(target) = target else { return Ok(()) };
+    if matches!(status.as_str(), "queued" | "claimed") {
+        return Ok(());
+    }
+    let outbox = queue_text(c, a, &target, now)?;
+    c.execute("INSERT INTO owner_alert_earlier_texts(outbox_id,alert_id) VALUES(?1,?2)", params![earlier, a.id])?;
+    c.execute(
+        "UPDATE owner_alert_texts SET outbox_id=?2,disposition=NULL WHERE alert_id=?1",
+        params![a.id, outbox],
+    )?;
+    Ok(())
 }
 
 fn reconcile_texts(c: &Connection, now: i64) -> rusqlite::Result<()> {
@@ -379,12 +429,8 @@ impl Store {
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             for a in &alerts {
-                let body = a.text_summary(now);
-                // Random internal action namespace cannot collide with imported source IDs.
-                let action_id = format!("owner-alert:{}", uuid::Uuid::new_v4());
-                tx.execute("INSERT INTO imessage_outbox(action_id,target,target_kind,service,body,created_at_ms)
-                    VALUES (?1,?2,'handle','iMessage',?3,?4)",params![action_id,target,body,now])?;
-                tx.execute("INSERT INTO owner_alert_texts(alert_id,outbox_id) VALUES(?1,?2)", params![a.id,tx.last_insert_rowid()])?;
+                let outbox = queue_text(&tx, a, &target, now)?;
+                tx.execute("INSERT INTO owner_alert_texts(alert_id,outbox_id) VALUES(?1,?2)", params![a.id,outbox])?;
             }
             tx.commit()?;
             Ok(alerts.len())
@@ -441,8 +487,9 @@ impl Store {
     pub fn owner_alert_for_outbox(&self, outbox_id: i64) -> StoreResult<Option<OwnerAlert>> {
         self.with_conn(|c| {
             c.query_row(
-                "SELECT a.* FROM owner_alerts a JOIN owner_alert_texts t
-            ON t.alert_id=a.id WHERE t.outbox_id=?1",
+                "SELECT * FROM owner_alerts WHERE id=COALESCE(
+                    (SELECT alert_id FROM owner_alert_texts WHERE outbox_id=?1),
+                    (SELECT alert_id FROM owner_alert_earlier_texts WHERE outbox_id=?1))",
                 [outbox_id],
                 row,
             )
