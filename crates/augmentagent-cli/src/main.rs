@@ -268,6 +268,7 @@ mod repo_docs;
 mod wiki_attach;
 mod wiki_reviews;
 mod finance;
+mod text_command;
 mod handoff_prune;
 mod heartbeat_cmd;
 mod installers;
@@ -13852,6 +13853,15 @@ impl QueryHandler for WikiQuerier {
         if augmentagent_store::yolo_threads::mark(cx.channel_id) == augmentagent_store::yolo_threads::ThreadMark::No {
             if let Some(reply) = self.conversation_control(cx.guild_id, cx.channel_id, text) {
                 return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply));
+            }
+        }
+        // #1639 — `text Jane: …`. In a yolo thread bare words are plain text.
+        if augmentagent_store::yolo_threads::mark(cx.channel_id) == augmentagent_store::yolo_threads::ThreadMark::No {
+            if let Some(store) = &self.conversation_store {
+                let config = imessage_compose::ComposeConfig::from_env(Some(self.wiki_root.clone()));
+                if let Some(reply) = text_command::run(store, &config, text).await {
+                    return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply));
+                }
             }
         }
         // #2208 — `/search`: configuration only, never a vendor call.
