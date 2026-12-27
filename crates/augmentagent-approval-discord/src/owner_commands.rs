@@ -78,8 +78,8 @@ pub const LIVE_VOICE_BLOCKER: &str = "Live voice needs the app to join a huddle 
 pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     OwnerCommand {
         name: "autoship", aliases: &[],
-        usage: "autoship <GitHub PR URL> [--provider codex|claude] | status|pause|resume [--workflow ID] | cancel --workflow ID | use ID",
-        description: "Queue or join an Autoship workflow from the owner's private Discord DM. Inspect status, request pause/resume, cancel an idle workflow, or select a bound workflow. Acceptance does not confirm completion or teardown; PR coding follow-ups are not connected yet.",
+        usage: "autoship <GitHub PR URL> [--provider codex|claude] | status|pause|resume [--workflow ID] | cancel --workflow ID | use ID | readopt <issue or PR URL> --reason TEXT | delivery retry|rebind --workflow ID",
+        description: "Queue or join an Autoship workflow from the owner's private Discord DM. Inspect status, request pause/resume, cancel an idle workflow, select a bound workflow, put a held issue or PR back in the pool (readopt), send undelivered updates again (delivery retry), or move a workflow's updates to this DM (delivery rebind). Acceptance does not confirm completion or teardown; PR coding follow-ups are not connected yet.",
         discord: &["!autoship"],
         slack: SlackMapping::Blocked { issue: 1713, reason: "Autoship admission currently requires the verified owner Discord DM; Slack workflow routing is not connected." },
         whatsapp: WhatsappMapping::Blocked { issue: 1236, reason: "WhatsApp owner-command parity is not implemented for this command." },
