@@ -648,9 +648,9 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 .await;
             self.cooldowns.observe(&account.entity_id, &fetched);
             match fetched {
-                Ok(emails) => {
-                    outcome.emails_checked += emails.len();
-                    for email in emails {
+                Ok(fetched) => {
+                    outcome.emails_checked += fetched.messages.len();
+                    for email in fetched.messages {
                         match self
                             .process_email(&skill.system, &learned, &account.entity_id, email)
                             .await

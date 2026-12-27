@@ -46,6 +46,15 @@ pub struct UpdatedDraft {
     pub not_deleted: Option<String>,
 }
 
+/// What one unread poll got (#3654).
+#[derive(Debug, Clone, Default)]
+pub struct UnreadFetch {
+    pub messages: Vec<Email>,
+    /// The limit stopped the walk while the mailbox still had more. The rest
+    /// is the oldest mail in the window.
+    pub more_remained: bool,
+}
+
 #[async_trait]
 pub trait GmailApi: Send + Sync {
     /// Fetch unread emails for an entity. Returns up to `limit` messages.
@@ -65,9 +74,12 @@ pub trait GmailApi: Send + Sync {
         entity_id: &str,
         since_ms: Option<i64>,
         limit: u32,
-    ) -> Result<Vec<Email>, GmailError> {
+    ) -> Result<UnreadFetch, GmailError> {
         let _ = since_ms;
-        self.fetch_unread(entity_id, limit).await
+        Ok(UnreadFetch {
+            messages: self.fetch_unread(entity_id, limit).await?,
+            more_remained: false,
+        })
     }
 
     /// Fetch emails matching a Gmail search query (e.g. `from:jeremy@acme.example.com`,
@@ -1147,7 +1159,7 @@ impl ComposioClient {
         max_pages: u32,
         sleep_between_pages: Option<Duration>,
     ) -> Result<Vec<Email>, GmailError> {
-        let hits = self
+        let (hits, _) = self
             .fetch_paged_hits(entity_id, query, max_total, max_pages, sleep_between_pages)
             .await?;
         Ok(hits.into_iter().map(|h| h.email).collect())
@@ -1165,9 +1177,15 @@ impl ComposioClient {
             let (g, email) = route?;
             return g.search_hits(&email, query, max_total).await;
         }
-        self.fetch_paged_hits(entity_id, query, max_total, 10, None)
-            .await
+        let (hits, _) = self
+            .fetch_paged_hits(entity_id, query, max_total, 10, None)
+            .await?;
+        Ok(hits)
     }
+
+    /// The walk behind [`Self::fetch_paged`]. Also says whether a limit
+    /// stopped it while the mailbox had more. A cursor that repeats itself
+    /// counts as the end: Composio serves one after the last page too.
 
     async fn fetch_paged_hits(
         &self,
@@ -1176,9 +1194,8 @@ impl ComposioClient {
         max_total: u32,
         max_pages: u32,
         sleep_between_pages: Option<Duration>,
-    ) -> Result<Vec<SearchHit>, GmailError> {
-        const PAGE_SIZE: u32 = 20;
-
+    ) -> Result<(Vec<SearchHit>, bool), GmailError> {
+        let mut more_remained = false;
         let mut collected: Vec<SearchHit> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut page_token: Option<String> = None;
@@ -1207,7 +1224,9 @@ impl ComposioClient {
             let returned = msgs.len();
 
             let mut new_this_page = 0usize;
+            let mut left_on_page = returned;
             for mut m in msgs {
+                left_on_page -= 1;
                 let labels = std::mem::take(&mut m.label_ids);
                 if let Some(email) = m.into_email(entity_id) {
                     // Dedup by message id: a repeated message never gets added
@@ -1223,6 +1242,7 @@ impl ComposioClient {
             }
 
             if collected.len() >= max_total as usize {
+                more_remained = left_on_page > 0 || (next_token.is_some() && next_token != page_token);
                 break;
             }
             // No further pages.
@@ -1240,6 +1260,8 @@ impl ComposioClient {
                 break;
             }
             page_token = next_token;
+            // The page cap is a limit too.
+            more_remained = page + 1 == max_pages;
 
             if let Some(delay) = sleep_between_pages {
                 if page + 1 < max_pages {
@@ -1250,9 +1272,12 @@ impl ComposioClient {
 
         // Cheap invariant: never return more than asked for.
         collected.truncate(max_total as usize);
-        Ok(collected)
+        Ok((collected, more_remained))
     }
 }
+
+/// Messages per `GMAIL_FETCH_EMAILS` page.
+const PAGE_SIZE: u32 = 20;
 
 /// Slack subtracted from the inbound cursor before it becomes a Gmail
 /// `after:` bound. Gmail matches `after:` against the message's internal
@@ -2664,6 +2689,83 @@ mod tests {
         assert_eq!(emails[0].date, "1737147069000");
     }
 
+    /// A Composio mailbox of `total` unread messages, 20 to a page, walked by
+    /// `page_token`.
+    async fn spawn_mailbox(total: usize) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Headers, then Content-Length bytes of JSON.
+                loop {
+                    let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            break;
+                        }
+                    }
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let request = String::from_utf8_lossy(&raw).to_string();
+                let from: usize = request
+                    .split("\"page_token\":\"p")
+                    .nth(1)
+                    .and_then(|t| t.split('"').next())
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(0);
+                let to = (from + 20).min(total);
+                let messages: Vec<_> = (from..to)
+                    .map(|i| serde_json::json!({"id": format!("m{i:04}"), "from": "a@example.com", "subject": "s", "messageText": "b"}))
+                    .collect();
+                let mut data = serde_json::json!({ "messages": messages });
+                if to < total {
+                    data["nextPageToken"] = format!("p{to}").into();
+                }
+                let body = serde_json::json!({ "data": data }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    /// #3654: the first page of 100 used to be all a mailbox got after an
+    /// outage, however much was unread.
+    #[tokio::test]
+    async fn catch_up_fetches_every_unread_message() {
+        let addr = spawn_mailbox(250).await;
+        let client = ComposioClient::new("ak_fake".into()).with_base_url(format!("http://{addr}"));
+        let got = client.fetch_unread_since("entity-x", Some(1), 1_000).await.unwrap();
+        assert_eq!(got.messages.len(), 250);
+        assert_eq!(got.messages[249].message_id, "m0249");
+        assert!(!got.more_remained);
+    }
+
+    #[tokio::test]
+    async fn more_mail_than_the_limit_is_reported() {
+        let addr = spawn_mailbox(45).await;
+        let client = ComposioClient::new("ak_fake".into()).with_base_url(format!("http://{addr}"));
+        for (limit, count, more) in [(40, 40, true), (30, 30, true), (45, 45, false), (100, 45, false)] {
+            let got = client.fetch_unread_since("entity-x", Some(1), limit).await.unwrap();
+            assert_eq!((got.messages.len(), got.more_remained), (count, more), "limit {limit}");
+        }
+    }
+
     /// #1833 D12 — Composio-backed mail never gets a sender-auth record,
     /// even when the payload carries a Google header: the gate sees `None`
     /// and returns `sender_unauthenticated`.
@@ -3925,9 +4027,22 @@ impl GmailApi for ComposioClient {
         entity_id: &str,
         since_ms: Option<i64>,
         max_total: u32,
-    ) -> Result<Vec<Email>, GmailError> {
+    ) -> Result<UnreadFetch, GmailError> {
         let query = unread_query(since_ms);
-        self.fetch_with_query(entity_id, &query, max_total).await
+        if let Some(route) = self.google_route(entity_id) {
+            let (g, email) = route?;
+            return g.unread(&email, &query, max_total).await;
+        }
+        // Enough pages for the limit, with a pause between them: a catch-up
+        // after an outage is up to 50 calls in a row.
+        let pages = max_total.div_ceil(PAGE_SIZE).max(10);
+        let (hits, more_remained) = self
+            .fetch_paged_hits(entity_id, &query, max_total, pages, Some(Duration::from_millis(200)))
+            .await?;
+        Ok(UnreadFetch {
+            messages: hits.into_iter().map(|h| h.email).collect(),
+            more_remained,
+        })
     }
 
     async fn fetch_with_query(

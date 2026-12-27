@@ -718,6 +718,16 @@ impl GoogleGmail {
             .ok_or_else(|| GmailError::Decode("users.getProfile returned no emailAddress".into()))
     }
 
+    /// [`Self::search`] that also says whether the limit cut the list short.
+    pub async fn unread(&self, email: &str, query: &str, max_total: u32) -> Result<crate::gmail::UnreadFetch, GmailError> {
+        let (ids, more_remained) = self.list_ids(email, query, max_total).await?;
+        let hits = self.fetch_messages(email, &ids).await?;
+        Ok(crate::gmail::UnreadFetch {
+            messages: hits.into_iter().map(|h| h.email).collect(),
+            more_remained,
+        })
+    }
+
     /// `messages.list(q)` walked up to `max_total` ids, then `messages.get`
     /// (format=full) for each, newest first as Gmail lists them.
     pub async fn search(
@@ -737,16 +747,21 @@ impl GoogleGmail {
         query: &str,
         max_total: u32,
     ) -> Result<Vec<crate::gmail::SearchHit>, GmailError> {
+        let (ids, _) = self.list_ids(email, query, max_total).await?;
+        self.fetch_messages(email, &ids).await
+    }
+
+    /// Up to `max_total` matching message ids, newest first, and whether the
+    /// limit left any behind.
+    async fn list_ids(&self, email: &str, query: &str, max_total: u32) -> Result<(Vec<String>, bool), GmailError> {
         if max_total == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let mut ids: Vec<String> = Vec::new();
         let mut page_token: Option<String> = None;
+        let mut more_remained = false;
         loop {
             let want = max_total.saturating_sub(ids.len() as u32);
-            if want == 0 {
-                break;
-            }
             let mut q = vec![
                 ("q", query.to_string()),
                 ("maxResults", want.min(LIST_PAGE_MAX).to_string()),
@@ -767,10 +782,15 @@ impl GoogleGmail {
             if next.is_none() || next == page_token || ids.len() == before {
                 break;
             }
+            if ids.len() >= max_total as usize {
+                more_remained = true;
+                break;
+            }
             page_token = next;
         }
+        more_remained |= ids.len() > max_total as usize;
         ids.truncate(max_total as usize);
-        self.fetch_messages(email, &ids).await
+        Ok((ids, more_remained))
     }
 
     async fn fetch_messages(
@@ -2027,6 +2047,45 @@ mod tests {
         // One refresh for the whole search, not one per request.
         assert_eq!(seen.iter().filter(|s| s.line.contains("/token")).count(), 1);
         assert_eq!(fake.count(), 4);
+    }
+
+    /// `total` unread messages behind messages.list, 100 to a page.
+    async fn mailbox(total: usize) -> FakeGoogle {
+        let mut routes = vec![token_route("at-1")];
+        for from in (0..total).step_by(100) {
+            let to = (from + 100).min(total);
+            let ids: Vec<_> = (from..to).map(|i| serde_json::json!({"id": format!("m{i:04}")})).collect();
+            let mut page = serde_json::json!({ "messages": ids });
+            if to < total {
+                page["nextPageToken"] = format!("p{to}").into();
+            }
+            routes.push(("GET", "once:/users/me/messages?", 200, page.to_string()));
+        }
+        for i in 0..total {
+            let path: &'static str = Box::leak(format!("/users/me/messages/m{i:04}").into_boxed_str());
+            let body = serde_json::json!({"id": format!("m{i:04}"), "threadId": "t", "payload": {"mimeType": "text/plain", "headers": []}});
+            routes.push(("GET", path, 200, body.to_string()));
+        }
+        FakeGoogle::start(routes).await
+    }
+
+    #[tokio::test]
+    async fn catch_up_fetches_every_unread_message() {
+        let fake = mailbox(250).await;
+        let g = client_with_token(&fake, Some(stored(MAILBOX)));
+        let got = g.unread(MAILBOX, "is:unread", 1_000).await.unwrap();
+        assert_eq!(got.messages.len(), 250);
+        assert!(!got.more_remained);
+    }
+
+    #[tokio::test]
+    async fn more_mail_than_the_limit_is_reported() {
+        for (limit, more) in [(100, true), (120, false), (500, false)] {
+            let fake = mailbox(120).await;
+            let g = client_with_token(&fake, Some(stored(MAILBOX)));
+            let got = g.unread(MAILBOX, "is:unread", limit).await.unwrap();
+            assert_eq!((got.messages.len(), got.more_remained), (120.min(limit as usize), more), "limit {limit}");
+        }
     }
 
     #[tokio::test]
