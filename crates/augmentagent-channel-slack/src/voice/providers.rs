@@ -1,6 +1,6 @@
 //! #1297 — the Rust text-to-speech adapter for spoken Slack replies.
 //!
-//! The Discord voice sidecar (removed in #1496) streams
+//! The Discord voice sidecar (`sidecars/discord-voice/src/tts.ts`) streams
 //! speech into a live call. A Slack reply is a finished file, so this is the
 //! request/response form of the same two vendors with the same choices:
 //!

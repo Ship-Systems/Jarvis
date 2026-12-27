@@ -1,6 +1,6 @@
 //! #1297 — the Rust text-to-speech adapter for spoken Slack replies: the
 //! same vendors, requests, voice and 24 kHz PCM output as the Discord voice
-//! sidecar (removed in #1496), the same credential names
+//! sidecar (`sidecars/discord-voice/src/tts.ts`), the same credential names
 //! and the same vendor-fallback rule (switch only on confirmed credit
 //! exhaustion), over request/response HTTP.
 //!

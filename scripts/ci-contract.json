@@ -148,6 +148,22 @@
       "body": "npm test",
       "shell": "bash"
     },
+    "discord-voice/sidecar/2": {
+      "body": "npm ci",
+      "shell": "bash"
+    },
+    "discord-voice/sidecar/3": {
+      "body": "npm run typecheck",
+      "shell": "bash"
+    },
+    "discord-voice/sidecar/4": {
+      "body": "npm test",
+      "shell": "bash"
+    },
+    "discord-voice/sidecar/5": {
+      "body": "npm audit --omit=optional --audit-level=high",
+      "shell": "bash"
+    },
     "imessage/exporter/1": {
       "body": "set -euo pipefail\npython3 scripts/ci-apt-install.py libbz2-dev libffi-dev liblzma-dev libsqlite3-dev libssl-dev zlib1g-dev\npython3 scripts/ci-pinned-tools.py python39\n",
       "shell": "bash",
@@ -1485,6 +1501,89 @@
       },
       "role": "validation",
       "sha256": "34d48ae3927588956895bff3e62bf4fd75e2e2a14479a230e75e6b0a8c8e1774"
+    },
+    ".github/workflows/discord-voice.yml": {
+      "defaults": {},
+      "env": {},
+      "events": {
+        "merge_group": {
+          "types": [
+            "checks_requested"
+          ]
+        },
+        "pull_request": {
+          "paths": [
+            "sidecars/discord-voice/**",
+            "docs/discord-voice/**",
+            "systemd/augmentagent-discord-voice.service",
+            ".github/workflows/discord-voice.yml",
+            "scripts/ci-contract.py",
+            "scripts/ci-contract.json",
+            "scripts/ci-contract-sync.py",
+            "scripts/tests/ci_contract_test.py",
+            "scripts/ci-pinned-tools.py",
+            "scripts/tests/ci_pinned_tools_test.py"
+          ]
+        },
+        "push": {
+          "branches": [
+            "main"
+          ],
+          "paths": [
+            "sidecars/discord-voice/**",
+            "docs/discord-voice/**",
+            "systemd/augmentagent-discord-voice.service",
+            ".github/workflows/discord-voice.yml",
+            "scripts/ci-contract.py",
+            "scripts/ci-contract.json",
+            "scripts/ci-contract-sync.py",
+            "scripts/tests/ci_contract_test.py",
+            "scripts/ci-pinned-tools.py",
+            "scripts/tests/ci_pinned_tools_test.py"
+          ]
+        }
+      },
+      "jobs": {
+        "sidecar": {
+          "defaults": {
+            "run": {
+              "working-directory": "sidecars/discord-voice"
+            }
+          },
+          "runs-on": "ubuntu-latest",
+          "steps": [
+            {
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "with": {
+                "persist-credentials": false
+              }
+            },
+            {
+              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "with": {
+                "cache": "npm",
+                "cache-dependency-path": "sidecars/discord-voice/package-lock.json",
+                "node-version": "24.17.0"
+              }
+            },
+            {
+              "command_id": "discord-voice/sidecar/2"
+            },
+            {
+              "command_id": "discord-voice/sidecar/3"
+            },
+            {
+              "command_id": "discord-voice/sidecar/4"
+            },
+            {
+              "command_id": "discord-voice/sidecar/5"
+            }
+          ],
+          "timeout-minutes": 20
+        }
+      },
+      "role": "validation",
+      "sha256": "d92b40d774219764d5a6b6c7f92181f72ea6c0ec581d5e0028f6998d844a9124"
     },
     ".github/workflows/full-suite.yml": {
       "reason": "nightly and manual report of every suite on macOS and Linux, not PR validation",
@@ -3353,7 +3452,7 @@
         }
       },
       "role": "validation",
-      "sha256": "e9248a01fca480655712734799272ed78932004e7f2b66147bae916709159ab0"
+      "sha256": "4f0ab7367df963210b1d20ebdb60c6f401030f00c6e0e284a50bcf123fb5e9a7"
     },
     ".github/workflows/security.yml": {
       "defaults": {},

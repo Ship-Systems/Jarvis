@@ -735,6 +735,19 @@
     "evidence": null
   },
   {
+    "id": "cli:guide",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux exposes augmentagent guide; it prints embedded query-mode command manuals and has no side effects.",
+    "macos_target": "Mac exposes augmentagent guide with the same embedded manuals.",
+    "prerequisites": [
+      "Rust CLI"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run augmentagent guide and augmentagent guide email on both hosts; guide_cmd tests cover the output.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:github",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent github; record its command-specific effects and authorization.",
@@ -953,7 +966,7 @@
       "Rust CLI"
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/3474",
-    "test_plan": "Run augmentagent recall guide on both hosts and compare its output with schema/recall-guide.md.",
+    "test_plan": "Run augmentagent recall guide on both hosts and compare its output with schema/guides/recall.md.",
     "status": "unverified",
     "evidence": null
   },
@@ -3494,6 +3507,20 @@
     "evidence": null
   },
   {
+    "id": "sidecar:discord-voice",
+    "source": "sidecars/discord-voice/package.json",
+    "linux_baseline": "Linux can provision and operate the discord-voice sidecar.",
+    "macos_target": "Mac can provision, operate and recover the discord-voice sidecar with the same contract.",
+    "prerequisites": [
+      "sidecar-specific runtime",
+      "private socket/state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1255",
+    "test_plan": "Run discord-voice synthetic contract and managed-service lifecycle on native Mac and Linux.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "sidecar:fetch",
     "source": "sidecars/fetch/README.md",
     "linux_baseline": "Linux can provision and operate the fetch sidecar.",
@@ -3626,6 +3653,20 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1249",
     "test_plan": "Install the equivalent of augmentagent-computer-use.service in a disposable Mac home; check trigger, status, logs, restart and recovery against Linux.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-discord-voice.service",
+    "source": "systemd/augmentagent-discord-voice.service",
+    "linux_baseline": "Linux has the augmentagent-discord-voice.service systemd job with its current start/schedule and recovery behavior.",
+    "macos_target": "Mac has a managed launchd equivalent of augmentagent-discord-voice.service with matching user-visible behavior.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1255",
+    "test_plan": "Install the equivalent of augmentagent-discord-voice.service in a disposable Mac home; check trigger, status, logs, restart and recovery against Linux.",
     "status": "unverified",
     "evidence": null
   },
