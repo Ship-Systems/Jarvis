@@ -282,11 +282,11 @@ impl Reasoner for UncertainFixture {
 }
 
 #[tokio::test]
-async fn uncertain_native_turn_is_persisted_and_blocks_replay() {
+async fn uncertain_native_turn_is_never_replayed_and_does_not_block_the_next() {
     let Ok(root) = std::env::var("VOICE_UNCERTAIN_TEST_ROOT") else {
         let dir = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "discord_voice_session_tests::uncertain_native_turn_is_persisted_and_blocks_replay", "--nocapture"])
+            .args(["--exact", "discord_voice_session_tests::uncertain_native_turn_is_never_replayed_and_does_not_block_the_next", "--nocapture"])
             .env("VOICE_UNCERTAIN_TEST_ROOT", dir.path())
             .env("AUGMENTAGENT_MODEL_SELECTION_CONFIG", dir.path().join("selection.json"))
             .output().unwrap();
@@ -321,8 +321,30 @@ async fn uncertain_native_turn_is_persisted_and_blocks_replay() {
     let persisted = reopened.discord_conversation("1", "2").unwrap().unwrap();
     assert!(persisted.uncertain);
     ctx.session_id = "2:2".into();
-    let second = handler.answer_turn(&ctx, "", "do not replay").await.unwrap_err();
-    assert!(second.to_string().contains("uncertain turn"));
+    // The next message is not refused: it reaches the CLI, in a new session
+    // (the fixture accepts nothing else, and fails again).
+    let second = handler.answer_turn(&ctx, "", "a new message").await.unwrap_err();
+    assert!(second.to_string().contains("synthetic CLI failure"), "{second:#}");
+    let next = reopened.discord_conversation("1", "2").unwrap().unwrap();
+    assert_ne!(next.native_session_id, persisted.native_session_id);
+    // The turn that broke off is still never replayed.
+    ctx.session_id = "2:1".into();
+    // Also not by a new process, which has no memory of the first attempt. A
+    // run would show as another native session.
+    let restarted = WikiQuerier {
+        reasoner: Arc::clone(&handler.reasoner), wiki_root: root.join("wiki"), repo_root: root.clone(),
+        conversation_store: Some(Arc::new(Store::open(root.join("data.db")).unwrap())),
+        conversation_scheduler: Arc::new(augmentagent_approval_discord::conversation::ConversationScheduler::new()),
+        voice_enabled: true,
+        phone_tools: std::sync::OnceLock::new(), voice_tools: std::sync::OnceLock::new(),
+        running_text_turns: Default::default(),
+        final_spoken_turns: dashmap::DashMap::new(),
+    };
+    for querier in [&handler, &restarted] {
+        assert!(querier.answer_turn(&ctx, "", "first turn").await.is_err());
+        assert!(reopened.discord_conversation("1", "2").unwrap()
+            .is_none_or(|now| now.native_session_id == next.native_session_id), "the broken turn ran again");
+    }
 }
 
 struct NoIdFixture(Arc<std::sync::atomic::AtomicUsize>);

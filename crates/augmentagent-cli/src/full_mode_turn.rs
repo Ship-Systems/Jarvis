@@ -172,6 +172,11 @@ impl crate::WikiQuerier {
         // the reply, so no surface fallback replays it elsewhere (spec D9).
         Ok(match answer {
             Ok(answer) => answer,
+            // Nothing started: the turn runner answers in a fresh session.
+            Err(error) if matches!(
+                augmentagent_channel_core::ReasonerError::find_in(&error),
+                Some(augmentagent_channel_core::ReasonerError::SessionMissing { .. })
+            ) => return Err(error),
             Err(error) => format!("Full-mode turn failed partway: {error:#}. Nothing was retried."),
         })
     }

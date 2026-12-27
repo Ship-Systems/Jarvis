@@ -1012,6 +1012,10 @@ enum Cmd {
     /// each remote-handoff link it receives there to the owner in Discord.
     /// Run `tabagent config handoff.webhook "$(augmentagent tabagent-handoff-url)"`.
     TabagentHandoffUrl,
+    /// Internal: record Discord clicks while the daemon restarts. Started by a
+    /// stopping daemon; ends when the next one is connected.
+    #[command(hide = true)]
+    DiscordClickRelay,
     /// Internal owner-authorized MCP server for Composio hosted consent links.
     #[command(hide = true)]
     ComposioAuthTool,
@@ -3872,20 +3876,22 @@ const PHONE_STOP_BUDGET: Duration =
     Duration::from_secs(augmentagent_phone::runtime::SHUTDOWN_BUDGET.as_secs() + 2);
 
 /// After SIGTERM the daemon carries on as normal until no owner request is running, for at
-/// most this long. Longer than any ordinary turn; a stuck one must not block deploys for good.
-const QUIET_BUDGET: Duration = Duration::from_secs(20 * 60);
+/// most this long. A turn has its own time limit (2 h by default, `reasoner_timeout_for`), so
+/// waiting past that limit means a turn is never cut off by a deploy and a stuck one ends itself.
+const QUIET_BUDGET: Duration = Duration::from_secs(130 * 60);
 /// With the runners stopped, requests that arrived meanwhile: how long new ones are still taken,
 /// then how long the running ones get.
 const CLOSE_SOFT: Duration = Duration::from_secs(5 * 60);
-const CLOSE_HARD: Duration = Duration::from_secs(10 * 60);
+const CLOSE_HARD: Duration = Duration::from_secs(125 * 60);
 /// Button clicks taken after the door closed.
 const LATE_WORK_BUDGET: Duration = Duration::from_secs(30);
 /// `TimeoutStopSec` of the daemon unit (`STOP_TIMEOUT_SECS` in scripts/lib/service-restart.sh);
 /// systemd kills the daemon, and any request it is finishing, after this.
-const UNIT_STOP_TIMEOUT: Duration = Duration::from_secs(2400);
+const UNIT_STOP_TIMEOUT: Duration = Duration::from_secs(16800);
 const _: () = assert!(
     QUIET_BUDGET.as_secs() + DRAIN_BUDGET.as_secs() + CLOSE_SOFT.as_secs() + CLOSE_HARD.as_secs()
         + web_surface_transport::STOP_BUDGET.as_secs() + LATE_WORK_BUDGET.as_secs()
+        + augmentagent_approval_discord::click_relay::START_BUDGET.as_secs()
         + PHONE_STOP_BUDGET.as_secs() < UNIT_STOP_TIMEOUT.as_secs()
 );
 
@@ -5856,8 +5862,21 @@ async fn main() -> Result<()> {
                     }
                 });
             }
+            let relay_store = (!dry_run && std::env::var_os("DISCORD_BOT_TOKEN").is_some()).then(|| Arc::clone(&store));
             let finish_owner_work = async {
                 use augmentagent_approval_discord::owner_work::Closed;
+                // Still serving: clicks are covered before this process lets go.
+                if let Some(store) = relay_store {
+                    match (std::env::args_os().next(), std::env::current_dir()) {
+                        // Not current_exe(): after a deploy that is the replaced file.
+                        (Some(exe), Ok(cwd)) => {
+                            let ready = augmentagent_approval_discord::click_relay::start(
+                                &store, &cwd.join(exe), &cwd.join(store.db_path()), &cwd).await;
+                            info!(ready, "Discord click relay started");
+                        }
+                        _ => warn!("Discord click relay not started: no executable path"),
+                    }
+                }
                 if let Closed::StillRunning(n) = owner_work.close_when_idle(owner_busy, CLOSE_SOFT, CLOSE_HARD).await {
                     warn!(requests = n, "stopping with owner requests unfinished");
                 }
@@ -7188,6 +7207,10 @@ async fn main() -> Result<()> {
         Cmd::WebTool { ref conversation, ref tools, ref unfiltered } => web::tool::serve(conversation, tools, unfiltered == "1").await,
         Cmd::TabagentTool { ref session, ref tools } => tabagent_tool::serve(session, tools).await,
         Cmd::TabagentHandoffUrl => tabagent_handoff::print_url(),
+        Cmd::DiscordClickRelay => {
+            let token = std::env::var("DISCORD_BOT_TOKEN").context("DISCORD_BOT_TOKEN is not set")?;
+            Ok(augmentagent_approval_discord::click_relay::run(&token, store).await?)
+        }
         Cmd::ComposioAuthTool => composio_auth_tool::serve().await,
         Cmd::FinanceLinkTool { ref environment } => finance_link_tool::serve(environment),
         Cmd::Gateway { ref op } => gateway_cmd::run(op.clone()),

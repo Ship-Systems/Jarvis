@@ -318,7 +318,7 @@ async fn a_non_native_selection_keeps_the_legacy_prompt_route_without_a_claim() 
 }
 
 #[tokio::test]
-async fn an_uncertain_session_refuses_the_next_turn_and_the_selection_must_match_the_binding() {
+async fn the_selection_must_match_the_binding() {
     let (_dir, store) = store();
     let provider = RecordingNativeProvider::new(ProviderKind::Claude);
     let thread = slack("C00000001", Some("1700000000.000900"));
@@ -345,20 +345,90 @@ async fn an_uncertain_session_refuses_the_next_turn_and_the_selection_must_match
             .contains("conflicts with bound native session"),
         "{conflict}"
     );
-    store.mark_surface_conversation_uncertain(&thread).unwrap();
-    let blocked = run(
-        &store,
-        &provider,
-        &SurfaceTurnRef::new(thread, "u3").unwrap(),
-        "",
-        "three",
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert!(blocked.to_string().contains("uncertain turn"), "{blocked}");
     assert_eq!(provider.calls().len(), 1);
+}
+
+/// A turn that broke off part-way used to lock its conversation: every later
+/// message was refused until the owner found `/reset`. The next message now
+/// starts a fresh session with the history. The broken turn is never re-run.
+async fn a_broken_turn_does_not_lock(chat: SurfaceConversationRef) {
+    let (_dir, store) = store();
+    let provider = RecordingNativeProvider::new(ProviderKind::Claude);
+    let first = SurfaceTurnRef::new(chat.clone(), "u1").unwrap();
+    answered(run(&store, &provider, &first, "", "one", None, None).await.unwrap());
+    let old = store.surface_conversation(&chat).unwrap().unwrap().native_session_id;
+    let broken = SurfaceTurnRef::new(chat.clone(), "u2").unwrap();
+    store.claim_surface_turn(&broken).unwrap();
+    store.finish_surface_turn(&broken, false).unwrap();
+    store.mark_surface_conversation_uncertain(&chat).unwrap();
+
+    let next = SurfaceTurnRef::new(chat.clone(), "u3").unwrap();
+    answered(run(&store, &provider, &next, "earlier history", "three", None, None).await.unwrap());
+    let prompt = provider.calls().last().unwrap().prompt.clone();
+    assert!(prompt.contains("earlier history") && prompt.contains("three"), "{prompt}");
+    assert!(prompt.contains("may have done some of its work"), "{prompt}");
+    let now = store.surface_conversation(&chat).unwrap().unwrap();
+    assert!(now.native_session_id != old && !now.uncertain);
+    // Still consumed: the broken turn itself cannot be submitted again.
+    assert!(store.claim_surface_turn(&broken).is_err());
+}
+
+#[tokio::test]
+async fn a_broken_turn_does_not_lock_a_slack_thread() {
+    a_broken_turn_does_not_lock(slack("C1", Some("1.2"))).await;
+}
+
+#[tokio::test]
+async fn a_broken_turn_does_not_lock_a_discord_channel() {
+    a_broken_turn_does_not_lock(discord_channel()).await;
+}
+
+/// 2026-12-27, #jarvis-tasks: full mode runs in another directory, so the CLI
+/// could not find the channel's older session. The message was answered with
+/// an error and the channel was locked. Nothing had run, so the same message
+/// is answered in a fresh session.
+async fn a_missing_session_is_replaced(chat: SurfaceConversationRef) {
+    use augmentagent_channel_core::surface_turn::run_surface_turn_with_fallback;
+    let (_dir, store) = store();
+    let provider = RecordingNativeProvider::new(ProviderKind::Claude);
+    let first = SurfaceTurnRef::new(chat.clone(), "u1").unwrap();
+    answered(run(&store, &provider, &first, "", "one", None, None).await.unwrap());
+    let old = store.surface_conversation(&chat).unwrap().unwrap().native_session_id;
+
+    let turn = SurfaceTurnRef::new(chat.clone(), "u2").unwrap();
+    let (provider, turn, tries) = (&provider, &turn, &AtomicUsize::new(0));
+    let outcome = run_surface_turn_with_fallback(
+        &store,
+        SurfaceTurnRequest { turn, history: "", current: "two", cwd: "/w" },
+        || Ok(None),
+        |_| true,
+        None,
+        |prompt| async move {
+            if tries.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(augmentagent_channel_core::ReasonerError::SessionMissing { provider: "claude".into() }.into());
+            }
+            provider.call(&opts(turn), &prompt).await
+        },
+        || async { Ok("earlier history".to_string()) },
+    )
+    .await;
+    answered(outcome.unwrap());
+    assert_eq!(tries.load(Ordering::SeqCst), 2);
+    let prompt = provider.calls().last().unwrap().prompt.clone();
+    assert!(prompt.contains("earlier history") && prompt.contains("two"), "{prompt}");
+    let now = store.surface_conversation(&chat).unwrap().unwrap();
+    assert!(now.native_session_id != old && !now.uncertain);
+    assert_eq!(store.surface_turn_state(turn).unwrap().unwrap().status, SurfaceTurnStatus::Complete);
+}
+
+#[tokio::test]
+async fn a_missing_session_is_replaced_in_a_slack_thread() {
+    a_missing_session_is_replaced(slack("C1", Some("1.2"))).await;
+}
+
+#[tokio::test]
+async fn a_missing_session_is_replaced_in_a_discord_channel() {
+    a_missing_session_is_replaced(discord_channel()).await;
 }
 
 #[tokio::test]
@@ -599,7 +669,7 @@ async fn a_pre_submission_refusal_does_not_latch_a_discord_channel() {
 }
 
 #[tokio::test]
-async fn a_refusal_after_submission_still_latches_the_conversation() {
+async fn a_failure_after_submission_marks_the_session_uncertain_and_the_next_turn_starts_fresh() {
     use augmentagent_channel_core::native_session::CURRENT;
     let (_dir, store) = store();
     let provider = RecordingNativeProvider::new(ProviderKind::Claude);
@@ -623,11 +693,11 @@ async fn a_refusal_after_submission_still_latches_the_conversation() {
     .unwrap_err();
     assert!(error.to_string().contains("mid-turn"), "{error}");
     assert!(store.surface_conversation(&chat).unwrap().unwrap().uncertain);
-    let blocked = run(&store, &provider, &SurfaceTurnRef::new(chat, "u3").unwrap(), "", "three", None, None)
-        .await
-        .unwrap_err();
-    assert!(blocked.to_string().contains("uncertain turn"), "{blocked}");
-    assert_eq!(provider.calls().len(), 1);
+    let old = provider.calls()[0].native_session_id.clone();
+    answered(run(&store, &provider, &SurfaceTurnRef::new(chat, "u3").unwrap(), "", "three", None, None).await.unwrap());
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[1].native_session_id, old, "a session that broke off is never continued");
 }
 
 // #1774 — a deploy restart SIGTERMs the provider mid-turn (after submission).

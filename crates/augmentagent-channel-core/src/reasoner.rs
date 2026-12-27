@@ -286,6 +286,13 @@ pub enum ReasonerError {
     /// chain: the next provider would be spawned into the dying cgroup.
     #[error("{provider} was stopped by signal {signal} (daemon restart or kill), not by the provider")]
     Interrupted { provider: String, signal: i32 },
+    /// The CLI has no conversation with the session ID it was told to resume
+    /// (it keeps them per directory, and expires them). It refused before
+    /// doing anything, so the same message may be sent in a fresh session.
+    /// Says nothing about the provider: never latched, and it stops the chain
+    /// so the caller that owns the session replaces it.
+    #[error("{provider} no longer has this conversation's session")]
+    SessionMissing { provider: String },
 }
 
 impl From<crate::cli_gate::GateWaitTimeout> for ReasonerError {
@@ -1844,6 +1851,16 @@ impl ClaudeCliReasoner {
                     tools_ran,
                 });
             }
+            let resumed = native_lease.as_ref()
+                .is_some_and(|lease| matches!(lease.launch(), crate::native_session::Launch::Resume { .. }));
+            if resumed && !tools_ran && (is_missing_session(&stderr_buf) || is_missing_session(&final_text)) {
+                if let Some(lease) = native_lease {
+                    lease.release_refused();
+                }
+                return Err(CallError::Other(
+                    ReasonerError::SessionMissing { provider: "claude".into() }.into(),
+                ));
+            }
             if final_text.is_empty() {
                 // #141 — Detect the "~/.claude.json corrupted" pattern and
                 // surface a typed error so the outer wrapper can attempt
@@ -2091,6 +2108,13 @@ pub(crate) fn is_rate_limited(text: &str) -> bool {
             || t.contains("weekly limit")
             || t.contains("usage credits"))
         && (t.contains("hit your") || t.contains("reached your") || t.contains("resets"))
+}
+
+/// `claude --resume` naming a session it does not have. A short line of the
+/// CLI's own, so an answer that merely quotes it does not count.
+fn is_missing_session(text: &str) -> bool {
+    let text = text.trim();
+    text.len() <= 300 && text.starts_with("No conversation found with session ID")
 }
 
 /// #1499 — whether a turn's result text is the CLI refusing on its own login
@@ -6809,6 +6833,37 @@ exit 1
         let calls: Vec<&str> = calls.lines().collect();
         assert!(calls[0].contains(&format!("--session-id {id}")), "{}", calls[0]);
         assert!(calls[1].contains(&format!("--resume {id}")), "{}", calls[1]);
+    }
+
+    /// The CLI keeps sessions per directory. Resuming one it does not have ran
+    /// nothing, so the error is typed and the session stays usable.
+    #[tokio::test]
+    async fn resuming_a_session_the_cli_does_not_have_is_typed_and_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-no-session", r#"
+cat >/dev/null
+echo "No conversation found with session ID: 84160fdd-7c1f-4d20-99ba-85170dedc894" >&2
+exit 1
+"#);
+        let call = |id: Option<&str>| {
+            let session = crate::native_session::NativeSession::from_id(
+                crate::providers::ProviderKind::Claude, id.map(str::to_string)).unwrap();
+            let reasoner = ClaudeCliReasoner { bin: bin.clone(), gate: Arc::new(CliGate::new(1)) };
+            async move {
+                let err = crate::native_session::CURRENT.scope(Arc::clone(&session),
+                    crate::model_router::SNAPSHOT.scope(None, reasoner.call(&dummy_opts(), "test")))
+                    .await.unwrap_err();
+                (err, session)
+            }
+        };
+        let (err, session) = call(Some("84160fdd-7c1f-4d20-99ba-85170dedc894")).await;
+        let typed = ReasonerError::find_in(&err).expect("typed");
+        assert!(matches!(typed, ReasonerError::SessionMissing { .. }), "{typed:?}");
+        assert!(!typed.is_provider_side(), "must not latch claude for every other conversation");
+        assert!(!session.is_uncertain());
+        // Only a resume can miss its session.
+        let (err, _) = call(None).await;
+        assert!(!matches!(ReasonerError::find_in(&err), Some(ReasonerError::SessionMissing { .. })), "{err:#}");
     }
 
     #[test]

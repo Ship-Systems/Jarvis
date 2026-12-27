@@ -412,11 +412,15 @@ serving until nothing you asked for is running (a chat turn, a button, a phone
 call), then stops; the next process is up about a second later. A dashboard
 message sent in between waits for it, a phone webhook queues in the systemd
 socket, and a Discord message is read back and answered when the new process
-connects (up to an hour back, each message once). Two limits: a Discord
-*button* clicked in that second shows "This interaction failed" and needs a
-second click, and a request still running after about 35 minutes is cut off
-and reported. `scripts/tests/restart-smoke.py` restarts a real daemon under
-load to check this.
+connects (up to an hour back, each message once). A Discord button or slash
+command used in that second is written down by a small relay process with its
+own connection, and the new process answers it within Discord's 3-second
+limit. A request is never cut off by a restart: the stop waits longer than the
+request's own time limit (2 hours by default). If you raise
+`AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS` or `AUGMENTAGENT_REASONER_TIMEOUT_SECS`
+past that, a restart can still end a longer one.
+`scripts/tests/restart-smoke.py` restarts a real daemon under load to check
+this.
 
 ## Configuration
 

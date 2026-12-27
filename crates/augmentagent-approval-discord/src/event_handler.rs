@@ -120,6 +120,28 @@ pub struct Handler {
 }
 
 impl Handler {
+    /// Answer the clicks the relay recorded while no daemon was connected.
+    fn answer_recorded_clicks(&self, ctx: &Context) {
+        let Some(store) = self.state.store.clone().filter(|_| self.state.query_handler.is_some()) else { return };
+        let handler = Handler { state: Arc::clone(&self.state) };
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + crate::click_relay::LOOK_FOR;
+            while tokio::time::Instant::now() < until {
+                for click in crate::click_relay::untaken(&store) {
+                    info!(interaction_id = %click.id(), "answering a click made while disconnected");
+                    let (handler, ctx) = (Handler { state: Arc::clone(&handler.state) }, ctx.clone());
+                    tokio::spawn(async move { handler.interaction_create(ctx, click).await });
+                }
+                // The relay may leave: this session now sees every click.
+                if let Err(error) = store.discord_gateway_ready("daemon", chrono::Utc::now().timestamp_millis()) {
+                    warn!("could not report the Discord connection: {error}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
+    }
+
     /// Handle the owner messages no process took: sent during a restart, or
     /// while this connection was down. See `catch_up`.
     fn answer_missed_messages(&self, ctx: &Context) {
@@ -222,10 +244,19 @@ impl Handler {
                     Ok(bound) => bound,
                     Err(error) => return format!("Could not read voice conversation: {error}"),
                 };
-                if let Some(existing) = &bound {
-                    if existing.uncertain {
-                        return "The native conversation has an uncertain turn. Inspect it before starting voice.".into();
+                // A session that broke off is replaced, as for a text message.
+                if bound.as_ref().is_some_and(|existing| existing.uncertain) {
+                    let forgotten = augmentagent_store::SurfacePlatform::new("discord")
+                        .and_then(|platform| augmentagent_store::SurfaceAccountRef::new(platform, guild.clone()))
+                        .and_then(|account| augmentagent_store::SurfaceConversationRef::new(account, channel.clone(), None))
+                        .map_err(|error| error.to_string())
+                        .and_then(|chat| store.forget_native_session(&chat).map_err(|error| error.to_string()));
+                    if let Err(error) = forgotten {
+                        return format!("Could not start a fresh voice conversation: {error}");
                     }
+                    bound = None;
+                }
+                if let Some(existing) = &bound {
                     if requested_agent.is_some_and(|agent| agent != existing.provider) {
                         return format!("This conversation is already bound to {} session {}; starting another agent would break continuity.",
                             existing.provider, existing.native_session_id);
@@ -844,6 +875,7 @@ impl EventHandler for Handler {
             });
         }
 
+        self.answer_recorded_clicks(&ctx);
         self.answer_missed_messages(&ctx);
 
         // One-shot scrollback sweep: delete approval cards whose actions are
@@ -1291,6 +1323,15 @@ impl EventHandler for Handler {
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         // A click exists only on this connection: it is finished even while stopping.
         let _work = owner_work().track();
+        // Another session (the click relay, an overlapping daemon) may have
+        // delivered the same click: the first to take it answers it.
+        if let Some(store) = &self.state.store {
+            match store.discord_take_message(interaction.id().get(), 0, chrono::Utc::now().timestamp_millis()) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => warn!("could not record a Discord click as taken: {error}"),
+            }
+        }
         match interaction {
             Interaction::Command(command) if command.data.name == "voice" => {
                 let defer = CreateInteractionResponse::Defer(

@@ -251,7 +251,7 @@ RestartSec=10
 # scripts/lib/service-restart.sh). KillMode=mixed: only the daemon is told to
 # stop, not the model process that is writing the answer.
 KillMode=mixed
-TimeoutStopSec=2400
+TimeoutStopSec=16800
 # #902 — die alone: a fan-out is killed inside this cgroup, not by the
 # kernel's global OOM killer picking off the desktop session.
 MemoryHigh=$MEMORY_HIGH

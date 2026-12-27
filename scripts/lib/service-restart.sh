@@ -105,7 +105,7 @@ restart_unit() {
 # Units installed before
 # install-autostart.sh wrote the setting get it as a drop-in. Never fails: a
 # deploy without it only falls back to the default.
-STOP_TIMEOUT_SECS=2400
+STOP_TIMEOUT_SECS=16800
 ensure_stop_timeout() {
   local dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$1.d" body
   body=$(printf '[Service]\nKillMode=mixed\nTimeoutStopSec=%s' "$STOP_TIMEOUT_SECS")
