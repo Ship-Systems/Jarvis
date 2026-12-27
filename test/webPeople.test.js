@@ -217,7 +217,10 @@ test("legacy days_since_last is still read; responsiveness and unanswered_days m
   assert.equal(p.responsiveness, 0.4);
   assert.equal(p.awaitingReplyDays, 6);
   assert.deepEqual(p.breakdown, { dm: 10, email: 2, groupMsgs: 5, sharedGroups: 1 });
-  assert.equal(person({ strength: { score: 50, unanswered_days: 0 } }).awaitingReplyDays, null);
+  // #3666: zero is "nothing owed"; only a missing or invalid value is unknown.
+  assert.equal(person({ strength: { score: 50, unanswered_days: 0 } }).awaitingReplyDays, 0);
+  assert.equal(person({ strength: { score: 50 } }).awaitingReplyDays, null);
+  assert.equal(person({ strength: { score: 50, unanswered_days: -1 } }).awaitingReplyDays, null);
 });
 
 test("strength bands", () => {
@@ -634,6 +637,39 @@ test("the owner-authenticated HTML views do show romantic", async (t) => {
   assert.match((await call("GET", "/people/blake-rivers")).text, /awaiting reply 12 d/);
 });
 
+// Frontmatter mirrors only these five strength keys (crm_strength.rs).
+const MIRRORED = ["strength:", "  score: 61", "  computed: 2026-06-20", "  msgs_365d: 90", "  days_since_last: 4", "  channels: [email]"];
+
+async function replyStatus(t, extra) {
+  const slug = "emery-vale";
+  writePage(slug, ["kind: person", `key: ${slug}`, "name: Emery Vale", ...MIRRORED, ...extra]);
+  t.after(() => fs.rmSync(path.join(peopleDir, `${slug}.md`)));
+  const { call } = await startApp(t);
+  const page = (await call("GET", `/people/${slug}`)).text;
+  const row = (await call("GET", "/people?q=emery")).text;
+  assert.match(row, /Emery Vale/);
+  return { status: /Awaiting your reply<\/dt><dd>([^<]*)<\/dd>/.exec(page)[1], page, row };
+}
+
+test("missing reply status shows unknown", async (t) => {
+  const { status, page, row } = await replyStatus(t, []);
+  assert.equal(status, "unknown");
+  assert.ok(!page.includes("awaiting reply") && !row.includes("awaiting reply"), "no badge");
+});
+
+test("zero shows no", async (t) => {
+  const { status, page, row } = await replyStatus(t, ["  unanswered_days: 0"]);
+  assert.equal(status, "no");
+  assert.ok(!page.includes("awaiting reply") && !row.includes("awaiting reply"), "no badge");
+});
+
+test("positive shows days and the badge", async (t) => {
+  const { status, page, row } = await replyStatus(t, ["  unanswered_days: 3"]);
+  assert.equal(status, "3 d");
+  assert.match(page, /awaiting reply 3 d/);
+  assert.match(row, /awaiting reply 3 d/);
+});
+
 test("GET /people supports the table and kanban views", async (t) => {
   const { call } = await startApp(t);
   const table = (await call("GET", "/people?drifting=1")).text;
@@ -679,6 +715,46 @@ test("GET /api/people/:slug returns identities, breakdown, weekly timeline by ch
   // Blake: the 400-day-old email is outside the window.
   const blake = (await call("GET", "/api/people/blake-rivers")).json;
   assert.equal(blake.timeline.weeks.reduce((s, w) => s + w.total, 0), 1);
+});
+
+/** The Notes section of a synthetic person page with this body. */
+async function notesOf(t, body) {
+  writePage("frankie-moss", ["kind: person", "key: frankie-moss", "name: Frankie Moss"], body);
+  t.after(() => fs.rmSync(path.join(peopleDir, "frankie-moss.md")));
+  const { call } = await startApp(t);
+  const page = (await call("GET", "/people/frankie-moss")).text;
+  const section = /<section[^>]*id="notes"[^>]*>([\s\S]*?)<\/section>/.exec(page);
+  assert.ok(section, "has a Notes section");
+  return section[1];
+}
+
+test("person page shows its notes", async (t) => {
+  const notes = await notesOf(t, "\n## Facts\n\n- Climbs on **Tuesdays**\n- Lives in Oslo\n");
+  assert.match(notes, />Notes</);
+  assert.match(notes, /<h4>Facts<\/h4>/);
+  assert.match(notes, /<li>Climbs on <strong>Tuesdays<\/strong><\/li>/);
+});
+
+test("a page without a body says there are no notes yet", async (t) => {
+  assert.match(await notesOf(t, "\n  \n"), /No notes yet\./);
+});
+
+test("links to person pages work and other relative links are plain text", async (t) => {
+  const notes = await notesOf(t, [
+    "[one](avery-stone.md) [two](people/avery-stone.md) [three](../people/avery-stone.md#facts)",
+    "[gone](nobody.md) [org](../orgs/acme.md) [up](../../data.db) [root](/settings) [here](#facts)",
+    "[merged](casey-old.md) [web](https://example.com/a)",
+  ].join("\n\n"));
+  for (const label of ["one", "two", "three"]) assert.ok(notes.includes(`<a href="/people/avery-stone">${label}</a>`), label);
+  assert.match(notes, /<p>gone org up root here<\/p>/);
+  assert.match(notes, /<a href="\/people\/casey-old">merged<\/a>/, "a merged page still redirects");
+  assert.match(notes, /<a href="https:\/\/example\.com\/a" rel="noopener noreferrer" target="_blank">web<\/a>/);
+});
+
+test("html in notes is escaped", async (t) => {
+  const notes = await notesOf(t, '<script>alert(1)</script> [x](javascript:alert(1)) [<img src=x>](avery-stone.md) [y](x"onclick="z.md)');
+  assert.ok(!/<script|<img|href="javascript|onclick="/i.test(notes), notes);
+  assert.match(notes, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
 });
 
 test("unknown, deprecated and path-escaping slugs", async (t) => {

@@ -102,8 +102,10 @@ Skip thread pages for one-off newsletters, automated notifications, or single-me
 Input you receive:
 1. The email (from, subject, body, messageId, threadId, date)
 2. The triage decision (reply/skip/flag) and reason
-3. The draft (if decision was reply)
-4. The outcome (sent/rejected/timed_out, if applicable)
+3. The reply Jarvis wrote, if any, in a block named after what became of it:
+   - `<sent_reply>`: the owner's reply, already sent. What it promises is the owner's commitment: record it as made, citing this message. Never call it a draft, unsent or unconfirmed.
+   - `<unsent_draft>`: not sent. Nobody has said any of it. Take no fact or commitment from it.
+   - `<rejected_draft>`: the owner turned it down. Treat it like an unsent draft.
 
 Do exactly this, in order:
 
@@ -129,6 +131,8 @@ Do exactly this, in order:
 - **Never invent facts.** If the email doesn't state something explicitly, do not write it. "Infer" is allowed for tone and formatting, not for dates, names, URLs, job titles, or commitments.
 - **Cite sources.** Every claim that came from an email must be attributable via the `sources:` frontmatter and its per-claim footnote. Keep existing inline `(m: <messageId>)` citations intact.
 - **Edit, don't rewrite.** When updating an existing page, preserve content you don't have new information about. Only rewrite a section if the new email contradicts it — and then note the contradiction and the superseded claim.
+- **One current value per fact.** When a message changes a fact a page already states (a job, an employer, a date, an amount, an address), search every page you know states it and, in the same edit, reword the old line so that it reads as past on its own: "Previously a designer at Example Co, until 2026-05 (m: <old messageId>)", "Launch previously planned for June 3 (m: <old messageId>)". Keep its citation. The current value gets a line of its own that does not mention the old one. Adding it next to an unchanged old line is wrong, and so is a new line that only says it corrects the old one: a reader may see either line alone. Do the same for a line you wrote from an earlier message of the same thread. An `affiliations` entry without an `until` date reads as current, so give an ended one its `until`: the date stated, or else the date of the message that says it ended.
+- **Ingest a message that arrives late in full.** Record every person, project, date and deliverable it mentions that the wiki does not have yet, also when they are not about the sender, with the message's own date. The one difference: where the page already has a newer source for the same fact, the page's value stays current and the older value goes in only as history. Newer means the message's date, not the order of arrival.
 - **Never edit `index.md`.** It is a derived file, regenerated from the pages on disk after every ingest — any edit you make is overwritten.
 - **Never delete pages** during ingest. If content is stale, note that inline; the periodic lint pass handles cleanup.
 - **Stay within `wiki/`.** All reads and writes must be under this root. Never touch project code, `data.db`, `schema/`, or anything else.
@@ -239,7 +243,7 @@ tags: [friend, coworker]
 tags_user: [friend]
 
 # One entry per classifier tag: the source/message ids (as in `sources:`, or
-# `wiki:people/<slug>.md` for the page itself) that support it. Ids only, never
+# `wiki:<path>.md` for a wiki page) that support it. Ids only, never
 # message text. A classifier tag without evidence is not written.
 tag_evidence:
   friend: ["imessage:+15555550100:batch:123"]

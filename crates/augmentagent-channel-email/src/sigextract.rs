@@ -29,11 +29,11 @@ use augmentagent_wiki::PersonPatch;
 use crate::gmail::{extract_bare_email, split_recipient_entries, split_recipients};
 
 /// Local-part patterns that mark a sender as non-human (newsletter, vendor,
-/// automated). Compared case-insensitively against the part before `@` —
-/// substring match, so `support+sub@…` and `team-marketing@…` both hit.
-/// Kept in sync with `tone.rs::NOREPLY_LOCAL_PATTERNS` plus additional
-/// CRM-only buckets (newsletter / marketing / billing local parts that
-/// pollute `people/` per issue #120).
+/// automated). Compared case-insensitively against the part before `@` by
+/// [`local_part_matches`], on whole words: a pattern inside a longer word
+/// (`hi` in `joshi`) is not a match, so plurals and joined bot names must be
+/// listed (#3650). Independent of the sent-mail list in
+/// `tone.rs::NOREPLY_LOCAL_PATTERNS`, which still matches substrings.
 const NON_HUMAN_LOCAL_PATTERNS: &[&str] = &[
     "no-reply",
     "noreply",
@@ -89,7 +89,42 @@ const NON_HUMAN_LOCAL_PATTERNS: &[&str] = &[
     "events@",
     "community@",
     "membership",
+    // #3650 — real bot names that only matched as substrings before.
+    "newsletters",
+    "bounces",
+    "invoices",
+    "digests",
+    "promos",
+    "announcement",
+    "announcements",
+    "campaigns",
+    "broadcasts",
+    "mailers",
+    "memberships",
+    "subscribers",
 ];
+
+/// Does a lowercased local part match one [`NON_HUMAN_LOCAL_PATTERNS`] entry?
+///
+/// - `word@` — the whole local part is that word.
+/// - `word-` / `word+` — the word comes first and that separator follows, so
+///   `team-` matches `team-lead` but not `team.lead`.
+/// - anything else — a run of whole `.`/`-`/`_`/`+` separated words. Trailing
+///   digits are ignored, so `noreply2` still matches `noreply`.
+fn local_part_matches(local: &str, pat: &str) -> bool {
+    if let Some(word) = pat.strip_suffix('@') {
+        return local == word;
+    }
+    if pat.ends_with(['-', '+']) {
+        return local.starts_with(pat);
+    }
+    let words: Vec<&str> = local
+        .split(['.', '-', '_', '+'])
+        .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .collect();
+    let wanted: Vec<&str> = pat.split('-').collect();
+    words.windows(wanted.len()).any(|run| run == wanted)
+}
 
 /// #451 — sending *subdomains* that ESPs and retailers use for bulk mail.
 /// Matched as a dotted label on the domain, so `e.nordstromrack.com` and
@@ -192,19 +227,13 @@ pub fn is_human_sender(from: &str, body: &str) -> bool {
         }
     }
 
-    // 2. Local-part patterns. Use `contains` so `support+foo` and
-    //    `team-news` both hit; pattern strings that include `@` or `-`
-    //    are matched as anchors against `local@` synthesized below so
-    //    `team@` doesn't false-positive on `team-lead@`.
-    let local_at = format!("{local}@");
-    for pat in NON_HUMAN_LOCAL_PATTERNS {
-        if pat.ends_with('@') || pat.ends_with('-') {
-            if local_at.contains(pat) || local.contains(pat) {
-                return false;
-            }
-        } else if local.contains(pat) {
-            return false;
-        }
+    // 2. Local-part patterns, on whole words. `team-lead@` is automated:
+    //    `team-` matches any local part that starts with it.
+    if NON_HUMAN_LOCAL_PATTERNS
+        .iter()
+        .any(|pat| local_part_matches(local, pat))
+    {
+        return false;
     }
 
     // 3. Known ESP / bulk-sender domains.
@@ -1374,6 +1403,77 @@ mod tests {
         ] {
             assert!(!is_human_sender(from, ""), "{from} should not be human");
         }
+    }
+
+    /// #3650: a role word inside a surname is not a role word.
+    #[test]
+    fn surname_containing_a_pattern_is_human() {
+        for from in [
+            "jane.joshi@example.com",  // pii-ok: synthetic
+            "jane.gandhi@example.com", // pii-ok: synthetic
+            "bishop@example.com",      // pii-ok: synthetic
+            "newsome@example.com",     // pii-ok: synthetic
+            "sam.shop@example.com",    // pii-ok: synthetic (`shop@` is the whole local part)
+        ] {
+            assert!(is_human_sender(from, ""), "{from} should be human");
+        }
+    }
+
+    #[test]
+    fn role_addresses_stay_automated() {
+        for local in [
+            "hi",
+            "hello",
+            "shop",
+            "news",
+            "no-reply",
+            "noreply",
+            "billing",
+            "weekly-news",
+            "support+123",
+            "team",
+            "team-lead",
+            "acme.customer-service",
+        ] {
+            let from = format!("{local}@example.com"); // pii-ok: synthetic
+            assert!(!is_human_sender(&from, ""), "{from} should not be human");
+        }
+    }
+
+    #[test]
+    fn joined_bot_names_stay_automated() {
+        for local in [
+            "newsletters",
+            "noreply-github",
+            "mailer-daemon",
+            "bounces+1",
+            "notifications",
+            "alerts",
+            "updates",
+            "receipts",
+            "invoices",
+            "promos",
+            "announcements",
+            "campaigns",
+            "noreply2",
+        ] {
+            let from = format!("{local}@example.com"); // pii-ok: synthetic
+            assert!(!is_human_sender(&from, ""), "{from} should not be human");
+        }
+    }
+
+    /// `support+` and `team-` need that exact separator after the first word.
+    #[test]
+    fn anchored_prefixes_need_their_own_separator() {
+        assert!(is_human_sender("support.jones@example.com", "")); // pii-ok: synthetic
+        assert!(is_human_sender("jo.team-lead@example.com", "")); // pii-ok: synthetic
+    }
+
+    /// Known limit: a bot name joined to another word without a separator is
+    /// read as a person, unless it is listed.
+    #[test]
+    fn unlisted_joined_bot_name_is_read_as_human() {
+        assert!(is_human_sender("acmenewsroom@example.com", "")); // pii-ok: synthetic
     }
 
     #[test]
