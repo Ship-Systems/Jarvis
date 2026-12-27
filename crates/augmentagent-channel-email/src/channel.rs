@@ -149,6 +149,7 @@ pub struct GmailChannel<G: GmailApi, R: Reasoner> {
     /// #1127 — optional similarity pre-filter consulted before the triage
     /// reasoner call. `None` (the default) means every message is triaged.
     prefilter: Option<Arc<dyn crate::prefilter::TriagePrefilter>>,
+    cooldowns: crate::cooldown_log::CooldownLog,
 }
 
 fn retry_failure_class(error: &str) -> String {
@@ -197,6 +198,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             reasoner,
             approvals,
             config,
+            cooldowns: Default::default(),
             wiki_schema,
             gh_issue_runner: Arc::new(GhCliIssueRunner::new()),
             prefilter: None,
@@ -544,11 +546,12 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 .store
                 .gmail_inbound_cursor_ms(&account.entity_id)
                 .unwrap_or(None);
-            match self
+            let fetched = self
                 .gmail
                 .fetch_unread_since(&account.entity_id, since_ms, self.config.per_account_limit)
-                .await
-            {
+                .await;
+            self.cooldowns.observe(&account.entity_id, &fetched);
+            match fetched {
                 Ok(emails) => {
                     outcome.emails_checked += emails.len();
                     for email in emails {
@@ -574,6 +577,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                         }
                     }
                 }
+                Err(e) if crate::cooldown_log::is_cooldown(&e) => {}
                 Err(e) => {
                     outcome.errors += 1;
                     error!(account = %account.entity_id, "fetch_unread failed: {e}");

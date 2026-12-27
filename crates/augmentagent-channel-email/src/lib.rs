@@ -9,6 +9,7 @@
 pub mod compose_dispatch;
 // #3109 — live thread for the approval-card conversation view.
 pub mod conversation;
+pub mod cooldown_log;
 mod draft_body;
 pub mod gmail;
 pub mod google;
