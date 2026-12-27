@@ -240,5 +240,8 @@ fn call_status(service: &PhoneService, grant: &crate::Grant) -> Result<String, c
     } else if !maintenance.final_usage_recorded && maintenance.usage_attempts >= 3 {
         reply.push_str(" Provider final usage is still missing after all automatic checks were issued. The call allowance remains reserved until usage is confirmed; ask the operator to investigate.");
     }
+    if maintenance.summary_exhausted {
+        reply.push_str(" The summary of this call failed on every automatic attempt, so nothing from it was saved to the wiki; tell me anything I should remember.");
+    }
     Ok(reply)
 }

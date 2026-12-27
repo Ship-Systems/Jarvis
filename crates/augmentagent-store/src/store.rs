@@ -2931,6 +2931,9 @@ impl Store {
                  seq        INTEGER PRIMARY KEY AUTOINCREMENT,\
                  message_id TEXT NOT NULL UNIQUE\
              );\
+             CREATE TABLE IF NOT EXISTS message_rechunk_queue (\
+                 conversation_id TEXT PRIMARY KEY\
+             );\
              CREATE TRIGGER IF NOT EXISTS trg_emails_message_index_insert AFTER INSERT ON emails \
              BEGIN INSERT OR REPLACE INTO message_index_queue(message_id) VALUES (NEW.messageId); END;\
              DROP TRIGGER IF EXISTS trg_emails_message_index_update;\

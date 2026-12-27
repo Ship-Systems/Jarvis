@@ -11,7 +11,7 @@ use crate::handles::{self, ME};
 
 /// Bump when extraction output changes; `enqueue_stale` re-extracts rows
 /// indexed by an older version.
-pub const EXTRACTOR_VERSION: i64 = 3;
+pub const EXTRACTOR_VERSION: i64 = 4;
 
 /// The columns of an `emails` row the extractor reads.
 #[derive(Debug, Clone, Default)]

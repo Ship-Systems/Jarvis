@@ -41,6 +41,7 @@ pub mod phone_delivery;
 mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
+mod save_rule;
 pub mod register;
 pub mod rework;
 pub mod relay;
@@ -648,6 +649,14 @@ pub trait ApprovalActionHandler: Send + Sync {
         ApprovalActionOutcome::Failed {
             message: "rescheduling is not supported by this handler".into(),
         }
+    }
+
+    /// #808 — keep the newest Revise feedback on this action as a standing
+    /// writing rule. `Ok` is the confirmation, `Err` why nothing was saved.
+    /// Never touches the action itself.
+    async fn save_feedback_rule(&self, action_id: &str) -> Result<String, String> {
+        let _ = action_id;
+        Err("saving rules is not supported by this handler".into())
     }
 
     /// #1203 — "Recompose" on the recovery ephemeral: restore a superseded

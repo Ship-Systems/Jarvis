@@ -215,6 +215,14 @@ pub fn known_person_note(index: &IdentityIndex, platform: &str, from: &str) -> O
         (Some(open), Some(inner)) => &inner[open + 1..],
         _ => from,
     };
+    // SocialAPI fronts several networks as `name <socialapi:network:id>`; only
+    // the name is an identity a page can declare (#1981).
+    let (platform, handle) = match (platform, handle.split(':').collect::<Vec<_>>().as_slice()) {
+        ("socialapi", ["socialapi", network, _]) => {
+            (*network, from.split('<').next().unwrap_or_default().trim())
+        }
+        _ => (platform, handle),
+    };
     let kind = match platform {
         "whatsapp" | "imessage" | "telegram" | "twitter" | "instagram" | "discord" | "slack"
         | "linkedin" => platform,
@@ -754,7 +762,7 @@ mod tests {
         std::fs::create_dir(root.path().join("people")).unwrap();
         std::fs::write(
             root.path().join("people/pat-doe.md"),
-            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n  email: [pat@example.com]\n---\n# Pat Doe\n",
+            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n  email: [pat@example.com]\n  instagram: pat_ig\n---\n# Pat Doe\n",
         )
         .unwrap();
         let index = IdentityIndex::build(&WikiLayout::new(root.path().to_path_buf())).unwrap();
@@ -763,6 +771,7 @@ mod tests {
             ("whatsapp", "14155550123@s.whatsapp.net"), // pii-ok synthetic
             ("imessage", "+14155550123"),
             ("gmail", "Pat Doe <Pat@Example.com>"),
+            ("socialapi", "Pat_IG <socialapi:instagram:77>"),
         ] {
             let note = known_person_note(&index, platform, from).unwrap_or_default();
             assert!(note.contains("people/pat-doe.md"), "{platform} {from}: {note:?}");

@@ -77,6 +77,10 @@ pub enum Verb {
     /// links to) a Discord thread where the owner reworks the draft in a
     /// full-mode turn. Owner-only; never changes the action itself.
     Rework,
+    /// "Save as rule" on a card reposted by a free-form Revise (#808): keeps
+    /// that Revise's feedback as a standing writing rule. Never changes the
+    /// action or the card.
+    SaveRule,
 }
 
 impl Verb {
@@ -103,6 +107,7 @@ impl Verb {
             Self::HeartbeatSnooze3d => "heartbeat_snooze_3d",
             Self::HeartbeatSnooze1w => "heartbeat_snooze_1w",
             Self::Rework => "rework",
+            Self::SaveRule => "save_rule",
         }
     }
 
@@ -129,6 +134,7 @@ impl Verb {
             "heartbeat_snooze_3d" => Self::HeartbeatSnooze3d,
             "heartbeat_snooze_1w" => Self::HeartbeatSnooze1w,
             "rework" => Self::Rework,
+            "save_rule" => Self::SaveRule,
             _ => return None,
         })
     }
@@ -204,6 +210,7 @@ mod tests {
             Verb::HeartbeatDone,
             Verb::HeartbeatSnooze3d,
             Verb::HeartbeatSnooze1w,
+            Verb::SaveRule,
         ] {
             let cid = CustomId::new("550e8400-e29b-41d4-a716-446655440000", v);
             let s = cid.to_string();

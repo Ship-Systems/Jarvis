@@ -92,6 +92,34 @@ fn check_fails_until_reindex_then_passes_and_rerun_is_a_noop() {
     assert_eq!(again["drained"]["indexed"], 0);
 }
 
+/// #2924 — a drafted message is never indexed, so nothing reports it missing.
+#[test]
+fn drafts_are_not_reported_as_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("agent.db");
+    seed(&db, 1);
+    Store::open(&db)
+        .unwrap()
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO emails (messageId, fromEmail, subject, firstSeenAt, platform, kind) \
+                 VALUES ('imessage-compose:1', 'x@example.com', 's', 1, 'imessage', 'compose')",
+                [],
+            )
+        })
+        .unwrap();
+    let dry = json(&run(tmp.path(), &["reindex", "--dry-run"]));
+    let missing: i64 = dry["would_index"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["missing"].as_i64().unwrap())
+        .sum();
+    assert_eq!(missing, 1);
+    json(&run(tmp.path(), &["reindex"]));
+    assert!(run(tmp.path(), &["check"]).status.success());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn context_stdout_is_compact_when_prepared_evidence_is_large() {
