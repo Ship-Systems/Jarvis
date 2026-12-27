@@ -307,6 +307,7 @@ mod tests {
             session_id: None,
             handoff_path: None,
             full_mode: false,
+            caller: None,
         }
     }
 

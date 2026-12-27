@@ -23,6 +23,8 @@ pub mod api;
 pub mod auth;
 pub mod channel;
 pub mod client;
+#[cfg(test)]
+mod test_env;
 pub mod types;
 pub mod validate;
 

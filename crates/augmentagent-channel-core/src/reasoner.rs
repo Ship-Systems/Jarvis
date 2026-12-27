@@ -144,7 +144,8 @@ pub fn socialapi_mcp_readonly_enabled() -> bool {
 /// `repo_root` is resolved from the process cwd, which is where the daemon
 /// runs and where the guard script lives.
 pub fn socialapi_draft_opts(system_prompt: String, wiki_root: Option<PathBuf>) -> ReasonerOpts {
-    let opts = draft_opts(system_prompt, wiki_root);
+    let opts =
+        ReasonerOpts { caller: Some("socialapi-draft".into()), ..draft_opts(system_prompt, wiki_root) };
     let repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     with_socialapi_readonly_mcp(opts, &repo_root)
 }
@@ -798,6 +799,9 @@ pub struct ReasonerOpts {
     /// Claude settings, skills and MCP, and Jarvis's instructions appended to
     /// Claude Code's own system prompt. Only `owner_full_opts` sets it.
     pub full_mode: bool,
+    /// Which call site this is, for the token-usage report (#1003): a short,
+    /// fixed label such as `triage`, never anything per message.
+    pub caller: Option<String>,
 }
 
 impl ReasonerOpts {
@@ -833,6 +837,7 @@ impl ReasonerOpts {
             session_id: None,
             handoff_path: None,
             full_mode: false,
+            caller: None,
         }
     }
 }
@@ -1671,7 +1676,7 @@ impl ClaudeCliReasoner {
             routed_model.clone().or_else(|| opts.model.clone()).unwrap_or_else(|| "(inherited)".into()),
             crate::providers::classify(opts),
             call_started,
-        );
+        ).with_caller(opts.caller.as_deref());
         let mut observed_usage: Option<crate::token_usage::TokenUsage> = None;
         crate::triage_capture::start(&audit_session,routed_model.as_ref().or(opts.model.as_ref()).map(String::as_str).unwrap_or(""),router.is_none());
 
@@ -1790,7 +1795,7 @@ impl ClaudeCliReasoner {
                     crate::providers::classify(opts),
                     usage,
                     call_started,
-                ),
+                ).with_caller(opts.caller.as_deref()),
             );
         }
 
@@ -2340,6 +2345,7 @@ pub fn triage_opts(wiki_root: Option<PathBuf>) -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("triage".into()),
     }
 }
 
@@ -2365,6 +2371,7 @@ pub fn draft_opts(system_prompt: String, wiki_root: Option<PathBuf>) -> Reasoner
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("draft".into()),
     }
 }
 
@@ -2394,6 +2401,7 @@ pub fn lint_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("lint".into()),
     }
 }
 
@@ -2991,6 +2999,7 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("wiki-ask".into()),
     }
 }
 
@@ -3136,6 +3145,7 @@ pub fn owner_full_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: true,
+        caller: Some("owner-full".into()),
     }
 }
 
@@ -3195,6 +3205,7 @@ pub fn digest_opts(wiki_root: Option<PathBuf>) -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("digest".into()),
     }
 }
 
@@ -3217,6 +3228,7 @@ pub fn tone_summarize_opts() -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("tone-summarize".into()),
     }
 }
 
@@ -3244,6 +3256,7 @@ pub fn social_adapter_opts(system_prompt: String) -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("social-adapter".into()),
     }
 }
 
@@ -3322,6 +3335,7 @@ Every response, including missing-timezone failures, must be one JSON object.
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("loop-parse".into()),
     }
 }
 
@@ -3345,6 +3359,7 @@ pub fn archetype_pick_opts() -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("archetype-pick".into()),
     }
 }
 
@@ -3375,7 +3390,10 @@ Rules:
 "#;
 
 pub fn autonomy_plan_opts() -> ReasonerOpts {
-    ReasonerOpts::pinned(crate::providers::ModelTier::Quality, AUTONOMY_PLAN_SYSTEM)
+    ReasonerOpts {
+        caller: Some("autonomy-plan".into()),
+        ..ReasonerOpts::pinned(crate::providers::ModelTier::Quality, AUTONOMY_PLAN_SYSTEM)
+    }
 }
 
 /// Locate a repo `scripts/<name>` helper without threading `repo_root`
@@ -3470,6 +3488,7 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("ingest".into()),
     }
 }
 
@@ -3496,6 +3515,7 @@ pub fn wiki_migrate_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerO
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("wiki-migrate".into()),
     }
 }
 
@@ -3503,6 +3523,24 @@ pub fn wiki_migrate_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerO
 mod tests {
     use crate::test_env::test_env_lock;
     use super::*;
+
+    /// #1003 — the token report can only split calls the presets name.
+    #[test]
+    fn every_preset_sets_a_caller_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = || dir.path().to_path_buf();
+        let opts = [
+            triage_opts(None), draft_opts("s".into(), None), socialapi_draft_opts("s".into(), None),
+            lint_opts("s".into(), root()), ask_opts(root(), root()), digest_opts(None), tone_summarize_opts(),
+            social_adapter_opts("s".into()), loop_parse_opts(), archetype_pick_opts(), autonomy_plan_opts(),
+            ingest_opts("s".into(), root()), wiki_migrate_opts("s".into(), root()), resume_opts(root()),
+            owner_full_opts(root(), root()),
+        ];
+        let labels: std::collections::BTreeSet<String> =
+            opts.iter().map(|o| o.caller.clone().expect("every preset has a label")).collect();
+        assert_eq!(labels.len(), opts.len(), "labels must be distinct: {labels:?}");
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -3879,6 +3917,7 @@ mod tests {
             session_id: None,
             handoff_path: None,
             full_mode: false,
+            caller: None,
         }
     }
 
@@ -5280,6 +5319,7 @@ pub fn resume_opts(wiki_root: PathBuf) -> ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: Some("resume".into()),
     }
 }
 
@@ -5790,6 +5830,7 @@ mod failover_error_tests {
             session_id: None,
             handoff_path: None,
             full_mode: false,
+            caller: None,
         }
     }
 

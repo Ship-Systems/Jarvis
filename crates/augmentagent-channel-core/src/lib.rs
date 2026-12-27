@@ -54,6 +54,7 @@ pub mod outbound_scrub;
 pub mod prompt;
 pub mod public_net;
 pub mod safe_fetch;
+pub mod provider_budget;
 pub mod providers;
 pub mod public_report;
 pub mod reasoner;

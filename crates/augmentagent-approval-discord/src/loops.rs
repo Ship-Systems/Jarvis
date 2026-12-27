@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, LocalResult, TimeZone, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
 use std::str::FromStr;
@@ -1069,9 +1069,25 @@ pub fn next_cron_firing_ms(
     let zone: Tz = tz.parse().ok()?;
     let anchor_ms = last_run_ms.unwrap_or(created_at_ms);
     let anchor_utc: DateTime<Utc> = Utc.timestamp_millis_opt(anchor_ms).single()?;
-    let anchor_in_tz = anchor_utc.with_timezone(&zone);
-    let next = schedule.after(&anchor_in_tz).next()?;
-    Some(next.with_timezone(&Utc).timestamp_millis())
+    // #2647 — walk the schedule on the wall clock and map each candidate into
+    // the zone afterwards. Walking zoned time makes the cron crate drop every
+    // time in the hour that repeats when clocks go back, so a loop due then
+    // lost a day.
+    let wall_clock = anchor_utc.with_timezone(&zone).naive_local();
+    // The anchor may itself be in the second pass of the repeated hour, where
+    // a wall time later than its own can still be an earlier instant, so
+    // candidates at or before the anchor are skipped below. That is at most
+    // the hour's own firings.
+    schedule
+        .after(&wall_clock.and_utc())
+        .filter_map(|candidate| match zone.from_local_datetime(&candidate.naive_utc()) {
+            // The wall time happens twice: fire once, the first time.
+            LocalResult::Single(at) | LocalResult::Ambiguous(at, _) => Some(at.with_timezone(&Utc)),
+            // Clocks skipped it.
+            LocalResult::None => None,
+        })
+        .find(|at| *at > anchor_utc)
+        .map(|at| at.timestamp_millis())
 }
 
 #[cfg(test)]
@@ -1171,6 +1187,33 @@ mod cron_helpers_tests {
         // cron crate's after() should return the next valid 02:30 = the 9th.
         // 02:30 EDT on the 9th = 06:30 UTC.
         assert_eq!(next_utc.format("%Y-%m-%d %H:%M").to_string(), "2026-03-09 06:30");
+    }
+
+    /// Clocks in New York go back from 02:00 EDT to 01:00 EST on 2026-11-01,
+    /// so 01:30 happens at 05:30 and again at 06:30 UTC.
+    fn next_new_york(cron: &str, anchor: (u32, u32, u32)) -> String {
+        let anchor = Utc.with_ymd_and_hms(2026, 11, anchor.0, anchor.1, anchor.2, 0).unwrap().timestamp_millis();
+        let next = next_cron_firing_ms(cron, "America/New_York", None, anchor).unwrap();
+        Utc.timestamp_millis_opt(next).unwrap().format("%Y-%m-%d %H:%M").to_string()
+    }
+
+    #[test]
+    fn next_firing_fires_once_on_dst_fall_back_overlap() {
+        assert_eq!(next_new_york("30 1 * * *", (1, 4, 0)), "2026-11-01 05:30");
+        // Having fired the first time, or found itself between or after the
+        // two, it waits for the next day.
+        for anchor in [(1, 5, 30), (1, 6, 10), (1, 6, 30)] {
+            assert_eq!(next_new_york("30 1 * * *", anchor), "2026-11-02 06:30", "{anchor:?}");
+        }
+        assert_eq!(next_new_york("0 9 * * *", (1, 6, 10)), "2026-11-01 14:00");
+    }
+
+    /// Known limit: a loop that runs several times an hour fires through the
+    /// first pass of the repeated hour and pauses for the second.
+    #[test]
+    fn next_firing_of_a_frequent_loop_skips_the_repeated_hour() {
+        assert_eq!(next_new_york("*/20 * * * *", (1, 5, 20)), "2026-11-01 05:40");
+        assert_eq!(next_new_york("*/20 * * * *", (1, 5, 40)), "2026-11-01 07:00");
     }
 
     #[test]
