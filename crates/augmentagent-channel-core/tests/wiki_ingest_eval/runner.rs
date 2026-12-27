@@ -316,7 +316,10 @@ mod tests {
                 !wiki.join("people/new.md").exists(),
                 "wiki reused between runs"
             );
-            std::fs::write(wiki.join("people/new.md"), "# New\n")?;
+            std::fs::write(
+                wiki.join("people/new.md"),
+                "---\nkind: person\nname: New\n---\n\n# New\n",
+            )?;
             Ok("ingested".into())
         });
         let runs = run_all(&only("job-change"), 2, model).await;

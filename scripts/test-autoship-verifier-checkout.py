@@ -110,7 +110,8 @@ class CommittedSource(unittest.TestCase):
 
     def cargo(self, source, cache, *command):
         return subprocess.run(["cargo", command[0], "--offline", *command[1:]], cwd=source, text=True, capture_output=True,
-                              env={**os.environ, "CARGO_TARGET_DIR": str(cache), "CARGO_INCREMENTAL": "0"})
+                              env={**os.environ, "CARGO_TARGET_DIR": str(cache), "CARGO_INCREMENTAL": "0",
+                                   "CARGO_TERM_COLOR": "never"})
 
     def test_real_process_oversized_manifest_and_record_are_bounded(self):
         from unittest.mock import patch
