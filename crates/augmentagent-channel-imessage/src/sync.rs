@@ -706,6 +706,24 @@ mod tests {
 
     const DM_MD: &str = "---\ntitle: 'John Smith'\n---\n\n### [2026-08-20T10:00:00-04:00] me\nhey\n\n### [2026-08-26T11:00:00-04:00] +14155550123\nyo\n";
 
+    /// The merge refuses a stub holding anything it cannot carry, so the page
+    /// this sync writes (here twice, as the poll does) has to stay mergeable.
+    #[test]
+    fn a_synced_contact_stub_merges_without_loss() {
+        let (dir, layout, store) = fresh_env();
+        for md in [DM_MD.to_string(), format!("{DM_MD}\n### [2026-08-27T11:00:00-04:00] me\nok\n")] {
+            let bundle = fixture_bundle(dir.path(), &[("+14155550123", "John_Smith", "John Smith", &md)]);
+            ImessageSyncer { bundle: &bundle, layout: &layout, store: &store, apply: true }
+                .run()
+                .unwrap();
+        }
+        let stub =
+            std::fs::read_to_string(layout.people_dir().join("john_smith_at_contact.md")).unwrap();
+        let target = "---\nkind: person\nidentities:\n  phone: [\"+14155550123\"]\n---\n\n# J\n";
+        let merged = augmentagent_wiki::crm::merge_stub_into(target, &stub, "john_smith_at_contact");
+        assert!(merged.left_behind.is_empty(), "{:?}\n{stub}", merged.left_behind);
+    }
+
     #[test]
     fn backfill_creates_page_with_last_message_date() {
         let (dir, layout, store) = fresh_env();
