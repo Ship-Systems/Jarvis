@@ -24458,17 +24458,20 @@ fn run_proactive_snooze(store: Arc<Store>, id: String, days: u32) -> Result<()> 
     if store.snooze_signal(&id, now_ms(), days).context("snooze")? {
         println!("signal {id} snoozed {days}d");
     } else {
-        println!("no signal with id {id}");
+        println!("no signal with id {id}; nothing changed");
     }
     Ok(())
 }
 
 fn run_proactive_dismiss(store: Arc<Store>, id: String) -> Result<()> {
     use augmentagent_proactive::store_ext::ProactiveStore;
+    let signal = store.get_signal(&id).context("dismiss")?;
     if store.dismiss_signal(&id).context("dismiss")? {
+        let person = signal.and_then(|s| s.signal.person_slug);
         println!("signal {id} dismissed");
+        println!("{}", augmentagent_proactive::store_ext::dismissed_note(person.as_deref()));
     } else {
-        println!("no signal with id {id}");
+        println!("no signal with id {id}; nothing changed");
     }
     Ok(())
 }
