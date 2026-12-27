@@ -624,16 +624,31 @@ pub fn reconcile_rebased_page(base: Option<&str>, daemon: &str, rebased: &str) -
     }
     let identities = merge_person_page(Some(rebased), &patch);
 
-    let base_sources = base.map(top_level_sources).unwrap_or_default();
-    let rebased_sources = top_level_sources(&identities.content);
-    let fresh_sources: Vec<String> = top_level_sources(daemon)
-        .into_iter()
-        .filter(|source| !base_sources.contains(source) && !rebased_sources.contains(source))
+    let sources_of = |page: &str| {
+        split_frontmatter(page).map_or_else(Vec::new, |(fm, _)| page_sources::entries(fm))
+    };
+    let mut known: Vec<String> = base.map(sources_of).unwrap_or_default().into_iter()
+        .chain(sources_of(&identities.content))
+        .map(|source| source.id)
         .collect();
-    let content = extend_top_level_sources(&identities.content, &fresh_sources);
+    let mut fresh_sources = sources_of(daemon);
+    fresh_sources.retain(|source| {
+        let fresh = !known.contains(&source.id);
+        known.push(source.id.clone());
+        fresh
+    });
+    let content = match split_frontmatter(&identities.content) {
+        Some((fm, close_off)) if !fresh_sources.is_empty() => {
+            match page_sources::extend(fm, &fresh_sources) {
+                Some(fm) => format!("---\n{fm}{}", &identities.content[close_off..]),
+                None => identities.content.clone(),
+            }
+        }
+        _ => identities.content.clone(),
+    };
     let changed = content != rebased;
     let mut filled = identities.filled;
-    if !fresh_sources.is_empty() && changed {
+    if content != identities.content {
         filled.push("sources".to_string());
     }
     MergeResult {
@@ -642,52 +657,6 @@ pub fn reconcile_rebased_page(base: Option<&str>, daemon: &str, rebased: &str) -
         created: false,
         filled,
     }
-}
-
-fn top_level_sources(page: &str) -> Vec<String> {
-    let Some((fm, _)) = split_frontmatter(page) else {
-        return Vec::new();
-    };
-    let lines: Vec<&str> = fm.lines().collect();
-    let Some(index) = lines.iter().position(|line| line.starts_with("sources:")) else {
-        return Vec::new();
-    };
-    let rest = lines[index]["sources:".len()..].trim();
-    if !rest.is_empty() {
-        return if rest.starts_with('[') {
-            split_flow_list(rest)
-        } else {
-            vec![unquote(rest).to_string()]
-        };
-    }
-    let mut values = Vec::new();
-    for line in &lines[index + 1..] {
-        let Some(value) = line.trim_start().strip_prefix("- ") else {
-            break;
-        };
-        values.push(unquote(value).to_string());
-    }
-    values
-}
-
-fn extend_top_level_sources(page: &str, fresh: &[String]) -> String {
-    if fresh.is_empty() {
-        return page.to_string();
-    }
-    let Some((fm, close_off)) = split_frontmatter(page) else {
-        return page.to_string();
-    };
-    let fm_new = match extend_list_key(fm, "sources", fresh) {
-        Some(fm) => fm,
-        None => {
-            let mut fm = fm.to_string();
-            fm.push_str("sources: ");
-            fm.push_str(&flow_list(fresh));
-            fm.push('\n');
-            fm
-        }
-    };
-    format!("---\n{}{}", fm_new, &page[close_off..])
 }
 
 /// YAML-quote a scalar only when it could be misparsed (`:` `#` leading `-`,
