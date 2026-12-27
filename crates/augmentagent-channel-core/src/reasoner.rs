@@ -6929,10 +6929,15 @@ exit 1
             matches!(ReasonerError::find_in(&hungup), Some(ReasonerError::Interrupted { signal: 1, .. })),
             "{hungup:#}"
         );
-        // A crashed supervisor (SIGSEGV) is not a host stop, so nothing
-        // explains the missing receipt: the chain must still stop for
-        // reconciliation rather than blame a restart that never happened.
-        let crashed = call("fake-claude-supervisor-crashed", "SEGV").await;
+        // A supervisor that dies of a signal that is not a host stop (a crash,
+        // say) leaves nothing to explain the missing receipt: the chain must
+        // still stop for reconciliation rather than blame a restart that never
+        // happened. SIGUSR1 stands in for the crash: the supervisor does not
+        // trap it and it is not a host stop, but unlike SIGSEGV it does not
+        // make macOS file a crash report and pop a "Python quit unexpectedly"
+        // dialog on the machine running the tests, since the signal lands on
+        // the real python3 supervisor rather than a shell stub.
+        let crashed = call("fake-claude-supervisor-crashed", "USR1").await;
         assert!(
             matches!(ReasonerError::find_in(&crashed), Some(ReasonerError::CleanupUncertain { .. })),
             "{crashed:#}"
