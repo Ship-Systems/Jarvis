@@ -2897,6 +2897,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_drive_accounts_active ON drive_accounts(active);",
         )?;
 
+        conn.execute_batch(crate::event_drafts::SCHEMA)?;
+
         // #1103 — structured message index. Rust-only derived data: every
         // write to `emails` (from any process, including the Node dashboard)
         // enqueues its messageId via triggers; `augmentagent-messages`

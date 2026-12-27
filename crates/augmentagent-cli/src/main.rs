@@ -21,6 +21,7 @@ mod test_env;
 #[cfg(test)]
 mod provider_migration_tests;
 mod model_tool;
+mod event_draft;
 mod yolo_command;
 mod yolo_turn;
 mod full_mode_turn;
@@ -2955,6 +2956,14 @@ enum GmailOp {
         /// Must be between 2 minutes and 60 days out.
         #[arg(long)]
         send_at: Option<String>,
+        /// #1374 — hold this email until the event card with this action id is
+        /// decided, then post its card with the event's real Meet link in
+        /// place of `{{meet_link}}`. Needs AUGMENTAGENT_DRAFT_MEET_LINK=1.
+        #[arg(long, requires = "body_without_link", conflicts_with_all = ["attach", "send_at"])]
+        after_event: Option<String>,
+        /// The body to use when that event is skipped, fails or has no link.
+        #[arg(long, requires = "after_event")]
+        body_without_link: Option<String>,
     },
     /// Replace an existing draft's content. Composio has no update-in-place
     /// tool (#382), so this creates a replacement draft and deletes the old
@@ -5573,6 +5582,7 @@ async fn main() -> Result<()> {
                 // classifier version (and anything never classified) once per
                 // start, off the async runtime; resumable because it selects
                 // only stale rows. Also prunes 90-day-old link provenance.
+                event_draft::spawn(Arc::clone(&store));
                 {
                     let sweep_store = Arc::clone(&store);
                     tokio::task::spawn_blocking(move || {
@@ -5780,7 +5790,21 @@ async fn main() -> Result<()> {
                 account, to, cc, bcc, subject, body, body_file, thread_id, json,
                 post, allow_duplicate, attach, reply_to_message_id, reply_to_from,
                 reply_to_subject, reply_to_body, reply_to_body_file, send_at,
+                after_event, body_without_link,
             } => {
+                if let Some(event) = after_event {
+                    let request = event_draft::Request {
+                        account: account.clone(), to: to.clone(), cc: cc.clone(), bcc: bcc.clone(), subject: subject.clone(),
+                        body: read_body(body.clone(), body_file.clone())?,
+                        body_without_link: body_without_link.clone().unwrap_or_default(),
+                        thread_id: thread_id.clone(), reply_to_message_id: reply_to_message_id.clone(),
+                        reply_to_from: reply_to_from.clone(), reply_to_subject: reply_to_subject.clone(),
+                        reply_to_body: read_optional_body(reply_to_body.clone(), reply_to_body_file.clone())?,
+                    };
+                    event_draft::save(&store, event_draft::enabled(), event, &request)?;
+                    println!("the email card will be posted after event card {event} is decided");
+                    return Ok(());
+                }
                 run_gmail_compose(
                     store,
                     account.clone(),
@@ -13355,6 +13379,9 @@ impl QueryHandler for WikiQuerier {
         let question = approval_context::inject(self.conversation_store.as_deref(), history_allowed, question)?;
         let question = question.as_str();
         let mut opts = ask_opts(self.wiki_root.clone(), self.repo_root.clone());
+        if let Some(note) = event_draft::prompt_note() {
+            opts.system_prompt.push_str(note);
+        }
         if history_allowed {
             if let Some(store)=self.conversation_store.as_ref() {
                 let db=store.db_path();
