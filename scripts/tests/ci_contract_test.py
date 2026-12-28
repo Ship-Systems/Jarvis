@@ -46,7 +46,7 @@ class ContractTests(unittest.TestCase):
   with patch.object(ci,'prerequisite_check',return_value=[]):
    plan=ci.plan(c,self.args(ROOT,changed_file=['scripts/ci-contract.json'],probe_prerequisites=True,vm_runtime=True))
   rows={row['command_id']:row for row in plan['checks'] if row.get('platform')=='linux' and 'command_id' in row}
-  for identifier in ['rust/pdf/5','rust/pdf/6','rust/pdf/10','rust/pdf/14','model-router/adapter-compose/1','model-router/codex-redirect/2','model-router/codex-redirect/4','computer-use/browser/6','platform/platform/36','privacy/privacy/5']:
+  for identifier in ['rust/pdf/5','rust/pdf/6','rust/pdf/10','rust/pdf/14','model-router/adapter-compose/1','model-router/codex-redirect/2','model-router/codex-redirect/4','computer-use/browser/6','platform/platform-surfaces/30','privacy/privacy/5']:
    self.assertEqual(rows[identifier]['status'],'remote_required',identifier)
   for identifier in ['model-router/pinned-gateway/2','rust/pdf/7','rust/pdf/8','rust/pdf/9','model-router/codex-redirect/3','model-router/installer/3','computer-use/browser/8']:
    self.assertEqual(rows[identifier]['status'],'ready',identifier)
@@ -389,6 +389,18 @@ class ContractTests(unittest.TestCase):
    target=root/'.github/workflows/privacy.yml';target.write_text(target.read_text().rstrip()+'\n  extra-macos:\n    runs-on: macos-latest\n    steps:\n      - run: "true"\n')
    with self.assertRaisesRegex(ValueError,'macOS batching policy'):sync.generate(root)
 
+class PlatformSplitTests(unittest.TestCase):
+ def test_the_two_platform_halves_run_every_command_the_macos_job_does(self):
+  # #1848: splitting a job for wall clock must not lose a command.
+  contract=json.loads((ROOT/'scripts/ci-contract.json').read_text())
+  def bodies(workflow,*jobs):
+   steps=[s for job in jobs for s in contract['workflows']['.github/workflows/'+workflow]['jobs'][job]['steps']]
+   return {contract['commands'][s['command_id']]['body'] for s in steps if 'command_id' in s and s.get('if')!=LINUX_ONLY}
+  halves=[bodies('platform.yml',job) for job in ('platform','platform-surfaces')]
+  self.assertEqual(halves[0]&halves[1],{'cargo build -p augmentagent-cli --bin augmentagent'})
+  self.assertEqual(halves[0]|halves[1],bodies('macos.yml','platform-macos'))
+  self.assertGreater(min(map(len,halves)),5)
+
 class FullSuiteTests(unittest.TestCase):
  """#2986: the whole suite runs at night on both hosts and never on a PR."""
  def setUp(self):
@@ -507,7 +519,7 @@ def yaml_load(path):
 # checkout/toolchain/cache setup appears once. It may add `runner.os ==
 # 'macOS'` steps of its own.
 MIRRORS={('.github/workflows/macos.yml','channels-macos'):[('.github/workflows/rust.yml','channels'),('.github/workflows/rust.yml','phone')],
-         ('.github/workflows/macos.yml','platform-macos'):[('.github/workflows/platform.yml','platform')],
+         ('.github/workflows/macos.yml','platform-macos'):[('.github/workflows/platform.yml','platform'),('.github/workflows/platform.yml','platform-surfaces')],
          ('.github/workflows/dashboard-sessions.yml','sessions-macos'):[('.github/workflows/dashboard-sessions.yml','sessions')],
          ('.github/workflows/model-router.yml','installer-macos'):[('.github/workflows/model-router.yml','installer')],
          ('.github/workflows/computer-use.yml','browser-macos'):[('.github/workflows/computer-use.yml','browser')]}
