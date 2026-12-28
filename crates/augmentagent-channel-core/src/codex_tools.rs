@@ -315,7 +315,8 @@ impl BridgeLaunch {
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(std::time::Duration::from_secs(3), command.output())
+        // The first python3 start on a cold macOS host can take several seconds.
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
             .await
             .ok()
             .and_then(Result::ok)
@@ -1451,8 +1452,7 @@ mod tests {
     }
 }
 
-// Linux only: other hosts refuse isolated builds before this preflight runs.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod required_build_preflight_tests {
     use super::*;
     /// #2532: every autoship build failed `mcp_start` with no reason. The
