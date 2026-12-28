@@ -1,7 +1,8 @@
 //! `wiki people-audit` (#3050): which `people/` pages are not people.
 //!
 //! A dry-run report for the owner to review before any page moves. It reads
-//! the wiki and the message index and changes neither. There is no apply step.
+//! the wiki and the message index and changes neither. The [`apply`] module
+//! acts on a list the owner reviewed.
 //!
 //! The rules lean towards keeping a page. One message from the owner, one
 //! message in a chat or group, or any identity other than an email address
@@ -20,7 +21,9 @@ use serde::Serialize;
 
 use crate::ingest::automated_sender_note;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub mod apply;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Class {
     /// The owner wrote to them, or they share a chat.
@@ -211,12 +214,12 @@ mod tests {
     use super::*;
     use augmentagent_store::rusqlite::params;
 
-    struct Fixture {
-        dir: tempfile::TempDir,
-        store: Store,
+    pub(super) struct Fixture {
+        pub dir: tempfile::TempDir,
+        pub store: Store,
     }
 
-    fn fixture() -> Fixture {
+    pub(super) fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("wiki/people")).unwrap();
         let store = Store::open(dir.path().join("t.db")).unwrap();
@@ -224,14 +227,14 @@ mod tests {
     }
 
     impl Fixture {
-        fn page(&self, slug: &str, front: &str) {
+        pub fn page(&self, slug: &str, front: &str) {
             let page = format!("---\n{front}---\n# {slug}\n\nSynthetic.\n");
             std::fs::write(self.dir.path().join(format!("wiki/people/{slug}.md")), page).unwrap();
         }
-        fn person(&self, slug: &str, email: &str) {
+        pub fn person(&self, slug: &str, email: &str) {
             self.page(slug, &format!("kind: person\nidentities:\n  email: [\"{email}\"]\n"));
         }
-        fn message(&self, slug: &str, kind: &str, from_me: bool) {
+        pub fn message(&self, slug: &str, kind: &str, from_me: bool) {
             let handle = format!("h:{slug}");
             self.store
                 .with_conn(|c| {
@@ -245,7 +248,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        fn audit(&self) -> Report {
+        pub fn audit(&self) -> Report {
             audit(&self.store, &self.dir.path().join("wiki")).unwrap()
         }
         fn class(&self, slug: &str) -> Option<Class> {
