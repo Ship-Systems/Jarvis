@@ -267,6 +267,11 @@ a fresh ref, so it would not batch, and main's push run covers macOS after
 the merge. `scripts/tests/ci_contract_test.py` and
 `scripts/tests/ci_targeted_test.py` pin both rules.
 
+`platform.yml` has no `push` trigger: main moves to the commit the merge
+group already tested, so a push run would repeat the same two Linux jobs. Its
+macOS leg still runs on main, in `macos.yml`. A commit pushed to main past
+the queue gets no Platform run.
+
 To merge a PR, enqueue it: `gh pr merge <n> --auto` (no method flag; the
 queue merges with a merge commit). With checks still running this enables
 auto-merge and the PR joins the queue once they pass. Nobody updates the

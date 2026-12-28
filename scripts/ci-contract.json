@@ -2448,11 +2448,6 @@
             "scripts/ci-pinned-tools.py",
             "scripts/tests/ci_pinned_tools_test.py"
           ]
-        },
-        "push": {
-          "branches": [
-            "main"
-          ]
         }
       },
       "jobs": {
@@ -2693,7 +2688,7 @@
         }
       },
       "role": "validation",
-      "sha256": "f0816c70f8c5c0a39e1a86b4176d2ea43ca89fd445d374f23700a5fdd18e2a8d"
+      "sha256": "afc3bdf6c9b2645a0cc50cbba0a26518db11fec58f0c0eaff792d62a320369aa"
     },
     ".github/workflows/privacy.yml": {
       "defaults": {},

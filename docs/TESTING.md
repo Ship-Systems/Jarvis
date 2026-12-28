@@ -88,7 +88,8 @@ described in [ci/macos-batching.md](ci/macos-batching.md).
 - cross-crate file references are covered;
 - the wait verdict behaves as described.
 
-The full suites and Platform still run on every push to `main`. macOS runs
+The full Rust suites still run on every push to `main`. Platform does not: the
+merge group already ran it on the same commit. macOS runs
 on `main` are batched: one in progress and the newest push waiting.
 
 ## CI: Code Mode

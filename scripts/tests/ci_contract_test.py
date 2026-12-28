@@ -390,6 +390,14 @@ class ContractTests(unittest.TestCase):
    with self.assertRaisesRegex(ValueError,'macOS batching policy'):sync.generate(root)
 
 class PlatformSplitTests(unittest.TestCase):
+ def test_platform_runs_for_pull_requests_and_merge_groups_but_not_again_on_main(self):
+  # The merge group's commit is the one main moves to, so a push run would
+  # repeat it. macOS on main is macos.yml's push trigger.
+  live=yaml_load(ROOT/'.github/workflows/platform.yml');events=live.get('on',live.get(True))
+  self.assertEqual(set(events),{'pull_request','merge_group'})
+  self.assertEqual(events['merge_group'],{'types':['checks_requested']})
+  mac=yaml_load(ROOT/'.github/workflows/macos.yml')
+  self.assertEqual(mac.get('on',mac.get(True))['push'],{'branches':['main']});self.assertIn('platform-macos',mac['jobs'])
  def test_the_two_platform_halves_run_every_command_the_macos_job_does(self):
   # #1848: splitting a job for wall clock must not lose a command.
   contract=json.loads((ROOT/'scripts/ci-contract.json').read_text())
