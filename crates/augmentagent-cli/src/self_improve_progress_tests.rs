@@ -231,6 +231,7 @@ fn resumed_reviews_recover_latest_findings_without_minting_approval() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "verifiers run in the Linux-only command sandbox (#2753)")]
 async fn approved_ready_pr_preserves_review_but_never_replays_uncertain_merge() {
     const CHILD: &str = "AUTOSHIP_PROGRESS_FIXTURE";
     if std::env::var_os(CHILD).is_none() {
@@ -566,6 +567,7 @@ fn coderabbit_never_controls_ci_or_internal_review_approval() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "verifiers run in the Linux-only command sandbox (#2753)")]
 fn targeted_approved_pr_finishes_without_rebuilding_or_repository_sweep() {
     let output=std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact","self_improve::progress_tests::approved_ready_pr_preserves_review_but_never_replays_uncertain_merge","--nocapture"])
@@ -574,6 +576,7 @@ fn targeted_approved_pr_finishes_without_rebuilding_or_repository_sweep() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "verifiers run in the Linux-only command sandbox (#2753)")]
 fn background_queue_consumes_approved_command_without_rebuilding() {
     let output=std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact","self_improve::progress_tests::approved_ready_pr_preserves_review_but_never_replays_uncertain_merge","--nocapture"])
