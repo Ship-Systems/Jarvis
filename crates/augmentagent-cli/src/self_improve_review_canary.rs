@@ -536,6 +536,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "verifiers run in the Linux-only command sandbox (#2753)")]
     async fn diagnostic_fixture_has_real_verifier_evidence_but_no_shipping_alignment() {
         // The enclosing cargo-managed test owns the production build lease.
         // Run this real verifier fixture with a separate registered storage

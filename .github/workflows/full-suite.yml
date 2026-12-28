@@ -36,6 +36,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
       AUGMENTAGENT_GH_DISABLE: '1'
       AUGMENTAGENT_PHONE_ENABLED: '0'
+      # A Linux runner that cannot enforce the sandbox fails its tests instead
+      # of skipping them. macOS has no such sandbox and skips with the reason.
+      REQUIRE_ENFORCEABLE_SANDBOX: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,26 +52,41 @@ jobs:
           shared-key: ci
           env-vars: ImageOS
           save-if: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      # Linux uses the image's own Python, Node and npm, like bridge-suites.yml:
+      # the command sandbox lets a program read /usr but not
+      # /opt/hostedtoolcache, where setup-python and setup-node install.
+      - name: Python (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Node (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
+      # Code Mode's Rust tests run real programs in it.
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        with:
+          deno-version: 2.7.14
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.1'
           cache-dependency-path: sidecars/wa-sidecar/go.sum
-      - name: Fonts and poppler (Linux)
+      - name: Packages the suites need (Linux)
         if: runner.os == 'Linux'
-        run: python3 scripts/ci-apt-install.py fonts-liberation poppler-utils
-      - name: Fonts and poppler (macOS)
+        run: python3 scripts/ci-apt-install.py fonts-liberation poppler-utils libseccomp2 ripgrep python3-packaging python3-yaml openssl
+      - name: Packages the suites need (macOS)
         if: runner.os == 'macOS'
-        run: brew install --cask font-liberation && brew install poppler
+        run: |
+          brew install --cask font-liberation
+          # coreutils: the handoff hook needs gtimeout.
+          brew install poppler coreutils
+          python3 -m pip install packaging==26.0 pyyaml==6.0.3
+          # The system Python, which the CLI's tests name by path.
+          /usr/bin/python3 -m pip install --user pyyaml==6.0.3
       - name: PDF runtime
         run: python3 scripts/pdf-runtime.py
-      - name: Python packages the suites import
-        run: python3 -m pip install pyyaml==6.0.3
       - name: Computer-use sidecar dependencies
         working-directory: sidecars/computer-use
         run: npm ci

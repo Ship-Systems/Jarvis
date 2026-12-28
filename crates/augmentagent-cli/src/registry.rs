@@ -476,7 +476,15 @@ mod tests {
         assert_eq!(kind_of("stderr.log"), None);
     }
 
+    /// #2983: without /proc nothing is ever moved or expired as unused.
+    #[cfg(not(target_os = "linux"))]
     #[test]
+    fn a_file_counts_as_open_where_that_cannot_be_checked() {
+        assert!(held_open(Path::new("/nonexistent/never-opened")));
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "open files are only visible in /proc; elsewhere every file counts as open")]
     fn open_files_are_seen_through_proc() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("held.jsonl");

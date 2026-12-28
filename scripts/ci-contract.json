@@ -1588,7 +1588,7 @@
     ".github/workflows/full-suite.yml": {
       "reason": "nightly and manual report of every suite on macOS and Linux, not PR validation",
       "role": "excluded",
-      "sha256": "5d6e273a3e6569d630a02995c376c64e4053dd114e8e44d5380719044dfa5c2a"
+      "sha256": "dd81f8c63017c586102601132cfff9416cbaa60f6e3f1735b41dd492398109e1"
     },
     ".github/workflows/gvisor-conformance.yml": {
       "reason": "main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation",
