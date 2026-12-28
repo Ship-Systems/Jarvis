@@ -36,6 +36,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         4,
         "puts back the exact bytes a page held, and keeps the rejected text outside the wiki",
     ),
+    ("augmentagent-channel-core/src/people_audit/apply.rs", 2, "the undo file, outside the wiki, and its import"),
     ("augmentagent-channel-email/src/owner_alert_gate.rs", 1, "a database row, not a file"),
     ("augmentagent-channel-discord-dm/src/channel.rs", 1, "a downloaded attachment"),
     ("augmentagent-cli/src/owner_alert_calibration.rs", 1, "a report outside the wiki"),

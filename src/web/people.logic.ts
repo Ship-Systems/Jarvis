@@ -697,6 +697,8 @@ export interface Filters {
   band: Band | undefined;
   drifting: boolean;
   q: string | undefined;
+  /** Also the pages that name no person ([`isNonPerson`]). */
+  all: boolean;
   sort: Sort;
   dir: "asc" | "desc";
 }
@@ -714,9 +716,43 @@ export function parseFilters(query: Record<string, unknown>): Filters {
     band: (BANDS as readonly string[]).includes(band) ? (band as Band) : undefined,
     drifting: one("drifting") === "1" || one("drifting") === "true",
     q: one("q").trim() || undefined,
+    all: one("all") === "1",
     sort,
     dir,
   };
+}
+
+/** Local parts of a company's or a mailing system's address. The same list as
+ * `AUTOMATED_LOCAL_PARTS` in crates/augmentagent-channel-core/src/ingest.rs. */
+export const AUTOMATED_LOCAL_PARTS = [
+  "noreply", "no-reply", "donotreply", "do-not-reply", "notifications", "notification", "notify",
+  "newsletter", "newsletters", "news", "digest", "mailer", "marketing", "promo", "promotions",
+  "offers", "deals", "updates", "update", "alerts", "alert", "receipts", "receipt", "billing",
+  "invoice", "invoices", "support", "hello", "info", "team", "bounce", "bounces", "etickets",
+  "orders", "shipping", "account", "accounts", "security", "events", "rewards", "membership",
+];
+
+const isAutomatedAddress = (address: string): boolean => {
+  const local = address.trim().toLowerCase().split("@")[0];
+  return AUTOMATED_LOCAL_PARTS.some((p) => local === p || [".", "-", "_"].some((sep) => local.startsWith(p + sep)));
+};
+
+/** Only a number or a messaging id: `+12155550100`, `1215…@lid`. */
+const isBareHandle = (name: string): boolean => {
+  const local = name.split("@")[0];
+  return (local.match(/\d/g) ?? []).length >= 5 && !/\p{L}/u.test(local);
+};
+
+/** A page under people/ that names no person (#3050): only a number, or only
+ * automated addresses. Kept out of the lists, never out of its own page. Any
+ * mark by the owner or any message from the owner makes it a person. One-way
+ * senders stay: the counts here cover a year, too little to tell. */
+export function isNonPerson(p: Person, activity?: Activity): boolean {
+  if (p.close || p.cadence || p.tagsUser !== null || (activity && activity.sent > 0)) return false;
+  if (isBareHandle(p.name) && isBareHandle(p.slug)) return true;
+  const kinds = Object.keys(p.identities);
+  const emails = [p.identities.email ?? []].flat();
+  return emails.length > 0 && kinds.every((k) => k === "email") && emails.every(isAutomatedAddress);
 }
 
 export function filterPeople(people: Person[], f: Partial<Filters>): Person[] {
