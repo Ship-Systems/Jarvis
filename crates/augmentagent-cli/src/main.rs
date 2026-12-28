@@ -16,6 +16,7 @@ mod digest_coverage;
 mod autoship_worktree_cleanup;
 mod document_signing;
 mod loop_mailer;
+mod maps;
 mod loop_spec;
 #[cfg(test)]
 mod test_env;
@@ -1049,9 +1050,24 @@ enum Cmd {
         #[arg(long)]
         provider_id: Option<String>,
     },
+    /// Look up distances, travel times and places on Google Maps. Read-only.
+    ///
+    /// Needs GOOGLE_MAPS_API_KEY; lookups are billed to it (#1751).
+    Maps {
+        #[command(subcommand)]
+        op: maps::Op,
+    },
     /// Internal owner-DM-bound computation MCP facade.
     #[command(hide = true)]
     ComputeTool,
+    /// Internal: scripts/aa-journal-guard.sh asks whether a wiki ingest edit
+    /// adds an identity the message was not sent from (#3418). Reads the hook
+    /// event on stdin and prints why the edit is refused, or nothing.
+    #[command(hide = true)]
+    IngestIdentityCheck {
+        #[arg(long)]
+        page: PathBuf,
+    },
     /// #655/#667 — one live round-trip through the provider fallback chain.
     /// Builds the production reasoner (AUGMENTAGENT_REASONER_CHAIN +
     /// eligibility checks), sends a trivial text-only prompt, and prints the
@@ -3653,12 +3669,13 @@ enum WikiOp {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Report which `people/` pages are not people (#3050). Dry run only.
+    /// Report which `people/` pages are not people, and act on a reviewed list (#3050).
     ///
     /// Proposes organizations to move, one-way senders to deprecate and pages
     /// named only by a number. A page is kept when the owner ever wrote to
     /// them, or when there is any doubt. Prints counts; the names go to
-    /// `--out`, a new private file outside the wiki.
+    /// `--out`, a new private file outside the wiki. Nothing changes without
+    /// both `--list` and `--apply`.
     PeopleAudit {
         /// Where to write the page list. It must not exist yet.
         #[arg(long)]
@@ -3666,6 +3683,17 @@ enum WikiOp {
         /// Write the list as JSON instead of Markdown.
         #[arg(long, requires = "out")]
         json: bool,
+        /// A `--json` report after review: delete the rows to keep as they
+        /// are. Prints what would change; add --apply to do it.
+        #[arg(long, conflicts_with = "out")]
+        list: Option<PathBuf>,
+        /// Change the pages in --list: organizations move to orgs/, the others
+        /// are marked deprecated. Every page is saved to an undo file first.
+        #[arg(long, requires = "list")]
+        apply: bool,
+        /// Put back what --apply changed, from the undo file it named.
+        #[arg(long, conflicts_with_all = ["out", "list", "apply"])]
+        undo: Option<PathBuf>,
     },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// navigator with separate catalogs for the core wiki directories.
@@ -3979,6 +4007,10 @@ async fn main() -> Result<()> {
         std::process::exit(compute_cli::run(args).await);
     }
     if let Cmd::ComputeTool = cli.cmd { return compute_tool::serve(); }
+    // Runs before every wiki page edit: no configuration, no database.
+    if let Cmd::IngestIdentityCheck { ref page } = cli.cmd {
+        return ingest_identity_check(page);
+    }
     let _ = dotenvy::dotenv();
     // #2422 — the iMessage poll loop resolves DM senders through the wiki
     // identity index. Export `--wiki-dir` here, before anything spawns,
@@ -4128,6 +4160,9 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Team { op: TeamOp::List { json } } = cli.cmd {
         return team_list(json);
+    }
+    if let Cmd::Maps { ref op } = cli.cmd {
+        return maps::run(op).await;
     }
     // #2302 — command guides are embedded text; no database.
     if let Cmd::Guide { ref topic } = cli.cmd {
@@ -5947,7 +5982,11 @@ async fn main() -> Result<()> {
             }
             WikiOp::Jobs { retry, limit } => ingest_jobs_cmd::run(&store, *retry, *limit),
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
-            WikiOp::PeopleAudit { out, json } => run_wiki_people_audit(&cli, &store, out.as_deref(), *json),
+            WikiOp::PeopleAudit { out, json, list, apply, undo } => match (list, undo) {
+                (Some(list), _) => run_wiki_people_apply(&cli, &store, list, *apply),
+                (_, Some(undo)) => run_wiki_people_undo(&cli, undo),
+                _ => run_wiki_people_audit(&cli, &store, out.as_deref(), *json),
+            },
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Recall { .. } => unreachable!("handled before database initialization"),
@@ -7223,6 +7262,8 @@ async fn main() -> Result<()> {
             chat_metrics::run(&store, since.as_deref(), platform.as_deref(), split.is_some()),
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
+        Cmd::Maps { .. } => unreachable!("handled before database initialization"),
+        Cmd::IngestIdentityCheck { .. } => unreachable!("handled before database initialization"),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
         Cmd::StalePrSweep { .. } => unreachable!("sweep dispatch precedes database initialization"),
         Cmd::ReasonerSelftest { ref prompt, ref profile, tool_probe } =>
@@ -11716,6 +11757,16 @@ fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<(
     Ok(())
 }
 
+fn ingest_identity_check(page: &Path) -> Result<()> {
+    let envelope = std::env::var("AUGMENTAGENT_INGEST_ENVELOPE").context("AUGMENTAGENT_INGEST_ENVELOPE is not set")?;
+    let envelope = serde_json::from_str(&envelope).context("AUGMENTAGENT_INGEST_ENVELOPE does not parse")?;
+    let event = std::io::read_to_string(std::io::stdin())?;
+    if let Some(refused) = augmentagent_wiki::claimed_identity::check_tool_event(&event, page, &envelope)? {
+        print!("{refused}");
+    }
+    Ok(())
+}
+
 fn run_wiki_people_audit(cli: &Cli, store: &Store, out: Option<&Path>, json: bool) -> Result<()> {
     let wiki_root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki people-audit")?;
     let report = augmentagent_channel_core::people_audit::audit(store, &wiki_root)?;
@@ -11724,6 +11775,48 @@ fn run_wiki_people_audit(cli: &Cli, store: &Store, out: Option<&Path>, json: boo
         write_private_report(&wiki_root, out, &body)?;
     }
     println!("{}", report.summary());
+    Ok(())
+}
+
+/// Counts only, like the report: page names are not printed.
+fn print_people_outcome(what: &str, outcome: &augmentagent_channel_core::people_audit::apply::Outcome) {
+    let mut reasons = std::collections::BTreeMap::new();
+    for skipped in &outcome.skipped {
+        *reasons.entry(skipped.why).or_insert(0) += 1;
+    }
+    println!("{} pages {what}, {} left alone.", outcome.changed, outcome.skipped.len());
+    for (why, count) in reasons {
+        println!("  {count}: {why}");
+    }
+}
+
+fn run_wiki_people_apply(cli: &Cli, store: &Store, list: &Path, apply: bool) -> Result<()> {
+    use augmentagent_channel_core::people_audit::apply::{plan, Outcome};
+    let wiki_root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki people-audit")?;
+    let text = std::fs::read_to_string(list).with_context(|| format!("read {}", list.display()))?;
+    let list = serde_json::from_str(&text).context("--list takes the JSON report of `wiki people-audit --out <file> --json`")?;
+    let plan = plan(store, &wiki_root, &list)?;
+    println!("{}", plan.summary());
+    if !apply {
+        print_people_outcome("changed", &Outcome { skipped: plan.skipped, ..Default::default() });
+        println!("This was a dry run. Add --apply to change the pages.");
+        return Ok(());
+    }
+    let undo_dir = augmentagent_channel_core::state_dir::state_dir()
+        .context("no state directory for the undo file")?
+        .join("people-audit-undo");
+    let outcome = plan.apply(&wiki_root, &undo_dir)?;
+    print_people_outcome("changed", &outcome);
+    if let Some(file) = &outcome.undo_file {
+        println!("Undo: augmentagent --wiki-dir {} wiki people-audit --undo {}", wiki_root.display(), file.display());
+        println!("Then refresh the catalogs: augmentagent --wiki-dir {} wiki index --rebuild", wiki_root.display());
+    }
+    Ok(())
+}
+
+fn run_wiki_people_undo(cli: &Cli, undo_file: &Path) -> Result<()> {
+    let wiki_root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki people-audit")?;
+    print_people_outcome("put back", &augmentagent_channel_core::people_audit::apply::undo(&wiki_root, undo_file)?);
     Ok(())
 }
 
@@ -11766,6 +11859,27 @@ mod people_audit_command_tests {
     fn json_needs_a_file_so_names_are_never_printed() {
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "people-audit"]).is_ok());
         assert!(Cli::try_parse_from(["augmentagent", "wiki", "people-audit", "--json"]).is_err());
+    }
+
+    #[test]
+    fn changing_pages_takes_a_list_and_a_second_flag() {
+        let parses = |args: &[&str]| Cli::try_parse_from(["augmentagent", "wiki", "people-audit"].iter().chain(args)).is_ok();
+        assert!(!parses(&["--apply"]));
+        assert!(parses(&["--list", "l.json"]) && parses(&["--list", "l.json", "--apply"]));
+        assert!(!parses(&["--undo", "u.json", "--apply"]) && parses(&["--undo", "u.json"]));
+
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path().join("wiki");
+        std::fs::create_dir_all(wiki.join("people")).unwrap();
+        let page = "---\nkind: org\nname: Example Club\n---\n# Example Club\n";
+        std::fs::write(wiki.join("people/example-club.md"), page).unwrap();
+        let store = Store::open(dir.path().join("t.db")).unwrap();
+        let list = dir.path().join("reviewed.json");
+        std::fs::write(&list, r#"{"proposed":[{"slug":"example-club","class":"organization"}]}"#).unwrap();
+        let cli = Cli::parse_from(["augmentagent", "--wiki-dir", wiki.to_str().unwrap(), "wiki", "people-audit"]);
+        run_wiki_people_apply(&cli, &store, &list, false).unwrap();
+        assert_eq!(std::fs::read_to_string(wiki.join("people/example-club.md")).unwrap(), page);
+        assert!(!wiki.join("orgs").exists());
     }
 }
 

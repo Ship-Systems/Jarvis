@@ -182,7 +182,12 @@ are not met" for why they need it.
 ### The full suite
 
 `full-suite.yml` runs every Rust, Python and shell test on macOS and Linux and
-uploads `summary.md`, which names the failed tests. It only reports. It is not
+uploads `summary.md`, which names the failed tests. The Rust suite runs last,
+and a suite over its time limit is stopped, so a hang costs one entry and not
+the report. Linux uses the runner's own Python and Node, which the command
+sandbox can read, and fails instead of skipping when the sandbox cannot be
+enforced. macOS gets a temporary directory without a symlink in its path: the
+product refuses to follow one. It only reports. It is not
 a required check, and no pull request, merge group or push starts it. It runs
 nightly and by hand instead of on pushes to main, because a two-hour job on
 every batch would hold one of the five macOS runners almost all day. A test

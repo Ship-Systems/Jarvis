@@ -288,7 +288,7 @@ test("filterPeople: tag, band, drifting, text query; sortPeople by score/name/la
   // Last contact ascending = most recent first; unknown last.
   assert.deepEqual(slugs(logic.sortPeople(ps, "last", "asc")), ["a", "c", "b", "d"]);
   const parsed = logic.parseFilters({ tag: "friend", band: "bogus", drifting: "1", sort: "name", dir: "asc", q: " av " });
-  assert.deepEqual(parsed, { tag: "friend", role: undefined, band: undefined, drifting: true, q: "av", sort: "name", dir: "asc" });
+  assert.deepEqual(parsed, { tag: "friend", role: undefined, band: undefined, drifting: true, q: "av", all: false, sort: "name", dir: "asc" });
 });
 
 test("kanban groups by effective tag (a person in each of their tags) and ship-lead by stage", () => {
@@ -1064,4 +1064,53 @@ test("GET /api/people/events streams people_changed when a person page changes",
   t.after(() => fs.rmSync(path.join(peopleDir, "erin-park.md"), { force: true }));
   await until(/event: people_changed/);
   assert.ok(!/romantic/.test(buf));
+});
+
+// ---------------------------------------------------------------------------
+// Pages that name no person (#3050)
+// ---------------------------------------------------------------------------
+
+const personPage = (slug, front) => logic.toPerson(slug, logic.parseFrontmatter(["---", "kind: person", ...front, "---", ""].join("\n")).data, "", NOW);
+
+test("isNonPerson: a bare number or only automated addresses, and nothing the owner touched", () => {
+  const digest = ["name: Example Digest", "identities:", "  email: [newsletter@example.com, no-reply@example.com]"];
+  const number = ["identities:", "  whatsapp: [\"12155550199\"]"];
+  assert.equal(logic.isNonPerson(personPage("example-digest", digest)), true);
+  assert.equal(logic.isNonPerson(personPage("12155550199", number)), true);
+  const activity = { sent: 1, received: 3, dmMessages: 0, groupMessages: 4, channels: ["gmail"], theirLastMs: NOW };
+  assert.equal(logic.isNonPerson(personPage("example-digest", digest), activity), false, "the owner wrote");
+  assert.equal(logic.isNonPerson(personPage("example-digest", digest), { ...activity, sent: 0 }), true, "their own mail is no contact");
+  for (const mark of ["close: true", "cadence: monthly", "tags_user: [friend]"]) {
+    assert.equal(logic.isNonPerson(personPage("example-digest", [...digest, mark])), false, mark);
+  }
+  assert.equal(logic.isNonPerson(personPage("12155550199", ["name: Sam Roe", ...number])), false, "a name");
+  assert.equal(logic.isNonPerson(personPage("sam-roe", ["identities:", "  email: [info@example.com]", "  linkedin: sam-roe"])), false, "another identity");
+  assert.equal(logic.isNonPerson(personPage("sam-roe", ["identities:", "  email: [informatics.sam@example.com]"])), false, "not a prefix match");
+  assert.equal(logic.isNonPerson(personPage("sam-roe", [])), false, "no evidence keeps a page");
+});
+
+test("the automated address list matches the ingest one", () => {
+  const rust = fs.readFileSync(path.join(__dirname, "..", "crates/augmentagent-channel-core/src/ingest.rs"), "utf8");
+  const list = /AUTOMATED_LOCAL_PARTS: &\[&str\] = &\[([^\]]*)\]/.exec(rust)[1];
+  assert.deepEqual(logic.AUTOMATED_LOCAL_PARTS, [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+});
+
+test("People lists leave out pages that name no person until asked, and their page still opens", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "people-nonperson-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "people"));
+  const write = (slug, front) => fs.writeFileSync(path.join(dir, "people", `${slug}.md`), ["---", "kind: person", ...front, "---", ""].join("\n"));
+  write("sam-roe", ["name: Sam Roe"]);
+  write("example-digest", ["name: Example Digest", "identities:", "  email: [newsletter@example.com]"]);
+  const { call } = await startApp(t, { wikiDir: () => dir });
+  const slugs = async (url) => (await call("GET", url)).json.people.map((p) => p.slug).sort();
+  assert.deepEqual(await slugs("/api/people"), ["sam-roe"]);
+  assert.deepEqual(await slugs("/api/people?all=1"), ["example-digest", "sam-roe"]);
+  assert.deepEqual(await slugs("/api/people/export"), ["example-digest", "sam-roe"], "an export is complete");
+  assert.equal((await call("GET", "/api/people/stats")).json.total, 1);
+  const page = await call("GET", "/people");
+  assert.ok(!page.text.includes("Example Digest"));
+  assert.match(page.text, /href="\/people\?all=1[^"]*">Show 1 that name no person/);
+  assert.match((await call("GET", "/people?all=1")).text, /Example Digest/);
+  assert.equal((await call("GET", "/people/example-digest")).status, 200);
 });

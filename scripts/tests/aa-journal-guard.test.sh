@@ -161,5 +161,29 @@ expect_block "Bulk mail cannot edit a person page" \
 expect_block "Bulk mail cannot by spelling the folder differently" \
   Edit file_path "$WIKI/People/dana.md" AUGMENTAGENT_INGEST_BULK_MAIL=1
 
+# #3418 — with an envelope, the daemon's binary judges every person page edit.
+# A stub here; crates/augmentagent-cli/tests/ingest_identity_cli.rs runs the
+# real one through this script.
+cat > "$TMP/identity-check" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1 $2" == "ingest-identity-check --page" ]] || exit 1
+[[ "$(jq -r .tool_name)" == Write ]] || exit 1
+case "$3" in *claimed.md) echo 'claimed in the text';; *failing.md) exit 1;; esac
+STUB
+chmod +x "$TMP/identity-check"
+ENVELOPE=('AUGMENTAGENT_INGEST_ENVELOPE={"sender":[],"others":[]}' "AUGMENTAGENT_INGEST_IDENTITY_CHECK=$TMP/identity-check")
+expect_block "An identity claimed in the message is blocked" \
+  Write file_path "$WIKI/people/claimed.md" "${ENVELOPE[@]}"
+expect_allow "A person page edit the check accepts is allowed" \
+  Write file_path "$WIKI/people/dana.md" "${ENVELOPE[@]}"
+expect_allow "The check is only asked about person pages" \
+  Write file_path "$WIKI/orgs/claimed.md" "${ENVELOPE[@]}"
+expect_allow "The owner's own words are not checked" \
+  Write file_path "$WIKI/people/claimed.md"
+expect_block "The check does not lift the update-only limit" \
+  Write file_path "$WIKI/people/new.md" "$UPDATE_ONLY" "${ENVELOPE[@]}"
+run_guard Write file_path "$WIKI/people/failing.md" "${ENVELOPE[@]}" >/dev/null 2>&1; RC=$?
+if [ "$RC" -eq 2 ]; then ok "A check that cannot run refuses the edit"; else bad "A check that cannot run refuses the edit" "rc=$RC"; fi
+
 printf '\n%d ok, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

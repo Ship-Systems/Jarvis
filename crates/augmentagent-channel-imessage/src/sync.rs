@@ -673,7 +673,9 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
             .first()
             .cloned()
             .unwrap_or_else(|| conv.identifier.clone()),
-        to: String::new(),
+        // A group's members: ingest may only give a page to someone the chat
+        // itself names (#3418).
+        to: if conv.is_group() { conv.participants.join(", ") } else { String::new() },
         cc: String::new(),
         attachments: Vec::new(),
         subject: format!("iMessage: {} ({} new)", conv.title, delta.new_entries.len()),

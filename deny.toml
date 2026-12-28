@@ -1,0 +1,61 @@
+# cargo-deny policy for the nightly scanner (#288):
+# `cargo deny --all-features check advisories bans licenses`.
+# scripts/tests/deny_policy_test.py keeps the advisory exceptions equal to
+# .cargo/audit.toml, which explains them at more length.
+
+[advisories]
+# A yanked version is not an advisory; `cargo update` fixes it. Printed only.
+yanked = "warn"
+# cargo-audit reads all of Cargo.lock and cargo-deny only what can be compiled,
+# so some of these never match here.
+unused-ignored-advisory = "allow"
+ignore = [
+    { id = "RUSTSEC-2026-0049", reason = "rustls 0.22 / rustls-webpki 0.102: only serenity 0.12 and tokio-tungstenite 0.21 use them, as a client with bundled roots and no CRLs; remove when serenity moves to rustls 0.23" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls 0.22 / rustls-webpki 0.102: only serenity 0.12 and tokio-tungstenite 0.21 use them, as a client with bundled roots and no CRLs; remove when serenity moves to rustls 0.23" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls 0.22 / rustls-webpki 0.102: only serenity 0.12 and tokio-tungstenite 0.21 use them, as a client with bundled roots and no CRLs; remove when serenity moves to rustls 0.23" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls 0.22 / rustls-webpki 0.102: only serenity 0.12 and tokio-tungstenite 0.21 use them, as a client with bundled roots and no CRLs; remove when serenity moves to rustls 0.23" },
+    { id = "RUSTSEC-2026-0346", reason = "rustls 0.22 / rustls-webpki 0.102: only serenity 0.12 and tokio-tungstenite 0.21 use them, as a client with bundled roots and no CRLs; remove when serenity moves to rustls 0.23" },
+    { id = "RUSTSEC-2026-0349", reason = "rustls 0.22 / rustls-webpki 0.102: only serenity 0.12 and tokio-tungstenite 0.21 use them, as a client with bundled roots and no CRLs; remove when serenity moves to rustls 0.23" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls 0.22 / rustls-webpki 0.102: only serenity 0.12 and tokio-tungstenite 0.21 use them, as a client with bundled roots and no CRLs; remove when serenity moves to rustls 0.23" },
+    { id = "RUSTSEC-2023-0089", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0574", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0575", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0576", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0577", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0578", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0579", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0580", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0581", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0582", reason = "heapless 0.7 and atomic-polyfill, through phonenumber: only encodes and decodes phonenumber's own bundled metadata" },
+    { id = "RUSTSEC-2026-0370", reason = "zbus 4 family: in Cargo.lock through an optional feature, never compiled" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus 4 family: in Cargo.lock through an optional feature, never compiled" },
+    { id = "RUSTSEC-2026-0372", reason = "zbus 4 family: in Cargo.lock through an optional feature, never compiled" },
+    { id = "RUSTSEC-2026-0724", reason = "zbus 4 family: in Cargo.lock through an optional feature, never compiled" },
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained: a proc macro used by tokenizers, no known vulnerability" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is unmaintained: through serde_yaml_ng, no known vulnerability" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils is unmaintained: through the AWS SDK, no known vulnerability" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained: no known vulnerability and no drop-in replacement" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained: no known vulnerability and no drop-in replacement" },
+]
+
+[licenses]
+confidence-threshold = 0.9
+# Permissive licenses that ask for no more than keeping their notice.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "ISC",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+]
+# Anything else is accepted one crate at a time.
+exceptions = [
+    # Mozilla's CA certificate list: a data license with no copyleft.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[bans]
+# Two versions of a crate are common in this tree and harmless; reported only.
+multiple-versions = "warn"

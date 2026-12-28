@@ -584,6 +584,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "open files are only visible in /proc; elsewhere every file counts as open")]
     fn a_pass_rotates_what_is_due_expires_old_rotations_and_leaves_the_rest() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();

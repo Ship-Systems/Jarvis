@@ -148,6 +148,13 @@ if [[ "$RESOLVED_REL_LOWER" == "people" || "$RESOLVED_REL_LOWER" == "people/"* ]
     REASON="Bulk email cannot write person pages. Record substantive organization facts in orgs/."
   elif [[ "${AUGMENTAGENT_INGEST_UPDATE_ONLY:-}" == "1" && ! -f "$ABS" ]]; then
     REASON="The owner has never written to this sender, so this email cannot create a person page. Update an existing page, or record the sender in log.md only."
+  elif [[ -n "${AUGMENTAGENT_INGEST_ENVELOPE:-}" ]]; then
+    # #3418 — an identity comes from the message's envelope, never its text.
+    # The page has to be parsed for that, which the daemon's own binary does.
+    if ! REASON=$(printf '%s' "$INPUT" | "${AUGMENTAGENT_INGEST_IDENTITY_CHECK:-augmentagent}" ingest-identity-check --page "$ABS"); then
+      echo "aa-journal-guard: the identity check could not run" >&2
+      exit 2
+    fi
   fi
   if [[ -n "$REASON" ]]; then
     jq -n --arg r "$REASON" \

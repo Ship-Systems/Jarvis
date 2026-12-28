@@ -101,7 +101,7 @@ class Wait(unittest.TestCase):
         self.assertIn('privacy', crate_only['.github/workflows/privacy.yml'])
         full = self.expected(['scripts/check-for-updates.sh'])
         self.assertTrue({'channels (ubuntu-latest)', 'phone', 'agents', 'cli', 'legacy-python', 'pdf'} <= full['.github/workflows/rust.yml'])
-        self.assertEqual(full['.github/workflows/platform.yml'], {'platform (ubuntu-latest)'})
+        self.assertEqual(full['.github/workflows/platform.yml'], {'platform (ubuntu-latest)', 'platform-surfaces (ubuntu-latest)'})
         for names in full.values():
             self.assertFalse(any('macos' in n for n in names), names)
         self.assertNotIn('.github/workflows/macos.yml', full)
@@ -110,7 +110,7 @@ class Wait(unittest.TestCase):
         plan = {'mode': 'full', 'changed': ['crates/not-a-member/src/lib.rs']}
         required = targeted.required_jobs([CONTRACT], plan, ci)
         self.assertIn('phone', required['.github/workflows/rust.yml'])
-        self.assertEqual(required['.github/workflows/platform.yml'], {'platform (ubuntu-latest)'})
+        self.assertEqual(required['.github/workflows/platform.yml'], {'platform (ubuntu-latest)', 'platform-surfaces (ubuntu-latest)'})
         targeted_plan = {'mode': 'targeted', 'changed': ['crates/augmentagent-store/src/lib.rs']}
         self.assertNotIn('.github/workflows/rust.yml', targeted.required_jobs([CONTRACT], targeted_plan, ci))
 

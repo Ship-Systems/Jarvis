@@ -2,25 +2,61 @@
 """Run every test suite in the repository and list what failed (#2986).
 
 Used by .github/workflows/full-suite.yml on macOS and Linux. Every suite runs
-even when an earlier one fails. Logs and summary.md go to --out, and the
-summary is rewritten after each suite so a timeout still leaves one behind.
+even when an earlier one fails or hangs. Logs and summary.md go to --out, and
+the summary is rewritten after each suite so a timeout still leaves one behind.
+The Rust suite takes most of the time, so it runs last.
 """
 import argparse
+import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FAILED = re.compile(r'^(?:test (?P<rust>.+?) \.\.\. FAILED|(?:FAIL|ERROR): (?P<python>\S+ \(.+\)))\s*$', re.M)
 
 
+# Longest a suite may take; any other suite gets OTHER_SECS.
+LIMIT_SECS = {'python': 15 * 60, 'cargo': 80 * 60}
+OTHER_SECS = 5 * 60
+
+
 def suites():
     shell = sorted((ROOT / 'scripts/tests').glob('*.test.sh'))
     return [
-        ('cargo', ['cargo', 'test', '--workspace', '--locked', '--no-fail-fast']),
         ('python', [sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-p', '*_test.py']),
-    ] + [('shell-' + path.name, ['bash', str(path)]) for path in shell]
+    ] + [('shell-' + path.name, ['bash', str(path)]) for path in shell] + [
+        ('cargo', ['cargo', 'test', '--workspace', '--locked', '--no-fail-fast']),
+    ]
+
+
+def environment():
+    """The environment for the suites.
+
+    macOS temporary paths go through a symlink (/var, /tmp). The product opens
+    its databases and checks its directories without following links, so tests
+    that put them in such a path fail for a reason no installation has.
+    """
+    env = dict(os.environ)
+    if sys.platform == 'darwin':
+        env['TMPDIR'] = os.path.realpath(tempfile.mkdtemp(prefix='suite-', dir='/tmp'))
+    return env
+
+
+def call(command, stream, env, limit):
+    """`(exit code, reason)`. A suite over its limit is killed with its children."""
+    child = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=stream,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        code = child.wait(timeout=limit)
+        return code, f'exit {code}'
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+        child.wait()
+        return 1, f'stopped after {limit} s'
 
 
 def failures(text):
@@ -31,14 +67,13 @@ def failures(text):
 def run(todo, out):
     out.mkdir(parents=True, exist_ok=True)
     lines, red = [f'# Full suite on {sys.platform}', ''], 0
+    env = environment()
     for name, command in todo:
         print('::group::' + name, flush=True)
         log = out / (name + '.log')
         with log.open('w') as stream:
             try:
-                code = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
-                                      stderr=subprocess.STDOUT).returncode
-                why = f'exit {code}'
+                code, why = call(command, stream, env, LIMIT_SECS.get(name, OTHER_SECS))
             except OSError:
                 code, why = 1, 'could not start'
         text = log.read_text(errors='replace')

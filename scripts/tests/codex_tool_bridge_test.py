@@ -1889,7 +1889,7 @@ class HandoffTests(unittest.TestCase):
                 'allowed_tools':['Bash(augmentagent gmail *)','Bash(augmentagent repo-docs *)',
                                  'Bash(augmentagent finance *)','Bash(augmentagent calendar *)',
                                  'Bash(augmentagent meetup *)','Bash(augmentagent linkedin *)',
-                                 'Bash(aa-gh issue *)','mcp__socialapi__*'],
+                                 'Bash(augmentagent maps *)','Bash(aa-gh issue *)','mcp__socialapi__*'],
                 'handoff_path':str(root/'handoff.json')})
             server=bridge.Server(policy)
             calls=[]
@@ -1904,7 +1904,8 @@ class HandoffTests(unittest.TestCase):
                       'augmentagent finance summary',
                       'augmentagent calendar list-events --days 1',
                       'augmentagent meetup events code-coffee-philly',
-                      'augmentagent linkedin recent-dms --limit 3']
+                      'augmentagent linkedin recent-dms --limit 3',
+                      'augmentagent maps distance --from Synthetic --to Example']
             for command in commands:
                 first=server.call('Bash',{'command':command})
                 second=server.call('Bash',{'command':command})
@@ -1918,7 +1919,7 @@ class HandoffTests(unittest.TestCase):
                             'augmentagent gmail search --query Synthetic; aa-gh issue create --title Another']:
                 with self.subTest(command=command), self.assertRaises(bridge.Denied):
                     server.call('Bash',{'command':command})
-            self.assertEqual(len(calls),19)
+            self.assertEqual(len(calls),21)
             response=server.dispatch({'method':'tools/call','params':{
                 'name':'Bash','arguments':{'command':'aa-gh issue create --title PRIVATE_SYNTHETIC_TITLE'}}})
             self.assertTrue(response['isError'])
