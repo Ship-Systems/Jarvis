@@ -171,7 +171,10 @@ fi
 # scripts. Shown only when one of those files matched.
 BRIDGE_SECTION=""
 if [[ -n "$BRIDGE_MATCHED" ]]; then
-  BRIDGE_SECTION=$(cat <<'BRIDGE'
+  # `read`, not `$(cat <<...)`: the bash 3.2 that macOS ships looks for quotes
+  # and parentheses inside a here-document in a command substitution, and this
+  # text has unpaired ones. It returns non-zero at the end of the text.
+  IFS= read -r -d '' BRIDGE_SECTION <<'BRIDGE' || true
   scripts/codex-tool-bridge.py, codex-command-sandbox.py, codex-build-vm.py, build-dependency-proxy.py
   OR provider-supervisor.py (the Codex enforcement boundary; see docs/TESTING.md):
       CI runs these suites only after the PR exists, and never runs the real-VM tests. Locally, a kernel
@@ -190,15 +193,14 @@ if [[ -n "$BRIDGE_MATCHED" ]]; then
         vm:           the JARVIS_TEST_VM_CONFIG run's result line, or "not run: <reason>"
         verifies:     the changed script(s)
 BRIDGE
-)
-  BRIDGE_SECTION+=$'\n\n'
+  BRIDGE_SECTION+=$'\n'
 fi
 
 # Block. Tell the agent EXACTLY what to do — the failure mode here is
 # always "agent doesn't know the project has a wiki ask verification
 # path", so spell out the command, the receipt path, and a one-line
 # explanation of why.
-REASON=$(cat <<EOF
+IFS= read -r -d '' REASON <<EOF || true
 This PR's diff vs ${DIFF_BASE} touches runtime-behaviour files that cargo test cannot fully model:
 
 $(printf '%s' "$MATCHED" | sed 's/^/  - /')
@@ -249,7 +251,7 @@ Re-run \`gh pr create\`. The receipt path is keyed by HEAD sha, so any rebase or
 
 If you genuinely cannot live-exercise a change (e.g. a refactor with no observable behaviour delta), say so in the receipt — write "command: n/a refactor", "observed: cargo test green + no behaviour delta possible", "verifies: <files>". The hook does not parse this text receipt; it checks that the file exists and is non-empty. Compute changes additionally require complete final-HEAD JSON acceptance evidence; a refactor note does not waive that requirement. But document HONESTLY — a future agent reading the audit trail will catch lies.
 EOF
-)
+REASON=${REASON%$'\n'}
 
 jq -n --arg r "$REASON" '
   {
