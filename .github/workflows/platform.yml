@@ -41,9 +41,9 @@ concurrency:
 
 jobs:
   platform:
-    # The macOS leg of this job and of platform-surfaces lives in macos.yml
-    # (platform-macos), which mirrors their non-Linux-only steps. It runs on main, nightly, on
-    # demand and on PRs touching macOS-sensitive paths.
+    # The macOS leg of this job, platform-surfaces and platform-host lives in
+    # macos.yml (platform-macos), which mirrors their non-Linux-only steps. It
+    # runs on main, nightly, on demand and on PRs touching macOS-sensitive paths.
     name: platform (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -102,9 +102,9 @@ jobs:
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform/9"
 
   platform-surfaces:
-    # The second half of platform, on a runner of its own: together they were
-    # the slowest job every merge waited for. macos.yml runs both halves in one
-    # job, this one's steps after platform's.
+    # The Slack steps of platform, on a runner of its own: together they were
+    # the slowest job every merge waited for. macos.yml runs platform, this job
+    # and platform-host as one job, in that order.
     name: platform-surfaces (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -261,6 +261,39 @@ jobs:
       # late marking after a suspension on a fake clock.
       - name: Slack notifications
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/20"
+
+  platform-host:
+    # Split from platform-surfaces for the same reason: the Slack parity gate
+    # and the host surface (CLI smoke, installers, updater, sidecars).
+    name: platform-host (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.94.1
+      # Restore-only: rust-cache.yml writes this cache from main. Build
+      # parallelism doesn't change artifacts, so it stays out of the cache key.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci
+          env-vars: ImageOS
+          save-if: false
+        env:
+          CARGO_BUILD_JOBS: ''
+      - name: Build the CLI
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/3"
+
       # #1300 — the Slack parity gate. The executable matrix
       # (docs/slack-parity-matrix.json) must pass its check against this
       # tree and the Slack capability tables; then every named test it
@@ -269,30 +302,30 @@ jobs:
       # suites run from that one list, on both hosts. No network.
       - name: Slack parity gate
         shell: bash
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/21"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/4"
       - name: Host-dependent CLI surface
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/22"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/5"
       - name: CLI smoke on this host
         shell: bash
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/23"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/6"
       - name: macOS parity inventory guard
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/24"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/7"
 
       - name: Sidecar installer and socket ownership contracts
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/25"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/8"
 
       - name: Updater + installer shell suites
         shell: bash
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/26"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/9"
       - name: Launchd installer contract tests
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/27"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/10"
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
       - name: Fetch sidecar protocol and synthetic page
         working-directory: sidecars/fetch
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/29"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/12"
       - name: Renderer synthetic media artifact
         working-directory: sidecars/renderer
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-surfaces/30"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id platform/platform-host/13"

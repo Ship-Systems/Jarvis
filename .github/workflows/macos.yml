@@ -1,6 +1,6 @@
 name: macOS suites
 
-# The macOS legs of `channels` (rust.yml, with its `phone` job) and
+# The macOS legs of `channels` (rust.yml, with `channels-bridges` and `phone`) and
 # `platform` (platform.yml). They queue for the account's small hosted macOS
 # concurrency cap, so they run batched on main (one run in progress, the
 # newest push waiting; docs/ci/macos-batching.md), nightly, on demand
@@ -63,7 +63,7 @@ concurrency:
 
 jobs:
   channels-macos:
-    # Mirrors rust.yml `channels` then `phone`.
+    # Mirrors rust.yml `channels`, `channels-bridges`, `phone`.
     name: channels (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 90
@@ -168,7 +168,7 @@ jobs:
           if-no-files-found: error
 
   platform-macos:
-    # Mirrors platform.yml `platform` then `platform-surfaces`.
+    # Mirrors platform.yml `platform`, `platform-surfaces`, `platform-host`.
     name: platform (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 60
@@ -214,7 +214,8 @@ jobs:
       - name: Process walker + sidecar clients
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/8"
 
-      # platform-surfaces starts here. Its own build has nothing left to do.
+      # platform-surfaces starts here. Its build has nothing left to do, nor
+      # has the one platform-host starts with.
       - name: Build the CLI
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/9"
 
@@ -344,6 +345,9 @@ jobs:
       # late marking after a suspension on a fake clock.
       - name: Slack notifications
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/26"
+      - name: Build the CLI
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/27"
+
       # #1300 — the Slack parity gate. The executable matrix
       # (docs/slack-parity-matrix.json) must pass its check against this
       # tree and the Slack capability tables; then every named test it
@@ -352,30 +356,30 @@ jobs:
       # suites run from that one list, on both hosts. No network.
       - name: Slack parity gate
         shell: bash
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/27"
-      - name: Host-dependent CLI surface
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/28"
+      - name: Host-dependent CLI surface
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/29"
       - name: CLI smoke on this host
         shell: bash
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/29"
-      - name: macOS parity inventory guard
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/30"
+      - name: macOS parity inventory guard
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/31"
 
       - name: Sidecar installer and socket ownership contracts
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/31"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/32"
 
       - name: Updater + installer shell suites
         shell: bash
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/32"
-      - name: Launchd installer contract tests
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/33"
+      - name: Launchd installer contract tests
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/34"
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
       - name: Fetch sidecar protocol and synthetic page
         working-directory: sidecars/fetch
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/35"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/36"
       - name: Renderer synthetic media artifact
         working-directory: sidecars/renderer
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/36"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/37"
