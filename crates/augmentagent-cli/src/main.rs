@@ -16,6 +16,7 @@ mod digest_coverage;
 mod autoship_worktree_cleanup;
 mod document_signing;
 mod loop_mailer;
+mod maps;
 mod loop_spec;
 #[cfg(test)]
 mod test_env;
@@ -1048,6 +1049,13 @@ enum Cmd {
         /// Candidate Twilio SID; bind only after exact provider-origin evidence.
         #[arg(long)]
         provider_id: Option<String>,
+    },
+    /// Look up distances, travel times and places on Google Maps. Read-only.
+    ///
+    /// Needs GOOGLE_MAPS_API_KEY; lookups are billed to it (#1751).
+    Maps {
+        #[command(subcommand)]
+        op: maps::Op,
     },
     /// Internal owner-DM-bound computation MCP facade.
     #[command(hide = true)]
@@ -4153,6 +4161,9 @@ async fn main() -> Result<()> {
     if let Cmd::Team { op: TeamOp::List { json } } = cli.cmd {
         return team_list(json);
     }
+    if let Cmd::Maps { ref op } = cli.cmd {
+        return maps::run(op).await;
+    }
     // #2302 — command guides are embedded text; no database.
     if let Cmd::Guide { ref topic } = cli.cmd {
         return guide_cmd::run(topic.as_deref());
@@ -7251,6 +7262,7 @@ async fn main() -> Result<()> {
             chat_metrics::run(&store, since.as_deref(), platform.as_deref(), split.is_some()),
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
+        Cmd::Maps { .. } => unreachable!("handled before database initialization"),
         Cmd::IngestIdentityCheck { .. } => unreachable!("handled before database initialization"),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
         Cmd::StalePrSweep { .. } => unreachable!("sweep dispatch precedes database initialization"),

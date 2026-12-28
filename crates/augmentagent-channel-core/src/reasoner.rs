@@ -2301,6 +2301,19 @@ fn triage_model() -> String {
     std::env::var("AUGMENTAGENT_TRIAGE_MODEL").unwrap_or_else(|_| TRIAGE_MODEL.to_string())
 }
 
+/// Provider key that turns `augmentagent maps` on (#1751).
+pub const MAPS_KEY: &str = "GOOGLE_MAPS_API_KEY";
+/// Added to the query prompt only when [`MAPS_KEY`] is set.
+const MAPS_PROMPT: &str = "\n\n## Distances, travel times and places
+
+`augmentagent maps` answers these from Google Maps (read-only, JSON):
+- `augmentagent maps geocode --query \"<place or address>\"`: which place a name means.
+- `augmentagent maps distance --from \"<place>\" --to \"<place>\" [--to ...] --mode driving|walking|transit`
+- `augmentagent maps nearby --near \"<place>\" --type cafe --radius <meters>`
+
+Never state a distance, travel time or arrival time from memory: run the command, check that the places it found are the ones meant, and name Google Maps as the source. `duration_is_live` true means current traffic; otherwise call the time typical. If it fails, say so and give no figure. Each lookup is billed, so run it only when the answer needs it. Never put a looked-up address in an issue or a public comment.
+";
+
 /// The Opus tier every quality-critical preset asks for in its comment
 /// (`draft`, `lint`, `ask`, `digest`, `social_adapter`, `resume`).
 ///
@@ -2507,6 +2520,7 @@ fn shell_quote(s: &str) -> String {
 /// - A scoped Bash allowlist of `augmentagent` subcommands (all of `gmail`,
 ///   including `send` and `send-now`; `finance` status/transactions/summary;
 ///   `calendar` list-events/create-event/rsvp/reschedule; `loop`; `loops`; `meetup events`;
+///   `maps` when a provider key is set (#1751);
 ///   `socialapi`/`linkedin` dm and comment; `linkedin recent-dms`;
 ///   `repo-docs`; `doc render-pdf`; `guide` and `guide <topic>` (#2302); `imessage fetch-attachment`, `imessage compose`,
 ///   `uploads list`/`uploads fetch` (#995),
@@ -2791,6 +2805,19 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     if let Some(key) = crate::secret_loader::load_provider_key("COMPOSIO_API_KEY") {
         env.push(("COMPOSIO_API_KEY".into(), key));
     }
+    // #1751 — distances and places. Without the provider key the command is
+    // neither allowed nor mentioned, so the model cannot count on it.
+    let maps_key = crate::secret_loader::load_provider_key(MAPS_KEY).filter(|key| !key.trim().is_empty());
+    let mut system_prompt = include_str!("../../../schema/wiki-ask.md").to_string();
+    let mut maps_tools = Vec::new();
+    if let Some(key) = maps_key {
+        env.push((MAPS_KEY.into(), key));
+        system_prompt.push_str(MAPS_PROMPT);
+        for verb in ["geocode", "distance", "nearby"] {
+            maps_tools.push(format!("Bash(augmentagent maps {verb} *)"));
+            maps_tools.push(format!("Bash({} maps {verb} *)", bin.display()));
+        }
+    }
     // #352 — Forward the Discord bot token + approval channel so
     // `augmentagent gmail compose --post` can spin a one-shot serenity Http
     // and surface a Discord approval card for the draft instead of dumping
@@ -2845,7 +2872,7 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     }
 
     ReasonerOpts {
-        system_prompt: include_str!("../../../schema/wiki-ask.md").to_string(),
+        system_prompt,
         model: Some(opus_model()), // Opus — quality matters for answer coherence
         allowed_tools: vec![
             "Read".into(),
@@ -3006,6 +3033,7 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
         ]
         .into_iter()
         .chain(command_guides)
+        .chain(maps_tools)
         .collect(),
         add_dirs: {
             // #915: the wiki holds the distilled, cited facts about a meeting;
@@ -4261,6 +4289,34 @@ mod tests {
         let path = std::path::Path::new(value);
         assert!(path.is_absolute(), "db path must be absolute: {value}");
         assert_eq!(path.file_name().unwrap(), "data.db");
+    }
+
+    /// #1751 — no key, no trace of the maps command.
+    #[test]
+    fn ask_opts_offers_maps_only_with_a_provider_key() {
+        let repo = tempfile::tempdir().expect("repo tmpdir");
+        let wiki = tempfile::tempdir().expect("wiki tmpdir");
+        let ask = || ask_opts(wiki.path().to_path_buf(), repo.path().to_path_buf());
+        let mentions = |opts: &ReasonerOpts| {
+            (
+                opts.allowed_tools.iter().filter(|tool| tool.contains(" maps ")).count(),
+                opts.system_prompt.contains("augmentagent maps"),
+                opts.env.iter().any(|(key, _)| key == MAPS_KEY),
+            )
+        };
+        {
+            let _off = EnvGuard::unset(MAPS_KEY);
+            assert_eq!(mentions(&ask()), (0, false, false));
+        }
+        {
+            let _blank = EnvGuard::set(MAPS_KEY, " ");
+            assert_eq!(mentions(&ask()), (0, false, false));
+        }
+        let _on = EnvGuard::set(MAPS_KEY, "synthetic-key");
+        let opts = ask();
+        assert_eq!(mentions(&opts), (6, true, true));
+        assert!(!opts.system_prompt.contains("synthetic-key"));
+        assert!(!opts.allowed_tools.iter().any(|tool| tool.contains("maps *")), "each verb is named");
     }
 
     #[test]
