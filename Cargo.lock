@@ -324,7 +324,6 @@ dependencies = [
  "augmentagent-messages",
  "augmentagent-store",
  "augmentagent-trust",
- "augmentagent-wiki",
  "chrono",
  "chrono-tz",
  "hex",
@@ -363,8 +362,6 @@ name = "augmentagent-channel-apple-notes"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "augmentagent-channel-core",
- "augmentagent-channel-imessage",
  "augmentagent-mcp-memory",
  "augmentagent-store",
  "chrono",
@@ -383,7 +380,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "augmentagent-approval-discord",
- "augmentagent-auth",
  "augmentagent-channel-core",
  "augmentagent-channel-email",
  "augmentagent-store",
@@ -412,7 +408,6 @@ dependencies = [
  "augmentagent-channel-core",
  "augmentagent-channel-linear",
  "reqwest",
- "serde",
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
@@ -424,7 +419,6 @@ dependencies = [
 name = "augmentagent-channel-contacts"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "augmentagent-store",
  "augmentagent-wiki",
@@ -521,7 +515,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -560,9 +553,7 @@ name = "augmentagent-channel-fotw"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "augmentagent-channel-core",
  "augmentagent-store",
- "serde",
  "tempfile",
  "thiserror 2.0.24",
  "tracing",
@@ -573,14 +564,12 @@ name = "augmentagent-channel-gdrive"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "augmentagent-approval-discord",
  "augmentagent-store",
  "md-5",
  "mockito",
  "reqwest",
  "rusqlite",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
@@ -610,7 +599,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -631,7 +619,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
@@ -707,7 +694,6 @@ dependencies = [
  "augmentagent-channel-core",
  "mockito",
  "reqwest",
- "serde",
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
@@ -748,10 +734,8 @@ name = "augmentagent-channel-meetup"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "augmentagent-approval-discord",
  "augmentagent-store",
- "chrono",
  "rusqlite",
  "serde",
  "serde_json",
@@ -771,7 +755,6 @@ dependencies = [
  "augmentagent-channel-core",
  "augmentagent-channel-linear",
  "reqwest",
- "serde",
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
@@ -879,7 +862,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -913,11 +895,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "augmentagent-approval-discord",
  "augmentagent-auth",
  "augmentagent-channel-core",
  "augmentagent-store",
- "augmentagent-wiki",
  "mockito",
  "reqwest",
  "rusqlite",
@@ -928,7 +908,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -947,7 +926,6 @@ dependencies = [
  "futures",
  "libc",
  "mockito",
- "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -979,7 +957,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
@@ -1035,7 +1012,6 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
- "cron",
  "dashmap 6.1.0",
  "dotenvy",
  "flate2",
@@ -1072,15 +1048,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "augmentagent-channel-core",
- "augmentagent-store",
  "futures",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.24",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -1119,7 +1092,6 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1203,7 +1175,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
 ]
 
 [[package]]
@@ -1248,7 +1219,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "augmentagent-approval-discord",
- "augmentagent-channel-core",
  "augmentagent-messages",
  "augmentagent-store",
  "augmentagent-wiki",
@@ -1268,7 +1238,6 @@ dependencies = [
 name = "augmentagent-renderer-client"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "dashmap 6.1.0",
  "libc",
  "serde",
@@ -1306,7 +1275,6 @@ dependencies = [
  "thiserror 2.0.24",
  "time",
  "tokio",
- "tracing",
  "uuid",
 ]
 
@@ -1328,7 +1296,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.24",
- "tracing",
  "tracing-subscriber",
 ]
 

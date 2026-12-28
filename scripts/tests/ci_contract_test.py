@@ -46,7 +46,7 @@ class ContractTests(unittest.TestCase):
   with patch.object(ci,'prerequisite_check',return_value=[]):
    plan=ci.plan(c,self.args(ROOT,changed_file=['scripts/ci-contract.json'],probe_prerequisites=True,vm_runtime=True))
   rows={row['command_id']:row for row in plan['checks'] if row.get('platform')=='linux' and 'command_id' in row}
-  for identifier in ['rust/pdf/5','rust/pdf/6','rust/pdf/10','rust/pdf/14','model-router/adapter-compose/1','model-router/codex-redirect/2','model-router/codex-redirect/4','computer-use/browser/6','platform/platform-surfaces/30','privacy/privacy/5']:
+  for identifier in ['rust/pdf/5','rust/pdf/6','rust/pdf/10','rust/pdf/14','model-router/adapter-compose/1','model-router/codex-redirect/2','model-router/codex-redirect/4','computer-use/browser/6','platform/platform-host/13','privacy/privacy/5']:
    self.assertEqual(rows[identifier]['status'],'remote_required',identifier)
   for identifier in ['model-router/pinned-gateway/2','rust/pdf/7','rust/pdf/8','rust/pdf/9','model-router/codex-redirect/3','model-router/installer/3','computer-use/browser/8']:
    self.assertEqual(rows[identifier]['status'],'ready',identifier)
@@ -389,17 +389,27 @@ class ContractTests(unittest.TestCase):
    target=root/'.github/workflows/privacy.yml';target.write_text(target.read_text().rstrip()+'\n  extra-macos:\n    runs-on: macos-latest\n    steps:\n      - run: "true"\n')
    with self.assertRaisesRegex(ValueError,'macOS batching policy'):sync.generate(root)
 
-class PlatformSplitTests(unittest.TestCase):
- def test_the_two_platform_halves_run_every_command_the_macos_job_does(self):
-  # #1848: splitting a job for wall clock must not lose a command.
-  contract=json.loads((ROOT/'scripts/ci-contract.json').read_text())
-  def bodies(workflow,*jobs):
-   steps=[s for job in jobs for s in contract['workflows']['.github/workflows/'+workflow]['jobs'][job]['steps']]
-   return {contract['commands'][s['command_id']]['body'] for s in steps if 'command_id' in s and s.get('if')!=LINUX_ONLY}
-  halves=[bodies('platform.yml',job) for job in ('platform','platform-surfaces')]
-  self.assertEqual(halves[0]&halves[1],{'cargo build -p augmentagent-cli --bin augmentagent'})
-  self.assertEqual(halves[0]|halves[1],bodies('macos.yml','platform-macos'))
-  self.assertGreater(min(map(len,halves)),5)
+class SplitJobTests(unittest.TestCase):
+ """#1848: splitting a job for wall clock must not lose or repeat a command."""
+ def setUp(self):self.contract=json.loads((ROOT/'scripts/ci-contract.json').read_text())
+ def bodies(self,workflow,job):
+  steps=self.contract['workflows']['.github/workflows/'+workflow]['jobs'][job]['steps']
+  return [self.contract['commands'][s['command_id']]['body'] for s in steps if 'command_id' in s and s.get('if')!=LINUX_ONLY]
+ def test_the_platform_parts_run_every_command_the_macos_job_does(self):
+  build='cargo build -p augmentagent-cli --bin augmentagent'
+  parts=[self.bodies('platform.yml',job) for job in ('platform','platform-surfaces','platform-host')]
+  self.assertEqual([part.count(build) for part in parts],[1,1,1])
+  self.assertEqual(sum(parts,[]),self.bodies('macos.yml','platform-macos'))
+  rest=[body for body in sum(parts,[]) if body!=build]
+  self.assertEqual(len(rest),len(set(rest)),'a command runs in two parts')
+  self.assertGreater(min(map(len,parts)),5)
+ def test_the_channel_parts_run_every_command_the_macos_job_does(self):
+  parts=[self.bodies('rust.yml',job) for job in ('channels','channels-bridges','phone')]
+  self.assertEqual(sum(parts,[]),self.bodies('macos.yml','channels-macos'))
+  # channels keeps the Linux-only approval, finance, autonomy and heartbeat steps.
+  steps=[s for s in self.contract['workflows']['.github/workflows/rust.yml']['jobs']['channels']['steps'] if 'command_id' in s]
+  self.assertEqual({s.get('if') for s in steps},{LINUX_ONLY})
+  self.assertEqual([s['command_id'] for s in steps],['rust/channels/'+str(n) for n in range(3,21)])
 
 class FullSuiteTests(unittest.TestCase):
  """#2986: the whole suite runs at night on both hosts and never on a PR."""
@@ -518,8 +528,8 @@ def yaml_load(path):
 # job runs every step of its twins except those marked Linux-only; shared
 # checkout/toolchain/cache setup appears once. It may add `runner.os ==
 # 'macOS'` steps of its own.
-MIRRORS={('.github/workflows/macos.yml','channels-macos'):[('.github/workflows/rust.yml','channels'),('.github/workflows/rust.yml','phone')],
-         ('.github/workflows/macos.yml','platform-macos'):[('.github/workflows/platform.yml','platform'),('.github/workflows/platform.yml','platform-surfaces')],
+MIRRORS={('.github/workflows/macos.yml','channels-macos'):[('.github/workflows/rust.yml','channels'),('.github/workflows/rust.yml','channels-bridges'),('.github/workflows/rust.yml','phone')],
+         ('.github/workflows/macos.yml','platform-macos'):[('.github/workflows/platform.yml','platform'),('.github/workflows/platform.yml','platform-surfaces'),('.github/workflows/platform.yml','platform-host')],
          ('.github/workflows/dashboard-sessions.yml','sessions-macos'):[('.github/workflows/dashboard-sessions.yml','sessions')],
          ('.github/workflows/model-router.yml','installer-macos'):[('.github/workflows/model-router.yml','installer')],
          ('.github/workflows/computer-use.yml','browser-macos'):[('.github/workflows/computer-use.yml','browser')]}

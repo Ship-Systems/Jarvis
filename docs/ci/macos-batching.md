@@ -282,6 +282,11 @@ human. The remaining holds are explicit config: `AUGMENTAGENT_AUTOPR_AUTOMERGE`
 (the master switch) and `AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD=1`, which keeps
 PRs touching prompts (`schema/*.md`, `skills/`) or `reasoner.rs` (owner ruling
 #404) for a human. That flag is off by default, so those PRs are enqueued too.
+`AUGMENTAGENT_AUTOPR_SAFEGUARD_HOLD=1` (also off by default) does the same for
+PRs touching autoship's own safeguards: the loop and its gates, CI definitions,
+the session hooks, provider fallback and presets, and the approval, trust and
+autonomy code. The list is `SAFEGUARD_PATHS` in
+`crates/augmentagent-cli/src/self_improve_safeguards.rs`.
 PRs labelled `autoship-manual` are routed away from autoship entirely and are
 never enqueued by it.
 

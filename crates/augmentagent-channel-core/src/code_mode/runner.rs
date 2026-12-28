@@ -745,8 +745,8 @@ impl RunStorage {
             let metadata = std::fs::metadata(parent.path())?;
             anyhow::ensure!(metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o777 == 0o700,
                 "orchestration storage must be owner-private");
-            let (temporary, _) = parent.private_tempdir("compute-orchestration-")?;
-            let path = std::fs::canonicalize(temporary.path())?;
+            let (temporary, directory) = parent.private_tempdir("compute-orchestration-")?;
+            let path = directory.current_path()?;
             for name in ["home", "cache", "tmp", "config", "data"] {
                 std::fs::create_dir(path.join(name))?;
             }

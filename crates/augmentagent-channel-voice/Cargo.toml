@@ -10,8 +10,6 @@ repository.workspace = true
 augmentagent-store = { path = "../augmentagent-store" }
 augmentagent-auth = { path = "../augmentagent-auth" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
-augmentagent-approval-discord = { path = "../augmentagent-approval-discord" }
-augmentagent-wiki = { path = "../augmentagent-wiki" }
 
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -22,7 +20,6 @@ tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
-uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

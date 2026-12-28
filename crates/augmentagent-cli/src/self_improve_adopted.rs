@@ -517,6 +517,7 @@ async fn execute(
                 reviews_approved: true,
                 research_filed: is_research_filed(&pr.body),
                 receipt_gated_file: touches_verify_gated_path(&names),
+                safeguard_file: safeguards::in_worktree(worktree).await,
                 lgtm_overrides_receipt: std::env::var("AUGMENTAGENT_AUTOPR_LGTM_OVERRIDES_RECEIPT")
                     .ok(),
                 issue_author: pr.author.clone(),
@@ -747,6 +748,7 @@ pub(super) async fn sweep_candidates(repo: &Path, dry_run: bool, candidates: Vec
             reviews_approved: approval.reviewed,
             research_filed: is_research_filed(&pr.body),
             receipt_gated_file: touches_verify_gated_path(&names),
+            safeguard_file: safeguards::in_pr(repo, &gh_bin(), pr.pr).await,
             lgtm_overrides_receipt: std::env::var("AUGMENTAGENT_AUTOPR_LGTM_OVERRIDES_RECEIPT")
                 .ok(),
             issue_author: pr.author.clone(),

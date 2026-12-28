@@ -15,7 +15,6 @@ augmentagent-store = { path = "../augmentagent-store" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }
 
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }

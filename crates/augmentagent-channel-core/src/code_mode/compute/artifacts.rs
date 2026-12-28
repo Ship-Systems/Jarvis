@@ -105,9 +105,35 @@ impl Directory {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
+    /// A path to the open directory itself, still right after a rename. Linux
+    /// names the descriptor. macOS has no `/proc`, and its `/dev/fd/N` cannot
+    /// be used as a directory, so there it is the volume and inode, which
+    /// cannot be reused while the descriptor is open.
     #[cfg(unix)]
     pub fn path(&self) -> std::path::PathBuf {
+        #[cfg(target_os = "macos")]
+        if let Ok(metadata) = self.0.metadata() {
+            return format!("/.vol/{}/{}", metadata.dev(), metadata.ino()).into();
+        }
         format!("/proc/self/fd/{}", self.0.as_raw_fd()).into()
+    }
+
+    /// The directory's ordinary path right now, for another process to use.
+    /// Unlike `path` it goes stale when the directory is renamed.
+    #[cfg(unix)]
+    pub fn current_path(&self) -> Result<std::path::PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            // realpath(3) cannot resolve a volume and inode path.
+            let mut buffer = [0u8; libc::PATH_MAX as usize];
+            let status =
+                unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+            anyhow::ensure!(status == 0, "cannot resolve a pinned directory");
+            let path = std::ffi::CStr::from_bytes_until_nul(&buffer)?;
+            Ok(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path.to_bytes()).into())
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok(std::fs::canonicalize(self.path())?)
     }
     #[cfg(unix)]
     pub fn require_empty(&self) -> Result<()> {
@@ -384,14 +410,35 @@ fn copy_verified(
         Ok(pending)
 }
 
-// Pinned directories are addressed through /proc/self/fd, which only Linux
-// provides, so these tests cannot run on another Unix host.
-#[cfg(all(test, target_os = "linux"))]
+// Directory::path is implemented for these two hosts.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+
+    /// macOS temporary paths go through a symlink, which `open` refuses.
+    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+        tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)
+    }
+
+    #[test]
+    fn a_pinned_directory_is_followed_through_a_rename_not_its_old_name() {
+        let root = tempdir().unwrap();
+        let (before, after) = (root.path().join("before"), root.path().join("after"));
+        let pinned = Directory::open(&before, true).unwrap();
+        std::fs::rename(&before, &after).unwrap();
+        std::fs::create_dir(&before).unwrap();
+        pinned.require_empty().unwrap();
+        pinned.write_report("report.json", &serde_json::json!({"ok":true})).unwrap();
+        assert!(after.join("report.json").is_file());
+        assert_eq!(std::fs::read_dir(&before).unwrap().count(), 0);
+        assert_eq!(pinned.current_path().unwrap(), std::fs::canonicalize(&after).unwrap());
+        assert!(pinned.require_empty().is_err());
+        assert!(pinned.write_report("report.json", &serde_json::json!({})).is_err(), "never overwrites");
+    }
+
     #[test]
     fn private_audit_export_copies_only_verified_logs_and_rejects_forged_names() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempdir().unwrap();
         let source = Directory::open(root.path(), false).unwrap();
         let id = "a".repeat(32);
         let log_name = format!("audit-{id}.stdout");
@@ -412,7 +459,7 @@ mod tests {
             "preparation":{"logs":{"stderr":{"file":preparation_name,"bytes":21,"sha256":format!("{:x}",Sha256::digest(b"private installer log"))}}}
         }]});
         source.write_report("audit.json", &audit).unwrap();
-        let target = tempfile::tempdir().unwrap();
+        let target = tempdir().unwrap();
         let destination = Directory::open(target.path(), false).unwrap();
         export_audit(root.path(), &destination).unwrap();
         assert_eq!(
@@ -425,7 +472,7 @@ mod tests {
         forged["records"][0]["logs"]["stdout"]["file"] = serde_json::json!("../outside");
         std::fs::remove_file(root.path().join("audit.json")).unwrap();
         source.write_report("audit.json", &forged).unwrap();
-        let target = tempfile::tempdir().unwrap();
+        let target = tempdir().unwrap();
         let destination = Directory::open(target.path(), false).unwrap();
         assert!(export_audit(root.path(), &destination).is_err());
         assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
@@ -455,7 +502,7 @@ mod tests {
     #[test]
     fn private_audit_read_rejects_links_modes_and_oversized_records() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let root = tempfile::tempdir().unwrap();
+        let root = tempdir().unwrap();
         let directory = Directory::open(root.path(), false).unwrap();
         directory
             .write_report("audit.json", &serde_json::json!({"closed":true}))
@@ -500,8 +547,8 @@ mod tests {
     }
     #[test]
     fn cancellation_between_export_chunks_removes_partial_output() {
-        let root = tempfile::tempdir().unwrap();
-        let out = tempfile::tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let out = tempdir().unwrap();
         let destination = Directory::open(out.path(), false).unwrap();
         let entry = fixture(root.path(), "result.bin", &vec![42; 256 * 1024]);
         let observed = std::cell::Cell::new(0);
@@ -520,8 +567,8 @@ mod tests {
 
     #[test]
     fn pending_export_rolls_back_until_committed_and_preserves_replacements() {
-        let root = tempfile::tempdir().unwrap();
-        let out = tempfile::tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let out = tempdir().unwrap();
         let target = out.path().join("selected");
         std::fs::create_dir(&target).unwrap();
         let destination = Directory::open(&target, false).unwrap();
@@ -550,8 +597,8 @@ mod tests {
 
     #[test]
     fn exports_verified_bytes_and_refuses_clobber() {
-        let root = tempfile::tempdir().unwrap();
-        let out = tempfile::tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let out = tempdir().unwrap();
         let destination = Directory::open(out.path(), false).unwrap();
         let entry = fixture(root.path(), "summary.json", b"{\"total\":60}");
         export(root.path(), &destination, &[entry.clone()]).unwrap();
@@ -563,8 +610,8 @@ mod tests {
     }
     #[test]
     fn corrupted_or_linked_artifacts_never_export() {
-        let root = tempfile::tempdir().unwrap();
-        let out = tempfile::tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let out = tempdir().unwrap();
         let destination = Directory::open(out.path(), false).unwrap();
         let entry = fixture(root.path(), "summary.json", b"123");
         std::fs::write(root.path().join(&entry.id), b"456").unwrap();
@@ -576,7 +623,7 @@ mod tests {
     }
     #[test]
     fn destination_is_pinned_and_symlink_parents_are_denied() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempdir().unwrap();
         let out = root.path().join("out");
         let destination = Directory::open(&out, true).unwrap();
         let moved = root.path().join("moved");
@@ -589,7 +636,7 @@ mod tests {
     }
     #[test]
     fn atomic_report_never_replaces_existing_file() {
-        let out = tempfile::tempdir().unwrap();
+        let out = tempdir().unwrap();
         let destination = Directory::open(out.path(), false).unwrap();
         destination
             .write_report("report.json", &serde_json::json!({"ok":true}))
