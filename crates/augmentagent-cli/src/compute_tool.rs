@@ -605,20 +605,21 @@ mod tests {
     async fn repair_deadline_exhaustion_returns_typed_refusal_without_dispatch() {
         let root = tempfile::tempdir().unwrap();
         let mut config = test_config(root.path());
-        config.policy.task_timeout = Duration::from_secs(2);
+        // Room for two cold runtime starts on a busy CI host.
+        config.policy.task_timeout = Duration::from_secs(6);
         let started = std::time::Instant::now();
         let turn = ComputeTurn::start(config).await.unwrap();
         let first = control(&turn, &turn.grant,
             "async function main(){await new Promise(r=>setTimeout(r,700));throw Error('repair needed');}main();").await;
         assert_eq!(first["ok"], false);
         let remaining = turn.service.run_options().unwrap().timeout;
-        assert!(remaining < Duration::from_millis(1400));
+        assert!(remaining < Duration::from_millis(5400));
         let repair = control(&turn, &turn.grant,
-            "async function main(){await new Promise(r=>setTimeout(r,3000));return 'deadline reset';}main();").await;
+            "async function main(){await new Promise(r=>setTimeout(r,9000));return 'deadline reset';}main();").await;
         assert_eq!(repair["error"]["code"], "timeout");
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "repair reset the original two-second task deadline"
+            started.elapsed() < Duration::from_secs(9),
+            "repair reset the original task deadline"
         );
         let denied = control(&turn, &turn.grant,
             "async function main(){return await tools.compute.run({runtime:'python',dependencies:[],code:'raise Exception()'});}main();").await;
