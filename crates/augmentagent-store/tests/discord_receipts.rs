@@ -86,3 +86,20 @@ fn a_released_message_can_be_taken_again_exactly_once() {
     assert!(!store.discord_take_message(42, 7, 2_001).unwrap());
     store.discord_release_message(99).unwrap();
 }
+
+/// Discord waits 3 s for an unanswered click but 15 minutes for one the relay
+/// acknowledged, so a slow start still finds it.
+#[test]
+fn an_acknowledged_click_is_offered_for_longer_but_still_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("data.db")).unwrap();
+    let t0 = 1_800_000_000_000;
+    store.discord_record_click(9, "a", t0).unwrap();
+    store.discord_record_click(10, "b", t0).unwrap();
+    store.discord_click_acknowledged(9).unwrap();
+    assert_eq!(store.discord_untaken_clicks(t0 + 60_000).unwrap(), ["a"]);
+    // Past the time Discord allows, nobody can answer it any more.
+    assert!(store.discord_untaken_clicks(t0 + 15 * 60_000).unwrap().is_empty());
+    assert!(store.discord_take_message(9, 0, t0).unwrap());
+    assert!(store.discord_untaken_clicks(t0 + 60_000).unwrap().is_empty());
+}
