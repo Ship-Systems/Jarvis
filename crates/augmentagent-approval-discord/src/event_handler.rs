@@ -1337,7 +1337,7 @@ impl EventHandler for Handler {
                 let defer = CreateInteractionResponse::Defer(
                     CreateInteractionResponseMessage::new().ephemeral(true),
                 );
-                if let Err(error) = command.create_response(&ctx.http, defer).await {
+                if let Err(error) = first_answer(&ctx.http, command.id, &command.token, defer).await {
                     warn!("could not acknowledge Discord voice command: {error}");
                     return;
                 }
@@ -1359,7 +1359,7 @@ impl EventHandler for Handler {
                 let audience = crate::crm_cmd::crm_audience(surface);
                 let private = audience == augmentagent_wiki::crm_contacts::Audience::Owner;
                 let defer = CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(!private));
-                if let Err(error) = command.create_response(&ctx.http, defer).await {
+                if let Err(error) = first_answer(&ctx.http, command.id, &command.token, defer).await {
                     warn!("could not acknowledge Discord /crm command: {error}");
                     return;
                 }
@@ -2528,15 +2528,52 @@ async fn mirror_interaction_output(ctx:&Context,mut message:Message,actor:UserId
         warn!("owner iMessage private reply mirror failed: {error}");
     }
 }
+/// Discord's code for a click that already has its first answer.
+const ALREADY_ACKNOWLEDGED: isize = 40060;
+/// Discord opens a form only as the first answer to a click.
+const FORM_AFTER_RESTART: &str = "Jarvis was restarting when you clicked this. Click it again to open the form.";
+
+/// Give a click its first answer. When Jarvis started slowly the click relay
+/// has already told Discord to wait, so the answer goes into that reply.
+async fn first_answer(
+    http: &Http,
+    id: serenity::all::InteractionId,
+    token: &str,
+    response: CreateInteractionResponse,
+) -> Result<(), serenity::Error> {
+    use serenity::all::{Builder, HttpError};
+    match response.clone().execute(http, (id, token)).await {
+        Err(serenity::Error::Http(HttpError::UnsuccessfulRequest(refusal)))
+            if refusal.error.code == ALREADY_ACKNOWLEDGED => {}
+        answered => return answered,
+    }
+    let reply = match &response {
+        CreateInteractionResponse::Message(message) => {
+            let mut reply = serde_json::to_value(message)?;
+            // Set by the relay's acknowledgement; an edit cannot change them.
+            if let Some(fields) = reply.as_object_mut() {
+                fields.remove("flags");
+                fields.remove("tts");
+            }
+            reply
+        }
+        CreateInteractionResponse::Modal(_) => serde_json::json!({ "content": FORM_AFTER_RESTART }),
+        // A deferred answer follows by itself.
+        _ => return Ok(()),
+    };
+    http.edit_original_interaction_response(token, &reply, Vec::new()).await?;
+    Ok(())
+}
+
 async fn owner_component_response(ctx:&Context,comp:&serenity::all::ComponentInteraction,response:CreateInteractionResponse)->Result<(),serenity::Error> {
     let visible=matches!(&response,CreateInteractionResponse::Message(_));
-    comp.create_response(&ctx.http,response).await?;
+    first_answer(&ctx.http,comp.id,&comp.token,response).await?;
     if visible {if let Ok(message)=comp.get_response(&ctx.http).await {mirror_interaction_output(ctx,message,comp.user.id,comp.guild_id).await;}}
     Ok(())
 }
 async fn owner_modal_response(ctx:&Context,modal:&serenity::all::ModalInteraction,response:CreateInteractionResponse)->Result<(),serenity::Error> {
     let visible=matches!(&response,CreateInteractionResponse::Message(_));
-    modal.create_response(&ctx.http,response).await?;
+    first_answer(&ctx.http,modal.id,&modal.token,response).await?;
     if visible {if let Ok(message)=modal.get_response(&ctx.http).await {mirror_interaction_output(ctx,message,modal.user.id,modal.guild_id).await;}}
     Ok(())
 }

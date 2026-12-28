@@ -415,7 +415,8 @@ socket, and a Discord message is read back and answered when the new process
 connects (up to an hour back, each message once). A Discord button or slash
 command used in that second is written down by a small relay process with its
 own connection, and the new process answers it within Discord's 3-second
-limit. A request is never cut off by a restart: the stop waits longer than the
+limit. If the new process is slower, the relay asks Discord to wait, so the
+answer still arrives; only a button that opens a form needs a second click. A request is never cut off by a restart: the stop waits longer than the
 request's own time limit (2 hours by default). If you raise
 `AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS` or `AUGMENTAGENT_REASONER_TIMEOUT_SECS`
 past that, a restart can still end a longer one.
