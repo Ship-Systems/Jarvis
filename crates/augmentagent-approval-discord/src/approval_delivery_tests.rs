@@ -277,3 +277,57 @@ async fn calendar_receipt_carries_the_meet_join_url() {
         200, 1,
     ).await;
 }
+
+/// The click relay already acknowledged this click because the daemon started
+/// slowly. The handler carries on: its answer replaces "thinking…".
+async fn first_answer_after_the_relay(response: CreateInteractionResponse, edited: Option<serde_json::Value>) {
+    let mut server = Server::new_async().await;
+    let _refused = server.mock("POST", Matcher::Regex("/interactions/111/fixture-token/callback".into()))
+        .with_status(400).with_header("content-type", "application/json")
+        .with_body(r#"{"message":"Interaction has already been acknowledged.","code":40060}"#)
+        .expect(1).create_async().await;
+    let edit = server.mock("PATCH", Matcher::Regex("/webhooks/333/fixture-token/messages/@original".into()))
+        .match_body(edited.clone().map_or(Matcher::Any, Matcher::PartialJson))
+        .with_status(200).with_header("content-type", "application/json")
+        .with_body(serde_json::to_string(&Message::default()).unwrap())
+        .expect(usize::from(edited.is_some())).create_async().await;
+    let http = serenity::http::HttpBuilder::new("test-token")
+        .application_id(serenity::all::ApplicationId::new(333))
+        .proxy(server.url()).ratelimiter_disabled(true).build();
+    first_answer(&http, component().id, "fixture-token", response).await.unwrap();
+    edit.assert_async().await;
+}
+
+#[tokio::test]
+async fn after_the_relay_acknowledged_a_deferred_answer_just_continues() {
+    first_answer_after_the_relay(CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(true)), None).await;
+}
+
+#[tokio::test]
+async fn after_the_relay_acknowledged_a_message_fills_the_reply() {
+    first_answer_after_the_relay(
+        CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content("Snoozed").ephemeral(true)),
+        Some(serde_json::json!({"content":"Snoozed"})),
+    ).await;
+}
+
+/// Discord opens a form only as the first answer, so this one needs a second
+/// click. The owner is told, not left with "thinking…".
+#[tokio::test]
+async fn after_the_relay_acknowledged_a_form_asks_for_another_click() {
+    first_answer_after_the_relay(
+        CreateInteractionResponse::Modal(serenity::all::CreateModal::new("aa:revise:x", "Revise")),
+        Some(serde_json::json!({"content":FORM_AFTER_RESTART})),
+    ).await;
+}
+
+#[tokio::test]
+async fn any_other_refusal_of_the_first_answer_is_an_error() {
+    let mut server = Server::new_async().await;
+    let _refused = server.mock("POST", Matcher::Any)
+        .with_status(404).with_header("content-type", "application/json")
+        .with_body(r#"{"message":"Unknown interaction","code":10062}"#).create_async().await;
+    let http = serenity::http::HttpBuilder::new("test-token").proxy(server.url()).ratelimiter_disabled(true).build();
+    let defer = CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new());
+    assert!(first_answer(&http, component().id, "fixture-token", defer).await.is_err());
+}

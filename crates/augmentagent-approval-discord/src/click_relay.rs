@@ -4,9 +4,10 @@
 //! moment, and shows "This interaction failed" when nobody answers within 3 s.
 //! A restart leaves about a second with no session. So a stopping daemon first
 //! starts a relay: a separate small process on its own gateway session that
-//! writes each click down and does nothing else. The next daemon answers the
-//! ones nobody took as soon as it is connected, well inside the 3 s, and the
-//! relay ends. The receipt every handler takes first
+//! writes each click down and never acts on one. The next daemon answers the
+//! ones nobody took as soon as it is connected, normally well inside the 3 s,
+//! and the relay ends. If that daemon is slow, the relay tells Discord that the
+//! answer is coming, which gives the daemon minutes instead of seconds. The receipt every handler takes first
 //! (`Store::discord_take_message`) keeps a click from being handled twice,
 //! however many sessions saw it.
 use std::ffi::OsString;
@@ -15,12 +16,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use augmentagent_store::Store;
-use serenity::all::{Context, Event, GatewayIntents, Interaction};
+use serenity::all::{
+    Builder, Context, CreateInteractionResponse, CreateInteractionResponseMessage, Event, GatewayIntents, Http, Interaction,
+};
 use serenity::client::RawEventHandler;
 use tracing::{info, warn};
 
 /// Discord's limit for the first answer to a click, with room for the call.
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_millis(2_800);
+/// When the relay acknowledges a click that nobody has taken.
+const ACKNOWLEDGE_AFTER: Duration = Duration::from_millis(2_000);
 /// How long a new daemon looks for recorded clicks once it is connected.
 pub(crate) const LOOK_FOR: Duration = Duration::from_secs(6);
 /// The relay's own limit, should no daemon come back.
@@ -45,7 +50,7 @@ struct Recorder {
 
 #[serenity::async_trait]
 impl RawEventHandler for Recorder {
-    async fn raw_event(&self, _ctx: Context, event: Event) {
+    async fn raw_event(&self, ctx: Context, event: Event) {
         match event {
             Event::Ready(_) => {
                 info!("click relay connected");
@@ -53,7 +58,12 @@ impl RawEventHandler for Recorder {
                     warn!("click relay could not report ready: {error}");
                 }
             }
-            Event::InteractionCreate(event) => record(&self.store, &event.interaction),
+            // Events run on tasks of their own, so waiting here delays no other.
+            Event::InteractionCreate(event) => {
+                record(&self.store, &event.interaction);
+                tokio::time::sleep(ACKNOWLEDGE_AFTER).await;
+                acknowledge_if_untaken(&ctx.http, &self.store, &event.interaction).await;
+            }
             _ => {}
         }
     }
@@ -71,6 +81,32 @@ fn record(store: &Store, interaction: &Interaction) {
         });
     if let Err(error) = saved {
         warn!("click relay could not record a click: {error}");
+    }
+}
+
+/// Tell Discord the answer is coming, unless a daemon is already on it.
+async fn acknowledge_if_untaken(http: &Http, store: &Store, click: &Interaction) {
+    let id = click.id();
+    // An unreadable receipt counts as taken: a daemon's own answer comes first.
+    if store.discord_message_taken(id.get()).unwrap_or(true) {
+        return;
+    }
+    let token = match click {
+        Interaction::Command(click) => &click.token,
+        Interaction::Component(click) => &click.token,
+        Interaction::Modal(click) => &click.token,
+        _ => return,
+    };
+    let wait = CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(true));
+    match wait.execute(http, (id, token.as_str())).await {
+        Ok(()) => {
+            info!(interaction_id = %id, "the next daemon is slow: click acknowledged");
+            if let Err(error) = store.discord_click_acknowledged(id.get()) {
+                warn!("click relay could not note an acknowledged click: {error}");
+            }
+        }
+        // Usually a daemon that answered in the same moment.
+        Err(error) => info!(interaction_id = %id, "click not acknowledged: {error}"),
     }
 }
 
@@ -240,6 +276,51 @@ mod tests {
 
         assert!(store.discord_take_message(1001, 222, now_ms()).unwrap());
         assert_eq!(untaken(&store).len(), 3);
+    }
+
+    fn click() -> Interaction {
+        serde_json::from_value(serde_json::json!({
+            "id":"1001", "application_id":"333", "type":3, "channel_id":"222", "user":user(),
+            "data":{"custom_id":"aa:approve:x","component_type":2}, "token":"fixture-token", "version":1,
+            "message":message(), "locale":"en-US", "entitlements":[], "attachment_size_limit":10485760,
+            "authorizing_integration_owners":{}}))
+        .unwrap()
+    }
+
+    fn http(server: &mockito::Server) -> serenity::all::Http {
+        serenity::all::HttpBuilder::new("test-token").proxy(server.url()).ratelimiter_disabled(true).build()
+    }
+
+    /// The next daemon is slow: the relay buys time without acting on the click.
+    #[tokio::test]
+    async fn a_click_nobody_took_is_acknowledged_and_stays_on_offer() {
+        let (_dir, store) = store();
+        let mut server = mockito::Server::new_async().await;
+        let ack = server.mock("POST", mockito::Matcher::Regex("/interactions/1001/fixture-token/callback".into()))
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({"type":5,"data":{"flags":64}})))
+            .with_status(204).expect(1).create_async().await;
+        record(&store, &click());
+        acknowledge_if_untaken(&http(&server), &store, &click()).await;
+        ack.assert_async().await;
+        assert_eq!(store.discord_untaken_clicks(now_ms() + 60_000).unwrap().len(), 1);
+        assert!(!store.discord_message_taken(1001).unwrap(), "the relay never takes a click");
+    }
+
+    #[tokio::test]
+    async fn a_click_a_daemon_took_is_left_alone() {
+        let (_dir, store) = store();
+        let mut server = mockito::Server::new_async().await;
+        let ack = server.mock("POST", mockito::Matcher::Any).expect(0).create_async().await;
+        record(&store, &click());
+        store.discord_take_message(1001, 0, now_ms()).unwrap();
+        acknowledge_if_untaken(&http(&server), &store, &click()).await;
+        ack.assert_async().await;
+    }
+
+    /// The acknowledgement has to arrive inside Discord's 3 s.
+    #[test]
+    fn the_relay_acknowledges_with_time_to_spare() {
+        assert!(ACKNOWLEDGE_AFTER + Duration::from_millis(700) <= Duration::from_secs(3));
     }
 
     #[test]
