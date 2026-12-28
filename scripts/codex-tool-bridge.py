@@ -1433,6 +1433,7 @@ def read_only_operation(name, arguments):
             ('finance', 'status'), ('finance', 'transactions'), ('finance', 'summary'),
             ('calendar', 'list-events'), ('meetup', 'events'),
             ('linkedin', 'recent-dms'),
+            ('maps', 'geocode'), ('maps', 'distance'), ('maps', 'nearby'),
         })
     return program == 'aa-gh' and argv[1] in {'issue', 'pr'} and argv[2] in {'list', 'view', 'diff', 'checks'}
 
