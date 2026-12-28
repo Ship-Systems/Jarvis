@@ -42,6 +42,7 @@ pub(crate) fn binding_ruling_finishes_without_unanimity(
             reviews_approved: approval.reviewed,
             research_filed: false,
             receipt_gated_file: None,
+            safeguard_file: None,
             lgtm_overrides_receipt: None,
             issue_author: "owner".into(),
             repo_owner: Some("owner".into()),

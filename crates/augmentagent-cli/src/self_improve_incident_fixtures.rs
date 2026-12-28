@@ -341,6 +341,7 @@ fn sweep_candidate(mergeable: Option<bool>) -> SweepCandidate {
             reviews_approved: true,
             research_filed: false,
             receipt_gated_file: None,
+            safeguard_file: None,
             lgtm_overrides_receipt: None,
             issue_author: "nolanmak".into(),
             repo_owner: Some("nolanmak".into()),
