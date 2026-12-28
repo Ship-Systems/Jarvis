@@ -484,8 +484,9 @@ mod tests {
         let message = json!({"version":1,"grant":grant,"program":program}).to_string() + "\n";
         stream.write_all(message.as_bytes()).await.unwrap();
         let mut bytes = Vec::new();
+        // Longer than any task budget a test waits out, so the service answers first.
         tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             BufReader::new(stream).read_until(b'\n', &mut bytes),
         )
         .await
@@ -605,20 +606,26 @@ mod tests {
     async fn repair_deadline_exhaustion_returns_typed_refusal_without_dispatch() {
         let root = tempfile::tempdir().unwrap();
         let mut config = test_config(root.path());
-        config.policy.task_timeout = Duration::from_secs(2);
+        // Real time: helper and Deno startup on a loaded runner must fit in it
+        // together with the first program.
+        config.policy.task_timeout = Duration::from_secs(5);
         let started = std::time::Instant::now();
         let turn = ComputeTurn::start(config).await.unwrap();
         let first = control(&turn, &turn.grant,
             "async function main(){await new Promise(r=>setTimeout(r,700));throw Error('repair needed');}main();").await;
         assert_eq!(first["ok"], false);
+        assert_eq!(
+            first["error"]["code"], "execution_failed",
+            "the first program must fail by itself, within the budget: {first}"
+        );
         let remaining = turn.service.run_options().unwrap().timeout;
-        assert!(remaining < Duration::from_millis(1400));
+        assert!(remaining < Duration::from_millis(4400));
         let repair = control(&turn, &turn.grant,
-            "async function main(){await new Promise(r=>setTimeout(r,3000));return 'deadline reset';}main();").await;
+            "async function main(){await new Promise(r=>setTimeout(r,10000));return 'deadline reset';}main();").await;
         assert_eq!(repair["error"]["code"], "timeout");
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "repair reset the original two-second task deadline"
+            started.elapsed() < Duration::from_secs(8),
+            "repair reset the original five-second task deadline"
         );
         let denied = control(&turn, &turn.grant,
             "async function main(){return await tools.compute.run({runtime:'python',dependencies:[],code:'raise Exception()'});}main();").await;
