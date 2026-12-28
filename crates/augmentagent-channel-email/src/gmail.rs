@@ -82,6 +82,23 @@ pub trait GmailApi: Send + Sync {
         })
     }
 
+    /// [`Self::fetch_unread_since`] without the messages `known` recognises.
+    /// Every poll looks back an hour past its cursor, so a busy hour would
+    /// otherwise be downloaded again on each tick and use up the account's
+    /// quota. A transport that lists ids first skips the download; the
+    /// default only drops the message from the answer.
+    async fn fetch_new_unread_since(
+        &self,
+        entity_id: &str,
+        since_ms: Option<i64>,
+        limit: u32,
+        known: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<UnreadFetch, GmailError> {
+        let mut fetched = self.fetch_unread_since(entity_id, since_ms, limit).await?;
+        fetched.messages.retain(|m| !known(&m.message_id));
+        Ok(fetched)
+    }
+
     /// Fetch emails matching a Gmail search query (e.g. `from:jeremy@acme.example.com`,
     /// `subject:deadline after:2026/04/01`). Returns up to `limit` messages.
     async fn fetch_with_query(
@@ -4022,6 +4039,22 @@ impl GmailApi for ComposioClient {
             .await
     }
 
+    async fn fetch_new_unread_since(
+        &self,
+        entity_id: &str,
+        since_ms: Option<i64>,
+        max_total: u32,
+        known: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<UnreadFetch, GmailError> {
+        if let Some(route) = self.google_route(entity_id) {
+            let (g, email) = route?;
+            return g.unread(&email, &unread_query(since_ms), max_total, known).await;
+        }
+        let mut fetched = self.fetch_unread_since(entity_id, since_ms, max_total).await?;
+        fetched.messages.retain(|m| !known(&m.message_id));
+        Ok(fetched)
+    }
+
     async fn fetch_unread_since(
         &self,
         entity_id: &str,
@@ -4031,7 +4064,7 @@ impl GmailApi for ComposioClient {
         let query = unread_query(since_ms);
         if let Some(route) = self.google_route(entity_id) {
             let (g, email) = route?;
-            return g.unread(&email, &query, max_total).await;
+            return g.unread(&email, &query, max_total, &|_| false).await;
         }
         // Enough pages for the limit, with a pause between them: a catch-up
         // after an outage is up to 50 calls in a row.
