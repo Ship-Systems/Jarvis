@@ -2286,7 +2286,7 @@ fn wiki_attach_patterns(bin: &std::path::Path) -> [String; 2] {
 /// The `augmentagent` binary for presets that are not handed a `repo_root`:
 /// the daemon runs as `<repo>/target/release/augmentagent`, so its own
 /// directory holds the binary a spawned agent would re-invoke.
-fn self_binary_path() -> PathBuf {
+pub(crate) fn self_binary_path() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("augmentagent")))

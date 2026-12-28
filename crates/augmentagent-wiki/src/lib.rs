@@ -6,6 +6,7 @@
 //! knows *where* files go and how to name them.
 
 pub mod ask_context;
+pub mod claimed_identity;
 pub mod crm;
 pub mod crm_contacts;
 pub mod crm_mcp;

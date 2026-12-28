@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use augmentagent_store::{redact::mask, Email};
+use augmentagent_wiki::claimed_identity::Envelope;
 use augmentagent_wiki::{with_page_lock, IdentityIndex, WikiLayout};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
@@ -253,17 +254,28 @@ pub fn automated_sender_note(platform: &str, from: &str) -> Option<String> {
 /// updates that page instead of starting `people/<another-slug>.md`.
 /// `None` when the sender is unknown; the schema's own rules then apply.
 pub fn known_person_note(index: &IdentityIndex, platform: &str, from: &str) -> Option<String> {
-    let from = from.trim();
-    let handle = match (from.rfind('<'), from.strip_suffix('>')) {
+    let page = index.resolve_person(&[party_identity(platform, from)], None)?;
+    Some(format!(
+        "\n<known_person>\nThe sender already has a person page: people/{}.md. Put new facts about the sender there and add any new identity to its `identities:`; do not create another person page for them.\n</known_person>\n",
+        page.slug
+    ))
+}
+
+/// The `(kind, id)` one `From`, `To` or `Cc` entry names. Channels write
+/// `Name <platform:id>`; a mailbox is `Name <address>`.
+fn party_identity(platform: &str, party: &str) -> (String, String) {
+    let party = party.trim();
+    let handle = match (party.rfind('<'), party.strip_suffix('>')) {
         (Some(open), Some(inner)) => &inner[open + 1..],
-        _ => from,
+        _ => party,
     };
     // SocialAPI fronts several networks as `name <socialapi:network:id>`; only
     // the name is an identity a page can declare (#1981).
     let (platform, handle) = match (platform, handle.split(':').collect::<Vec<_>>().as_slice()) {
         ("socialapi", ["socialapi", network, _]) => {
-            (*network, from.split('<').next().unwrap_or_default().trim())
+            (*network, party.split('<').next().unwrap_or_default().trim())
         }
+        (_, [prefix, id]) if *prefix == platform => (platform, *id),
         _ => (platform, handle),
     };
     let kind = match platform {
@@ -271,11 +283,47 @@ pub fn known_person_note(index: &IdentityIndex, platform: &str, from: &str) -> O
         | "linkedin" => platform,
         _ => "email",
     };
-    let page = index.resolve_person(&[(kind.to_string(), handle.to_string())], None)?;
-    Some(format!(
-        "\n<known_person>\nThe sender already has a person page: people/{}.md. Put new facts about the sender there and add any new identity to its `identities:`; do not create another person page for them.\n</known_person>\n",
-        page.slug
-    ))
+    (kind.to_string(), handle.to_string())
+}
+
+/// #3418 — who the message is from and to, for the guard on `identities:`.
+/// `None` for the owner's own words, which may state an identity.
+/// A match without a catch-all: a new trigger has to decide.
+fn message_envelope(email: &Email, trigger: &IngestTrigger) -> Option<Envelope> {
+    match trigger {
+        IngestTrigger::VoiceMemo | IngestTrigger::Journal | IngestTrigger::AppleNotes => return None,
+        IngestTrigger::Triaged
+        | IngestTrigger::Drafted
+        | IngestTrigger::DryRunDrafted
+        | IngestTrigger::Sent
+        | IngestTrigger::GmailBulk
+        | IngestTrigger::GmailOwnerReplied
+        | IngestTrigger::GmailUpdateOnly
+        | IngestTrigger::Rejected
+        | IngestTrigger::Meeting
+        | IngestTrigger::ImessageHistory
+        | IngestTrigger::WhatsappHistory => {}
+    }
+    let party = |entry: &str| party_identity(&email.platform, entry);
+    let mut sender = vec![party(&email.from)];
+    // A chat export's last message may be the owner's. The conversation id of
+    // a one-to-one chat is the other person all the same.
+    if email.kind == "dm" && matches!(trigger, IngestTrigger::ImessageHistory | IngestTrigger::WhatsappHistory) {
+        sender.extend(email.thread_id.as_deref().and_then(|id| id.split_once(':')).map(|(_, id)| party(id)));
+    }
+    // A comma inside a quoted display name only splits off a piece that
+    // names nobody.
+    let others = [&email.to, &email.cc].into_iter().flat_map(|list| list.split(',')).map(party).collect();
+    Some(Envelope { sender, others })
+}
+
+/// Hand the guard script the envelope to check `identities:` edits against.
+fn with_envelope(opts: &mut ReasonerOpts, email: &Email, trigger: &IngestTrigger) {
+    let Some(envelope) = message_envelope(email, trigger) else { return };
+    let envelope = serde_json::to_string(&envelope).expect("pairs of strings serialize");
+    opts.env.push(("AUGMENTAGENT_INGEST_ENVELOPE".into(), envelope));
+    let check = crate::reasoner::self_binary_path().to_string_lossy().into_owned();
+    opts.env.push(("AUGMENTAGENT_INGEST_IDENTITY_CHECK".into(), check));
 }
 
 /// Process-wide messageId → `emails.firstSeenAt` (epoch ms) resolver used
@@ -740,6 +788,7 @@ async fn run_ingest<R: Reasoner>(pool: &IngestPool, reasoner: &R, run: Run) -> a
         anyhow::bail!("the script that limits edits to people/ is missing");
     };
     opts.session_id = session_id;
+    with_envelope(&mut opts, &email, &trigger);
     let mut user_msg =
         ingest_user_message(&email, decision, reason.as_deref(), draft.as_deref(), &trigger);
     let (root, platform, from) = (wiki_root.clone(), email.platform.clone(), email.from.clone());
@@ -821,6 +870,8 @@ mod tests {
             ("imessage", "+14155550123"),
             ("gmail", "Pat Doe <Pat@Example.com>"),
             ("socialapi", "Pat_IG <socialapi:instagram:77>"),
+            // The form the channels write.
+            ("whatsapp", "Pat <whatsapp:14155550123@s.whatsapp.net>"), // pii-ok synthetic
         ] {
             let note = known_person_note(&index, platform, from).unwrap_or_default();
             assert!(note.contains("people/pat-doe.md"), "{platform} {from}: {note:?}");
@@ -828,6 +879,57 @@ mod tests {
         assert_eq!(known_person_note(&index, "whatsapp", "123456789012345@lid"), None);
         assert_eq!(known_person_note(&index, "gmail", "Stranger <s@example.org>"), None);
         assert_eq!(known_person_note(&index, "imessage", "me"), None);
+    }
+
+    /// #3418 — what the identity guard is told, per channel.
+    #[test]
+    fn the_envelope_names_the_transport_sender_and_never_the_text() {
+        let envelope = |platform: &str, from: &str, trigger: IngestTrigger| {
+            let mut e = email("m1");
+            (e.platform, e.from) = (platform.into(), from.into());
+            e.body = "I am also other@example.com".into();
+            message_envelope(&e, &trigger)
+        };
+        for (platform, from, kind, id) in [
+            ("gmail", "Pat Doe <pat@example.com>", "email", "pat@example.com"),
+            ("gcal", "Pat Doe <pat@example.com>", "email", "pat@example.com"),
+            ("slack", "Pat <slack:U00000001>", "slack", "U00000001"),
+            ("discord", "Pat <discord:123456789012345678>", "discord", "123456789012345678"),
+            ("telegram", "Pat <telegram:42>", "telegram", "42"),
+            ("linkedin", "Pat <linkedin:ACoAAA00>", "linkedin", "ACoAAA00"),
+            ("whatsapp", "Pat <whatsapp:123456@lid>", "whatsapp", "123456@lid"),
+            ("imessage", "+12155550123", "imessage", "+12155550123"),
+            ("socialapi", "pat_ig <socialapi:instagram:77>", "instagram", "pat_ig"),
+        ] {
+            let got = envelope(platform, from, IngestTrigger::Triaged).unwrap();
+            assert_eq!(got.sender, [(kind.to_string(), id.to_string())], "{platform}");
+            assert!(!format!("{got:?}").contains("other@example.com"));
+        }
+        // A display name is the sender's own claim.
+        let spoofed = envelope("gmail", "pat@example.com <x@attacker.example>", IngestTrigger::Triaged).unwrap();
+        assert_eq!(spoofed.sender, [("email".to_string(), "x@attacker.example".to_string())]);
+        for owner in [IngestTrigger::VoiceMemo, IngestTrigger::Journal, IngestTrigger::AppleNotes] {
+            assert_eq!(envelope("gmail", "pat@example.com", owner), None);
+        }
+    }
+
+    #[test]
+    fn the_envelope_of_a_chat_export_is_the_conversation() {
+        let mut e = email("imessage:+12155550123:batch:4");
+        e.platform = "imessage".into();
+        e.kind = "dm".into();
+        e.from = "me".into();
+        e.thread_id = Some("imessage:+12155550123".into());
+        let phone = |n: &str| ("imessage".to_string(), n.to_string());
+        let got = message_envelope(&e, &IngestTrigger::ImessageHistory).unwrap();
+        assert!(got.sender.contains(&phone("+12155550123")));
+        // In a group the chat id is no person, and each member stands alone.
+        e.kind = "group".into();
+        e.from = "+12155550123".into();
+        e.to = "+12155550123, +12155550124".into();
+        let got = message_envelope(&e, &IngestTrigger::ImessageHistory).unwrap();
+        assert_eq!(got.sender, [phone("+12155550123")]);
+        assert!(got.others.contains(&phone("+12155550124")));
     }
 
     #[test]
