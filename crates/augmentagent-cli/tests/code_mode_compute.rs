@@ -652,7 +652,33 @@ time.sleep(60)"#});
     }
 }
 
+/// Computation needs a Linux VM. Anywhere else it is refused before storage
+/// admission, whatever the scratch directory holds.
+#[cfg(not(target_os = "linux"))]
 #[test]
+fn enabled_compute_is_refused_off_linux() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let result = invoke(
+        root.path(),
+        "throw new Error('must not execute');",
+        &[
+            ("AUGMENTAGENT_COMPUTE_ENABLED", "true"),
+            ("AUGMENTAGENT_BUILD_SCRATCH_DIR", scratch.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(result.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("compute requires Linux"), "{stderr}");
+    assert!(!root.path().join("report.json").exists());
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux only: elsewhere enabled compute is refused before storage admission (enabled_compute_is_refused_off_linux)"
+)]
 fn storage_admission_refusal_is_a_reported_policy_failure() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();

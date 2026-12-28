@@ -97,7 +97,8 @@ fn prepare(args: &ComputeRunArgs) -> Result<Prepared> {
         config.input_files.clear();
         let temporary = tempfile::Builder::new()
             .prefix("compute-disabled-")
-            .tempdir()?;
+            // The macOS temporary path has a symlink, which Directory refuses.
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o700))?;
         config.artifact_root = temporary.path().to_owned();
@@ -277,7 +278,10 @@ async fn execute(prepared: &Prepared, shutdown: &mut ShutdownSignals) -> Value {
         }
         outcome = future => outcome,
     };
-    let cleanup = service.finish().await;
+    let cleanup = service.finish().await.and_then(|receipt| {
+        service.journal_without_helper(&receipt)?;
+        Ok(receipt)
+    });
     let mut error = if outcome
         .as_ref()
         .map_or(true, |value| value.dispatch_failures > 0)
