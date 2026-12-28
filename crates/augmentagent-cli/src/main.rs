@@ -1052,6 +1052,14 @@ enum Cmd {
     /// Internal owner-DM-bound computation MCP facade.
     #[command(hide = true)]
     ComputeTool,
+    /// Internal: scripts/aa-journal-guard.sh asks whether a wiki ingest edit
+    /// adds an identity the message was not sent from (#3418). Reads the hook
+    /// event on stdin and prints why the edit is refused, or nothing.
+    #[command(hide = true)]
+    IngestIdentityCheck {
+        #[arg(long)]
+        page: PathBuf,
+    },
     /// #655/#667 — one live round-trip through the provider fallback chain.
     /// Builds the production reasoner (AUGMENTAGENT_REASONER_CHAIN +
     /// eligibility checks), sends a trivial text-only prompt, and prints the
@@ -3979,6 +3987,10 @@ async fn main() -> Result<()> {
         std::process::exit(compute_cli::run(args).await);
     }
     if let Cmd::ComputeTool = cli.cmd { return compute_tool::serve(); }
+    // Runs before every wiki page edit: no configuration, no database.
+    if let Cmd::IngestIdentityCheck { ref page } = cli.cmd {
+        return ingest_identity_check(page);
+    }
     let _ = dotenvy::dotenv();
     // #2422 — the iMessage poll loop resolves DM senders through the wiki
     // identity index. Export `--wiki-dir` here, before anything spawns,
@@ -7223,6 +7235,7 @@ async fn main() -> Result<()> {
             chat_metrics::run(&store, since.as_deref(), platform.as_deref(), split.is_some()),
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
+        Cmd::IngestIdentityCheck { .. } => unreachable!("handled before database initialization"),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
         Cmd::StalePrSweep { .. } => unreachable!("sweep dispatch precedes database initialization"),
         Cmd::ReasonerSelftest { ref prompt, ref profile, tool_probe } =>
@@ -11713,6 +11726,16 @@ fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<(
     section("People with no org", report.people_without_org.clone());
     section("Stale hubs", report.stale_hubs.iter().map(|h| format!("{} ({} edges)", h.id, h.degree)).collect());
     section("Isolated clusters", report.isolated_clusters.iter().map(|c| c.join(", ")).collect());
+    Ok(())
+}
+
+fn ingest_identity_check(page: &Path) -> Result<()> {
+    let envelope = std::env::var("AUGMENTAGENT_INGEST_ENVELOPE").context("AUGMENTAGENT_INGEST_ENVELOPE is not set")?;
+    let envelope = serde_json::from_str(&envelope).context("AUGMENTAGENT_INGEST_ENVELOPE does not parse")?;
+    let event = std::io::read_to_string(std::io::stdin())?;
+    if let Some(refused) = augmentagent_wiki::claimed_identity::check_tool_event(&event, page, &envelope)? {
+        print!("{refused}");
+    }
     Ok(())
 }
 
