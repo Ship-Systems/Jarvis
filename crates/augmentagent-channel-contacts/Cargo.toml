@@ -12,7 +12,6 @@ augmentagent-wiki = { path = "../augmentagent-wiki" }
 
 tokio = { workspace = true }
 async-trait = { workspace = true }
-anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }

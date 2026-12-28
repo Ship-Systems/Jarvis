@@ -16,7 +16,6 @@ augmentagent-trust = { path = "../augmentagent-trust" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }
 
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
