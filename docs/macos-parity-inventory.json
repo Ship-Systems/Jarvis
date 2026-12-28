@@ -5102,5 +5102,33 @@
     "test_plan": "Exercise POST /web/inbox/:id/act in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
+  },
+  {
+    "id": "cli:maps",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux builds and exercises maps through its implemented command contract.",
+    "macos_target": "Mac users can run maps with equivalent outcome, errors and data safety.",
+    "prerequisites": [
+      "Rust CLI",
+      "Google Maps Platform key when enabled"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run cargo test -p augmentagent-cli --bin augmentagent maps:: on Linux and macOS (mock server); one controlled lookup with a provider key.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:ingest-identity-check",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux runs ingest-identity-check from scripts/aa-journal-guard.sh before every person page edit.",
+    "macos_target": "Mac runs the same check through the same script with equivalent refusals.",
+    "prerequisites": [
+      "Rust CLI",
+      "jq"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run cargo test -p augmentagent-cli --test ingest_identity_cli on Linux and macOS.",
+    "status": "unverified",
+    "evidence": null
   }
 ]
