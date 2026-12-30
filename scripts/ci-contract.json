@@ -1163,7 +1163,7 @@
     ".github/workflows/autonomous-code-scanner.yml": {
       "reason": "scheduled autonomous scanner and issue reporting",
       "role": "excluded",
-      "sha256": "412f1c5e19343caa0af2d1c0f2b6ce38244b803115a4337575f1138c02b75a21"
+      "sha256": "0cadf1481c37e68137744e6b9c829c3a399472882abcfd2553ad15ada361c2dc"
     },
     ".github/workflows/bridge-suites.yml": {
       "defaults": {},
@@ -1276,7 +1276,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "cache-dependency-path": "sidecars/computer-use/package-lock.json",
@@ -1343,7 +1343,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "cache-dependency-path": "sidecars/computer-use/package-lock.json",
@@ -1375,7 +1375,7 @@
         }
       },
       "role": "validation",
-      "sha256": "dc2db33d4452c1c9462ffcc658956bbb5fd29fa60c0015e0d30e81ddb2f33c97"
+      "sha256": "f2af038cb353871c5d7816cf4e4ce0701f0d67d76b84e40d2e200c587f8c18b6"
     },
     ".github/workflows/dashboard-sessions.yml": {
       "defaults": {},
@@ -1435,7 +1435,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "node-version": "22"
@@ -1488,7 +1488,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "node-version": "22"
@@ -1516,7 +1516,7 @@
         }
       },
       "role": "validation",
-      "sha256": "34d48ae3927588956895bff3e62bf4fd75e2e2a14479a230e75e6b0a8c8e1774"
+      "sha256": "0a3b1964afd09248dec3615d3e45cb86e39c7b6b25ff83f906015e0c8438aa80"
     },
     ".github/workflows/discord-voice.yml": {
       "defaults": {},
@@ -1575,7 +1575,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "cache-dependency-path": "sidecars/discord-voice/package-lock.json",
@@ -1599,12 +1599,12 @@
         }
       },
       "role": "validation",
-      "sha256": "d92b40d774219764d5a6b6c7f92181f72ea6c0ec581d5e0028f6998d844a9124"
+      "sha256": "a5655f2cfabf270f780eba9da87632d0f33f6883af3e6e32a3f3e4e255805a6d"
     },
     ".github/workflows/full-suite.yml": {
       "reason": "nightly and manual report of every suite on macOS and Linux, not PR validation",
       "role": "excluded",
-      "sha256": "dd81f8c63017c586102601132cfff9416cbaa60f6e3f1735b41dd492398109e1"
+      "sha256": "364cbc1aecbe94e959d1f003c56fb35e594c6e774715465ab2720c3b34baa6e2"
     },
     ".github/workflows/gvisor-conformance.yml": {
       "reason": "main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation",
@@ -1666,7 +1666,7 @@
     ".github/workflows/issue-to-pr.yml": {
       "reason": "issue-driven implementation and publication, not PR validation",
       "role": "excluded",
-      "sha256": "4aff57123b22e54e8fb153440f586a454b5b07bbc28375b4b274c0d3cf81349a"
+      "sha256": "cdb3de751176bf7bdc20f8105b172b6a9d44a17d0e6beb19efbceaf00316f809"
     },
     ".github/workflows/macos.yml": {
       "defaults": {},
@@ -2054,7 +2054,7 @@
               "name": "Launchd installer contract tests"
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "node-version": "22"
               }
@@ -2074,7 +2074,7 @@
         }
       },
       "role": "validation",
-      "sha256": "c8d13f17bb784e6d706907f12381f27f58524e94208e26f3b807bf6f3d0c2bbc"
+      "sha256": "034bcdf449a32d55ac2a363c9e3e8d567a6e595fe3560fbbf765789cf5adc23d"
     },
     ".github/workflows/model-router.yml": {
       "defaults": {},
@@ -2191,7 +2191,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "node-version": 22
               }
@@ -2221,7 +2221,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "node-version": 22
@@ -2402,7 +2402,7 @@
         }
       },
       "role": "validation",
-      "sha256": "03c5c5229effd471226751aafef8dfd13f82334730249cd0781dde45c6bab21e"
+      "sha256": "b97f64001c13356bfaea7e81f23cef69f1d213ec9f477391ee1d9f37fc2c82f8"
     },
     ".github/workflows/no-gmail-authors.yml": {
       "defaults": {},
@@ -2609,7 +2609,7 @@
               "name": "Launchd installer contract tests"
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "node-version": "22"
               }
@@ -2751,7 +2751,7 @@
         }
       },
       "role": "validation",
-      "sha256": "b7ac747e335bc9df05ef9198985c5e9b57d15f7f146c03b9126cbd457a4d8fdc"
+      "sha256": "41a494312a2acae3aec543230a7f0c0d33c927ad6d713fc3bdb0dd91e598df79"
     },
     ".github/workflows/privacy.yml": {
       "defaults": {},
@@ -2780,7 +2780,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "node-version": 22
@@ -2838,7 +2838,7 @@
         }
       },
       "role": "validation",
-      "sha256": "c53d73e23668ca3494a8c6194ee2b9bc4e5feb9b558fe6286e83e69da21d01fa"
+      "sha256": "7e685afae19b7d76bd441c82584ffe656b8901420b0a00e3dd8da316b1abd874"
     },
     ".github/workflows/rust-cache.yml": {
       "reason": "main-branch Rust dependency cache warming, not PR validation",
