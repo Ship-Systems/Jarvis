@@ -168,7 +168,9 @@ pub const OPUS_MODEL_ENV: &str = "AUGMENTAGENT_OPUS_MODEL";
 
 /// Default Codex quality model, shared by every caller that pins one. ChatGPT
 /// logins drop old models: `~/.codex/models_cache.json` lists the live ones.
-pub const CODEX_QUALITY_MODEL: &str = "gpt-6.1-terra";
+/// It also builds for autoship, so it must be a coding model: gpt-6.1-terra read
+/// a few files and stopped without an edit on every issue it was given.
+pub const CODEX_QUALITY_MODEL: &str = "gpt-6.1-sol";
 
 /// Default tier→model map per provider. Every cell is overridable without a
 /// rebuild via `AUGMENTAGENT_MODEL_<PROVIDER>_<TIER>` (e.g.
@@ -402,7 +404,7 @@ mod tests {
     /// autoship build failed until the default moved.
     #[test]
     fn codex_quality_default_is_a_model_chatgpt_logins_still_serve() {
-        assert_eq!(CODEX_QUALITY_MODEL, "gpt-6.1-terra");
+        assert_eq!(CODEX_QUALITY_MODEL, "gpt-6.1-sol");
         if std::env::var_os("AUGMENTAGENT_MODEL_CODEX_QUALITY").is_none() {
             assert_eq!(model_for(ProviderKind::Codex, ModelTier::Quality), CODEX_QUALITY_MODEL);
         }
