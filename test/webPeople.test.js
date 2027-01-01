@@ -202,12 +202,47 @@ test("drifting: past the cadence's days, else past 30 days; ad-hoc never drifts;
   assert.equal(logic.driftThresholdDays("ad-hoc"), null);
 });
 
-test("live message_index contact overrides an older frontmatter days_since_their_last", () => {
-  const p = logic.toPerson("p", { kind: "person", strength: { score: 50, days_since_their_last: 40, computed: "2026-06-20" } }, "", NOW, {
-    theirLastMs: NOW - 2 * DAY,
-  });
-  assert.equal(p.daysSinceLast, 2);
-  assert.equal(p.drifting, false);
+const strengthRow = (over = {}) => ({
+  score: 71.4, msgs365d: 210, dm: 150, email: 40, groupMsgs: 20, sharedGroups: 3, daysSinceTheirLast: 6,
+  responsiveness: 0.5, unansweredDays: 4, channels: ["imessage", "email"], computedMs: NOW, ...over,
+});
+
+test("a database row replaces the page's mirror as a whole, never field by field", () => {
+  const page = { kind: "person", strength: { score: 50, days_since_last: 40, computed: "2026-06-20", msgs_365d: 9, channels: ["sms"] } };
+  const p = logic.toPerson("p", page, "", NOW, strengthRow({ responsiveness: null }));
+  assert.equal(p.score, 71.4);
+  assert.equal(p.daysSinceLast, 6);
+  assert.equal(p.msgs365d, 210);
+  assert.equal(p.awaitingReplyDays, 4);
+  assert.equal(p.responsiveness, null, "missing in the row is missing, not taken from the page");
+  assert.deepEqual(p.channels, ["imessage", "email"]);
+  assert.deepEqual(p.breakdown, { dm: 150, email: 40, groupMsgs: 20, sharedGroups: 3 });
+  assert.equal(logic.toPerson("p", page, "", NOW, null).daysSinceLast, 40, "no row: the mirror");
+});
+
+test("day counts age from the computed date, but nothing owed stays nothing", () => {
+  const at = (days, over) => logic.toPerson("p", { kind: "person" }, "", NOW, strengthRow({ computedMs: NOW - days * DAY, ...over }));
+  assert.equal(at(2).daysSinceLast, 8);
+  assert.equal(at(2).awaitingReplyDays, 6);
+  assert.equal(at(2, { unansweredDays: 0 }).awaitingReplyDays, 0);
+  assert.equal(at(2).computed, "2026-06-18");
+  // The repo ships no schedule for `crm score`, so an old run says so.
+  assert.equal(at(3).computedStale, false);
+  assert.equal(at(3.5).computedStale, true);
+  assert.equal(person({ strength: { score: 5, computed: "2026-06-10", unanswered_days: 1 } }).awaitingReplyDays, 11);
+  assert.equal(person({ strength: { score: 5, computed: "2026-06-10" } }).computedStale, true);
+  assert.equal(person({}).computedStale, false);
+});
+
+test("never heard from is a state, not a day count", () => {
+  for (const daysSinceTheirLast of [9000, 9999]) {
+    const p = logic.toPerson("p", { kind: "person", cadence: "weekly" }, "", NOW, strengthRow({ daysSinceTheirLast, computedMs: NOW - DAY }));
+    assert.equal(p.neverHeard, true);
+    assert.equal(p.daysSinceLast, null);
+    assert.equal(p.drifting, false);
+  }
+  assert.equal(person({ strength: { score: 5, days_since_last: 9999, computed: "2026-06-20" } }).neverHeard, true);
+  assert.equal(person({}).neverHeard, false, "unknown is not never");
 });
 
 test("legacy days_since_last is still read; responsiveness and unanswered_days map to the person", () => {
@@ -217,7 +252,10 @@ test("legacy days_since_last is still read; responsiveness and unanswered_days m
   assert.equal(p.responsiveness, 0.4);
   assert.equal(p.awaitingReplyDays, 6);
   assert.deepEqual(p.breakdown, { dm: 10, email: 2, groupMsgs: 5, sharedGroups: 1 });
-  assert.equal(person({ strength: { score: 50, unanswered_days: 0 } }).awaitingReplyDays, null);
+  // #3666: zero is "nothing owed"; only a missing or invalid value is unknown.
+  assert.equal(person({ strength: { score: 50, unanswered_days: 0 } }).awaitingReplyDays, 0);
+  assert.equal(person({ strength: { score: 50 } }).awaitingReplyDays, null);
+  assert.equal(person({ strength: { score: 50, unanswered_days: -1 } }).awaitingReplyDays, null);
 });
 
 test("strength bands", () => {
@@ -250,7 +288,7 @@ test("filterPeople: tag, band, drifting, text query; sortPeople by score/name/la
   // Last contact ascending = most recent first; unknown last.
   assert.deepEqual(slugs(logic.sortPeople(ps, "last", "asc")), ["a", "c", "b", "d"]);
   const parsed = logic.parseFilters({ tag: "friend", band: "bogus", drifting: "1", sort: "name", dir: "asc", q: " av " });
-  assert.deepEqual(parsed, { tag: "friend", role: undefined, band: undefined, drifting: true, q: "av", sort: "name", dir: "asc" });
+  assert.deepEqual(parsed, { tag: "friend", role: undefined, band: undefined, drifting: true, q: "av", all: false, sort: "name", dir: "asc" });
 });
 
 test("kanban groups by effective tag (a person in each of their tags) and ship-lead by stage", () => {
@@ -634,6 +672,117 @@ test("the owner-authenticated HTML views do show romantic", async (t) => {
   assert.match((await call("GET", "/people/blake-rivers")).text, /awaiting reply 12 d/);
 });
 
+// Frontmatter mirrors only these five strength keys (crm_strength.rs).
+const MIRRORED = ["strength:", "  score: 61", "  computed: 2026-06-20", "  msgs_365d: 90", "  days_since_last: 4", "  channels: [email]"];
+
+async function replyStatus(t, extra) {
+  const slug = "emery-vale";
+  writePage(slug, ["kind: person", `key: ${slug}`, "name: Emery Vale", ...MIRRORED, ...extra]);
+  t.after(() => fs.rmSync(path.join(peopleDir, `${slug}.md`)));
+  const { call } = await startApp(t);
+  const page = (await call("GET", `/people/${slug}`)).text;
+  const row = (await call("GET", "/people?q=emery")).text;
+  assert.match(row, /Emery Vale/);
+  return { status: /Awaiting your reply<\/dt><dd>([^<]*)<\/dd>/.exec(page)[1], page, row };
+}
+
+test("missing reply status shows unknown", async (t) => {
+  const { status, page, row } = await replyStatus(t, []);
+  assert.equal(status, "unknown");
+  assert.ok(!page.includes("awaiting reply") && !row.includes("awaiting reply"), "no badge");
+});
+
+test("zero shows no", async (t) => {
+  const { status, page, row } = await replyStatus(t, ["  unanswered_days: 0"]);
+  assert.equal(status, "no");
+  assert.ok(!page.includes("awaiting reply") && !row.includes("awaiting reply"), "no badge");
+});
+
+test("positive shows days and the badge", async (t) => {
+  const { status, page, row } = await replyStatus(t, ["  unanswered_days: 3"]);
+  assert.equal(status, "3 d");
+  assert.match(page, /awaiting reply 3 d/);
+  assert.match(row, /awaiting reply 3 d/);
+});
+
+/** Rows in the table `crm score` fills (crates/augmentagent-store/src/crm_strength.rs). */
+function strengthTable(t, rows) {
+  const w = new Database(dbPath);
+  w.exec(`CREATE TABLE IF NOT EXISTS crm_strength (
+    person_key TEXT PRIMARY KEY, score REAL NOT NULL, msgs_365d INTEGER NOT NULL, dm INTEGER NOT NULL,
+    email INTEGER NOT NULL, group_msgs INTEGER NOT NULL, shared_groups INTEGER NOT NULL,
+    days_since_their_last INTEGER NOT NULL, responsiveness REAL, unanswered_days INTEGER NOT NULL,
+    channels TEXT NOT NULL, computed_ms INTEGER NOT NULL)`);
+  const add = w.prepare("INSERT INTO crm_strength VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
+  for (const r of rows) add.run(...r);
+  t.after(() => {
+    w.exec("DROP TABLE crm_strength");
+    w.close();
+  });
+}
+const cell = (html, label) => new RegExp(`${label}</dt><dd[^>]*>([^<]*)`).exec(html)?.[1];
+
+test("breakdown comes from the database row", async (t) => {
+  strengthTable(t, [["devon-quinn", 64.2, 321, 200, 70, 51, 4, 9, 0.75, 2, "imessage,email", NOW - DAY]]);
+  const { call } = await startApp(t);
+  const page = (await call("GET", "/people/devon-quinn")).text;
+  assert.equal(cell(page, "Messages, 365 d"), "321");
+  assert.equal(cell(page, "DMs"), "200");
+  assert.equal(cell(page, "Email"), "70");
+  assert.equal(cell(page, "Group messages"), "51");
+  assert.equal(cell(page, "Shared groups"), "4");
+  assert.equal(cell(page, "Last from them"), "10 d ago");
+  assert.equal(cell(page, "Responsiveness"), "75%");
+  assert.equal(cell(page, "Awaiting your reply"), "3 d");
+  assert.equal(cell(page, "Computed"), "2026-06-19");
+  const table = (await call("GET", "/people?q=devon")).text;
+  assert.match(table, /10 d ago/);
+  assert.match(table, /awaiting reply 3 d/);
+  const json = (await call("GET", "/api/people/devon-quinn")).json.person;
+  assert.equal(json.daysSinceLast, 10);
+  assert.equal(json.score, 64.2);
+  const stats = (await call("GET", "/api/people/stats")).json;
+  assert.ok(stats.top.some((p) => p.slug === "devon-quinn"), "stats read the same row");
+});
+
+test("never heard from is not shown as 9999 days", async (t) => {
+  strengthTable(t, [["devon-quinn", 12, 3, 3, 0, 0, 0, 9999, null, 0, "email", NOW]]);
+  const { call } = await startApp(t);
+  assert.equal(cell((await call("GET", "/people/devon-quinn")).text, "Last from them"), "never");
+  const table = (await call("GET", "/people?q=devon")).text;
+  assert.match(table, />never</);
+  assert.doesNotMatch(table, /9999/);
+});
+
+test("group message does not change last from them", async (t) => {
+  // Avery wrote in a group four days ago and by iMessage yesterday; the row says 30.
+  strengthTable(t, [["avery-stone", 82, 600, 520, 30, 50, 2, 30, 0.83, 0, "imessage", NOW]]);
+  const { call } = await startApp(t);
+  assert.equal(cell((await call("GET", "/people/avery-stone")).text, "Last from them"), "30 d ago");
+});
+
+test("mirror is used when there is no row", async (t) => {
+  strengthTable(t, []);
+  const { call } = await startApp(t);
+  const page = (await call("GET", "/people/blake-rivers")).text;
+  assert.equal(cell(page, "Last from them"), "50 d ago");
+  assert.equal(cell(page, "Awaiting your reply"), "12 d");
+});
+
+test("an old score is marked stale", async (t) => {
+  strengthTable(t, [["devon-quinn", 60, 1, 1, 0, 0, 0, 1, null, 0, "email", NOW - 5 * DAY]]);
+  const { call } = await startApp(t);
+  assert.match((await call("GET", "/people/devon-quinn")).text, /2026-06-15 <span[^>]*>out of date<\/span>/);
+  assert.doesNotMatch((await call("GET", "/people/avery-stone")).text, /out of date/);
+});
+
+test("missing table does not break the page", async (t) => {
+  const { call } = await startApp(t);
+  const res = await call("GET", "/people/avery-stone");
+  assert.equal(res.status, 200);
+  assert.equal(cell(res.text, "DMs"), "520", "the page's own values");
+});
+
 test("GET /people supports the table and kanban views", async (t) => {
   const { call } = await startApp(t);
   const table = (await call("GET", "/people?drifting=1")).text;
@@ -679,6 +828,46 @@ test("GET /api/people/:slug returns identities, breakdown, weekly timeline by ch
   // Blake: the 400-day-old email is outside the window.
   const blake = (await call("GET", "/api/people/blake-rivers")).json;
   assert.equal(blake.timeline.weeks.reduce((s, w) => s + w.total, 0), 1);
+});
+
+/** The Notes section of a synthetic person page with this body. */
+async function notesOf(t, body) {
+  writePage("frankie-moss", ["kind: person", "key: frankie-moss", "name: Frankie Moss"], body);
+  t.after(() => fs.rmSync(path.join(peopleDir, "frankie-moss.md")));
+  const { call } = await startApp(t);
+  const page = (await call("GET", "/people/frankie-moss")).text;
+  const section = /<section[^>]*id="notes"[^>]*>([\s\S]*?)<\/section>/.exec(page);
+  assert.ok(section, "has a Notes section");
+  return section[1];
+}
+
+test("person page shows its notes", async (t) => {
+  const notes = await notesOf(t, "\n## Facts\n\n- Climbs on **Tuesdays**\n- Lives in Oslo\n");
+  assert.match(notes, />Notes</);
+  assert.match(notes, /<h4>Facts<\/h4>/);
+  assert.match(notes, /<li>Climbs on <strong>Tuesdays<\/strong><\/li>/);
+});
+
+test("a page without a body says there are no notes yet", async (t) => {
+  assert.match(await notesOf(t, "\n  \n"), /No notes yet\./);
+});
+
+test("links to person pages work and other relative links are plain text", async (t) => {
+  const notes = await notesOf(t, [
+    "[one](avery-stone.md) [two](people/avery-stone.md) [three](../people/avery-stone.md#facts)",
+    "[gone](nobody.md) [org](../orgs/acme.md) [up](../../data.db) [root](/settings) [here](#facts)",
+    "[merged](casey-old.md) [web](https://example.com/a)",
+  ].join("\n\n"));
+  for (const label of ["one", "two", "three"]) assert.ok(notes.includes(`<a href="/people/avery-stone">${label}</a>`), label);
+  assert.match(notes, /<p>gone org up root here<\/p>/);
+  assert.match(notes, /<a href="\/people\/casey-old">merged<\/a>/, "a merged page still redirects");
+  assert.match(notes, /<a href="https:\/\/example\.com\/a" rel="noopener noreferrer" target="_blank">web<\/a>/);
+});
+
+test("html in notes is escaped", async (t) => {
+  const notes = await notesOf(t, '<script>alert(1)</script> [x](javascript:alert(1)) [<img src=x>](avery-stone.md) [y](x"onclick="z.md)');
+  assert.ok(!/<script|<img|href="javascript|onclick="/i.test(notes), notes);
+  assert.match(notes, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
 });
 
 test("unknown, deprecated and path-escaping slugs", async (t) => {
@@ -875,4 +1064,53 @@ test("GET /api/people/events streams people_changed when a person page changes",
   t.after(() => fs.rmSync(path.join(peopleDir, "erin-park.md"), { force: true }));
   await until(/event: people_changed/);
   assert.ok(!/romantic/.test(buf));
+});
+
+// ---------------------------------------------------------------------------
+// Pages that name no person (#3050)
+// ---------------------------------------------------------------------------
+
+const personPage = (slug, front) => logic.toPerson(slug, logic.parseFrontmatter(["---", "kind: person", ...front, "---", ""].join("\n")).data, "", NOW);
+
+test("isNonPerson: a bare number or only automated addresses, and nothing the owner touched", () => {
+  const digest = ["name: Example Digest", "identities:", "  email: [newsletter@example.com, no-reply@example.com]"];
+  const number = ["identities:", "  whatsapp: [\"12155550199\"]"];
+  assert.equal(logic.isNonPerson(personPage("example-digest", digest)), true);
+  assert.equal(logic.isNonPerson(personPage("12155550199", number)), true);
+  const activity = { sent: 1, received: 3, dmMessages: 0, groupMessages: 4, channels: ["gmail"], theirLastMs: NOW };
+  assert.equal(logic.isNonPerson(personPage("example-digest", digest), activity), false, "the owner wrote");
+  assert.equal(logic.isNonPerson(personPage("example-digest", digest), { ...activity, sent: 0 }), true, "their own mail is no contact");
+  for (const mark of ["close: true", "cadence: monthly", "tags_user: [friend]"]) {
+    assert.equal(logic.isNonPerson(personPage("example-digest", [...digest, mark])), false, mark);
+  }
+  assert.equal(logic.isNonPerson(personPage("12155550199", ["name: Sam Roe", ...number])), false, "a name");
+  assert.equal(logic.isNonPerson(personPage("sam-roe", ["identities:", "  email: [info@example.com]", "  linkedin: sam-roe"])), false, "another identity");
+  assert.equal(logic.isNonPerson(personPage("sam-roe", ["identities:", "  email: [informatics.sam@example.com]"])), false, "not a prefix match");
+  assert.equal(logic.isNonPerson(personPage("sam-roe", [])), false, "no evidence keeps a page");
+});
+
+test("the automated address list matches the ingest one", () => {
+  const rust = fs.readFileSync(path.join(__dirname, "..", "crates/augmentagent-channel-core/src/ingest.rs"), "utf8");
+  const list = /AUTOMATED_LOCAL_PARTS: &\[&str\] = &\[([^\]]*)\]/.exec(rust)[1];
+  assert.deepEqual(logic.AUTOMATED_LOCAL_PARTS, [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+});
+
+test("People lists leave out pages that name no person until asked, and their page still opens", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "people-nonperson-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "people"));
+  const write = (slug, front) => fs.writeFileSync(path.join(dir, "people", `${slug}.md`), ["---", "kind: person", ...front, "---", ""].join("\n"));
+  write("sam-roe", ["name: Sam Roe"]);
+  write("example-digest", ["name: Example Digest", "identities:", "  email: [newsletter@example.com]"]);
+  const { call } = await startApp(t, { wikiDir: () => dir });
+  const slugs = async (url) => (await call("GET", url)).json.people.map((p) => p.slug).sort();
+  assert.deepEqual(await slugs("/api/people"), ["sam-roe"]);
+  assert.deepEqual(await slugs("/api/people?all=1"), ["example-digest", "sam-roe"]);
+  assert.deepEqual(await slugs("/api/people/export"), ["example-digest", "sam-roe"], "an export is complete");
+  assert.equal((await call("GET", "/api/people/stats")).json.total, 1);
+  const page = await call("GET", "/people");
+  assert.ok(!page.text.includes("Example Digest"));
+  assert.match(page.text, /href="\/people\?all=1[^"]*">Show 1 that name no person/);
+  assert.match((await call("GET", "/people?all=1")).text, /Example Digest/);
+  assert.equal((await call("GET", "/people/example-digest")).status, 200);
 });

@@ -1,6 +1,6 @@
 name: macOS suites
 
-# The macOS legs of `channels` (rust.yml, with its `phone` job) and
+# The macOS legs of `channels` (rust.yml, with `channels-bridges` and `phone`) and
 # `platform` (platform.yml). They queue for the account's small hosted macOS
 # concurrency cap, so they run batched on main (one run in progress, the
 # newest push waiting; docs/ci/macos-batching.md), nightly, on demand
@@ -63,7 +63,7 @@ concurrency:
 
 jobs:
   channels-macos:
-    # Mirrors rust.yml `channels` then `phone`.
+    # Mirrors rust.yml `channels`, `channels-bridges`, `phone`.
     name: channels (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 90
@@ -168,7 +168,7 @@ jobs:
           if-no-files-found: error
 
   platform-macos:
-    # Mirrors platform.yml `platform`.
+    # Mirrors platform.yml `platform`, `platform-surfaces`, `platform-host`.
     name: platform (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 60
@@ -214,23 +214,28 @@ jobs:
       - name: Process walker + sidecar clients
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/8"
 
+      # platform-surfaces starts here. Its build has nothing left to do, nor
+      # has the one platform-host starts with.
+      - name: Build the CLI
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/9"
+
       # #1226 / #1282 — the transport-neutral surface contracts and the Slack
       # identity/capability mapping must hold on both hosts. #1285 — the
       # durable inbox/outbox restart, reconcile and catch-up tests too, and
       # their status/doctor visibility. #1286 — owner binding, rejection
       # audit and Slack owner authorization/echo rejection.
       - name: Surface contracts (shared + Slack)
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/9"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/10"
       # #1283 — the Slack Socket Mode transport must build and pass on both
       # hosts (rustls WebSocket, heartbeat/sleep-wake recovery, Web API).
       - name: Slack transport
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/10"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/11"
       # #1294 — outbound delivery: mrkdwn conversion and mention
       # neutralisation, lossless splitting, multi-part outbox planning with
       # restart/reconcile, file upload over a mock Slack, throttled progress
       # (paused clock), and `slack deliver` end to end. No network.
       - name: Slack outbound delivery
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/11"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/12"
       # #1293 — owner-sent files: authenticated download from Slack file
       # hosts only (redirects, size cap while streaming, timeout, cancel),
       # the inbound pipeline (images, text, PDF/DOCX via fake converters,
@@ -239,14 +244,14 @@ jobs:
       # partition/prompt on the shared policy, and `slack files fetch` end to
       # end against a mock Slack. No network.
       - name: Slack inbound files
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/12"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/13"
       # #1287 — the interactive Slack surface on its real dispatch path
       # (Socket Mode over an in-memory WebSocket, durable inbox/outbox, owner
       # gate, restart/shutdown/dry-run), the listener-health store, the serve
       # wiring, and the built `serve` running Slack only against a local fake
       # Slack, including Discord/WhatsApp failing beside it. No network.
       - name: Slack interactive surface in serve
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/13"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/14"
       # #1297 — Slack voice clips and spoken replies: clip detection,
       # download + fake ffmpeg decode + scripted speech providers (credit
       # fallback, failures, limits, cleanup), non-owner audio never reaching
@@ -257,28 +262,32 @@ jobs:
       # on|off|status` persisted per conversation, spoken answers on the real
       # dispatch path, and the Rust TTS adapter against a local HTTP mock.
       - name: Slack voice clips and spoken replies
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/14"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/15"
       # #1288 — Slack owner turns through the shared harness: native session
       # per conversation, claim before execution, queueing, cancel, restart
       # recovery, owner files under the read-only scope-guard carve-out, and
       # the shared session conformance scenario against Discord and Slack.
       - name: Slack conversation harness
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/15"
-
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/16"
+      # The real scope-guard script and the tool policy that embeds it, on
+      # both hosts: paths resolve differently under BSD tools and the macOS
+      # /var symlink (#1338).
+      - name: Wiki scope guard script and tool policy
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/17"
       # #1289 — approvals on Slack: cards, clicks, modals, presets, text
       # commands and recompose through the shared handler on the real
       # dispatch path; card pointers; cross-surface redraw with one send
       # across Slack and Discord; Slack contact replies claimed before
       # sending; and the built Slack-only `serve` carding and sending once.
       - name: Slack approvals
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/16"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/18"
       # #1290 — Slack contact replies and compose: thread targeting, sending
       # as the owner through the Composio user connection (never the bot),
       # the per-action send ledger (retry without duplication), compose
       # through the wiki identity layer (ambiguous asks, unknown refuses),
       # and nothing from the owner's conversation reaching a contact.
       - name: Slack contact sends
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/17"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/19"
       # #1291 — scheduled sends on Slack: schedule/confirm/reschedule/send
       # now/back to queue/cancel on cards and as text commands, the resolved
       # time with its zone (compiled-in tz rules, so both hosts agree), DST
@@ -287,7 +296,7 @@ jobs:
       # restart), missed-schedule window, Slack sends through the contact
       # ledger. No network, no wall-clock waits.
       - name: Slack scheduled sends
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/18"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/20"
       # #1296 — subscribed Slack conversations: one record and one triage
       # whichever path (live event, Composio poll, catch-up) sees a message
       # first; edits/deletes once; thread replies attach to their parent;
@@ -297,13 +306,13 @@ jobs:
       # hook and the real CLI against a mock Composio); harness history;
       # search by person and channel. Temporary stores, no network.
       - name: Slack subscriptions, reconciliation and search
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/19"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/21"
       # #1284 — Slack app install/verify/rotate/remove: manifest contract,
       # credential lifecycle (in-memory store) and the real CLI against a
       # mock Slack with the file credential store. No Keychain, no network.
       # #1286 — owner bind/show/unbind and control channel selection.
       - name: Slack app credentials and CLI
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/20"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/22"
       # #1325 — credentials persist on Linux. The owner-only file store
       # (0700/0600, atomic writes, corrupt slots, redaction, one-way
       # read-through from the legacy keyring, a second process reading what
@@ -313,7 +322,7 @@ jobs:
       # process, `slack app status`/`status`/`doctor` in the next). No D-Bus
       # session, no keyring, no network; the macOS CLI test is ignored there.
       - name: Credential persistence (#1325)
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/21"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/23"
       # #1299 — Slack operations: status/doctor setup steps, credential
       # backend and plaintext-store flags, the daemon's start report
       # (Discord broker off), reconnect count, a log scan for synthetic
@@ -321,7 +330,7 @@ jobs:
       # and every runbook command parsed by the real CLI. No network, no
       # Keychain (the auth crate's backend test runs in the step above).
       - name: Slack operations, upgrade and runbook
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/22"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/24"
       # #1292 — Discord's owner commands on Slack: the shared registry
       # against Discord's dispatcher (every command mapped or a named
       # blocker), parse/authorize/execute/persist/reply per command, the
@@ -329,13 +338,16 @@ jobs:
       # per-conversation model selection across restart, loop delivery to a
       # Slack destination on a paused clock, and the process walker.
       - name: Slack owner commands
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/23"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/25"
       # #1295 — proactive notifications on Slack: the producer registry
       # (every posting site registered), per-class Discord/Slack routing,
       # Slack-only, one surface failing, and the outbox's dedupe, pacing and
       # late marking after a suspension on a fake clock.
       - name: Slack notifications
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/24"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/26"
+      - name: Build the CLI
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/27"
+
       # #1300 — the Slack parity gate. The executable matrix
       # (docs/slack-parity-matrix.json) must pass its check against this
       # tree and the Slack capability tables; then every named test it
@@ -344,30 +356,30 @@ jobs:
       # suites run from that one list, on both hosts. No network.
       - name: Slack parity gate
         shell: bash
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/25"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/28"
       - name: Host-dependent CLI surface
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/26"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/29"
       - name: CLI smoke on this host
         shell: bash
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/27"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/30"
       - name: macOS parity inventory guard
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/28"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/31"
 
       - name: Sidecar installer and socket ownership contracts
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/29"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/32"
 
       - name: Updater + installer shell suites
         shell: bash
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/30"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/33"
       - name: Launchd installer contract tests
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/31"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/34"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Fetch sidecar protocol and synthetic page
         working-directory: sidecars/fetch
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/33"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/36"
       - name: Renderer synthetic media artifact
         working-directory: sidecars/renderer
-        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/34"
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id macos/platform-macos/37"

@@ -140,10 +140,25 @@ if [[ "$ABS" == "$WIKI_ROOT_ABS/journal" || "$ABS" == "$WIKI_ROOT_ABS/journal/"*
     '{decision:"block", reason:$r, hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$r}}'
   exit 0
 fi
-if [[ "${AUGMENTAGENT_INGEST_BULK_MAIL:-}" == "1" ]] \
-   && [[ "$ABS" == "$WIKI_ROOT_ABS/people" || "$ABS" == "$WIKI_ROOT_ABS/people/"* ]]; then
-  REASON="Bulk email cannot write person pages. Record substantive organization facts in orgs/."
-  jq -n --arg r "$REASON" \
-    '{decision:"block", reason:$r, hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$r}}'
+# Who may write people/ from an email is decided in Rust (gmail_ingest_trigger).
+# The folder is matched in lower case: macOS volumes ignore case.
+if [[ "$RESOLVED_REL_LOWER" == "people" || "$RESOLVED_REL_LOWER" == "people/"* ]]; then
+  REASON=""
+  if [[ "${AUGMENTAGENT_INGEST_BULK_MAIL:-}" == "1" ]]; then
+    REASON="Bulk email cannot write person pages. Record substantive organization facts in orgs/."
+  elif [[ "${AUGMENTAGENT_INGEST_UPDATE_ONLY:-}" == "1" && ! -f "$ABS" ]]; then
+    REASON="The owner has never written to this sender, so this email cannot create a person page. Update an existing page, or record the sender in log.md only."
+  elif [[ -n "${AUGMENTAGENT_INGEST_ENVELOPE:-}" ]]; then
+    # #3418 — an identity comes from the message's envelope, never its text.
+    # The page has to be parsed for that, which the daemon's own binary does.
+    if ! REASON=$(printf '%s' "$INPUT" | "${AUGMENTAGENT_INGEST_IDENTITY_CHECK:-augmentagent}" ingest-identity-check --page "$ABS"); then
+      echo "aa-journal-guard: the identity check could not run" >&2
+      exit 2
+    fi
+  fi
+  if [[ -n "$REASON" ]]; then
+    jq -n --arg r "$REASON" \
+      '{decision:"block", reason:$r, hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$r}}'
+  fi
 fi
 exit 0

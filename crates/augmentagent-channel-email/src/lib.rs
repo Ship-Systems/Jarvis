@@ -9,7 +9,9 @@
 pub mod compose_dispatch;
 // #3109 — live thread for the approval-card conversation view.
 pub mod conversation;
+pub mod cooldown_log;
 mod draft_body;
+pub mod draft_list;
 pub mod gmail;
 pub mod google;
 pub mod inbound;
@@ -17,9 +19,12 @@ pub mod outlook;
 pub mod outlook_client;
 pub mod outbound;
 pub mod outlook_outbound;
+pub mod dm_assessment;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
 pub mod prefilter;
+// #1451 — no phone number leaves without a record of whose it is.
+pub mod provenance;
 pub mod scheduled;
 // #1833 D12 — Gmail-direct sender authentication.
 pub mod sender_auth;

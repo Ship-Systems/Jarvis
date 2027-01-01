@@ -62,6 +62,7 @@ per commit, because Linux runners are not the bottleneck.
 | `model-router.yml` | `installer-macos` (`installer (macos-latest)`) | 5 min | PR (installer paths, see `mac-paths`) and main (paths), nightly 09:23 UTC | job | `installer`, `mac-paths` |
 | `computer-use.yml` | `browser-macos` (`browser (macos-latest)`) | 15 min | PR (paths) only | job | `browser` |
 | `rust-cache.yml` | `warm (macos-latest)` | 90 min | main, nightly 07:23 UTC, dispatch | workflow (already batched) | nothing |
+| `full-suite.yml` | `full-suite (macos-latest)` | 120 min | nightly 09:23 UTC, dispatch | job | nothing |
 
 Before this change the last four validation jobs were the `macos-latest`
 entry of a matrix shared with Linux, every job started as soon as its run
@@ -178,6 +179,20 @@ file outside these paths, add the path to the filter.
 `model-router.yml` gain one. See "Where the goals
 are not met" for why they need it.
 
+### The full suite
+
+`full-suite.yml` runs every Rust, Python and shell test on macOS and Linux and
+uploads `summary.md`, which names the failed tests. The Rust suite runs last,
+and a suite over its time limit is stopped, so a hang costs one entry and not
+the report. Linux uses the runner's own Python and Node, which the command
+sandbox can read, and fails instead of skipping when the sandbox cannot be
+enforced. macOS gets a temporary directory without a symlink in its path: the
+product refuses to follow one. It only reports. It is not
+a required check, and no pull request, merge group or push starts it. It runs
+nightly and by hand instead of on pushes to main, because a two-hour job on
+every batch would hold one of the five macOS runners almost all day. A test
+that no selected suite covers can therefore be red on main for up to a day.
+
 ## Which run covered a commit
 
 A main commit is covered by the first successful run of that job on the
@@ -267,6 +282,11 @@ human. The remaining holds are explicit config: `AUGMENTAGENT_AUTOPR_AUTOMERGE`
 (the master switch) and `AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD=1`, which keeps
 PRs touching prompts (`schema/*.md`, `skills/`) or `reasoner.rs` (owner ruling
 #404) for a human. That flag is off by default, so those PRs are enqueued too.
+`AUGMENTAGENT_AUTOPR_SAFEGUARD_HOLD=1` (also off by default) does the same for
+PRs touching autoship's own safeguards: the loop and its gates, CI definitions,
+the session hooks, provider fallback and presets, and the approval, trust and
+autonomy code. The list is `SAFEGUARD_PATHS` in
+`crates/augmentagent-cli/src/self_improve_safeguards.rs`.
 PRs labelled `autoship-manual` are routed away from autoship entirely and are
 never enqueued by it.
 

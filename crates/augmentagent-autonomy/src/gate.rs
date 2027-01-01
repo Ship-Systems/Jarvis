@@ -11,7 +11,7 @@
 //! | 6 | thread not 1:1 (D9) | `group_thread` |
 //! | 7 | owner wrote in the thread after the inbound (D9) | `owner_took_over` |
 //! | 8 | triage verdict ≠ reply (D9) | `not_a_reply` |
-//! | 9 | evidence incomplete (D7, amended 2026-11-03): the calendar lookup for calendar plans; the draft-context receipt only for `reply` steps | `evidence_incomplete` |
+//! | 9 | evidence incomplete (D7, amended 2026-11-03): the calendar lookup for calendar plans; the draft-context receipt only for `reply` steps, which must also cite the owner's own mail or calendar when they ask something or speak about the owner (#3278) | `evidence_incomplete` |
 //! | 10 | plan step not allowed for the tier (D2) | `action_not_allowed` |
 //! | 11 | content floor hit (D9) | `content_floor` |
 //! | 12 | daily cap reached (D9) | `daily_cap` |
@@ -39,6 +39,7 @@ pub enum Reason {
     AutonomyOff,
     ChannelNotEnabled,
     NotTrusted,
+    TriagedLate,
     SenderUnauthenticated,
     ContactPaused,
     GroupThread,
@@ -53,10 +54,11 @@ pub enum Reason {
 
 impl Reason {
     /// All reasons in D6 check order.
-    pub const ORDER: [Reason; 13] = [
+    pub const ORDER: [Reason; 14] = [
         Reason::AutonomyOff,
         Reason::ChannelNotEnabled,
         Reason::NotTrusted,
+        Reason::TriagedLate,
         Reason::SenderUnauthenticated,
         Reason::ContactPaused,
         Reason::GroupThread,
@@ -74,6 +76,7 @@ impl Reason {
             Reason::AutonomyOff => "autonomy_off",
             Reason::ChannelNotEnabled => "channel_not_enabled",
             Reason::NotTrusted => "not_trusted",
+            Reason::TriagedLate => "triaged_late",
             Reason::SenderUnauthenticated => "sender_unauthenticated",
             Reason::ContactPaused => "contact_paused",
             Reason::GroupThread => "group_thread",
@@ -92,6 +95,7 @@ impl Reason {
             Reason::AutonomyOff => "autonomy is off or paused",
             Reason::ChannelNotEnabled => "this channel is not enabled for autonomy",
             Reason::NotTrusted => "the sender is not an active trusted contact",
+            Reason::TriagedLate => "Jarvis read this email late, after an outage",
             Reason::SenderUnauthenticated => "the sender's email could not be authenticated",
             Reason::ContactPaused => "autonomy is paused for this person",
             Reason::GroupThread => "not a 1:1 thread",
@@ -329,6 +333,14 @@ impl AutonomyGate {
         };
         let c = Some(&contact);
 
+        // 3b. Mail the untriaged-mail pass picked up after an outage always
+        // waits for the owner (#3655): it may be days old.
+        match store.was_triaged_late(&email.message_id) {
+            Ok(false) => {}
+            Ok(true) => return hold(Reason::TriagedLate, c, None),
+            Err(e) => return hold(Reason::TriagedLate, c, Some(format!("store: {e}"))),
+        }
+
         // 4. Email sender authentication (D12). iMessage is authenticated
         // by the platform (AR3).
         if email.platform != "imessage" {
@@ -532,6 +544,11 @@ impl AutonomyGate {
                 }
                 if text.is_empty() {
                     return hold(Reason::EvidenceIncomplete, c, Some("empty draft".into()));
+                }
+                // 9b (reply, #3278). A question or a claim about the owner
+                // needs the owner's own mail or calendar behind it.
+                if let Err(why) = crate::evidence::check_grounded(store, input.action_id, &text) {
+                    return hold(Reason::EvidenceIncomplete, c, Some(why));
                 }
                 (ReadyKind::Reply, text, "reply", None)
             }

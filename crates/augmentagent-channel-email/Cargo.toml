@@ -44,3 +44,7 @@ augmentagent-test-support = { path = "../augmentagent-test-support" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core", features = ["test-isolation"] }
 tempfile = "3"
 rusqlite = { workspace = true }
+
+[package.metadata.cargo-machete]
+# The md-5 package's library is named md5, which machete does not match.
+ignored = ["md-5"]

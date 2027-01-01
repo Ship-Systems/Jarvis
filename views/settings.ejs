@@ -25,6 +25,13 @@
   </div>
   <script src="/gdrive-settings.js" defer></script>
 
+  <div class="bg-gray-900 border border-gray-800 rounded-lg p-6">
+    <h2 class="font-semibold mb-2">Relationship nudges</h2>
+    <div id="nudge-switch">
+      <%- include('partials/nudge-switch', { nudgesOn }) %>
+    </div>
+  </div>
+
   <!-- Email Storage -->
   <div class="bg-gray-900 border border-gray-800 rounded-lg p-6">
     <h2 class="text-sm font-medium text-gray-400 uppercase tracking-wide mb-4">Email Storage</h2>

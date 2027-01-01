@@ -95,6 +95,8 @@ pub(crate) struct BrokerState {
     /// #1396 — interrupted turns the owner has not been told about yet;
     /// drained by the first `Ready`.
     pub(crate) interrupted_turns: std::sync::Mutex<Vec<augmentagent_store::InterruptedDiscordTurn>>,
+    /// #390 — query messages waiting for their conversation's running turn.
+    pub(crate) turn_queue: crate::turn_queue::TurnQueue<crate::event_handler::QueryMessage>,
     /// #3108 — the "Show conversation" reader; `None` when not wired.
     pub(crate) conversations: Option<Arc<dyn crate::conversation_card::ConversationReader>>,
 }
@@ -106,7 +108,7 @@ impl BrokerState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         approval_channel_id: ChannelId,
         query_channel_id: Option<ChannelId>,
         allowed_user_id: Option<UserId>,
@@ -139,6 +141,7 @@ impl BrokerState {
             bot_user_id: std::sync::OnceLock::new(),
             autoship_delivery_started: std::sync::atomic::AtomicBool::new(false),
             interrupted_turns: std::sync::Mutex::new(Vec::new()),
+            turn_queue: Default::default(),
             conversations: None,
         }
     }
@@ -341,6 +344,7 @@ impl ApprovalBroker for DiscordApprovalBroker {
             .map_err(|error| ApprovalError::Discord(error.to_string()))?;
         let message = match message {
             OwnerDm::Link { url } => owner_dm_link_message(&url),
+            OwnerDm::Text { body } => crate::layout::owner_dm_text_message(&body),
         };
         channel
             .id
@@ -436,6 +440,21 @@ impl ApprovalBroker for DiscordApprovalBroker {
             .send_message(&*self.http, message)
             .await
             .map_err(|e| ApprovalError::Discord(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn post_source_review(
+        &self,
+        notice: &crate::source_review::SourceReviewNotice,
+    ) -> Result<(), ApprovalError> {
+        let message = crate::source_review::notice_message(notice);
+        self.channel_id
+            .send_message(&*self.http, message)
+            .await
+            .map_err(|e| ApprovalError::Discord(e.to_string()))?;
+        // After the post: a failed card is retried, and would be mirrored
+        // again each time.
+        self.mirror_to_inbox(&notice.text());
         Ok(())
     }
 
@@ -661,6 +680,18 @@ mod inbox_mirror_tests {
         assert!(texts[3].contains("iMessage"), "{}", texts[3]);
         assert!(texts[4].contains("Call the bank about the hold") && texts[4].contains("Bank")
             && texts[4].contains("https://mail.google.com/mail/?authuser=o%40e.com#all/t1"), "{}", texts[4]);
+    }
+
+    /// #3643: posting is retried until it works, so a failed post leaves no
+    /// copy in the Inbox chat (each retry would add another).
+    #[tokio::test]
+    async fn a_failed_source_review_card_is_reported_and_not_mirrored() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let broker = offline_broker(store.clone());
+        assert!(broker.post_source_review(&Default::default()).await.is_err());
+        assert!(inbox_texts(&db).is_empty());
     }
 
     #[tokio::test]

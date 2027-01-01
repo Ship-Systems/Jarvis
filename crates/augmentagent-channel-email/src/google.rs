@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use augmentagent_auth::{default_store, CredentialStore};
 use augmentagent_store::Email;
 
+use crate::draft_list::DraftSummary;
 use crate::gmail::{split_recipient_entries, AttachmentMeta, ComposeIdentity, DraftCandidate, GmailError};
 
 /// Entity-id prefix that marks a Google-connected mailbox. Everything after
@@ -717,6 +718,24 @@ impl GoogleGmail {
             .ok_or_else(|| GmailError::Decode("users.getProfile returned no emailAddress".into()))
     }
 
+    /// [`Self::search`] that also says whether the limit cut the list short.
+    /// Ids `known` recognises are listed but not downloaded.
+    pub async fn unread(
+        &self,
+        email: &str,
+        query: &str,
+        max_total: u32,
+        known: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<crate::gmail::UnreadFetch, GmailError> {
+        let (mut ids, more_remained) = self.list_ids(email, query, max_total).await?;
+        ids.retain(|id| !known(id));
+        let hits = self.fetch_messages(email, &ids).await?;
+        Ok(crate::gmail::UnreadFetch {
+            messages: hits.into_iter().map(|h| h.email).collect(),
+            more_remained,
+        })
+    }
+
     /// `messages.list(q)` walked up to `max_total` ids, then `messages.get`
     /// (format=full) for each, newest first as Gmail lists them.
     pub async fn search(
@@ -736,16 +755,21 @@ impl GoogleGmail {
         query: &str,
         max_total: u32,
     ) -> Result<Vec<crate::gmail::SearchHit>, GmailError> {
+        let (ids, _) = self.list_ids(email, query, max_total).await?;
+        self.fetch_messages(email, &ids).await
+    }
+
+    /// Up to `max_total` matching message ids, newest first, and whether the
+    /// limit left any behind.
+    async fn list_ids(&self, email: &str, query: &str, max_total: u32) -> Result<(Vec<String>, bool), GmailError> {
         if max_total == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let mut ids: Vec<String> = Vec::new();
         let mut page_token: Option<String> = None;
+        let mut more_remained = false;
         loop {
             let want = max_total.saturating_sub(ids.len() as u32);
-            if want == 0 {
-                break;
-            }
             let mut q = vec![
                 ("q", query.to_string()),
                 ("maxResults", want.min(LIST_PAGE_MAX).to_string()),
@@ -766,10 +790,15 @@ impl GoogleGmail {
             if next.is_none() || next == page_token || ids.len() == before {
                 break;
             }
+            if ids.len() >= max_total as usize {
+                more_remained = true;
+                break;
+            }
             page_token = next;
         }
+        more_remained |= ids.len() > max_total as usize;
         ids.truncate(max_total as usize);
-        self.fetch_messages(email, &ids).await
+        Ok((ids, more_remained))
     }
 
     async fn fetch_messages(
@@ -815,6 +844,7 @@ impl GoogleGmail {
         email: &str,
         thread_id: &str,
         max: u32,
+        drafts: bool,
     ) -> Result<Vec<Email>, GmailError> {
         let path = format!("users/me/threads/{thread_id}");
         let v = self
@@ -826,6 +856,7 @@ impl GoogleGmail {
         let mut msgs: Vec<Email> = thread
             .messages
             .into_iter()
+            .filter(|m| drafts || !m.label_ids.iter().any(|l| l == "DRAFT"))
             .map(|m| {
                 self.record_sender_auth(&m);
                 m.into_email(&entity)
@@ -875,14 +906,48 @@ impl GoogleGmail {
         let v = self
             .get_required(email, &path, &[("format", "minimal".to_string())])
             .await?;
-        let msg_id = v.pointer("/message/id").and_then(serde_json::Value::as_str);
-        let thread_id = v
-            .pointer("/message/threadId")
-            .and_then(serde_json::Value::as_str);
-        Ok(match (msg_id, thread_id) {
-            (Some(m), Some(t)) if m != t => Some(t.to_string()),
-            _ => None,
-        })
+        Ok(DraftSummary::parse(&v).and_then(|d| d.thread_id))
+    }
+
+    /// `drafts.list`, then each draft's subject, which the list leaves out.
+    pub async fn list_drafts(&self, email: &str, limit: usize) -> Result<Vec<DraftSummary>, GmailError> {
+        let mut drafts = self.walk_drafts(email, |drafts| drafts.len() >= limit).await?;
+        drafts.truncate(limit);
+        for draft in &mut drafts {
+            let path = format!("users/me/drafts/{}", draft.draft_id);
+            let fetched = self.get(email, &path, &[("format", "metadata".to_string())]).await?;
+            draft.subject = fetched.as_ref().and_then(DraftSummary::parse).and_then(|d| d.subject);
+        }
+        Ok(drafts)
+    }
+
+    /// See [`crate::gmail::ComposioClient::resolve_draft_id`].
+    pub async fn resolve_draft_id(&self, email: &str, id: &str) -> Result<String, GmailError> {
+        let drafts = self
+            .walk_drafts(email, |drafts| crate::draft_list::resolve(drafts, id).as_deref() == Some(id))
+            .await?;
+        Ok(crate::draft_list::resolve(&drafts, id).unwrap_or_else(|| id.to_string()))
+    }
+
+    async fn walk_drafts(
+        &self,
+        email: &str,
+        done: impl Fn(&[DraftSummary]) -> bool,
+    ) -> Result<Vec<DraftSummary>, GmailError> {
+        let mut drafts = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..crate::draft_list::MAX_PAGES {
+            let mut query = vec![("maxResults", "100".to_string())];
+            query.extend(page_token.iter().map(|t| ("pageToken", t.clone())));
+            let page = self.get_required(email, "users/me/drafts", &query).await?;
+            let (listed, next) = crate::draft_list::parse_draft_list(&page);
+            drafts.extend(listed);
+            if done(&drafts) || next.is_none() || next == page_token {
+                break;
+            }
+            page_token = next;
+        }
+        Ok(drafts)
     }
 
     /// `drafts.create`. Returns the draft id.
@@ -1992,6 +2057,58 @@ mod tests {
         assert_eq!(fake.count(), 4);
     }
 
+    /// `total` unread messages behind messages.list, 100 to a page.
+    async fn mailbox(total: usize) -> FakeGoogle {
+        let mut routes = vec![token_route("at-1")];
+        for from in (0..total).step_by(100) {
+            let to = (from + 100).min(total);
+            let ids: Vec<_> = (from..to).map(|i| serde_json::json!({"id": format!("m{i:04}")})).collect();
+            let mut page = serde_json::json!({ "messages": ids });
+            if to < total {
+                page["nextPageToken"] = format!("p{to}").into();
+            }
+            routes.push(("GET", "once:/users/me/messages?", 200, page.to_string()));
+        }
+        for i in 0..total {
+            let path: &'static str = Box::leak(format!("/users/me/messages/m{i:04}").into_boxed_str());
+            let body = serde_json::json!({"id": format!("m{i:04}"), "threadId": "t", "payload": {"mimeType": "text/plain", "headers": []}});
+            routes.push(("GET", path, 200, body.to_string()));
+        }
+        FakeGoogle::start(routes).await
+    }
+
+    #[tokio::test]
+    async fn catch_up_fetches_every_unread_message() {
+        let fake = mailbox(250).await;
+        let g = client_with_token(&fake, Some(stored(MAILBOX)));
+        let got = g.unread(MAILBOX, "is:unread", 1_000, &|_| false).await.unwrap();
+        assert_eq!(got.messages.len(), 250);
+        assert!(!got.more_remained);
+    }
+
+    /// A poll looks back an hour, so most of what it lists is already handled.
+    #[tokio::test]
+    async fn handled_mail_is_listed_but_not_downloaded() {
+        let fake = mailbox(120).await;
+        let g = client_with_token(&fake, Some(stored(MAILBOX)));
+        let before = fake.count();
+        let got = g.unread(MAILBOX, "is:unread", 1_000, &|id| id != "m0007").await.unwrap();
+        let ids: Vec<_> = got.messages.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, ["m0007"]);
+        // Two list pages, one message, and at most one token refresh.
+        assert!(fake.count() - before <= 4, "{} requests", fake.count() - before);
+    }
+
+    #[tokio::test]
+    async fn more_mail_than_the_limit_is_reported() {
+        for (limit, more) in [(100, true), (120, false), (500, false)] {
+            let fake = mailbox(120).await;
+            let g = client_with_token(&fake, Some(stored(MAILBOX)));
+            let got = g.unread(MAILBOX, "is:unread", limit, &|_| false).await.unwrap();
+            assert_eq!((got.messages.len(), got.more_remained), (120.min(limit as usize), more), "limit {limit}");
+        }
+    }
+
     #[tokio::test]
     async fn a_401_refreshes_the_access_token_once_and_retries() {
         let fake = FakeGoogle::start(vec![
@@ -2157,6 +2274,25 @@ mod tests {
         assert_eq!(found[0].draft_id, "d-here");
         assert_eq!(found[0].thread_id.as_deref(), Some("t-1"));
         assert_eq!(found[0].compose_key.as_deref(), Some("key-abc"));
+    }
+
+    #[tokio::test]
+    async fn drafts_are_listed_with_subjects_and_found_by_message_id() {
+        let fake = FakeGoogle::start(vec![
+            token_route("at-1"),
+            ("GET", "/users/me/drafts/r-1", 200,
+             serde_json::json!({"id":"r-1","message":{"id":"m-1","threadId":"t-1",
+                 "payload":{"headers":[{"name":"Subject","value":"Venue"}]}}}).to_string()),
+            ("GET", "/users/me/drafts?", 200,
+             r#"{"drafts":[{"id":"r-1","message":{"id":"m-1","threadId":"t-1"}},{"id":"r-2","message":{"id":"m-2","threadId":"m-2"}}]}"#.into()),
+        ])
+        .await;
+        let g = client_with_token(&fake, Some(stored(MAILBOX)));
+        let drafts = g.list_drafts(MAILBOX, 1).await.unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!((drafts[0].draft_id.as_str(), drafts[0].subject.as_deref()), ("r-1", Some("Venue")));
+        assert_eq!(g.resolve_draft_id(MAILBOX, "m-2").await.unwrap(), "r-2");
+        assert_eq!(g.resolve_draft_id(MAILBOX, "unknown").await.unwrap(), "unknown");
     }
 
     #[tokio::test]

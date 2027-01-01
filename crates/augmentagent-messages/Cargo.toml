@@ -13,7 +13,6 @@ augmentagent-wiki = { path = "../augmentagent-wiki" }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tracing = { workspace = true }
 chrono = { workspace = true }
 phonenumber = "0.3"
 

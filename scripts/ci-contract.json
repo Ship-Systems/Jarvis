@@ -240,83 +240,83 @@
       "shell": "bash"
     },
     "macos/platform-macos/10": {
-      "body": "cargo test -p augmentagent-channel-slack --lib --test transport_events --test transport_socket --test transport_web_api",
+      "body": "cargo test -p augmentagent-store --test surface_refs --test surface_sessions --test surface_delivery --test surface_owner\ncargo test -p augmentagent-channel-slack --test surface_contract --test owner_auth\ncargo test -p augmentagent-cli --test status_delivery\n",
       "shell": "bash"
     },
     "macos/platform-macos/11": {
-      "body": "cargo test -p augmentagent-channel-slack --test delivery_format --test delivery_outbox --test delivery_progress --test transport_upload\ncargo test -p augmentagent-cli --test slack_deliver_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_deliver::\n",
+      "body": "cargo test -p augmentagent-channel-slack --lib --test transport_events --test transport_socket --test transport_web_api",
       "shell": "bash"
     },
     "macos/platform-macos/12": {
-      "body": "cargo test -p augmentagent-docs --lib inbound::\ncargo test -p augmentagent-docs --test converter_bounds\ncargo test -p augmentagent-channel-slack --test transport_download --test inbound_files\ncargo test -p augmentagent-approval-discord --lib -- event_handler:: attachments::\ncargo test -p augmentagent-cli --test slack_files_cli\n",
+      "body": "cargo test -p augmentagent-channel-slack --test delivery_format --test delivery_outbox --test delivery_progress --test transport_upload\ncargo test -p augmentagent-cli --test slack_deliver_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_deliver::\n",
       "shell": "bash"
     },
     "macos/platform-macos/13": {
-      "body": "cargo test -p augmentagent-store --test surface_listener_health\ncargo test -p augmentagent-channel-slack --test interactive_surface\ncargo test -p augmentagent-cli --test slack_serve_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
+      "body": "cargo test -p augmentagent-docs --lib inbound::\ncargo test -p augmentagent-docs --test converter_bounds\ncargo test -p augmentagent-channel-slack --test transport_download --test inbound_files\ncargo test -p augmentagent-approval-discord --lib -- event_handler:: attachments::\ncargo test -p augmentagent-cli --test slack_files_cli\n",
       "shell": "bash"
     },
     "macos/platform-macos/14": {
-      "body": "cargo test -p augmentagent-channel-slack --test voice_clips --test voice_replies\ncargo test -p augmentagent-channel-slack --test voice_surface --test voice_tts_http\ncargo test -p augmentagent-store --test surface_reply_modes\ncargo test -p augmentagent-cli --test slack_voice_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_voice::\n",
+      "body": "cargo test -p augmentagent-store --test surface_listener_health\ncargo test -p augmentagent-channel-slack --test interactive_surface\ncargo test -p augmentagent-cli --test slack_serve_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
       "shell": "bash"
     },
     "macos/platform-macos/15": {
-      "body": "cargo test -p augmentagent-store --test surface_sessions\ncargo test -p augmentagent-channel-core --test surface_turn\ncargo test -p augmentagent-channel-core --lib -- codex_tools::tests::scope_guard_carve_outs_mirror_the_read_allowance_definition codex_tools::tests::scope_guard_and_definition_agree_on_slack_inbound_files codex_tools::tests::slack_inbound_dir_must_be_a_real_turn_directory codex_tools::tests::read_allowances_include_the_slack_turn_dir_only_when_named\ncargo test -p augmentagent-channel-slack --test conversation_harness\ncargo test -p augmentagent-cli --bin augmentagent -- surface_conformance_tests:: discord_voice_session_tests:: newsletter::\n",
+      "body": "cargo test -p augmentagent-channel-slack --test voice_clips --test voice_replies\ncargo test -p augmentagent-channel-slack --test voice_surface --test voice_tts_http\ncargo test -p augmentagent-store --test surface_reply_modes\ncargo test -p augmentagent-cli --test slack_voice_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_voice::\n",
       "shell": "bash"
     },
     "macos/platform-macos/16": {
-      "body": "cargo test -p augmentagent-store --test surface_approval_cards\ncargo test -p augmentagent-approval-discord --lib -- sync:: outcome::\ncargo test -p augmentagent-channel-slack --test approval_surface\ncargo test -p augmentagent-cli --bin augmentagent -- slack_approval_tests:: approval_routing::\n",
+      "body": "cargo test -p augmentagent-store --test surface_sessions\ncargo test -p augmentagent-channel-core --test surface_turn\ncargo test -p augmentagent-channel-core --lib -- codex_tools::tests::scope_guard_carve_outs_mirror_the_read_allowance_definition codex_tools::tests::scope_guard_and_definition_agree_on_slack_inbound_files codex_tools::tests::slack_inbound_dir_must_be_a_real_turn_directory codex_tools::tests::read_allowances_include_the_slack_turn_dir_only_when_named\ncargo test -p augmentagent-channel-slack --test conversation_harness\ncargo test -p augmentagent-cli --bin augmentagent -- surface_conformance_tests:: discord_voice_session_tests:: newsletter::\n",
       "shell": "bash"
     },
     "macos/platform-macos/17": {
-      "body": "cargo test -p augmentagent-store --test slack_contact_sends\ncargo test -p augmentagent-channel-slack --test contact_send --test contact_surface --test contact_separation --test surface_contract\ncargo test -p augmentagent-channel-slack --lib -- api:: channel:: contact::\ncargo test -p augmentagent-approval-discord --lib -- sync::\n",
+      "body": "bash scripts/tests/aa-wiki-scope-guard.test.sh\ncargo test -p augmentagent-channel-core --lib -- codex_tools::\n",
       "shell": "bash"
     },
     "macos/platform-macos/18": {
-      "body": "cargo test -p augmentagent-approval-discord --lib -- timeparse:: sync:: outcome::\ncargo test -p augmentagent-store --lib -- reschedule_moves_only_an_armed_schedule\ncargo test -p augmentagent-channel-email --lib -- scheduled::\ncargo test -p augmentagent-channel-slack --test approval_scheduling --test contact_send\ncargo test -p augmentagent-cli --bin augmentagent -- slack_schedule_tests::\n",
+      "body": "cargo test -p augmentagent-store --test surface_approval_cards\ncargo test -p augmentagent-approval-discord --lib -- sync:: outcome::\ncargo test -p augmentagent-channel-slack --test approval_surface\ncargo test -p augmentagent-cli --bin augmentagent -- slack_approval_tests:: approval_routing::\n",
       "shell": "bash"
     },
     "macos/platform-macos/19": {
-      "body": "cargo test -p augmentagent-store --lib -- slack_ingest::\ncargo test -p augmentagent-messages --lib -- handles:: extract::\ncargo test -p augmentagent-channel-slack --test ingest_reconcile --test ingest_migration --test ingest_catch_up\ncargo test -p augmentagent-channel-slack --test subscriptions_manage --test conversation_history --test search_identity\ncargo test -p augmentagent-channel-slack --test interactive_surface --test app_manifest\ncargo test -p augmentagent-cli --test slack_subscriptions_cli\n",
+      "body": "cargo test -p augmentagent-store --test slack_contact_sends\ncargo test -p augmentagent-channel-slack --test contact_send --test contact_surface --test contact_separation --test surface_contract\ncargo test -p augmentagent-channel-slack --lib -- api:: channel:: contact::\ncargo test -p augmentagent-approval-discord --lib -- sync::\n",
       "shell": "bash"
     },
     "macos/platform-macos/20": {
-      "body": "cargo test -p augmentagent-auth\ncargo test -p augmentagent-channel-slack --test app_manifest --test app_install --test owner_setup\ncargo test -p augmentagent-cli --test slack_app_cli\n",
+      "body": "cargo test -p augmentagent-approval-discord --lib -- timeparse:: sync:: outcome::\ncargo test -p augmentagent-store --lib -- reschedule_moves_only_an_armed_schedule\ncargo test -p augmentagent-channel-email --lib -- scheduled::\ncargo test -p augmentagent-channel-slack --test approval_scheduling --test contact_send\ncargo test -p augmentagent-cli --bin augmentagent -- slack_schedule_tests::\n",
       "shell": "bash"
     },
     "macos/platform-macos/21": {
-      "body": "cargo test -p augmentagent-auth --test private_file_store --test linux_default_store --test backend_description --test credential_store\ncargo test -p augmentagent-cli --test linux_credential_persistence\n",
+      "body": "cargo test -p augmentagent-store --lib -- slack_ingest::\ncargo test -p augmentagent-messages --lib -- handles:: extract::\ncargo test -p augmentagent-channel-slack --test ingest_reconcile --test ingest_migration --test ingest_catch_up\ncargo test -p augmentagent-channel-slack --test subscriptions_manage --test conversation_history --test search_identity\ncargo test -p augmentagent-channel-slack --test interactive_surface --test app_manifest\ncargo test -p augmentagent-cli --test slack_subscriptions_cli\n",
       "shell": "bash"
     },
     "macos/platform-macos/22": {
-      "body": "cargo test -p augmentagent-store --test daemon_runtime_report\ncargo test -p augmentagent-channel-slack --test upgrade_state\ncargo test -p augmentagent-cli --test slack_ops_cli --test runbook_commands --test status_schema\n",
+      "body": "cargo test -p augmentagent-auth\ncargo test -p augmentagent-channel-slack --test app_manifest --test app_install --test owner_setup\ncargo test -p augmentagent-cli --test slack_app_cli\n",
       "shell": "bash"
     },
     "macos/platform-macos/23": {
-      "body": "cargo test -p augmentagent-store --test surface_commands\ncargo test -p augmentagent-channel-core --lib -- model_selection::\ncargo test -p augmentagent-approval-discord --test owner_command_registry\ncargo test -p augmentagent-channel-slack --test owner_commands --test owner_commands_surface --test surface_contract\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
+      "body": "cargo test -p augmentagent-auth --test private_file_store --test linux_default_store --test backend_description --test credential_store\ncargo test -p augmentagent-cli --test linux_credential_persistence\n",
       "shell": "bash"
     },
     "macos/platform-macos/24": {
-      "body": "cargo test -p augmentagent-store --test surface_delivery\ncargo test -p augmentagent-channel-slack --test notifications\ncargo test -p augmentagent-cli --bin augmentagent -- notify_tests::\n",
+      "body": "cargo test -p augmentagent-store --test daemon_runtime_report\ncargo test -p augmentagent-channel-slack --test upgrade_state\ncargo test -p augmentagent-cli --test slack_ops_cli --test runbook_commands --test status_schema\n",
       "shell": "bash"
     },
     "macos/platform-macos/25": {
-      "body": "set -euo pipefail\nbin=target/debug/augmentagent\ncargo test -p augmentagent-channel-slack --test parity_matrix\ncargo test -p augmentagent-cli --test slack_parity_cli\n\"$bin\" slack parity report\n\"$bin\" slack parity commands > \"$RUNNER_TEMP/slack-parity.sh\"\nwhile IFS= read -r cmd; do\n  echo \"::group::$cmd\"\n  eval \"$cmd\" < /dev/null\n  echo \"::endgroup::\"\ndone < \"$RUNNER_TEMP/slack-parity.sh\"\n",
+      "body": "cargo test -p augmentagent-store --test surface_commands\ncargo test -p augmentagent-channel-core --lib -- model_selection::\ncargo test -p augmentagent-approval-discord --test owner_command_registry\ncargo test -p augmentagent-channel-slack --test owner_commands --test owner_commands_surface --test surface_contract\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
       "shell": "bash"
     },
     "macos/platform-macos/26": {
-      "body": "cargo test -p augmentagent-cli --bin augmentagent -- platform:: service:: logs:: status:: installers:: handoff_prune:: doctor:: autopr_eval:: autopr_health:: slack_app::",
+      "body": "cargo test -p augmentagent-store --test surface_delivery\ncargo test -p augmentagent-channel-slack --test notifications\ncargo test -p augmentagent-cli --bin augmentagent -- notify_tests::\n",
       "shell": "bash"
     },
     "macos/platform-macos/27": {
-      "body": "set -euo pipefail\nbin=target/debug/augmentagent\n# Nothing is installed on the runner: these must answer cleanly,\n# not crash on a missing /proc or service manager.\n\"$bin\" loops list --json >/dev/null\nif [ \"$(uname -s)\" = Darwin ]; then\n  # launchd is always reachable on macOS; an uninstalled daemon\n  # reports \"not installed\" and exits 0.\n  \"$bin\" service --unit daemon status\n  \"$bin\" service --unit daemon --json status\nfi\n",
+      "body": "cargo build -p augmentagent-cli --bin augmentagent",
       "shell": "bash"
     },
     "macos/platform-macos/28": {
-      "body": "python3 -m unittest scripts.tests.macos_parity_inventory_test -v",
+      "body": "set -euo pipefail\nbin=target/debug/augmentagent\ncargo test -p augmentagent-channel-slack --test parity_matrix\ncargo test -p augmentagent-cli --test slack_parity_cli\n\"$bin\" slack parity report\n\"$bin\" slack parity commands > \"$RUNNER_TEMP/slack-parity.sh\"\nwhile IFS= read -r cmd; do\n  echo \"::group::$cmd\"\n  eval \"$cmd\" < /dev/null\n  echo \"::endgroup::\"\ndone < \"$RUNNER_TEMP/slack-parity.sh\"\n",
       "shell": "bash"
     },
     "macos/platform-macos/29": {
-      "body": "python3 -m unittest scripts.tests.sidecar_launchd_test scripts.tests.sidecar_socket_owner_test -v",
+      "body": "cargo test -p augmentagent-cli --bin augmentagent -- platform:: service:: logs:: status:: installers:: handoff_prune:: doctor:: autopr_eval:: autopr_health:: slack_app::",
       "shell": "bash"
     },
     "macos/platform-macos/3": {
@@ -324,18 +324,30 @@
       "shell": "bash"
     },
     "macos/platform-macos/30": {
-      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update install-autoship-worker-host update-autoship-worker refresh-provider-auth; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
+      "body": "set -euo pipefail\nbin=target/debug/augmentagent\n# Nothing is installed on the runner: these must answer cleanly,\n# not crash on a missing /proc or service manager.\n\"$bin\" loops list --json >/dev/null\nif [ \"$(uname -s)\" = Darwin ]; then\n  # launchd is always reachable on macOS; an uninstalled daemon\n  # reports \"not installed\" and exits 0.\n  \"$bin\" service --unit daemon status\n  \"$bin\" service --unit daemon --json status\nfi\n",
       "shell": "bash"
     },
     "macos/platform-macos/31": {
-      "body": "python3 -m unittest scripts.tests.launchd_installers_test scripts.tests.scheduled_sync_installers_test scripts.tests.sync_source_watchdog_test scripts.tests.secure_release_executables_test -v",
+      "body": "python3 -m unittest scripts.tests.macos_parity_inventory_test -v",
+      "shell": "bash"
+    },
+    "macos/platform-macos/32": {
+      "body": "python3 -m unittest scripts.tests.sidecar_launchd_test scripts.tests.sidecar_socket_owner_test -v",
       "shell": "bash"
     },
     "macos/platform-macos/33": {
-      "body": "npm ci\nnpm test\n",
+      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update install-autoship-worker-host update-autoship-worker refresh-provider-auth; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
       "shell": "bash"
     },
     "macos/platform-macos/34": {
+      "body": "python3 -m unittest scripts.tests.launchd_installers_test scripts.tests.scheduled_sync_installers_test scripts.tests.sync_source_watchdog_test scripts.tests.secure_release_executables_test -v",
+      "shell": "bash"
+    },
+    "macos/platform-macos/36": {
+      "body": "npm ci\nnpm test\n",
+      "shell": "bash"
+    },
+    "macos/platform-macos/37": {
       "body": "npm ci\nnode --input-type=module -e \"import('@remotion/renderer').then(m => m.ensureBrowser())\"\ncd ../..\npython3 -m unittest sidecars.renderer.test_smoke -v\n",
       "shell": "bash",
       "vm_provisioning": [
@@ -363,7 +375,7 @@
       "shell": "bash"
     },
     "macos/platform-macos/9": {
-      "body": "cargo test -p augmentagent-store --test surface_refs --test surface_sessions --test surface_delivery --test surface_owner\ncargo test -p augmentagent-channel-slack --test surface_contract --test owner_auth\ncargo test -p augmentagent-cli --test status_delivery\n",
+      "body": "cargo build -p augmentagent-cli --bin augmentagent",
       "shell": "bash"
     },
     "model-router/adapter-compose/1": {
@@ -515,119 +527,127 @@
       "body": "range=\"${CI_CONTRACT_BASE}..${CI_CONTRACT_HEAD}\"\nbad=$(git log --format='%ae %ce' \"$range\" | tr ' ' '\\n' | grep -iE 'gmail\\.com' | sort -u || true)\nif [ -n \"$bad\" ]; then\n  echo \"::error::Commit(s) in this PR use a personal gmail author/committer address:\"\n  echo \"$bad\"\n  echo \"Commit as the nolanmak GitHub noreply instead \u2014 see docs/PUBLISH.md.\"\n  exit 1\nfi\necho \"OK: no gmail author/committer emails in this PR's commits.\"\n",
       "shell": "bash"
     },
-    "platform/platform/10": {
-      "body": "cargo test -p augmentagent-store --test surface_refs --test surface_sessions --test surface_delivery --test surface_owner\ncargo test -p augmentagent-channel-slack --test surface_contract --test owner_auth\ncargo test -p augmentagent-cli --test status_delivery\n",
-      "shell": "bash"
-    },
-    "platform/platform/11": {
-      "body": "cargo test -p augmentagent-channel-slack --lib --test transport_events --test transport_socket --test transport_web_api",
-      "shell": "bash"
-    },
-    "platform/platform/12": {
-      "body": "cargo test -p augmentagent-channel-slack --test delivery_format --test delivery_outbox --test delivery_progress --test transport_upload\ncargo test -p augmentagent-cli --test slack_deliver_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_deliver::\n",
-      "shell": "bash"
-    },
-    "platform/platform/13": {
-      "body": "cargo test -p augmentagent-docs --lib inbound::\ncargo test -p augmentagent-docs --test converter_bounds\ncargo test -p augmentagent-channel-slack --test transport_download --test inbound_files\ncargo test -p augmentagent-approval-discord --lib -- event_handler:: attachments::\ncargo test -p augmentagent-cli --test slack_files_cli\n",
-      "shell": "bash"
-    },
-    "platform/platform/14": {
-      "body": "cargo test -p augmentagent-store --test surface_listener_health\ncargo test -p augmentagent-channel-slack --test interactive_surface\ncargo test -p augmentagent-cli --test slack_serve_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
-      "shell": "bash"
-    },
-    "platform/platform/15": {
-      "body": "cargo test -p augmentagent-channel-slack --test voice_clips --test voice_replies\ncargo test -p augmentagent-channel-slack --test voice_surface --test voice_tts_http\ncargo test -p augmentagent-store --test surface_reply_modes\ncargo test -p augmentagent-cli --test slack_voice_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_voice::\n",
-      "shell": "bash"
-    },
-    "platform/platform/16": {
-      "body": "cargo test -p augmentagent-store --test surface_sessions\ncargo test -p augmentagent-channel-core --test surface_turn\ncargo test -p augmentagent-channel-core --lib -- codex_tools::tests::scope_guard_carve_outs_mirror_the_read_allowance_definition codex_tools::tests::scope_guard_and_definition_agree_on_slack_inbound_files codex_tools::tests::slack_inbound_dir_must_be_a_real_turn_directory codex_tools::tests::read_allowances_include_the_slack_turn_dir_only_when_named\ncargo test -p augmentagent-channel-slack --test conversation_harness\ncargo test -p augmentagent-cli --bin augmentagent -- surface_conformance_tests:: discord_voice_session_tests:: newsletter::\n",
-      "shell": "bash"
-    },
-    "platform/platform/17": {
-      "body": "bash scripts/tests/aa-wiki-scope-guard.test.sh",
-      "shell": "bash"
-    },
-    "platform/platform/18": {
-      "body": "cargo test -p augmentagent-store --test surface_approval_cards\ncargo test -p augmentagent-approval-discord --lib -- sync:: outcome::\ncargo test -p augmentagent-channel-slack --test approval_surface\ncargo test -p augmentagent-cli --bin augmentagent -- slack_approval_tests:: approval_routing::\n",
-      "shell": "bash"
-    },
-    "platform/platform/19": {
-      "body": "cargo test -p augmentagent-store --test slack_contact_sends\ncargo test -p augmentagent-channel-slack --test contact_send --test contact_surface --test contact_separation --test surface_contract\ncargo test -p augmentagent-channel-slack --lib -- api:: channel:: contact::\ncargo test -p augmentagent-approval-discord --lib -- sync::\n",
-      "shell": "bash"
-    },
-    "platform/platform/20": {
-      "body": "cargo test -p augmentagent-approval-discord --lib -- timeparse:: sync:: outcome::\ncargo test -p augmentagent-store --lib -- reschedule_moves_only_an_armed_schedule\ncargo test -p augmentagent-channel-email --lib -- scheduled::\ncargo test -p augmentagent-channel-slack --test approval_scheduling --test contact_send\ncargo test -p augmentagent-cli --bin augmentagent -- slack_schedule_tests::\n",
-      "shell": "bash"
-    },
-    "platform/platform/21": {
-      "body": "cargo test -p augmentagent-store --lib -- slack_ingest::\ncargo test -p augmentagent-messages --lib -- handles:: extract::\ncargo test -p augmentagent-channel-slack --test ingest_reconcile --test ingest_migration --test ingest_catch_up\ncargo test -p augmentagent-channel-slack --test subscriptions_manage --test conversation_history --test search_identity\ncargo test -p augmentagent-channel-slack --test interactive_surface --test app_manifest\ncargo test -p augmentagent-cli --test slack_subscriptions_cli\n",
-      "shell": "bash"
-    },
-    "platform/platform/22": {
-      "body": "cargo test -p augmentagent-auth\ncargo test -p augmentagent-channel-slack --test app_manifest --test app_install --test owner_setup\ncargo test -p augmentagent-cli --test slack_app_cli\n",
-      "shell": "bash"
-    },
-    "platform/platform/23": {
-      "body": "cargo test -p augmentagent-auth --test private_file_store --test linux_default_store --test backend_description --test credential_store\ncargo test -p augmentagent-cli --test linux_credential_persistence\n",
-      "shell": "bash"
-    },
-    "platform/platform/24": {
-      "body": "cargo test -p augmentagent-store --test daemon_runtime_report\ncargo test -p augmentagent-channel-slack --test upgrade_state\ncargo test -p augmentagent-cli --test slack_ops_cli --test runbook_commands --test status_schema\n",
-      "shell": "bash"
-    },
-    "platform/platform/25": {
-      "body": "cargo test -p augmentagent-store --test surface_commands\ncargo test -p augmentagent-channel-core --lib -- model_selection::\ncargo test -p augmentagent-approval-discord --test owner_command_registry\ncargo test -p augmentagent-channel-slack --test owner_commands --test owner_commands_surface --test surface_contract\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
-      "shell": "bash"
-    },
-    "platform/platform/26": {
-      "body": "cargo test -p augmentagent-store --test surface_delivery\ncargo test -p augmentagent-channel-slack --test notifications\ncargo test -p augmentagent-cli --bin augmentagent -- notify_tests::\n",
-      "shell": "bash"
-    },
-    "platform/platform/27": {
-      "body": "set -euo pipefail\nbin=target/debug/augmentagent\ncargo test -p augmentagent-channel-slack --test parity_matrix\ncargo test -p augmentagent-cli --test slack_parity_cli\n\"$bin\" slack parity report\n\"$bin\" slack parity commands > \"$RUNNER_TEMP/slack-parity.sh\"\nwhile IFS= read -r cmd; do\n  echo \"::group::$cmd\"\n  eval \"$cmd\" < /dev/null\n  echo \"::endgroup::\"\ndone < \"$RUNNER_TEMP/slack-parity.sh\"\n",
-      "shell": "bash"
-    },
-    "platform/platform/28": {
-      "body": "cargo test -p augmentagent-cli --bin augmentagent -- platform:: service:: logs:: status:: installers:: handoff_prune:: doctor:: autopr_eval:: autopr_health:: slack_app::",
-      "shell": "bash"
-    },
-    "platform/platform/29": {
-      "body": "set -euo pipefail\nbin=target/debug/augmentagent\n# Nothing is installed on the runner: these must answer cleanly,\n# not crash on a missing /proc or service manager.\n\"$bin\" loops list --json >/dev/null\nif [ \"$(uname -s)\" = Darwin ]; then\n  # launchd is always reachable on macOS; an uninstalled daemon\n  # reports \"not installed\" and exits 0.\n  \"$bin\" service --unit daemon status\n  \"$bin\" service --unit daemon --json status\nfi\n",
-      "shell": "bash"
-    },
-    "platform/platform/3": {
-      "body": "cargo build -p augmentagent-cli --bin augmentagent",
-      "shell": "bash"
-    },
-    "platform/platform/30": {
-      "body": "python3 -m unittest scripts.tests.macos_parity_inventory_test -v",
-      "shell": "bash"
-    },
-    "platform/platform/31": {
-      "body": "python3 -m unittest scripts.tests.sidecar_launchd_test scripts.tests.sidecar_socket_owner_test -v",
-      "shell": "bash"
-    },
-    "platform/platform/32": {
-      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update install-autoship-worker-host update-autoship-worker refresh-provider-auth; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
-      "shell": "bash"
-    },
-    "platform/platform/33": {
+    "platform/platform-host/10": {
       "body": "python3 -m unittest scripts.tests.launchd_installers_test scripts.tests.scheduled_sync_installers_test scripts.tests.sync_source_watchdog_test scripts.tests.secure_release_executables_test -v",
       "shell": "bash"
     },
-    "platform/platform/35": {
+    "platform/platform-host/12": {
       "body": "npm ci\nnpm test\n",
       "shell": "bash"
     },
-    "platform/platform/36": {
+    "platform/platform-host/13": {
       "body": "npm ci\nnode --input-type=module -e \"import('@remotion/renderer').then(m => m.ensureBrowser())\"\ncd ../..\npython3 -m unittest sidecars.renderer.test_smoke -v\n",
       "shell": "bash",
       "vm_provisioning": [
         "browser-binary-runtime"
       ]
     },
+    "platform/platform-host/3": {
+      "body": "cargo build -p augmentagent-cli --bin augmentagent",
+      "shell": "bash"
+    },
+    "platform/platform-host/4": {
+      "body": "set -euo pipefail\nbin=target/debug/augmentagent\ncargo test -p augmentagent-channel-slack --test parity_matrix\ncargo test -p augmentagent-cli --test slack_parity_cli\n\"$bin\" slack parity report\n\"$bin\" slack parity commands > \"$RUNNER_TEMP/slack-parity.sh\"\nwhile IFS= read -r cmd; do\n  echo \"::group::$cmd\"\n  eval \"$cmd\" < /dev/null\n  echo \"::endgroup::\"\ndone < \"$RUNNER_TEMP/slack-parity.sh\"\n",
+      "shell": "bash"
+    },
+    "platform/platform-host/5": {
+      "body": "cargo test -p augmentagent-cli --bin augmentagent -- platform:: service:: logs:: status:: installers:: handoff_prune:: doctor:: autopr_eval:: autopr_health:: slack_app::",
+      "shell": "bash"
+    },
+    "platform/platform-host/6": {
+      "body": "set -euo pipefail\nbin=target/debug/augmentagent\n# Nothing is installed on the runner: these must answer cleanly,\n# not crash on a missing /proc or service manager.\n\"$bin\" loops list --json >/dev/null\nif [ \"$(uname -s)\" = Darwin ]; then\n  # launchd is always reachable on macOS; an uninstalled daemon\n  # reports \"not installed\" and exits 0.\n  \"$bin\" service --unit daemon status\n  \"$bin\" service --unit daemon --json status\nfi\n",
+      "shell": "bash"
+    },
+    "platform/platform-host/7": {
+      "body": "python3 -m unittest scripts.tests.macos_parity_inventory_test -v",
+      "shell": "bash"
+    },
+    "platform/platform-host/8": {
+      "body": "python3 -m unittest scripts.tests.sidecar_launchd_test scripts.tests.sidecar_socket_owner_test -v",
+      "shell": "bash"
+    },
+    "platform/platform-host/9": {
+      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-dashboard install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin updater-auto-register mini-update install-autoship-worker-host update-autoship-worker refresh-provider-auth; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\nbash scripts/tests/updater-dashboard-trigger.test.sh\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/10": {
+      "body": "cargo test -p augmentagent-store --test surface_sessions\ncargo test -p augmentagent-channel-core --test surface_turn\ncargo test -p augmentagent-channel-core --lib -- codex_tools::tests::scope_guard_carve_outs_mirror_the_read_allowance_definition codex_tools::tests::scope_guard_and_definition_agree_on_slack_inbound_files codex_tools::tests::slack_inbound_dir_must_be_a_real_turn_directory codex_tools::tests::read_allowances_include_the_slack_turn_dir_only_when_named\ncargo test -p augmentagent-channel-slack --test conversation_harness\ncargo test -p augmentagent-cli --bin augmentagent -- surface_conformance_tests:: discord_voice_session_tests:: newsletter::\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/11": {
+      "body": "bash scripts/tests/aa-wiki-scope-guard.test.sh\ncargo test -p augmentagent-channel-core --lib -- codex_tools::\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/12": {
+      "body": "cargo test -p augmentagent-store --test surface_approval_cards\ncargo test -p augmentagent-approval-discord --lib -- sync:: outcome::\ncargo test -p augmentagent-channel-slack --test approval_surface\ncargo test -p augmentagent-cli --bin augmentagent -- slack_approval_tests:: approval_routing::\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/13": {
+      "body": "cargo test -p augmentagent-store --test slack_contact_sends\ncargo test -p augmentagent-channel-slack --test contact_send --test contact_surface --test contact_separation --test surface_contract\ncargo test -p augmentagent-channel-slack --lib -- api:: channel:: contact::\ncargo test -p augmentagent-approval-discord --lib -- sync::\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/14": {
+      "body": "cargo test -p augmentagent-approval-discord --lib -- timeparse:: sync:: outcome::\ncargo test -p augmentagent-store --lib -- reschedule_moves_only_an_armed_schedule\ncargo test -p augmentagent-channel-email --lib -- scheduled::\ncargo test -p augmentagent-channel-slack --test approval_scheduling --test contact_send\ncargo test -p augmentagent-cli --bin augmentagent -- slack_schedule_tests::\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/15": {
+      "body": "cargo test -p augmentagent-store --lib -- slack_ingest::\ncargo test -p augmentagent-messages --lib -- handles:: extract::\ncargo test -p augmentagent-channel-slack --test ingest_reconcile --test ingest_migration --test ingest_catch_up\ncargo test -p augmentagent-channel-slack --test subscriptions_manage --test conversation_history --test search_identity\ncargo test -p augmentagent-channel-slack --test interactive_surface --test app_manifest\ncargo test -p augmentagent-cli --test slack_subscriptions_cli\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/16": {
+      "body": "cargo test -p augmentagent-auth\ncargo test -p augmentagent-channel-slack --test app_manifest --test app_install --test owner_setup\ncargo test -p augmentagent-cli --test slack_app_cli\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/17": {
+      "body": "cargo test -p augmentagent-auth --test private_file_store --test linux_default_store --test backend_description --test credential_store\ncargo test -p augmentagent-cli --test linux_credential_persistence\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/18": {
+      "body": "cargo test -p augmentagent-store --test daemon_runtime_report\ncargo test -p augmentagent-channel-slack --test upgrade_state\ncargo test -p augmentagent-cli --test slack_ops_cli --test runbook_commands --test status_schema\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/19": {
+      "body": "cargo test -p augmentagent-store --test surface_commands\ncargo test -p augmentagent-channel-core --lib -- model_selection::\ncargo test -p augmentagent-approval-discord --test owner_command_registry\ncargo test -p augmentagent-channel-slack --test owner_commands --test owner_commands_surface --test surface_contract\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/20": {
+      "body": "cargo test -p augmentagent-store --test surface_delivery\ncargo test -p augmentagent-channel-slack --test notifications\ncargo test -p augmentagent-cli --bin augmentagent -- notify_tests::\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/3": {
+      "body": "cargo build -p augmentagent-cli --bin augmentagent",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/4": {
+      "body": "cargo test -p augmentagent-store --test surface_refs --test surface_sessions --test surface_delivery --test surface_owner\ncargo test -p augmentagent-channel-slack --test surface_contract --test owner_auth\ncargo test -p augmentagent-cli --test status_delivery\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/5": {
+      "body": "cargo test -p augmentagent-channel-slack --lib --test transport_events --test transport_socket --test transport_web_api",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/6": {
+      "body": "cargo test -p augmentagent-channel-slack --test delivery_format --test delivery_outbox --test delivery_progress --test transport_upload\ncargo test -p augmentagent-cli --test slack_deliver_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_deliver::\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/7": {
+      "body": "cargo test -p augmentagent-docs --lib inbound::\ncargo test -p augmentagent-docs --test converter_bounds\ncargo test -p augmentagent-channel-slack --test transport_download --test inbound_files\ncargo test -p augmentagent-approval-discord --lib -- event_handler:: attachments::\ncargo test -p augmentagent-cli --test slack_files_cli\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/8": {
+      "body": "cargo test -p augmentagent-store --test surface_listener_health\ncargo test -p augmentagent-channel-slack --test interactive_surface\ncargo test -p augmentagent-cli --test slack_serve_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_serve::\n",
+      "shell": "bash"
+    },
+    "platform/platform-surfaces/9": {
+      "body": "cargo test -p augmentagent-channel-slack --test voice_clips --test voice_replies\ncargo test -p augmentagent-channel-slack --test voice_surface --test voice_tts_http\ncargo test -p augmentagent-store --test surface_reply_modes\ncargo test -p augmentagent-cli --test slack_voice_cli\ncargo test -p augmentagent-cli --bin augmentagent -- slack_voice::\n",
+      "shell": "bash"
+    },
+    "platform/platform/3": {
+      "body": "cargo build -p augmentagent-cli --bin augmentagent",
+      "shell": "bash"
+    },
     "platform/platform/4": {
-      "body": "cargo test -p augmentagent-cli --bin augmentagent -- disk:: disk_pressure:: autoship_worktree_cleanup:: build_storage:: deploy_snapshot:: snapshot_refs:: storage_leases:: storage_reservations:: autoship_worker:: worker_upgrade_waits_for_the_run storage_contention_is_infrastructure autopr_health::\npython3 scripts/tests/disk-storage-smoke.py target/debug/augmentagent\npython3 scripts/tests/update-storage-smoke.py target/debug/augmentagent\npython3 scripts/tests/autopr_worker_install_test.py\npython3 scripts/tests/autopr_worker_recovery_test.py\npython3 scripts/tests/updater_worker_provision_test.py\nbash scripts/tests/update-build.test.sh\nbash scripts/tests/service-restart.test.sh\n",
+      "body": "cargo test -p augmentagent-cli --bin augmentagent -- disk:: disk_pressure:: autoship_worktree_cleanup:: build_storage:: deploy_snapshot:: snapshot_refs:: storage_leases:: storage_reservations:: autoship_worker:: worker_upgrade_waits_for_the_run storage_contention_is_infrastructure autopr_health::\npython3 scripts/tests/disk-storage-smoke.py target/debug/augmentagent\npython3 scripts/tests/update-storage-smoke.py target/debug/augmentagent\npython3 scripts/tests/restart-smoke.py target/debug/augmentagent\npython3 scripts/tests/augmentagent_liveness_test.py\npython3 scripts/tests/autopr_worker_install_test.py\npython3 scripts/tests/autopr_worker_recovery_test.py\npython3 scripts/tests/updater_worker_provision_test.py\nbash scripts/tests/update-build.test.sh\nbash scripts/tests/service-restart.test.sh\n",
       "shell": "bash"
     },
     "platform/platform/5": {
@@ -730,6 +750,30 @@
         "pinned-tool-release"
       ]
     },
+    "rust/channels-bridges/3": {
+      "body": "cargo test -p augmentagent-channel-linkedin --lib --tests --locked\ncargo test -p augmentagent-messages -p augmentagent-mcp-memory --lib --locked\ncargo test -p augmentagent-cli --test linkedin_archive_cli --locked\ncargo test -p augmentagent-cli --bin augmentagent linkedin --locked\ncargo test -p augmentagent-channel-core --lib ask_mode_social_card_allowlist_tests --locked\ncargo test -p augmentagent-store --lib --test email_recipients --test team_coverage_store --locked\ncargo test -p augmentagent-auth --lib --tests --locked\ncargo test -p augmentagent-cli --test team_cli --test team_coverage_cli --locked\ncargo test -p augmentagent-cli --bin augmentagent team_coverage --locked\ncargo test -p augmentagent-cli --bin augmentagent stale_reconcile_tests --locked\n",
+      "shell": "bash"
+    },
+    "rust/channels-bridges/5": {
+      "body": "go mod verify\ngo test -mod=readonly ./...\ngo test -mod=readonly -race ./...\ngo vet -mod=readonly ./...\n",
+      "shell": "bash"
+    },
+    "rust/channels-bridges/6": {
+      "body": "go build -mod=readonly -trimpath -o \"$RUNNER_TEMP/wa-sidecar\" .\necho \"AUGMENTAGENT_WA_SIDECAR_TEST_BIN=$RUNNER_TEMP/wa-sidecar\" >> \"$GITHUB_ENV\"\n",
+      "shell": "bash"
+    },
+    "rust/channels-bridges/7": {
+      "body": "cargo test -p augmentagent-channel-whatsapp",
+      "shell": "bash"
+    },
+    "rust/channels-bridges/8": {
+      "body": "cargo clippy --no-deps -p augmentagent-channel-whatsapp --all-targets -- -D warnings",
+      "shell": "bash"
+    },
+    "rust/channels-bridges/9": {
+      "body": "cargo test -p augmentagent-cli --bin augmentagent -- yolo_acceptance_tests:: yolo_isolation_tests::\ncargo test -p augmentagent-approval-discord --lib yolo_isolation_tests::\ncargo test -p augmentagent-store --lib yolo\n",
+      "shell": "bash"
+    },
     "rust/channels/10": {
       "body": "cargo test -p augmentagent-store --lib finance_evidence\ncargo test -p augmentagent-channel-core --lib finance_allowlist\n",
       "shell": "bash"
@@ -772,30 +816,6 @@
     },
     "rust/channels/20": {
       "body": "cargo test -p augmentagent-cli --bin augmentagent heartbeat_cmd::tests\ncargo test -p augmentagent-cli --test heartbeat_cli\n",
-      "shell": "bash"
-    },
-    "rust/channels/21": {
-      "body": "cargo test -p augmentagent-channel-linkedin --lib --tests --locked\ncargo test -p augmentagent-messages -p augmentagent-mcp-memory --lib --locked\ncargo test -p augmentagent-cli --test linkedin_archive_cli --locked\ncargo test -p augmentagent-cli --bin augmentagent linkedin --locked\ncargo test -p augmentagent-channel-core --lib ask_mode_social_card_allowlist_tests --locked\ncargo test -p augmentagent-store --lib --test email_recipients --test team_coverage_store --locked\ncargo test -p augmentagent-auth --lib --tests --locked\ncargo test -p augmentagent-cli --test team_cli --test team_coverage_cli --locked\ncargo test -p augmentagent-cli --bin augmentagent team_coverage --locked\ncargo test -p augmentagent-cli --bin augmentagent stale_reconcile_tests --locked\n",
-      "shell": "bash"
-    },
-    "rust/channels/23": {
-      "body": "go mod verify\ngo test -mod=readonly ./...\ngo test -mod=readonly -race ./...\ngo vet -mod=readonly ./...\n",
-      "shell": "bash"
-    },
-    "rust/channels/24": {
-      "body": "go build -mod=readonly -trimpath -o \"$RUNNER_TEMP/wa-sidecar\" .\necho \"AUGMENTAGENT_WA_SIDECAR_TEST_BIN=$RUNNER_TEMP/wa-sidecar\" >> \"$GITHUB_ENV\"\n",
-      "shell": "bash"
-    },
-    "rust/channels/25": {
-      "body": "cargo test -p augmentagent-channel-whatsapp",
-      "shell": "bash"
-    },
-    "rust/channels/26": {
-      "body": "cargo clippy --no-deps -p augmentagent-channel-whatsapp --all-targets -- -D warnings",
-      "shell": "bash"
-    },
-    "rust/channels/27": {
-      "body": "cargo test -p augmentagent-cli --bin augmentagent -- yolo_acceptance_tests:: yolo_isolation_tests::\ncargo test -p augmentagent-approval-discord --lib yolo_isolation_tests::\ncargo test -p augmentagent-store --lib yolo\n",
       "shell": "bash"
     },
     "rust/channels/3": {
@@ -1143,7 +1163,7 @@
     ".github/workflows/autonomous-code-scanner.yml": {
       "reason": "scheduled autonomous scanner and issue reporting",
       "role": "excluded",
-      "sha256": "725ba222a9b8b5d038483c31b284d67f494063c854696333f6c5218e5adbcae1"
+      "sha256": "0cadf1481c37e68137744e6b9c829c3a399472882abcfd2553ad15ada361c2dc"
     },
     ".github/workflows/bridge-suites.yml": {
       "defaults": {},
@@ -1256,7 +1276,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "cache-dependency-path": "sidecars/computer-use/package-lock.json",
@@ -1323,7 +1343,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "cache-dependency-path": "sidecars/computer-use/package-lock.json",
@@ -1355,7 +1375,7 @@
         }
       },
       "role": "validation",
-      "sha256": "dc2db33d4452c1c9462ffcc658956bbb5fd29fa60c0015e0d30e81ddb2f33c97"
+      "sha256": "f2af038cb353871c5d7816cf4e4ce0701f0d67d76b84e40d2e200c587f8c18b6"
     },
     ".github/workflows/dashboard-sessions.yml": {
       "defaults": {},
@@ -1415,7 +1435,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "node-version": "22"
@@ -1468,7 +1488,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "node-version": "22"
@@ -1496,7 +1516,7 @@
         }
       },
       "role": "validation",
-      "sha256": "34d48ae3927588956895bff3e62bf4fd75e2e2a14479a230e75e6b0a8c8e1774"
+      "sha256": "0a3b1964afd09248dec3615d3e45cb86e39c7b6b25ff83f906015e0c8438aa80"
     },
     ".github/workflows/discord-voice.yml": {
       "defaults": {},
@@ -1555,7 +1575,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "cache-dependency-path": "sidecars/discord-voice/package-lock.json",
@@ -1579,7 +1599,12 @@
         }
       },
       "role": "validation",
-      "sha256": "d92b40d774219764d5a6b6c7f92181f72ea6c0ec581d5e0028f6998d844a9124"
+      "sha256": "a5655f2cfabf270f780eba9da87632d0f33f6883af3e6e32a3f3e4e255805a6d"
+    },
+    ".github/workflows/full-suite.yml": {
+      "reason": "nightly and manual report of every suite on macOS and Linux, not PR validation",
+      "role": "excluded",
+      "sha256": "364cbc1aecbe94e959d1f003c56fb35e594c6e774715465ab2720c3b34baa6e2"
     },
     ".github/workflows/gvisor-conformance.yml": {
       "reason": "main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation",
@@ -1641,7 +1666,7 @@
     ".github/workflows/issue-to-pr.yml": {
       "reason": "issue-driven implementation and publication, not PR validation",
       "role": "excluded",
-      "sha256": "4aff57123b22e54e8fb153440f586a454b5b07bbc28375b4b274c0d3cf81349a"
+      "sha256": "cdb3de751176bf7bdc20f8105b172b6a9d44a17d0e6beb19efbceaf00316f809"
     },
     ".github/workflows/macos.yml": {
       "defaults": {},
@@ -1923,112 +1948,124 @@
             },
             {
               "command_id": "macos/platform-macos/9",
-              "name": "Surface contracts (shared + Slack)"
+              "name": "Build the CLI"
             },
             {
               "command_id": "macos/platform-macos/10",
-              "name": "Slack transport"
+              "name": "Surface contracts (shared + Slack)"
             },
             {
               "command_id": "macos/platform-macos/11",
-              "name": "Slack outbound delivery"
+              "name": "Slack transport"
             },
             {
               "command_id": "macos/platform-macos/12",
-              "name": "Slack inbound files"
+              "name": "Slack outbound delivery"
             },
             {
               "command_id": "macos/platform-macos/13",
-              "name": "Slack interactive surface in serve"
+              "name": "Slack inbound files"
             },
             {
               "command_id": "macos/platform-macos/14",
-              "name": "Slack voice clips and spoken replies"
+              "name": "Slack interactive surface in serve"
             },
             {
               "command_id": "macos/platform-macos/15",
-              "name": "Slack conversation harness"
+              "name": "Slack voice clips and spoken replies"
             },
             {
               "command_id": "macos/platform-macos/16",
-              "name": "Slack approvals"
+              "name": "Slack conversation harness"
             },
             {
               "command_id": "macos/platform-macos/17",
-              "name": "Slack contact sends"
+              "name": "Wiki scope guard script and tool policy"
             },
             {
               "command_id": "macos/platform-macos/18",
-              "name": "Slack scheduled sends"
+              "name": "Slack approvals"
             },
             {
               "command_id": "macos/platform-macos/19",
-              "name": "Slack subscriptions, reconciliation and search"
+              "name": "Slack contact sends"
             },
             {
               "command_id": "macos/platform-macos/20",
-              "name": "Slack app credentials and CLI"
+              "name": "Slack scheduled sends"
             },
             {
               "command_id": "macos/platform-macos/21",
-              "name": "Credential persistence (#1325)"
+              "name": "Slack subscriptions, reconciliation and search"
             },
             {
               "command_id": "macos/platform-macos/22",
-              "name": "Slack operations, upgrade and runbook"
+              "name": "Slack app credentials and CLI"
             },
             {
               "command_id": "macos/platform-macos/23",
-              "name": "Slack owner commands"
+              "name": "Credential persistence (#1325)"
             },
             {
               "command_id": "macos/platform-macos/24",
-              "name": "Slack notifications"
+              "name": "Slack operations, upgrade and runbook"
             },
             {
               "command_id": "macos/platform-macos/25",
+              "name": "Slack owner commands"
+            },
+            {
+              "command_id": "macos/platform-macos/26",
+              "name": "Slack notifications"
+            },
+            {
+              "command_id": "macos/platform-macos/27",
+              "name": "Build the CLI"
+            },
+            {
+              "command_id": "macos/platform-macos/28",
               "name": "Slack parity gate",
               "shell": "bash"
             },
             {
-              "command_id": "macos/platform-macos/26",
+              "command_id": "macos/platform-macos/29",
               "name": "Host-dependent CLI surface"
             },
             {
-              "command_id": "macos/platform-macos/27",
+              "command_id": "macos/platform-macos/30",
               "name": "CLI smoke on this host",
               "shell": "bash"
             },
             {
-              "command_id": "macos/platform-macos/28",
+              "command_id": "macos/platform-macos/31",
               "name": "macOS parity inventory guard"
             },
             {
-              "command_id": "macos/platform-macos/29",
+              "command_id": "macos/platform-macos/32",
               "name": "Sidecar installer and socket ownership contracts"
             },
             {
-              "command_id": "macos/platform-macos/30",
+              "command_id": "macos/platform-macos/33",
               "name": "Updater + installer shell suites",
               "shell": "bash"
             },
             {
-              "command_id": "macos/platform-macos/31",
+              "command_id": "macos/platform-macos/34",
               "name": "Launchd installer contract tests"
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "node-version": "22"
               }
             },
             {
-              "command_id": "macos/platform-macos/33",
+              "command_id": "macos/platform-macos/36",
               "name": "Fetch sidecar protocol and synthetic page",
               "working-directory": "sidecars/fetch"
             },
             {
-              "command_id": "macos/platform-macos/34",
+              "command_id": "macos/platform-macos/37",
               "name": "Renderer synthetic media artifact",
               "working-directory": "sidecars/renderer"
             }
@@ -2037,7 +2074,7 @@
         }
       },
       "role": "validation",
-      "sha256": "c3981e37d68720c9ee79cd810719c94f7927df32b1d78e288eb4c5bc5a8467f1"
+      "sha256": "034bcdf449a32d55ac2a363c9e3e8d567a6e595fe3560fbbf765789cf5adc23d"
     },
     ".github/workflows/model-router.yml": {
       "defaults": {},
@@ -2154,7 +2191,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "node-version": 22
               }
@@ -2184,7 +2221,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "node-version": 22
@@ -2365,7 +2402,7 @@
         }
       },
       "role": "validation",
-      "sha256": "03c5c5229effd471226751aafef8dfd13f82334730249cd0781dde45c6bab21e"
+      "sha256": "b97f64001c13356bfaea7e81f23cef69f1d213ec9f477391ee1d9f37fc2c82f8"
     },
     ".github/workflows/no-gmail-authors.yml": {
       "defaults": {},
@@ -2493,122 +2530,213 @@
             {
               "command_id": "platform/platform/9",
               "name": "Process walker + sidecar clients"
+            }
+          ],
+          "strategy": {
+            "fail-fast": false,
+            "matrix": {
+              "os": [
+                "ubuntu-latest"
+              ]
+            }
+          },
+          "timeout-minutes": 60
+        },
+        "platform-host": {
+          "env": {
+            "CARGO_PROFILE_DEV_DEBUG": 0,
+            "CARGO_PROFILE_TEST_DEBUG": 0
+          },
+          "name": "platform-host (${{ matrix.os }})",
+          "runs-on": "${{ matrix.os }}",
+          "steps": [
+            {
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "with": {
+                "persist-credentials": false
+              }
             },
             {
-              "command_id": "platform/platform/10",
-              "name": "Surface contracts (shared + Slack)"
+              "uses": "dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "with": {
+                "toolchain": "1.94.1"
+              }
             },
             {
-              "command_id": "platform/platform/11",
-              "name": "Slack transport"
+              "env": {
+                "CARGO_BUILD_JOBS": ""
+              },
+              "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+              "with": {
+                "env-vars": "ImageOS",
+                "save-if": false,
+                "shared-key": "ci"
+              }
             },
             {
-              "command_id": "platform/platform/12",
-              "name": "Slack outbound delivery"
+              "command_id": "platform/platform-host/3",
+              "name": "Build the CLI"
             },
             {
-              "command_id": "platform/platform/13",
-              "name": "Slack inbound files"
-            },
-            {
-              "command_id": "platform/platform/14",
-              "name": "Slack interactive surface in serve"
-            },
-            {
-              "command_id": "platform/platform/15",
-              "name": "Slack voice clips and spoken replies"
-            },
-            {
-              "command_id": "platform/platform/16",
-              "name": "Slack conversation harness"
-            },
-            {
-              "command_id": "platform/platform/17",
-              "if": "runner.os == 'Linux'",
-              "name": "Wiki scope guard script (Linux)"
-            },
-            {
-              "command_id": "platform/platform/18",
-              "name": "Slack approvals"
-            },
-            {
-              "command_id": "platform/platform/19",
-              "name": "Slack contact sends"
-            },
-            {
-              "command_id": "platform/platform/20",
-              "name": "Slack scheduled sends"
-            },
-            {
-              "command_id": "platform/platform/21",
-              "name": "Slack subscriptions, reconciliation and search"
-            },
-            {
-              "command_id": "platform/platform/22",
-              "name": "Slack app credentials and CLI"
-            },
-            {
-              "command_id": "platform/platform/23",
-              "name": "Credential persistence (#1325)"
-            },
-            {
-              "command_id": "platform/platform/24",
-              "name": "Slack operations, upgrade and runbook"
-            },
-            {
-              "command_id": "platform/platform/25",
-              "name": "Slack owner commands"
-            },
-            {
-              "command_id": "platform/platform/26",
-              "name": "Slack notifications"
-            },
-            {
-              "command_id": "platform/platform/27",
+              "command_id": "platform/platform-host/4",
               "name": "Slack parity gate",
               "shell": "bash"
             },
             {
-              "command_id": "platform/platform/28",
+              "command_id": "platform/platform-host/5",
               "name": "Host-dependent CLI surface"
             },
             {
-              "command_id": "platform/platform/29",
+              "command_id": "platform/platform-host/6",
               "name": "CLI smoke on this host",
               "shell": "bash"
             },
             {
-              "command_id": "platform/platform/30",
+              "command_id": "platform/platform-host/7",
               "name": "macOS parity inventory guard"
             },
             {
-              "command_id": "platform/platform/31",
+              "command_id": "platform/platform-host/8",
               "name": "Sidecar installer and socket ownership contracts"
             },
             {
-              "command_id": "platform/platform/32",
+              "command_id": "platform/platform-host/9",
               "name": "Updater + installer shell suites",
               "shell": "bash"
             },
             {
-              "command_id": "platform/platform/33",
+              "command_id": "platform/platform-host/10",
               "name": "Launchd installer contract tests"
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "node-version": "22"
               }
             },
             {
-              "command_id": "platform/platform/35",
+              "command_id": "platform/platform-host/12",
               "name": "Fetch sidecar protocol and synthetic page",
               "working-directory": "sidecars/fetch"
             },
             {
-              "command_id": "platform/platform/36",
+              "command_id": "platform/platform-host/13",
               "name": "Renderer synthetic media artifact",
               "working-directory": "sidecars/renderer"
+            }
+          ],
+          "strategy": {
+            "fail-fast": false,
+            "matrix": {
+              "os": [
+                "ubuntu-latest"
+              ]
+            }
+          },
+          "timeout-minutes": 60
+        },
+        "platform-surfaces": {
+          "env": {
+            "CARGO_PROFILE_DEV_DEBUG": 0,
+            "CARGO_PROFILE_TEST_DEBUG": 0
+          },
+          "name": "platform-surfaces (${{ matrix.os }})",
+          "runs-on": "${{ matrix.os }}",
+          "steps": [
+            {
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "with": {
+                "persist-credentials": false
+              }
+            },
+            {
+              "uses": "dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "with": {
+                "toolchain": "1.94.1"
+              }
+            },
+            {
+              "env": {
+                "CARGO_BUILD_JOBS": ""
+              },
+              "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+              "with": {
+                "env-vars": "ImageOS",
+                "save-if": false,
+                "shared-key": "ci"
+              }
+            },
+            {
+              "command_id": "platform/platform-surfaces/3",
+              "name": "Build the CLI"
+            },
+            {
+              "command_id": "platform/platform-surfaces/4",
+              "name": "Surface contracts (shared + Slack)"
+            },
+            {
+              "command_id": "platform/platform-surfaces/5",
+              "name": "Slack transport"
+            },
+            {
+              "command_id": "platform/platform-surfaces/6",
+              "name": "Slack outbound delivery"
+            },
+            {
+              "command_id": "platform/platform-surfaces/7",
+              "name": "Slack inbound files"
+            },
+            {
+              "command_id": "platform/platform-surfaces/8",
+              "name": "Slack interactive surface in serve"
+            },
+            {
+              "command_id": "platform/platform-surfaces/9",
+              "name": "Slack voice clips and spoken replies"
+            },
+            {
+              "command_id": "platform/platform-surfaces/10",
+              "name": "Slack conversation harness"
+            },
+            {
+              "command_id": "platform/platform-surfaces/11",
+              "name": "Wiki scope guard script and tool policy"
+            },
+            {
+              "command_id": "platform/platform-surfaces/12",
+              "name": "Slack approvals"
+            },
+            {
+              "command_id": "platform/platform-surfaces/13",
+              "name": "Slack contact sends"
+            },
+            {
+              "command_id": "platform/platform-surfaces/14",
+              "name": "Slack scheduled sends"
+            },
+            {
+              "command_id": "platform/platform-surfaces/15",
+              "name": "Slack subscriptions, reconciliation and search"
+            },
+            {
+              "command_id": "platform/platform-surfaces/16",
+              "name": "Slack app credentials and CLI"
+            },
+            {
+              "command_id": "platform/platform-surfaces/17",
+              "name": "Credential persistence (#1325)"
+            },
+            {
+              "command_id": "platform/platform-surfaces/18",
+              "name": "Slack operations, upgrade and runbook"
+            },
+            {
+              "command_id": "platform/platform-surfaces/19",
+              "name": "Slack owner commands"
+            },
+            {
+              "command_id": "platform/platform-surfaces/20",
+              "name": "Slack notifications"
             }
           ],
           "strategy": {
@@ -2623,7 +2751,7 @@
         }
       },
       "role": "validation",
-      "sha256": "8c2da6fc9d6a2c11b5124e689dfc86b01250aaabf29b58bb74785b67a98b121d"
+      "sha256": "41a494312a2acae3aec543230a7f0c0d33c927ad6d713fc3bdb0dd91e598df79"
     },
     ".github/workflows/privacy.yml": {
       "defaults": {},
@@ -2652,7 +2780,7 @@
               }
             },
             {
-              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
               "with": {
                 "cache": "npm",
                 "node-version": 22
@@ -2710,7 +2838,7 @@
         }
       },
       "role": "validation",
-      "sha256": "c53d73e23668ca3494a8c6194ee2b9bc4e5feb9b558fe6286e83e69da21d01fa"
+      "sha256": "7e685afae19b7d76bd441c82584ffe656b8901420b0a00e3dd8da316b1abd874"
     },
     ".github/workflows/rust-cache.yml": {
       "reason": "main-branch Rust dependency cache warming, not PR validation",
@@ -2946,9 +3074,52 @@
               "command_id": "rust/channels/20",
               "if": "runner.os == 'Linux'",
               "name": "Heartbeat CLI unit and process tests"
+            }
+          ],
+          "strategy": {
+            "fail-fast": false,
+            "matrix": {
+              "os": [
+                "ubuntu-latest"
+              ]
+            }
+          },
+          "timeout-minutes": 90
+        },
+        "channels-bridges": {
+          "env": {
+            "CARGO_PROFILE_DEV_DEBUG": 0,
+            "CARGO_PROFILE_TEST_DEBUG": 0
+          },
+          "name": "channels-bridges (${{ matrix.os }})",
+          "runs-on": "${{ matrix.os }}",
+          "steps": [
+            {
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+              "with": {
+                "persist-credentials": false
+              }
             },
             {
-              "command_id": "rust/channels/21",
+              "uses": "dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
+              "with": {
+                "components": "rustfmt, clippy",
+                "toolchain": "1.94.1"
+              }
+            },
+            {
+              "env": {
+                "CARGO_BUILD_JOBS": ""
+              },
+              "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+              "with": {
+                "env-vars": "ImageOS",
+                "save-if": false,
+                "shared-key": "ci"
+              }
+            },
+            {
+              "command_id": "rust/channels-bridges/3",
               "env": {
                 "AUGMENTAGENT_GH_DISABLE": "1"
               },
@@ -2963,7 +3134,7 @@
               }
             },
             {
-              "command_id": "rust/channels/23",
+              "command_id": "rust/channels-bridges/5",
               "env": {
                 "GOMAXPROCS": 2
               },
@@ -2971,7 +3142,7 @@
               "working-directory": "sidecars/wa-sidecar"
             },
             {
-              "command_id": "rust/channels/24",
+              "command_id": "rust/channels-bridges/6",
               "env": {
                 "GOMAXPROCS": 2
               },
@@ -2979,15 +3150,15 @@
               "working-directory": "sidecars/wa-sidecar"
             },
             {
-              "command_id": "rust/channels/25",
+              "command_id": "rust/channels-bridges/7",
               "name": "WhatsApp Rust channel and real Go-process contract tests"
             },
             {
-              "command_id": "rust/channels/26",
+              "command_id": "rust/channels-bridges/8",
               "name": "WhatsApp Rust channel lint"
             },
             {
-              "command_id": "rust/channels/27",
+              "command_id": "rust/channels-bridges/9",
               "if": "runner.os == 'Linux'",
               "name": "Yolo isolation acceptance",
               "shell": "bash"
@@ -3440,7 +3611,7 @@
         }
       },
       "role": "validation",
-      "sha256": "4f0ab7367df963210b1d20ebdb60c6f401030f00c6e0e284a50bcf123fb5e9a7"
+      "sha256": "44ec5da0de380fa96b56b656d78dd84e3d4ca3423e6c84af43ddb14a8162746c"
     },
     ".github/workflows/security.yml": {
       "defaults": {},

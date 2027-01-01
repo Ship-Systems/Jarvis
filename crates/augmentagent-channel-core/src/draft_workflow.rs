@@ -3,7 +3,7 @@
 
 use crate::{
     draft_context::{self, ContextSeed},
-    draft_evidence::{self, EvidenceOutcome, StepKind},
+    draft_evidence::{self, CalendarLookup, EvidenceOutcome, StepKind},
     Reasoner,
 };
 use anyhow::Context;
@@ -41,6 +41,8 @@ pub struct PreparedDraftContext {
     /// #2332 — excerpts of the pages the message links to, ready to append
     /// to a prompt. Empty unless the owner enabled link reading.
     pub linked_pages: String,
+    /// Images from OpenGraph link previews, held until drafting finishes.
+    pub link_images: Vec<crate::images::TempImage>,
 }
 
 impl PreparedDraftContext {
@@ -283,6 +285,7 @@ async fn prepare_at(
     budget: Duration,
 ) -> anyhow::Result<PreparedDraftContext> {
     let mut context = gather_unsaved(
+        None,
         store,
         reasoner,
         email,
@@ -304,9 +307,9 @@ async fn prepare_at(
         if let crate::known_contact::ContactStatus::Known(contact) =
             crate::known_contact::known_contact(channel, &sender, store)
         {
-            context.linked_pages = crate::link_context::read(&contact, &email.body, &email.message_id)
-                .await
-                .excerpt_block;
+            let links = crate::link_context::read(&contact, &email.body, &email.message_id).await;
+            context.linked_pages = links.rendered;
+            context.link_images = links.link_images;
         }
     }
     if context.enabled {
@@ -320,7 +323,9 @@ async fn prepare_at(
 
 /// Seed + evidence without persisting a receipt, for callers that add their
 /// own fields to the one receipt they save.
+#[allow(clippy::too_many_arguments)]
 async fn gather_unsaved(
+    calendar: Option<&dyn CalendarLookup>,
     store: &Store,
     reasoner: &dyn Reasoner,
     email: &Email,
@@ -337,6 +342,7 @@ async fn gather_unsaved(
             receipt_id: String::new(),
             timings: StageTimings::default(),
             linked_pages: String::new(),
+            link_images: Vec::new(),
         });
     }
     let baseline_at = std::time::Instant::now();
@@ -348,8 +354,10 @@ async fn gather_unsaved(
     let baseline_ms = ms(baseline_at);
     let recovery_at = std::time::Instant::now();
     let evidence =
-        draft_evidence::gather_within(store, reasoner, &seed, owner_request, wiki_root, budget)
-            .await;
+        draft_evidence::gather_within_with_calendar(
+            store, reasoner, &seed, owner_request, wiki_root, calendar, budget,
+        )
+        .await;
     Ok(PreparedDraftContext {
         enabled: true,
         seed,
@@ -360,6 +368,7 @@ async fn gather_unsaved(
             recovery_ms: ms(recovery_at),
         },
         linked_pages: String::new(),
+        link_images: Vec::new(),
     })
 }
 
@@ -614,6 +623,28 @@ fn ms(since: std::time::Instant) -> u64 {
     since.elapsed().as_micros().div_ceil(1_000) as u64
 }
 
+/// Revision with the switches read from the environment and, when the owner
+/// has one connected, their calendar as an evidence source (#2626). See
+/// [`redraft_with`].
+#[allow(clippy::too_many_arguments)]
+pub async fn redraft_with_calendar(
+    calendar: Option<&dyn CalendarLookup>,
+    store: &Store,
+    reasoner: &dyn Reasoner,
+    email: &Email,
+    action_id: &str,
+    previous: &str,
+    feedback: &str,
+    wiki_root: Option<&Path>,
+    system_prompt: &str,
+) -> anyhow::Result<String> {
+    recording_model(store, action_id, crate::cli_gate::run_interactive(revise_inner(
+        &RevisionConfig::from_env(), calendar,
+        store, reasoner, email, action_id, previous, feedback, wiki_root, system_prompt,
+    )))
+    .await
+}
+
 /// Revision with the switches read from the environment. See [`redraft_with`].
 #[allow(clippy::too_many_arguments)]
 pub async fn redraft(
@@ -659,15 +690,31 @@ pub async fn redraft_with(
 ) -> anyhow::Result<String> {
     // The owner is waiting on this card: every CLI call it makes may use the
     // gate's interactive reserve instead of queueing behind background work.
-    crate::cli_gate::run_interactive(revise_inner(
-        config, store, reasoner, email, action_id, previous, feedback, wiki_root, system_prompt,
-    ))
+    recording_model(store, action_id, crate::cli_gate::run_interactive(revise_inner(
+        config, None, store, reasoner, email, action_id, previous, feedback, wiki_root, system_prompt,
+    )))
     .await
+}
+
+/// #667 — keep the model that wrote the revision for the surface that records
+/// it. The last call of a revision is always the one that wrote the draft.
+async fn recording_model(
+    store: &Store,
+    action_id: &str,
+    revision: impl std::future::Future<Output = anyhow::Result<String>>,
+) -> anyhow::Result<String> {
+    let (draft, model) = crate::serving::observe(revision).await;
+    let model = model.filter(|_| draft.is_ok());
+    if let Err(error) = store.note_revision_model(action_id, model.as_deref()) {
+        tracing::warn!(action_id, "could not record the revision's model: {error}");
+    }
+    draft
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn revise_inner(
     config: &RevisionConfig,
+    calendar: Option<&dyn CalendarLookup>,
     store: &Store,
     reasoner: &dyn Reasoner,
     email: &Email,
@@ -690,6 +737,7 @@ async fn revise_inner(
     );
     if !config.edit_first {
         let (draft, evidence_ms, redraft_ms) = full_redraft(
+            calendar,
             store,
             reasoner,
             email,
@@ -820,7 +868,8 @@ async fn revise_inner(
             Ok(guard_unsourced_revision(
                 draft,
                 &revision_source_texts(
-                    previous,
+                    // What the owner typed is a source too.
+                    &format!("{previous}\n{feedback}"),
                     email,
                     &seed,
                     &empty_evidence(),
@@ -858,6 +907,7 @@ async fn revise_inner(
             let request = json!({"operation":"revise","previous_draft":previous,"prior_owner_instructions":prior_feedback,"latest_owner_instruction":feedback,"needed_information":need}).to_string();
             let (draft, evidence_ms, redraft_ms, mode) = needs_context_redraft(
                 config,
+                calendar,
                 store,
                 reasoner,
                 email,
@@ -888,6 +938,7 @@ async fn revise_inner(
         }
         None => {
             let (draft, evidence_ms, redraft_ms) = full_redraft(
+                calendar,
                 store,
                 reasoner,
                 email,
@@ -1097,6 +1148,7 @@ fn merge(record: &mut Value, extra: Value) {
 #[allow(clippy::too_many_arguments)]
 async fn needs_context_redraft(
     config: &RevisionConfig,
+    calendar: Option<&dyn CalendarLookup>,
     store: &Store,
     reasoner: &dyn Reasoner,
     email: &Email,
@@ -1113,6 +1165,7 @@ async fn needs_context_redraft(
 ) -> anyhow::Result<(String, u64, u64, &'static str)> {
     let evidence_at = std::time::Instant::now();
     let mut context = gather_unsaved(
+        calendar,
         store,
         reasoner,
         email,
@@ -1185,6 +1238,7 @@ async fn needs_context_redraft(
 /// The pre-#2012 path: a full evidence check, then the redraft.
 #[allow(clippy::too_many_arguments)]
 async fn full_redraft(
+    calendar: Option<&dyn CalendarLookup>,
     store: &Store,
     reasoner: &dyn Reasoner,
     email: &Email,
@@ -1203,7 +1257,7 @@ async fn full_redraft(
     let request=json!({"operation":"revise","previous_draft":previous,"prior_owner_instructions":prior_feedback,"latest_owner_instruction":feedback}).to_string();
     let evidence_at = std::time::Instant::now();
     let mut context =
-        gather_unsaved(store, reasoner, email, &request, wiki_root, true, budget).await?;
+        gather_unsaved(calendar, store, reasoner, email, &request, wiki_root, true, budget).await?;
     let evidence_ms = ms(evidence_at);
     let prompt = format!(
         "{base}{}\n\n{}",
@@ -1238,7 +1292,8 @@ async fn full_redraft(
             guard_unsourced_revision(
                 context.guard_draft(raw.trim()),
                 &revision_source_texts(
-                    previous,
+                    // What the owner typed is a source too.
+                    &format!("{previous}\n{feedback}"),
                     email,
                     &context.seed,
                     &context.evidence,

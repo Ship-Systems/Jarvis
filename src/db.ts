@@ -1,3 +1,4 @@
+import { parsePushKinds, type PushKind } from "./web/inboxPush";
 import Database from "better-sqlite3";
 import crypto from "crypto";
 import path from "path";
@@ -668,9 +669,11 @@ export function toggleSender(id: string): void {
 export interface PushSubscription {
   endpoint: string;
   keys: { p256dh: string; auth: string };
+  /** What this device asked to be told about (#2879); absent means everything. */
+  kinds?: PushKind[];
 }
 
-export function addPushSubscription(sub: PushSubscription): void {
+function ensurePushTable(): void {
   getDb()
     .prepare(
       "CREATE TABLE IF NOT EXISTS pwa_subscriptions (" +
@@ -678,6 +681,13 @@ export function addPushSubscription(sub: PushSubscription): void {
         "p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at_ms INTEGER NOT NULL)"
     )
     .run();
+  const columns = getDb().pragma("table_info(pwa_subscriptions)") as { name: string }[];
+  if (!columns.some((c) => c.name === "kinds")) getDb().exec("ALTER TABLE pwa_subscriptions ADD COLUMN kinds TEXT");
+}
+
+export function addPushSubscription(sub: PushSubscription): void {
+  ensurePushTable();
+  // Subscribing again keeps the device's choice of kinds.
   getDb()
     .prepare(
       "INSERT INTO pwa_subscriptions (id, endpoint, p256dh, auth, created_at_ms) " +
@@ -693,16 +703,23 @@ export function addPushSubscription(sub: PushSubscription): void {
     );
 }
 
+/** Records a device's choice; false when the device is not subscribed. */
+export function setPushKinds(endpoint: string, kinds: readonly PushKind[]): boolean {
+  ensurePushTable();
+  return getDb().prepare("UPDATE pwa_subscriptions SET kinds = ? WHERE endpoint = ?").run(JSON.stringify(kinds), endpoint).changes > 0;
+}
+
 export function listPushSubscriptions(): PushSubscription[] {
   try {
+    ensurePushTable();
     return (
       getDb()
-        .prepare("SELECT endpoint, p256dh, auth FROM pwa_subscriptions")
-        .all() as { endpoint: string; p256dh: string; auth: string }[]
-    ).map((r) => ({
-      endpoint: r.endpoint,
-      keys: { p256dh: r.p256dh, auth: r.auth },
-    }));
+        .prepare("SELECT endpoint, p256dh, auth, kinds FROM pwa_subscriptions")
+        .all() as { endpoint: string; p256dh: string; auth: string; kinds: string | null }[]
+    ).map((r) => {
+      const kinds = r.kinds === null ? null : parsePushKinds(JSON.parse(r.kinds));
+      return { endpoint: r.endpoint, keys: { p256dh: r.p256dh, auth: r.auth }, ...(kinds ? { kinds } : {}) };
+    });
   } catch {
     return [];
   }
@@ -1289,7 +1306,7 @@ export function listProactiveSignals(limit = 100): ProactiveSignalRow[] {
   return getDb()
     .prepare(
       `SELECT * FROM proactive_signals
-        WHERE status != 'dismissed'
+        WHERE status NOT IN ('dismissed', 'expired')
           AND (snooze_until_ms IS NULL OR snooze_until_ms <= ?)
         ORDER BY
           CASE urgency WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
@@ -1304,7 +1321,7 @@ export function listProactiveSignalsForPerson(slug: string): ProactiveSignalRow[
   ensureProactiveTables();
   return getDb()
     .prepare(
-      `SELECT * FROM proactive_signals WHERE person_slug = ?
+      `SELECT * FROM proactive_signals WHERE person_slug = ? AND status != 'expired'
         ORDER BY created_at_ms DESC LIMIT 100`
     )
     .all(slug) as ProactiveSignalRow[];

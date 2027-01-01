@@ -16,6 +16,7 @@ const FENCE_CLOSE = /^```\s*$/;
 const UNORDERED_ITEM = /^\s*[-*+]\s+(.*)$/;
 const ORDERED_ITEM = /^\s*\d+[.)]\s+(.*)$/;
 const SAFE_URL = /^https?:\/\/\S+$/i;
+const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 // `#` to `####`; rendered two levels down (h3 to h6) so they stay small in a bubble.
 const HEADING = /^(#{1,4})\s+(.+?)(?:\s+#+)?\s*$/;
 const TABLE_DELIMITER_CELL = /^:?-{3,}:?$/;
@@ -35,6 +36,9 @@ export interface RenderOptions {
   /** Link for the n-th `ATTACH:` line (0-based, in `attachmentPaths` order). Without
    *  it the line renders as a pointer to Discord. */
   attachmentHref?: (n: number) => string;
+  /** Resolves a relative link target to an address on this site, or null to show
+   *  only the link's text. Without it relative links stay as written. */
+  pageHref?: (target: string) => string | null;
 }
 
 /** The `ATTACH:` paths of an answer in link order, skipping fenced code exactly as
@@ -61,17 +65,18 @@ function fileName(rawPath: string): string {
 export function renderMarkdown(text: string, opts: RenderOptions = {}): string {
   const lines = escapeHtml(normalize(text)).split('\n');
   const paths = opts.attachmentHref ? attachmentPaths(text) : [];
+  const inline = (escaped: string) => renderInline(escaped, opts.pageHref);
   let attachment = 0;
   const blocks: string[] = [];
   let paragraph: string[] = [];
   let list: { tag: 'ul' | 'ol'; items: string[] } | null = null;
 
   const flushParagraph = () => {
-    if (paragraph.length) blocks.push(`<p>${paragraph.map(renderInline).join('<br>')}</p>`);
+    if (paragraph.length) blocks.push(`<p>${paragraph.map(inline).join('<br>')}</p>`);
     paragraph = [];
   };
   const flushList = () => {
-    if (list) blocks.push(`<${list.tag}>${list.items.map((i) => `<li>${renderInline(i)}</li>`).join('')}</${list.tag}>`);
+    if (list) blocks.push(`<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join('')}</${list.tag}>`);
     list = null;
   };
   const flush = () => {
@@ -110,7 +115,7 @@ export function renderMarkdown(text: string, opts: RenderOptions = {}): string {
     if (heading) {
       flush();
       const tag = `h${heading[1].length + 2}`;
-      blocks.push(`<${tag}>${renderInline(heading[2])}</${tag}>`);
+      blocks.push(`<${tag}>${inline(heading[2])}</${tag}>`);
       continue;
     }
     const header = line.includes('|') && i + 1 < lines.length ? tableCells(line) : null;
@@ -120,7 +125,7 @@ export function renderMarkdown(text: string, opts: RenderOptions = {}): string {
       const rows: string[][] = [];
       for (i += 2; i < lines.length && lines[i].trim() && lines[i].includes('|'); i++) rows.push(tableCells(lines[i]));
       i--;
-      blocks.push(renderTable(header, align, rows));
+      blocks.push(renderTable(header, align, rows, inline));
       continue;
     }
     const unordered = UNORDERED_ITEM.exec(line);
@@ -156,9 +161,9 @@ function tableAlignment(line: string, columns: number): string[] | null {
 }
 
 /** A table in a horizontally scrolling box; rows are padded or cut to the header's width. */
-function renderTable(header: string[], align: string[], rows: string[][]): string {
+function renderTable(header: string[], align: string[], rows: string[][], inline: (escaped: string) => string): string {
   const row = (cells: string[], tag: 'th' | 'td') =>
-    `<tr>${align.map((a, n) => `<${tag}${a}>${renderInline(cells[n] ?? '')}</${tag}>`).join('')}</tr>`;
+    `<tr>${align.map((a, n) => `<${tag}${a}>${inline(cells[n] ?? '')}</${tag}>`).join('')}</tr>`;
   return `<div class="j-table"><table><thead>${row(header, 'th')}</thead><tbody>${rows.map((r) => row(r, 'td')).join('')}</tbody></table></div>`;
 }
 
@@ -167,17 +172,18 @@ function normalize(text: string): string {
 }
 
 /** Inline markup over already-escaped text: code spans, http(s) links, bold, italic. */
-function renderInline(escaped: string): string {
+function renderInline(escaped: string, pageHref?: (target: string) => string | null): string {
   const tokens: string[] = [];
   const hold = (html: string) => `${MARK}${tokens.push(html) - 1}${MARK}`;
   let html = emphasis(
     escaped
       .replace(/`([^`]+)`/g, (_m, code: string) => hold(`<code>${code}</code>`))
-      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label: string, url: string) =>
-        SAFE_URL.test(url)
-          ? hold(`<a href="${url}" rel="noopener noreferrer" target="_blank">${emphasis(label)}</a>`)
-          : match,
-      )
+      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label: string, url: string) => {
+        if (SAFE_URL.test(url)) return hold(`<a href="${url}" rel="noopener noreferrer" target="_blank">${emphasis(label)}</a>`);
+        if (!pageHref || HAS_SCHEME.test(url)) return match;
+        const href = pageHref(url);
+        return href === null ? emphasis(label) : hold(`<a href="${escapeHtml(href)}">${emphasis(label)}</a>`);
+      })
       // A bare http(s) URL is a link too. Escaped text holds `&lt;`/`&gt;`/`&quot;`/
       // `&#39;` where markup was, so the URL stops at the first of those; trailing
       // sentence punctuation (and an unmatched `)`) is left outside the link.

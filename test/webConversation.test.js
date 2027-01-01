@@ -93,6 +93,9 @@ test("each approval card offers Show conversation, loaded on first open and kept
   assert.match(card, /<summary>Show conversation<\/summary>/);
   assert.match(card, /hx-get="\/web\/approvals\/a-1\/conversation"/);
   assert.match(card, /hx-trigger="toggle from:closest details once"/);
+  // The card's form targets the whole rail, and hx-target is inherited: without
+  // its own, opening a conversation replaced every card with it.
+  assert.match(card, /<div class="j-conv-log"[^>]*hx-target="this"/);
 });
 
 test("the conversation renders oldest first with the trigger marked, escaped, with its source link", async (t) => {
@@ -149,4 +152,84 @@ test("an Instagram conversation names the network and shows handles, not interna
   const { html } = await get("/web/approvals/a-1/conversation");
   assert.ok(!html.includes("socialapi:"), html);
   assert.match(html, /juliemauskop/);
+});
+
+// --- #3107: scheduled cards, and a link that opens one card ---
+
+function schedule(t, id = "a-2") {
+  const db = getDb();
+  const now = Date.now();
+  db.prepare(`INSERT INTO actions(id,messageId,fromEmail,recipientEmail,subject,draftBody,status,createdAt,updatedAt,scheduledAtMs)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(id, "m1", "Riley <riley@example.com>", "riley@vendor.example", "Re: Later", "Talk Friday.", "scheduled", now, now, now + 3_600_000);
+  t.after(() => db.prepare("DELETE FROM actions WHERE id = ?").run(id));
+}
+
+test("scheduled cards offer Show conversation too", async (t) => {
+  schedule(t);
+  const get = await startApp(t);
+  const { html } = await get("/web/approvals");
+  const start = html.indexOf('data-action-id="a-2"');
+  assert.ok(start > 0, "scheduled card is listed");
+  const card = html.slice(start, html.indexOf("</form>", start));
+  assert.match(card, /<details class="j-conv" id="conv-a-2" hx-preserve/);
+  assert.match(card, /hx-get="\/web\/approvals\/a-2\/conversation"/);
+});
+
+test("a link to one card hands it to the page; an unknown view is ignored", async (t) => {
+  schedule(t);
+  const get = await startApp(t);
+  for (const id of ["a-1", "a-2"]) {
+    const { html } = await get(`/?pane=approvals&action=${id}&view=conversation`);
+    assert.match(html, new RegExp(`<body [^>]*data-pane="approvals"[^>]*data-open-action="${id}"[^>]*data-open-view="conversation"`), id);
+    assert.doesNotMatch(html, /Already handled/);
+  }
+  assert.match((await get("/?pane=approvals&action=a-1&view=x")).html, /data-open-action="a-1" data-open-view=""/);
+  assert.match((await get("/?action=a-1")).html, /data-pane="approvals"/, "the action alone picks the pane");
+  assert.doesNotMatch((await get("/?pane=approvals")).html, /data-open-action/);
+});
+
+test("a resolved or unknown id says Already handled", async (t) => {
+  const db = getDb();
+  schedule(t, "a-sent");
+  db.prepare("UPDATE actions SET status = 'sent', scheduledAtMs = NULL WHERE id = 'a-sent'").run();
+  const get = await startApp(t);
+  for (const id of ["a-sent", "nope", '"><img src=x>']) {
+    const { html } = await get(`/?pane=approvals&action=${encodeURIComponent(id)}&view=conversation`);
+    const box = html.slice(html.indexOf('id="approval-outcomes"'), html.indexOf('id="approvals"'));
+    assert.match(box, /Already handled/, id);
+    assert.doesNotMatch(html, /data-open-action|<img src=x>/, id);
+  }
+});
+
+test("the page opens the linked card, with its conversation only when asked, once", () => {
+  const { loadWebJs, makeElement } = require("./helpers/webDom");
+  for (const [view, open] of [["conversation", true], ["", false]]) {
+    const convo = makeElement("conv-a-1", { tagName: "DETAILS" });
+    const card = makeElement("card");
+    let scrolled = 0;
+    card.scrollIntoView = () => scrolled++;
+    card.querySelector = (sel) => (sel === "details.j-conv" ? convo : null);
+    const replaced = [];
+    const page = loadWebJs({
+      setup: ({ body }) => { body.dataset.pane = "approvals"; body.dataset.openAction = "a-1"; body.dataset.openView = view; },
+      query: { '.j-card[data-action-id="a-1"]': card },
+      window: { CSS: { escape: (s) => s }, history: { replaceState: (_s, _t, url) => replaced.push(url) } },
+    });
+    assert.equal(scrolled, 1, "shown at once");
+    assert.equal(convo.open, false, "the event stream refreshes the rail right after load");
+    page.fire("htmx:afterSettle", { elt: { id: "threads" }, target: { id: "threads" } });
+    assert.equal(convo.open, false);
+    // The rail's first refresh, or a timer when the stream never opens.
+    if (view) page.fire("htmx:afterSettle", { elt: { id: "approvals" }, target: { id: "approvals" } });
+    else page.timers.filter((x) => x.ms === 2000).forEach((x) => x.fn());
+    assert.equal(scrolled, 2);
+    page.timers.filter((x) => x.ms === 2000).forEach((x) => x.fn());
+    page.fire("htmx:afterSettle", { elt: { id: "approvals" }, target: { id: "approvals" } });
+    assert.equal(scrolled, 2, "only once");
+    assert.equal(convo.open, open, `view=${view}`);
+    assert.ok(card.classList.contains("is-focus"));
+    // A reload after the card is handled must not come back to it.
+    assert.deepEqual(replaced, ["/?pane=approvals"]);
+  }
 });

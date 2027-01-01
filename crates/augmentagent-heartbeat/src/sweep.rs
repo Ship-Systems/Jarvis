@@ -39,6 +39,10 @@ pub const AUTOMATED_SCAN: i64 = 800;
 pub const AUTOMATED_LIMIT: usize = 60;
 /// Persisted promises read per sweep.
 pub const PROMISE_LIMIT: i64 = 60;
+/// Unanswered invitations offered to the model per sweep.
+pub const INVITATION_LIMIT: i64 = 10;
+/// Only meetings starting this soon are worth asking about.
+pub const INVITATION_AHEAD_MS: i64 = 14 * DAY_MS;
 /// A sender address with this many mails in [`BULK_WINDOW_MS`] is a bulk
 /// sender (newsletter, digest, notification stream).
 pub const BULK_ADDRESS_MIN: usize = 6;
@@ -107,6 +111,8 @@ pub enum Source {
     RelationshipGap,
     /// An explicit owner commitment whose due date passed.
     Promise,
+    /// A calendar invitation the owner has not answered.
+    Invitation,
 }
 
 impl Source {
@@ -117,6 +123,7 @@ impl Source {
             Source::Automated => "automated",
             Source::RelationshipGap => "relationship-gap",
             Source::Promise => "promise",
+            Source::Invitation => "invitation",
         }
     }
 }
@@ -377,7 +384,7 @@ pub fn automated(store: &Store, w: Window) -> Vec<Candidate> {
     out
 }
 
-/// Source 3: explicit owner commitments persisted during owner-message ingest.
+/// Source 3: explicit owner commitments recorded by [`crate::promises`].
 /// A promise needs two days of grace after its due time and is only read from
 /// the bounded unresolved index; the sweep never inspects sent-message bodies.
 pub fn promises(store: &Store, w: Window) -> Vec<Candidate> {
@@ -406,6 +413,50 @@ pub fn promises(store: &Store, w: Window) -> Vec<Candidate> {
                         who: "You".into(),
                         title: "Overdue promise".into(),
                         snippet: snippet(&r.get::<_, String>(1)?),
+                    })
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default()
+}
+
+/// Source 4: invitations known for at least two days, to a meeting in the next
+/// two weeks. The calendar poller drops an invitation once it is answered.
+pub fn invitations(store: &Store, w: Window) -> Vec<Candidate> {
+    let sql = format!(
+        "SELECT account, invite_id, organizer, summary, start_ms, first_seen_ms \
+         FROM calendar_invitations i \
+         WHERE i.start_ms > ?1 AND i.start_ms <= ?2 AND i.first_seen_ms <= ?3 AND {blocked} \
+         ORDER BY i.start_ms LIMIT ?4",
+        blocked = not_blocked("'invite:' || i.account || ':' || i.invite_id", 1),
+    );
+    store
+        .with_conn(|c| {
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![
+                    w.now_ms,
+                    w.now_ms + INVITATION_AHEAD_MS,
+                    w.newest_ms(),
+                    INVITATION_LIMIT
+                ],
+                |r| {
+                    let starts = chrono::DateTime::from_timestamp_millis(r.get(4)?)
+                        .map(|t| t.format("%a %b %-d %H:%M UTC").to_string())
+                        .unwrap_or_default();
+                    Ok(Candidate {
+                        key: format!(
+                            "invite:{}:{}",
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?
+                        ),
+                        source: Source::Invitation,
+                        at_ms: r.get(5)?,
+                        channel: "calendar".into(),
+                        who: r.get(2)?,
+                        title: "Invitation not answered".into(),
+                        snippet: snippet(&format!("{} on {starts}", r.get::<_, String>(3)?)),
                     })
                 },
             )?;
@@ -503,6 +554,39 @@ mod tests {
         assert_eq!(item_ref("automated:m1"), item_ref("automated:m1"));
         assert_eq!(item_ref("automated:m1").len(), 6);
         assert_ne!(item_ref("automated:m1"), item_ref("automated:m2"));
+    }
+
+    #[test]
+    fn an_invitation_is_offered_after_two_days_for_a_meeting_within_two_weeks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.db")).unwrap();
+        let now = 100 * DAY_MS;
+        store.with_conn(|c| {
+            for (id, start, seen) in [
+                ("due", now + 5 * DAY_MS, now - 2 * DAY_MS),
+                ("sooner", now + DAY_MS, now - 3 * DAY_MS),
+                ("new", now + 5 * DAY_MS, now - DAY_MS),
+                ("far", now + 15 * DAY_MS, now - 3 * DAY_MS),
+                ("started", now - 1, now - 3 * DAY_MS),
+                ("offered", now + DAY_MS, now - 3 * DAY_MS),
+            ] {
+                c.execute("INSERT INTO calendar_invitations VALUES ('acc',?1,'Planning','host@example.test',?2,?3)", params![id, start, seen])?;
+            }
+            c.execute_batch("INSERT INTO heartbeat_items (item_key, ref, source, state, first_seen_ms, updated_ms) \
+                VALUES ('invite:acc:offered', 'x', 'invitation', 'offered', 1, 1);")
+        }).unwrap();
+        let found = invitations(&store, Window { now_ms: now });
+        let keys: Vec<_> = found.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["invite:acc:sooner", "invite:acc:due"]);
+        assert_eq!(
+            (found[0].source, found[0].who.as_str()),
+            (Source::Invitation, "host@example.test")
+        );
+        assert!(
+            found[0].snippet.starts_with("Planning on "),
+            "{}",
+            found[0].snippet
+        );
     }
 
     #[test]

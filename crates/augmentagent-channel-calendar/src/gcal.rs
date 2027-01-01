@@ -110,6 +110,9 @@ pub enum CalendarError {
     Http(#[from] reqwest::Error),
     #[error("composio: {message}")]
     Composio { message: String },
+    /// This account is connected through Composio, but no key is configured.
+    #[error("COMPOSIO_API_KEY is not set, and this account is connected through Composio")]
+    MissingComposioKey,
     /// A direct Google Calendar API failure (Google-connected mailbox).
     #[error("google: {message}")]
     Google { message: String },
@@ -119,7 +122,7 @@ pub enum CalendarError {
     /// `calendar.readonly` on top of the existing Google connection. Phase 1
     /// surfaces this once per account and skips the account; Phase 2 (#400)
     /// will wire the dashboard re-consent banner.
-    #[error("forbidden: calendar scope likely missing — re-consent required ({message})")]
+    #[error("forbidden: no calendar access — reconnect this account to grant it ({message})")]
     Forbidden { message: String },
     #[error("decode: {0}")]
     Decode(String),
@@ -244,7 +247,8 @@ pub async fn ensure_organizer_accepted(
 pub struct ComposioCalendarClient {
     http: reqwest::Client,
     base_url: String,
-    api_key: String,
+    /// `None` on a Google-only setup: accounts on Composio then fail alone.
+    api_key: Option<String>,
     /// entity → active googlecalendar connected-account id, for proxy calls.
     connected_accounts: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Direct Google client for `google:<email>` accounts, built on first use.
@@ -253,6 +257,17 @@ pub struct ComposioCalendarClient {
 
 impl ComposioCalendarClient {
     pub fn new(api_key: String) -> Self {
+        Self::with_key(Some(api_key))
+    }
+
+    /// A client for a setup that may have no Composio key (#3652). Accounts
+    /// connected through Google directly work without one; a call for any
+    /// other account returns [`CalendarError::MissingComposioKey`].
+    pub fn with_optional_key(api_key: Option<String>) -> Self {
+        Self::with_key(api_key.filter(|k| !k.trim().is_empty()))
+    }
+
+    fn with_key(api_key: Option<String>) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
@@ -263,6 +278,10 @@ impl ComposioCalendarClient {
             connected_accounts: Default::default(),
             google: Default::default(),
         }
+    }
+
+    fn key(&self) -> Result<&str, CalendarError> {
+        self.api_key.as_deref().ok_or(CalendarError::MissingComposioKey)
     }
 
     pub fn with_base_url(mut self, base_url: String) -> Self {
@@ -303,6 +322,7 @@ impl ComposioCalendarClient {
         entity_id: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, CalendarError> {
+        let key = self.key()?;
         let url = format!("{}/api/v3/tools/execute/{}", self.base_url, action);
         let body = serde_json::json!({
             "user_id": entity_id,
@@ -319,7 +339,7 @@ impl ComposioCalendarClient {
             let resp_result = self
                 .http
                 .post(&url)
-                .header("x-api-key", &self.api_key)
+                .header("x-api-key", key)
                 .json(&body)
                 .send()
                 .await;
@@ -390,7 +410,7 @@ impl ComposioCalendarClient {
         let resp = self
             .http
             .get(format!("{}/api/v3/connected_accounts", self.base_url))
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", self.key()?)
             .query(&[
                 ("user_ids", entity_id),
                 ("toolkit_slugs", "googlecalendar"),
@@ -468,7 +488,7 @@ impl ComposioCalendarClient {
         let resp = self
             .http
             .post(format!("{}/api/v3/tools/execute/proxy", self.base_url))
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", self.key()?)
             .json(&req)
             .send()
             .await?;

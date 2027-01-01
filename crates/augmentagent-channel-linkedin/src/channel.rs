@@ -21,6 +21,8 @@ use augmentagent_channel_core::code_mode::{
     self, handle_code_mode_failure, manifest_v1, report_classic_fallback, DefaultDispatcher,
     DraftOutcome, FailureCtx, FailureStage, GhCliIssueRunner, GhIssueRunner, MessageContext,
 };
+use augmentagent_channel_core::dm_alert;
+use augmentagent_channel_email::dm_assessment;
 use augmentagent_channel_core::decision::{parse as parse_decision, DecisionKind};
 use augmentagent_channel_core::ingest::{spawn_ingest, IngestTrigger};
 use augmentagent_channel_core::prompt::{
@@ -278,10 +280,16 @@ impl<L: LinkedInApi, R: Reasoner + 'static> LinkedInChannel<L, R> {
             Some(claim)
         } else {None};
 
+        // Both paths have already dropped group threads and the owner's own
+        // messages. Existing contacts are told from the stored thread.
+        let wiki = self.config.wiki_root.as_deref();
+        dm_alert::evaluate_stored(&self.store, &email, "linkedin", "https://www.linkedin.com/messaging/", wiki);
+
         // --- TRIAGE (Opus with optional wiki read) ---
         let triage_opts = triage_opts(self.config.wiki_root.clone());
         let thread_context=crate::archive_live::context(&self.store,&email.message_id)?;
-        let triage_prompt = format!("{}\n\n{}",triage_user_message(&email, "", ""),thread_context);
+        let triage_prompt = format!("{}{}\n\n{}",triage_user_message(&email, "", ""),
+            dm_assessment::prompt_context(&self.store, &email, wiki),thread_context);
         let raw = self.reasoner.call(&triage_opts, &triage_prompt).await?;
         let decision = match parse_decision(&raw) {
             Ok(d) => d,
@@ -299,6 +307,7 @@ impl<L: LinkedInApi, R: Reasoner + 'static> LinkedInChannel<L, R> {
                 return Err(e.into());
             }
         };
+        dm_assessment::assess(&self.store, &email, &raw, wiki);
 
         match decision.decision {
             DecisionKind::Skip => {
@@ -1710,5 +1719,57 @@ mod tests {
         }
         println!("linkedin_register_owner_override_suppressed");
         println!("linkedin_register_matching_or_insufficient_suppressed");
+    }
+
+    // ---- #2406/#2423 owner alerts -----------------------------------------
+
+    /// Skips the message while claiming one supported urgent request.
+    const URGENT: &str = r#"{"decision":"skip","reason":"r","alert":{"action":"Send the signed lease",
+        "reason":"The office is closing","urgency":"high","request_evidence":"Can you send me the signed lease?",
+        "consequence_evidence":"The office closes for good tonight"}}"#;
+    const URGENT_TEXT: &str = "Can you send me the signed lease? The office closes for good tonight.";
+
+    fn owner_alerts(store: &Store) -> i64 {
+        store.with_conn(|c| c.query_row("SELECT COUNT(*) FROM owner_alerts", [], |r| r.get(0))).unwrap()
+    }
+
+    /// One test, because the policy is read from the environment.
+    #[tokio::test]
+    async fn new_and_urgent_dms_alert_once_and_an_unset_policy_never_does() {
+        use augmentagent_channel_core::dm_alert::POLICY_ENV;
+        let (store, _f) = tmp_store();
+        disable_gh_for_tests();
+        let poll = |dms: Vec<Dm>, replies: Vec<&'static str>| LinkedInChannel::new(
+            store.clone(), Arc::new(StubApi { dms }), Arc::new(ScriptedReasoner::new(replies)),
+            Arc::new(RecordingBroker::default()), "urn:li:fsd_profile:ME".into(),
+            LinkedInChannelConfig { dry_run: false, skill_dir: PathBuf::from("/tmp/nonexistent-skill"), ..Default::default() },
+        );
+        let dm = |id: &str, thread: &str, minute: i64| {
+            let mut dm = sample_dm(id);
+            dm.conversation_urn = thread.into();
+            dm.delivered_at_ms += minute * 60_000;
+            dm.text = URGENT_TEXT.into();
+            dm
+        };
+        const SKIP: &str = r#"{"decision":"skip","reason":"r"}"#;
+
+        std::env::remove_var(POLICY_ENV);
+        assert_eq!(poll(vec![dm("a1", "a", 0)], vec![URGENT]).poll_once().await.unwrap().skipped, 1);
+        assert_eq!(owner_alerts(&store), 0, "no policy, no alert");
+
+        std::env::set_var(POLICY_ENV, "linkedin=first-contact");
+        poll(vec![dm("a2", "a", 1)], vec![SKIP]).poll_once().await.unwrap();
+        assert_eq!(owner_alerts(&store), 0, "an existing thread is not a first contact");
+        for _ in 0..2 {
+            poll(vec![dm("b1", "b", 2), dm("b2", "b", 3)], vec![SKIP, SKIP]).poll_once().await.unwrap();
+        }
+        assert_eq!(owner_alerts(&store), 1, "one alert for two messages, and none on the next poll");
+        let mut mine = dm("c1", "c", 4);
+        mine.sender_urn = MemberUrn("urn:li:fsd_profile:ME".into());
+        poll(vec![mine], vec![]).poll_once().await.unwrap();
+        assert_eq!(owner_alerts(&store), 1, "the owner's own message is not a contact");
+        poll(vec![dm("a3", "a", 5)], vec![URGENT]).poll_once().await.unwrap();
+        assert_eq!(owner_alerts(&store), 2, "an urgent request from a known contact");
+        std::env::remove_var(POLICY_ENV);
     }
 }

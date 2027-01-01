@@ -20,6 +20,8 @@ use augmentagent_channel_core::code_mode::{
     self, handle_code_mode_failure, manifest_v1, report_classic_fallback, DefaultDispatcher,
     DraftOutcome, FailureCtx, FailureStage, GhCliIssueRunner, GhIssueRunner, MessageContext,
 };
+use augmentagent_channel_core::dm_alert;
+use augmentagent_channel_email::dm_assessment;
 use augmentagent_channel_core::decision::{parse as parse_decision, DecisionKind};
 use augmentagent_channel_core::ingest::{spawn_ingest, IngestTrigger};
 use augmentagent_channel_core::prompt::{
@@ -470,8 +472,18 @@ impl<R: Reasoner + 'static> SlackChannel<R> {
     ) -> anyhow::Result<()> {
         let wiki_hint = self.wiki_hint_for_sender(&email);
 
+        // Slack names 1:1 conversations D…; channels and group DMs differ.
+        let channel = email.thread_id.clone().unwrap_or_default();
+        let one_to_one = channel.starts_with('D');
+        let wiki = self.config.wiki_root.as_deref();
         let triage = triage_opts(self.config.wiki_root.clone());
-        let triage_prompt = triage_user_message(&email, &wiki_hint, "");
+        let mut triage_prompt = triage_user_message(&email, &wiki_hint, "");
+        if one_to_one {
+            let team = email.account_entity_id.as_deref().and_then(|a| a.rsplit(':').next()).unwrap_or_default();
+            let url = format!("https://app.slack.com/client/{team}/{channel}");
+            dm_alert::evaluate_stored(&self.store, &email, PLATFORM, &url, wiki);
+            triage_prompt.push_str(&dm_assessment::prompt_context(&self.store, &email, wiki));
+        }
         let raw = self.reasoner.call(&triage, &triage_prompt).await?;
         let decision = match parse_decision(&raw) {
             Ok(d) => d,
@@ -489,6 +501,9 @@ impl<R: Reasoner + 'static> SlackChannel<R> {
                 return Err(e.into());
             }
         };
+        if one_to_one {
+            dm_assessment::assess(&self.store, &email, &raw, wiki);
+        }
 
         match decision.decision {
             DecisionKind::Skip => {
@@ -1654,5 +1669,48 @@ mod tests {
         assert_eq!(notices.len(), 1, "exactly one Discord notice should fire");
         assert!(notices[0].1.contains("#202"));
         assert!(notices[0].1.contains("classic"));
+    }
+
+    // ---- #2406/#2423 owner alerts -----------------------------------------
+
+    /// Skips the message while claiming one supported urgent request.
+    const URGENT: &str = r#"{"decision":"skip","reason":"r","alert":{"action":"Send the signed lease",
+        "reason":"The office is closing","urgency":"high","request_evidence":"Can you send me the signed lease?",
+        "consequence_evidence":"The office closes for good tonight"}}"#;
+    const URGENT_TEXT: &str = "Can you send me the signed lease? The office closes for good tonight.";
+
+    fn owner_alerts(store: &Store) -> i64 {
+        store.with_conn(|c| c.query_row("SELECT COUNT(*) FROM owner_alerts", [], |r| r.get(0))).unwrap()
+    }
+
+    /// One test, because the policy is read from the environment.
+    #[tokio::test]
+    async fn new_and_urgent_dms_alert_and_channels_or_an_unset_policy_never_do() {
+        use augmentagent_channel_core::dm_alert::POLICY_ENV;
+        let (store, _f) = tmp_store();
+        const SKIP: &str = r#"{"decision":"skip","reason":"r"}"#;
+        let receive = |ts: &'static str, channel_id: &'static str, reply: &'static str| {
+            let store = store.clone();
+            async move {
+                let ch = build_channel(store.clone(), Arc::new(ScriptedReasoner::new([reply])), Arc::new(CountingBroker::default()));
+                let sub = ChannelSubscription { channel_id: channel_id.into(), ..sub_with_mode(SubscriptionMode::Priority) };
+                let email = message_to_email(&sample_msg(ts, URGENT_TEXT), &sub, "me");
+                store.upsert_email(&email).unwrap();
+                let mut out = PollOutcome::default();
+                ch.handle_priority(email, &mut out).await.unwrap();
+                assert_eq!(out.priority_skipped, 1, "triage is unchanged");
+                owner_alerts(&store)
+            }
+        };
+        std::env::remove_var(POLICY_ENV);
+        assert_eq!(receive("1700000000.000100", "D1", URGENT).await, 0, "no policy, no alert");
+        std::env::set_var(POLICY_ENV, "slack=first-contact");
+        assert_eq!(receive("1700000060.000100", "D1", SKIP).await, 0, "an existing DM is not a first contact");
+        assert_eq!(receive("1700000120.000100", "D2", SKIP).await, 1, "a first DM");
+        assert_eq!(receive("1700000180.000100", "D2", SKIP).await, 1);
+        assert_eq!(receive("1700000240.000100", "C1", URGENT).await, 1, "a channel is not a DM");
+        assert_eq!(receive("1700000300.000100", "G1", URGENT).await, 1, "nor is a group DM");
+        assert_eq!(receive("1700000360.000100", "D1", URGENT).await, 2, "an urgent request from a known contact");
+        std::env::remove_var(POLICY_ENV);
     }
 }

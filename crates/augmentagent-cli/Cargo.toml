@@ -97,9 +97,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 dotenvy = { workspace = true }
 chrono = { workspace = true }
-# #231 — `loop create --cron --tz` validates cron exprs + IANA tz at
-# create-time before persisting; fails fast with clear error.
-cron = { workspace = true }
+# #231 — `loop create --cron --tz` checks the IANA time zone before saving.
 chrono-tz = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = "0.1.20"
@@ -115,7 +113,7 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 # Daily research pipeline — arXiv's API returns Atom XML; quick-xml is already
 # in the lock (transitive) so this pins the same 0.38 without a new download.
-quick-xml = "0.38"
+quick-xml = "0.42"
 
 # #175/#176 — clap layer + test helpers still need libc constants for the
 # fake `Signaler` that returns ESRCH; the real walker + kill live in the

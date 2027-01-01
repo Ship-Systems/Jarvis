@@ -17,7 +17,7 @@
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
-use crate::store::{now_millis, NativeConversation, Store, StoreError, StoreResult};
+use crate::store::{now_millis, NativeConversation, Store, StoreError, StoreResult, SurfaceTurnResolution};
 use crate::surface::SurfaceConversationRef;
 
 /// What [`Store::reset_surface_conversation`] changed.
@@ -56,6 +56,58 @@ impl Store {
     /// Start a new native session for `chat`: remove its binding and resolve
     /// every unfinished, unresolved turn as interrupted, in one transaction.
     /// A no-op (with `previous: None`) for a conversation with no session.
+    /// Whether an earlier turn here broke off part-way and nothing has closed
+    /// it yet. It would block every later claim in the conversation.
+    pub fn has_broken_turn(&self, chat: &SurfaceConversationRef) -> StoreResult<bool> {
+        let (platform, account, conversation, thread) = key(chat);
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM surface_native_turns t WHERE t.platform = ?1 AND t.account_id = ?2
+                 AND t.conversation_id = ?3 AND t.thread_id = ?4 AND t.status = 'uncertain'
+                 AND NOT EXISTS (SELECT 1 FROM surface_turn_resolutions r
+                     WHERE r.platform = t.platform AND r.account_id = t.account_id
+                     AND r.conversation_id = t.conversation_id AND r.thread_id = t.thread_id
+                     AND r.turn_id = t.turn_id))",
+                params![platform, account, conversation, thread],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    /// Drop the native session a conversation is bound to because it cannot be
+    /// continued, so the turn being handled starts a fresh one. Turns that
+    /// broke off earlier are closed as interrupted: still consumed, never
+    /// re-run, no longer blocking. The caller holds the conversation's queue;
+    /// a turn it has already claimed (`pending`) is left alone.
+    pub fn forget_native_session(&self, chat: &SurfaceConversationRef) -> StoreResult<()> {
+        let (platform, account, conversation, thread) = key(chat);
+        let now = now_millis();
+        write_tx(self, |tx| {
+            let at = params![platform, account, conversation, thread];
+            tx.execute(
+                "DELETE FROM surface_conversations WHERE platform = ?1 AND account_id = ?2
+                 AND conversation_id = ?3 AND thread_id = ?4",
+                at,
+            )?;
+            if platform == "discord" && thread.is_empty() {
+                tx.execute(
+                    "DELETE FROM discord_conversations WHERE guild_id = ?1 AND channel_id = ?2",
+                    params![account, conversation],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO surface_turn_resolutions
+                 (platform, account_id, conversation_id, thread_id, turn_id, resolution, resolved_at_ms)
+                 SELECT platform, account_id, conversation_id, thread_id, turn_id, ?5, ?6
+                 FROM surface_native_turns WHERE platform = ?1 AND account_id = ?2
+                 AND conversation_id = ?3 AND thread_id = ?4 AND status = 'uncertain'
+                 ON CONFLICT(platform, account_id, conversation_id, thread_id, turn_id) DO NOTHING",
+                params![platform, account, conversation, thread, SurfaceTurnResolution::Interrupted.as_str(), now],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn reset_surface_conversation(
         &self,
         chat: &SurfaceConversationRef,

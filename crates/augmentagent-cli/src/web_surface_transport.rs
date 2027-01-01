@@ -27,6 +27,9 @@ pub const MAX_SOCKET_PATH: usize = 100;
 const PROTOCOL_VERSION: u64 = 1;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKERS: usize = 16;
+/// How long a stop waits for requests already sent; the slowest op is an
+/// approval, which the dashboard itself gives 60 s.
+pub const STOP_BUDGET: Duration = Duration::from_secs(65);
 
 /// A refusal sent as `{"ok":false,"code","error"}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,38 +143,55 @@ impl Listener {
     pub async fn serve(self, ops: Arc<dyn WebOps>, stop: CancellationToken) -> Result<()> {
         let slots = Arc::new(tokio::sync::Semaphore::new(WORKERS));
         let mut workers = tokio::task::JoinSet::new();
+        let peer_uid = self.peer_uid;
+        let answer = |workers: &mut tokio::task::JoinSet<()>, stream: UnixStream| {
+            if !stream.peer_cred().is_ok_and(|c| c.uid() == peer_uid) { return; }
+            let (ops, slots) = (ops.clone(), slots.clone());
+            workers.spawn(async move {
+                // Past the limit a request waits its turn; it is not dropped.
+                let _permit = slots.acquire_owned().await;
+                // Message text and handler errors are not logged here.
+                let _ = connection(stream, ops.as_ref()).await;
+            });
+        };
         loop {
             tokio::select! {
                 _ = stop.cancelled() => break,
                 Some(_) = workers.join_next(), if !workers.is_empty() => {},
-                accepted = self.listener.accept() => {
-                    let (stream, _) = accepted?;
-                    if !stream.peer_cred().is_ok_and(|c| c.uid() == self.peer_uid) { continue; }
-                    let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
-                    let ops = ops.clone();
-                    workers.spawn(async move {
-                        let _permit = permit;
-                        // Message text and handler errors are not logged here.
-                        let _ = connection(stream, ops.as_ref()).await;
-                    });
-                }
+                accepted = self.listener.accept() => answer(&mut workers, accepted?.0),
             }
+        }
+        // Remove the path first, so new requests wait for the next process
+        // (`OFFLINE_WAIT_MS`), then answer everyone who already connected.
+        self.unlink();
+        while let Ok(Ok((stream, _))) =
+            tokio::time::timeout(Duration::from_millis(50), self.listener.accept()).await
+        {
+            answer(&mut workers, stream);
         }
         // Turns run on their own tasks, so dropping a connection never
         // stops one (§5.2.1).
-        workers.abort_all();
-        while workers.join_next().await.is_some() {}
+        let finish = async { while workers.join_next().await.is_some() {} };
+        if tokio::time::timeout(STOP_BUDGET, finish).await.is_err() {
+            tracing::warn!("web socket stopped with requests unanswered");
+        }
         Ok(())
     }
 }
 
-impl Drop for Listener {
-    fn drop(&mut self) {
+impl Listener {
+    fn unlink(&self) {
         if std::fs::symlink_metadata(&self.path)
             .is_ok_and(|m| m.file_type().is_socket() && m.ino() == self.inode && m.uid() == uid())
         {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.unlink();
     }
 }
 
@@ -270,6 +290,41 @@ mod tests {
         let stop = CancellationToken::new();
         tokio::spawn(listener.serve(Arc::new(Echo), stop.clone()));
         stop
+    }
+
+    struct SlowOps;
+    #[async_trait]
+    impl WebOps for SlowOps {
+        async fn dispatch(&self, _op: &str, _args: Value) -> Result<Value, OpError> {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(json!({"done": true}))
+        }
+    }
+
+    /// A deploy stops the socket while the dashboard is talking to it: a
+    /// request already sent gets its answer, and one after that finds no
+    /// socket, which the dashboard waits out.
+    #[tokio::test]
+    async fn stopping_answers_requests_already_sent_and_then_removes_the_socket() {
+        let dir = private_dir();
+        let path = dir.path().join("web.sock");
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(Listener::bind(&path).unwrap().serve(Arc::new(SlowOps), stop.clone()));
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            stream.write_all(b"{\"v\":1,\"op\":\"x\"}\n").await.unwrap();
+            clients.push(stream);
+        }
+        // Not yielding first: some of these are still in the accept queue.
+        stop.cancel();
+        for stream in clients {
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).await.unwrap();
+            assert!(line.contains("\"done\":true"), "cut off: {line:?}");
+        }
+        server.await.unwrap().unwrap();
+        assert!(!path.exists());
     }
 
     #[tokio::test]

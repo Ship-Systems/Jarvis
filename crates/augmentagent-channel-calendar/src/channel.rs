@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use augmentagent_channel_core::decision::DecisionKind;
-use augmentagent_channel_core::ingest::{spawn_ingest, IngestTrigger};
+use augmentagent_channel_core::ingest::{spawn_ingest_on, IngestPool, IngestTrigger};
 use augmentagent_channel_core::Reasoner;
 use augmentagent_store::{Email, Store, TriageResult};
 
@@ -54,6 +54,9 @@ pub struct CalendarChannelConfig {
     /// Local hour (0-23) at/after which the once-per-day agenda posts
     /// (#396). `None` disables the agenda.
     pub agenda_local_hour: Option<u32>,
+    /// Minutes before start inside which a meeting also becomes an owner
+    /// alert, and so a text (#1649). `None`, the default, texts nothing.
+    pub meeting_text_lead_min: Option<i64>,
 }
 
 impl Default for CalendarChannelConfig {
@@ -66,6 +69,7 @@ impl Default for CalendarChannelConfig {
             dry_run: true,
             alert_lead_min: 60,
             agenda_local_hour: Some(8),
+            meeting_text_lead_min: None,
         }
     }
 }
@@ -97,6 +101,8 @@ pub struct CalendarChannel<C: CalendarApi, R: Reasoner> {
     /// Operator alert transport (#396/#397). `None` disables live alert
     /// delivery; dry-run still prints would-send lines.
     alert_sink: Option<Arc<dyn AlertSink>>,
+    /// Pool the person-page ingests run on.
+    ingest_pool: Arc<IngestPool>,
 }
 
 impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
@@ -139,7 +145,14 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
             wiki_schema,
             forbidden_warned: tokio::sync::Mutex::new(Default::default()),
             alert_sink: None,
+            ingest_pool: IngestPool::global(),
         }
+    }
+
+    /// Run ingests on `pool` instead of the process-wide one.
+    pub fn with_ingest_pool(mut self, pool: Arc<IngestPool>) -> Self {
+        self.ingest_pool = pool;
+        self
     }
 
     /// Attach an operator alert transport (#396/#397). Without one, live
@@ -169,16 +182,9 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
 
     pub async fn poll_once(&self) -> anyhow::Result<PollOutcome> {
         let mut outcome = PollOutcome::default();
-        // #1573 — `google:<address>` entities are connected through the
-        // operator's own OAuth client and have no Composio connection to
-        // call Calendar with. They are skipped here (not errored per tick)
-        // until the direct Calendar client reuses that grant.
-        let accounts: Vec<_> = self
-            .store
-            .get_active_gmail_accounts()?
-            .into_iter()
-            .filter(|a| !a.entity_id.starts_with("google:"))
-            .collect();
+        // Every active account, however it is connected: the client routes
+        // `google:<address>` entities straight to Google (#3652).
+        let accounts = self.store.get_active_gmail_accounts()?;
         outcome.accounts_polled = accounts.len();
         if accounts.is_empty() {
             warn!("no active gmail accounts; calendar polling skipped");
@@ -189,7 +195,16 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
         let time_min = now - chrono::Duration::hours(HOT_LOOKBACK_HOURS);
         let time_max = now + chrono::Duration::hours(HOT_LOOKAHEAD_HOURS);
 
+        let mut missing_key_logged = false;
         for account in accounts {
+            // #2292 — for the heartbeat sweep; never holds up the poll.
+            if !self.config.dry_run {
+                if let Err(e) = crate::invitations::check(
+                    &self.store, self.gcal.as_ref(), &account.entity_id, &self.config.calendar_id, now,
+                ).await {
+                    debug!(account = %account.entity_id, "invitation check failed: {e:#}");
+                }
+            }
             match self
                 .gcal
                 .list_events(
@@ -253,10 +268,16 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
                     if warned.insert(account.entity_id.clone()) {
                         warn!(
                             account = %account.entity_id,
-                            "calendar 403 — re-consent calendar.readonly scope: {message}"
+                            "no calendar access — reconnect this account to grant it: {message}"
                         );
                     }
                     outcome.forbidden_accounts += 1;
+                }
+                Err(e @ CalendarError::MissingComposioKey) => {
+                    outcome.errors += 1;
+                    if !std::mem::replace(&mut missing_key_logged, true) {
+                        error!("calendar accounts on Composio were not polled: {e}");
+                    }
                 }
                 Err(e) => {
                     outcome.errors += 1;
@@ -313,6 +334,16 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
                         warn!("preparation meeting cancellation failed: {e}");
                     }},
                     None=>{},
+                }
+            }
+        }
+
+        if let (Some(lead), false) = (self.config.meeting_text_lead_min, self.config.dry_run) {
+            for ev in events {
+                if let Err(e) = crate::meeting_texts::sync(
+                    &self.store, ev, entity_id, &self.config.calendar_id, chrono::Duration::minutes(lead), now,
+                ) {
+                    warn!(event_id = %ev.id, "meeting text alert failed: {e}");
                 }
             }
         }
@@ -483,7 +514,8 @@ impl<C: CalendarApi, R: Reasoner + 'static> CalendarChannel<C, R> {
             // shape so a partial-fanout retry can complete missing
             // attendees without re-firing ingest for those already done.
             self.store.upsert_email(&synthetic)?;
-            spawn_ingest(
+            spawn_ingest_on(
+                Arc::clone(&self.ingest_pool),
                 Arc::clone(&self.reasoner),
                 root.clone(),
                 schema.clone(),
@@ -780,6 +812,37 @@ mod tests {
         let outcome2 = ch2.poll_once().await.unwrap();
         assert_eq!(outcome2.events_seen, 1);
         assert_eq!(outcome2.new_events, 0);
+    }
+
+    /// #2292 — the poll records what is unanswered, rarely, and drops an
+    /// invitation once it is answered.
+    #[tokio::test]
+    async fn poll_records_unanswered_invitations_a_few_times_a_day() {
+        let (store, _f) = tmp_store();
+        let open = |store: &Store| store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM calendar_invitations", [], |r| r.get::<_, i64>(0)))
+            .unwrap();
+        let start = Utc::now() + chrono::Duration::hours(5);
+        let mut event = event_at("invite", start, start + chrono::Duration::hours(1));
+        let respond = |event: &mut CalendarEvent, status: &str| {
+            event.attendees.as_mut().unwrap().iter_mut().find(|a| a.self_ == Some(true)).unwrap().response_status = Some(status.into());
+        };
+        respond(&mut event, "needsAction");
+        let poll = |event: &CalendarEvent| {
+            let ch = CalendarChannel::new(store.clone(), Arc::new(StubApi { events: vec![event.clone()] }), Arc::new(StubReasoner), alert_config());
+            async move { ch.poll_once().await.unwrap() }
+        };
+        poll(&event).await;
+        assert_eq!(open(&store), 1);
+        respond(&mut event, "accepted");
+        poll(&event).await;
+        assert_eq!(open(&store), 1, "checked again too soon");
+        store.with_conn(|c| c.execute("UPDATE calendar_invitation_checks SET checked_at_ms=0", [])).unwrap();
+        let failing = CalendarChannel::new(store.clone(), Arc::new(ForbiddenApi), Arc::new(StubReasoner), alert_config());
+        failing.poll_once().await.unwrap();
+        assert_eq!(open(&store), 1, "a failed listing proves nothing");
+        poll(&event).await;
+        assert_eq!(open(&store), 0);
     }
 
     #[tokio::test]
@@ -1126,4 +1189,105 @@ mod tests {
         assert!(store.owner_alert_meetings("acc1",now.timestamp_millis()).unwrap().is_empty());
     }
 
+    // ---- #1649 meeting texts ----------------------------------------------
+
+    fn text_store() -> (Arc<Store>, tempfile::NamedTempFile) {
+        let (store, file) = tmp_store();
+        store.configure_owner_alert_texts(Some("+15555550100"), true).unwrap();
+        (store, file)
+    }
+
+    /// Poll `events` once, queue whatever is due, and return the live texts.
+    async fn texts_after_poll(store: &Arc<Store>, events: &[CalendarEvent], lead: Option<i64>, now: DateTime<Utc>) -> Vec<String> {
+        // No Discord sink: texts do not depend on one.
+        let ch = CalendarChannel::new(store.clone(), Arc::new(StubApi { events: vec![] }), Arc::new(StubReasoner),
+            CalendarChannelConfig { meeting_text_lead_min: lead, ..alert_config() });
+        ch.run_alert_pass(events, "acc1", now).await;
+        store.enqueue_owner_alert_texts(now.timestamp_millis()).unwrap();
+        store.list_imessage_outbox(20).unwrap().into_iter()
+            .filter(|row| row.status == augmentagent_store::ImessageOutboxStatus::Queued)
+            .map(|row| row.body).collect()
+    }
+
+    #[tokio::test]
+    async fn a_meeting_inside_the_lead_texts_once_and_a_reschedule_texts_once_more() {
+        let (store, _f) = text_store();
+        let now = Utc::now();
+        let at = |minutes| {
+            let start = now + chrono::Duration::minutes(minutes);
+            let mut ev = event_at("soon", start, start + chrono::Duration::minutes(30));
+            ev.hangout_link = Some("https://meet.example.test/abc".into());
+            ev
+        };
+        assert!(texts_after_poll(&store, &[at(40)], Some(15), now).await.is_empty(), "outside the lead");
+        let first = texts_after_poll(&store, &[at(12)], Some(15), now).await;
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].contains("Join ") && first[0].contains("https://meet.example.test/abc"), "{}", first[0]);
+        assert!(first[0].contains("Sarah") && !first[0].contains("sarah@acme.example.com"), "{}", first[0]);
+        assert_eq!(texts_after_poll(&store, &[at(12)], Some(15), now).await, first, "a re-poll is silent");
+
+        let moved = texts_after_poll(&store, &[at(14)], Some(15), now).await;
+        assert_eq!(moved.len(), 1, "the old start's text is withdrawn: {moved:?}");
+        assert_ne!(moved, first);
+        assert_eq!(texts_after_poll(&store, &[at(14)], Some(15), now).await, moved);
+        assert!(texts_after_poll(&store, &[at(300)], Some(15), now).await.is_empty(), "moved out of the lead");
+    }
+
+    #[tokio::test]
+    async fn cancelled_declined_and_private_meetings_withdraw_the_queued_text() {
+        let now = Utc::now();
+        let start = now + chrono::Duration::minutes(12);
+        let event = event_at("gone", start, start + chrono::Duration::minutes(30));
+        let mut cancelled = event.clone();
+        cancelled.status = Some("cancelled".into());
+        cancelled.start = None;
+        let mut declined = event.clone();
+        declined.attendees.as_mut().unwrap().iter_mut().find(|a| a.self_ == Some(true)).unwrap().response_status = Some("declined".into());
+        let mut private = event.clone();
+        private.visibility = Some("private".into());
+        let mut free = event.clone();
+        free.transparency = Some("transparent".into());
+        for after in [cancelled, declined, private, free] {
+            let (store, _f) = text_store();
+            assert_eq!(texts_after_poll(&store, std::slice::from_ref(&event), Some(15), now).await.len(), 1);
+            assert!(texts_after_poll(&store, std::slice::from_ref(&after), Some(15), now).await.is_empty(), "{after:?}");
+            assert!(store.claim_owner_alert_text(now.timestamp_millis()).unwrap().is_none());
+        }
+        // An unreadable copy of the event is not a cancellation.
+        let (store, _f) = text_store();
+        texts_after_poll(&store, std::slice::from_ref(&event), Some(15), now).await;
+        let mut malformed = event;
+        malformed.start = None;
+        assert_eq!(texts_after_poll(&store, &[malformed], Some(15), now).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_real_meetings_text_and_only_when_asked() {
+        let now = Utc::now();
+        let start = now + chrono::Duration::minutes(12);
+        let event = event_at("e", start, start + chrono::Duration::minutes(30));
+        let mut all_day = event.clone();
+        all_day.start = Some(EventTime { date: Some(start.date_naive().to_string()), ..Default::default() });
+        let mut free = event.clone();
+        free.transparency = Some("transparent".into());
+        let mut started = event.clone();
+        started.start = Some(EventTime { date_time: Some((now - chrono::Duration::minutes(1)).to_rfc3339()), ..Default::default() });
+        for (events, lead) in [(vec![all_day, free, started], Some(15)), (vec![event], None)] {
+            let (store, _f) = text_store();
+            assert!(texts_after_poll(&store, &events, lead, now).await.is_empty(), "{lead:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn long_ids_titles_and_guest_lists_still_fit_an_alert() {
+        let (store, _f) = text_store();
+        let now = Utc::now();
+        let start = now + chrono::Duration::minutes(12);
+        let mut long = event_at(&"r".repeat(400), start, start + chrono::Duration::minutes(30));
+        long.summary = Some("\u{1F4C5}".repeat(300));
+        for a in long.attendees.as_mut().unwrap() { a.display_name = Some("N\u{e9}".repeat(200)); }
+        let mut solo = event_at("solo", start, start + chrono::Duration::minutes(30));
+        solo.attendees = None;
+        assert_eq!(texts_after_poll(&store, &[long, solo], Some(15), now).await.len(), 2);
+    }
 }

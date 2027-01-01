@@ -24,11 +24,13 @@
     <div class="j-head-title"><h1>Brain</h1></div>
     <a href="/people" class="j-btn-text">People</a>
   </header>
-  <main id="brain-page" class="brain-page" data-focus="<%= focus %>" data-config="<%= config %>">
+  <main id="brain-page" class="brain-page" data-focus="<%= focus %>" data-turn="<%= turn %>" data-config="<%= config %>">
     <section class="brain-now" aria-label="Now">
       <span class="brain-now-label">Now</span>
       <ol id="brain-now" aria-live="off"><li class="brain-now-empty">Waiting for agent activity</li></ol>
     </section>
+    <section id="brain-trace" class="brain-detail" aria-label="Pages read for an answer" hidden></section>
+    <div id="brain-legend" class="brain-legend" role="group" aria-label="Colour by recency" hidden></div>
     <div id="graph-wrap">
       <canvas id="graph" aria-label="Wiki graph"></canvas>
       <div class="g-top">

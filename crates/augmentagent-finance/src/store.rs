@@ -167,6 +167,7 @@ impl FinanceStore {
                 )?;
             }
         }
+        crate::requests::migrate(&conn)?;
         Ok(Self { conn })
     }
     pub fn add_item(&self, env: &str, id: &str, alias: &str) -> Result<()> {

@@ -234,9 +234,14 @@ pub struct ComputeService {
     // A denied task has no helper to hold its terminal state, so the host
     // records the close here and refuses later calls exactly as a helper does.
     closed: AtomicBool,
+    // Its denied calls, which a helper would have recorded in its journal.
+    denied: std::sync::Mutex<Vec<Value>>,
     cancelled: AtomicBool,
     cleanup_deadline: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
+
+/// Calls one task may make, as the helper counts them.
+const MAX_TASK_CALLS: usize = 25;
 
 /// The helper's structured denial, returned by the host when a task owns no
 /// helper. No request field reaches it, so nothing from the generated program
@@ -279,11 +284,11 @@ fn managed_helpers(
                 && metadata.permissions().mode() & 0o777 == 0o700,
             "sandbox_unavailable: helper storage must be owner-private"
         );
-        let (helpers, _directory) = parent.private_tempdir("compute-helper-")?;
+        let (helpers, directory) = parent.private_tempdir("compute-helper-")?;
         // Child processes cannot use the Rust parent's /proc/self/fd alias.
         // Resolve the newly-created private directory for their executable path;
         // retain the pinned parent for cleanup even if the task root is renamed.
-        let path = std::fs::canonicalize(helpers.path())?;
+        let path = directory.current_path()?;
         Ok((parent, helpers, path))
     }
     #[cfg(not(unix))]
@@ -347,6 +352,7 @@ impl ComputeService {
                 inputs: BTreeMap::new(),
                 backend: None,
                 closed: AtomicBool::new(false),
+                denied: Default::default(),
                 cancelled: AtomicBool::new(false),
                 cleanup_deadline: std::sync::Mutex::new(None),
             }));
@@ -521,6 +527,7 @@ impl ComputeService {
                 owner,
             }),
             closed: AtomicBool::new(false),
+            denied: Default::default(),
             cancelled,
             cleanup_deadline: std::sync::Mutex::new(None),
         }))
@@ -566,7 +573,15 @@ impl ComputeService {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(RequestError::Cancelled.into());
             }
-            return Ok(disabled_result());
+            let mut denied = self.denied.lock().expect("denied compute calls");
+            if denied.len() >= MAX_TASK_CALLS {
+                return Err(RequestError::ResourceLimit.into());
+            }
+            let result = disabled_result();
+            denied.push(json!({"executionId":result["executionId"], "runner":"none",
+                "cleanupVerified":true, "error":result["error"], "dependencyLock":[],
+                "environmentReused":false, "logs":{}, "preparation":null, "artifacts":[]}));
+            return Ok(result);
         };
         // The helper stops user work at the shared deadline. Keep the response
         // reader alive for its fixed cleanup allowance, instead of dropping a
@@ -629,6 +644,20 @@ impl ComputeService {
         Ok(result)
     }
 
+    /// Write `audit.json` for a task that had no helper to journal it. `receipt`
+    /// is what `finish` returned. With a helper this does nothing.
+    pub fn journal_without_helper(&self, receipt: &Value) -> Result<()> {
+        if self.backend.is_some() {
+            return Ok(());
+        }
+        let mut audit = receipt.clone();
+        audit["schemaVersion"] = json!(1);
+        #[cfg(unix)]
+        super::artifacts::Directory::open(&self.config.artifact_root, false)?
+            .write_report("audit.json", &audit)?;
+        Ok(())
+    }
+
     /// Complete cleanup before exporting artifacts or reporting successful QA.
     pub async fn finish(&self) -> Result<Value> {
         let Some(backend) = &self.backend else {
@@ -636,7 +665,8 @@ impl ComputeService {
             // receipt is verified by construction and repeatable.
             self.closed.store(true, Ordering::SeqCst);
             return Ok(json!({"closed":true, "cleanupVerified":true,
-                "cancelled":self.cancelled.load(Ordering::SeqCst), "records":[]}));
+                "cancelled":self.cancelled.load(Ordering::SeqCst),
+                "records":*self.denied.lock().expect("denied compute calls")}));
         };
         let mut helper = backend.helper.lock().await;
         if let Some(value) = &helper.finished {
@@ -785,6 +815,37 @@ mod platform_tests {
         assert!(service.execute(json!({})).await.is_err());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0,
             "denied startup created runtime files");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn denied_calls_are_journaled_by_the_host_and_capped_like_a_helper() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let (root, out) = (tempfile::tempdir_in(&base).unwrap(), tempfile::tempdir_in(&base).unwrap());
+        let config = ServiceConfig {
+            policy: ComputePolicy { enabled: false, call_timeout: Duration::from_secs(600),
+                task_timeout: Duration::from_secs(1800) },
+            runtime: root.path().join("missing-runtime"),
+            scratch_root: root.path().join("must-not-create-scratch"),
+            artifact_root: root.path().to_owned(),
+            pip_runtime: None,
+            input_files: BTreeMap::new(),
+            scratch_limits: None,
+        };
+        let service = ComputeService::start_on_platform(config, std::future::pending(), false).await.unwrap();
+        for _ in 0..MAX_TASK_CALLS {
+            service.execute(json!({"code":"SOURCE_CANARY"})).await.unwrap();
+        }
+        let refused = service.execute(json!({})).await.unwrap_err();
+        assert!(matches!(refused.downcast_ref(), Some(RequestError::ResourceLimit)), "{refused}");
+        let receipt = service.finish().await.unwrap();
+        assert_eq!(receipt["records"].as_array().unwrap().len(), MAX_TASK_CALLS);
+        service.journal_without_helper(&receipt).unwrap();
+        let destination = crate::code_mode::compute::artifacts::Directory::open(out.path(), false).unwrap();
+        crate::code_mode::compute::artifacts::export_audit(root.path(), &destination).unwrap();
+        let audit = destination.read_private_json("audit.json").unwrap();
+        assert_eq!(audit["records"][0]["error"]["code"], "compute_disabled");
+        assert!(!audit.to_string().contains("SOURCE_CANARY"));
     }
 
     #[tokio::test]

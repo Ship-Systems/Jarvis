@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  toBrainData, brainGroups, nodeHref, freshnessStyle, edgeStyleIndex,
+  toBrainData, brainGroups, REVIEW_RING, nodeHref, freshnessStyle, edgeStyleIndex,
   SECTION_COLORS, STALE_RING, UNKNOWN_FADE, EDGE_STYLES,
 } = require('../dist/web/brain.logic');
 const fixture = require('./fixtures/brain-graph.json');
@@ -64,6 +64,22 @@ test('freshness: stale gets the amber ring, unknown is dimmed, fresh is plain', 
   assert.deepEqual(freshnessStyle('unknown'), { ring: '', fade: UNKNOWN_FADE });
   assert.ok(UNKNOWN_FADE < 1);
   assert.match(STALE_RING, /^#[0-9a-f]{6}$/i);
+});
+
+test('a page waiting for a deleted-source review (#3643) gets its own ring, over the stale one', () => {
+  const notes = toBrainData({
+    nodes: [
+      node('people/a.md', 'people', { review_pending: true }),
+      node('people/b.md', 'people', { review_pending: true, freshness: 'stale' }),
+      node('people/c.md', 'people', { review_pending: true, freshness: 'unknown' }),
+      node('people/d.md', 'people', { freshness: 'stale' }),
+    ],
+    edges: [],
+  }).notes;
+  assert.deepEqual(notes.map((n) => n.ring), [REVIEW_RING, REVIEW_RING, REVIEW_RING, STALE_RING]);
+  assert.deepEqual(notes.map((n) => n.fade), [1, 1, 1, 1]);
+  assert.match(REVIEW_RING, /^#[0-9a-f]{6}$/i);
+  assert.notEqual(REVIEW_RING, STALE_RING);
 });
 
 test('hrefs: people go to the person view; other pages have no viewer yet', () => {

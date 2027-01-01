@@ -292,7 +292,7 @@ fn max_rss_mb() -> Option<u64> {
 /// Daemon worker (#1130): keeps chunks and vectors current. Gated by
 /// `AUGMENTAGENT_EMBEDDINGS=1`; with weights absent it logs once and does
 /// nothing (never downloads). Each tick re-chunks conversations that gained
-/// index rows since the last tick, then embeds a bounded number of pending
+/// or lost index rows since the last tick, then embeds a bounded number of pending
 /// chunks. Model calls never hold the write lock.
 pub async fn worker_loop(store: Arc<Store>, shutdown: CancellationToken) {
     if !enabled() {
@@ -332,25 +332,9 @@ pub async fn worker_loop(store: Arc<Store>, shutdown: CancellationToken) {
         let (s, e) = (Arc::clone(&store), Arc::clone(&embedder));
         let wm = watermark;
         let result = tokio::task::spawn_blocking(move || -> Result<(i64, usize, usize)> {
-            let (new_wm, convs): (i64, Vec<String>) = s.with_conn(|c| {
-                let max: i64 = c.query_row(
-                    "SELECT COALESCE(MAX(rowid), 0) FROM message_index",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let mut st = c.prepare(
-                    "SELECT DISTINCT conversation_id FROM message_index WHERE rowid > ?1",
-                )?;
-                let rows: Vec<String> = st
-                    .query_map([wm], |r| r.get(0))?
-                    .collect::<Result<_, _>>()?;
-                Ok((max, rows))
-            })?;
-            for cid in &convs {
-                s.with_conn(|c| chunk::chunk_conversation(c, cid, &p))?;
-            }
+            let (new_wm, rechunked) = chunk::rechunk_changed(&s, wm, &p)?;
             let r = vectors::embed_pending(&s, e.as_ref(), &p, 500, Duration::from_millis(120))?;
-            Ok((new_wm, convs.len(), r.embedded))
+            Ok((new_wm, rechunked, r.embedded))
         })
         .await;
         match result {

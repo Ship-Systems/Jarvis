@@ -1889,7 +1889,7 @@ class HandoffTests(unittest.TestCase):
                 'allowed_tools':['Bash(augmentagent gmail *)','Bash(augmentagent repo-docs *)',
                                  'Bash(augmentagent finance *)','Bash(augmentagent calendar *)',
                                  'Bash(augmentagent meetup *)','Bash(augmentagent linkedin *)',
-                                 'Bash(aa-gh issue *)','mcp__socialapi__*'],
+                                 'Bash(augmentagent maps *)','Bash(aa-gh issue *)','mcp__socialapi__*'],
                 'handoff_path':str(root/'handoff.json')})
             server=bridge.Server(policy)
             calls=[]
@@ -1904,7 +1904,8 @@ class HandoffTests(unittest.TestCase):
                       'augmentagent finance summary',
                       'augmentagent calendar list-events --days 1',
                       'augmentagent meetup events code-coffee-philly',
-                      'augmentagent linkedin recent-dms --limit 3']
+                      'augmentagent linkedin recent-dms --limit 3',
+                      'augmentagent maps distance --from Synthetic --to Example']
             for command in commands:
                 first=server.call('Bash',{'command':command})
                 second=server.call('Bash',{'command':command})
@@ -1918,7 +1919,7 @@ class HandoffTests(unittest.TestCase):
                             'augmentagent gmail search --query Synthetic; aa-gh issue create --title Another']:
                 with self.subTest(command=command), self.assertRaises(bridge.Denied):
                     server.call('Bash',{'command':command})
-            self.assertEqual(len(calls),19)
+            self.assertEqual(len(calls),21)
             response=server.dispatch({'method':'tools/call','params':{
                 'name':'Bash','arguments':{'command':'aa-gh issue create --title PRIVATE_SYNTHETIC_TITLE'}}})
             self.assertTrue(response['isError'])
@@ -3827,6 +3828,61 @@ class AbandonedCleanupHoldTests(unittest.TestCase):
         with self.assertRaises(bridge.CleanupUnverified):
             self.scratch().check_cleanup()
         self.assertTrue(session.exists())
+
+
+class DarwinProcessIdentityTests(unittest.TestCase):
+    """#1252: without /proc, identity comes from the kernel's process record."""
+
+    def darwin(self, record):
+        from unittest.mock import patch
+        for patcher in (patch.object(bridge.sys, 'platform', 'darwin'),
+                        patch.object(bridge, 'darwin_process_record', return_value=record)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_live_reused_exited_and_unreadable_are_distinguished(self):
+        from unittest.mock import patch
+        cases = [((True, '1700000000000001'), '1700000000000001', False),
+                 ((True, '1700000009000000'), '1700000000000001', True),
+                 ((False, None), '1700000000000001', True),
+                 # Unknown is never gone: the hold stays.
+                 ((None, None), '1700000000000001', False)]
+        with patch.object(bridge.sys, 'platform', 'darwin'):
+            for record, start, gone in cases:
+                with self.subTest(record=record), \
+                        patch.object(bridge, 'darwin_process_record', return_value=record):
+                    self.assertEqual(bridge.process_start_time(4242), record[1])
+                    self.assertIs(bridge.process_gone(4242, start), gone)
+
+    def test_owner_record_from_a_mac_is_accepted_by_the_live_owner_check(self):
+        self.darwin((True, '1700000000000001'))
+        self.assertTrue(bridge.process_start_time(4242).isdecimal())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'reads the macOS process record')
+    def test_real_mac_process_identity(self):
+        import os
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        start = bridge.process_start_time(child.pid)
+        self.assertTrue(start.isdecimal())
+        self.assertEqual(start, bridge.process_start_time(child.pid))
+        self.assertNotEqual(start, bridge.process_start_time(os.getpid()))
+        self.assertFalse(bridge.process_gone(child.pid, start))
+        self.assertTrue(bridge.process_gone(child.pid, str(int(start) + 1)), 'a reused pid is a different process')
+        child.kill(); child.wait()
+        self.assertIsNone(bridge.process_start_time(child.pid))
+        self.assertTrue(bridge.process_gone(child.pid, start))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'reads the macOS process record')
+    def test_another_users_process_is_unknown_not_gone(self):
+        import os
+        if os.getuid() == 0:
+            self.skipTest('root can read every process')
+        self.assertFalse(bridge.process_gone(1, '1'))
+        # Limitation: open files are not inspected on macOS, so an abandoned
+        # session is never reclaimed there.
+        self.assertFalse(bridge.proc_is_own_namespace())
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc')

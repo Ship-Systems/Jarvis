@@ -481,7 +481,7 @@ impl CodexCliReasoner {
         let call_started = std::time::Instant::now();
         let mut unfinished = crate::token_usage::UnfinishedCallGuard::new(
             self.usage_log.clone(),self.kind,model.as_str(),capability,call_started,
-        );
+        ).with_caller(opts.caller.as_deref());
         let mut observed_usage: Option<crate::token_usage::TokenUsage> = None;
         while let Some(line) = lines.next_line().await? {
             let line = line.trim();
@@ -564,6 +564,7 @@ impl CodexCliReasoner {
         // #1047 — record what the call cost before its outcome is judged:
         // tokens spent on a turn that ends without an answer are still spent.
         // Best effort, like the Claude path: the logger swallows IO errors.
+        crate::serving::note(self.kind, model.as_str());
         if let Some(usage) = observed_usage {
             self.usage_log.append(&crate::token_usage::UsageRecord::for_call(
                 self.kind,
@@ -571,7 +572,7 @@ impl CodexCliReasoner {
                 capability,
                 usage,
                 call_started,
-            ));
+            ).with_caller(opts.caller.as_deref()));
         }
 
         let status = child.wait().await?;
@@ -684,6 +685,7 @@ mod tests {
             session_id: None,
             handoff_path: None,
             full_mode: false,
+            caller: None,
         }
     }
 
@@ -879,7 +881,8 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":3000,"cached_input_toke
         };
         let mut options = opts();
         options.allowed_tools = vec!["Read".into()];
-        assert_eq!(reasoner.call(&options, "synthetic request").await.unwrap(), "synthetic answer");
+        let (answer, served) = crate::serving::observe(reasoner.call(&options, "synthetic request")).await;
+        assert_eq!(answer.unwrap(), "synthetic answer");
 
         let body = std::fs::read_to_string(&log).expect("a codex call writes a usage row");
         let rows: Vec<crate::token_usage::UsageRecord> =
@@ -890,6 +893,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":3000,"cached_input_toke
         let passed: Vec<String> = std::fs::read_to_string(&argv).unwrap().lines().map(str::to_string).collect();
         let model = passed.windows(2).find(|w| w[0] == "-m").map(|w| w[1].clone()).expect("-m on argv");
         assert_eq!(row.model, model, "the model actually passed to codex");
+        assert_eq!(served, Some(format!("codex/{model}")));
         assert_eq!(row.class, "ReadTools");
         let u = row.usage;
         assert_eq!((u.input, u.cache_read, u.cache_creation, u.output, u.reasoning_output), (800, 2000, 200, 120, 70),

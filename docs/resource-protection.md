@@ -172,10 +172,10 @@ Backlog: the first run will move ~6,000 files. It moves the oldest first and sto
 
 ### D11. Jarvis's bulky live data moves to `/mnt/store` ✅ (2026-12-13)
 Moves `~/AugmentAgent/data.db` → `/mnt/store/augmentagent/data.db` and `~/.local/share/augmentagent/` → `/mnt/store/augmentagent/share/`.
-- **Units:** one drop-in, `10-store-db.conf`, for **every unit that opens the DB** (stage 6 lists them by grepping the repo and unit files), containing `Environment=AUGMENTAGENT_DB=/mnt/store/augmentagent/data.db` and `RequiresMountsFor=/mnt/store`. The existing `AUGMENTAGENT_DB=%h/AugmentAgent/data.db` pin in `augmentagent-crm-tags.service` stays; it resolves through the symlink. **`augmentagent-resource-watch` and `augmentagent-disk-prune` get no `RequiresMountsFor`.** They must still run to report a missing `/mnt/store`.
+- **Units:** one drop-in, `scripts/systemd/10-store-db.conf` (it lists the units; nothing installs it), for **every unit that opens the DB** (stage 6 lists them by grepping the repo and unit files), containing `Environment=AUGMENTAGENT_DB=/mnt/store/augmentagent/data.db` and `RequiresMountsFor=/mnt/store`. The existing `AUGMENTAGENT_DB=%h/AugmentAgent/data.db` pin in `augmentagent-crm-tags.service` stays; it resolves through the symlink. **`augmentagent-resource-watch` and `augmentagent-disk-prune` get no `RequiresMountsFor`.** They must still run to report a missing `/mnt/store`.
 - **Symlinks (permanent):** `~/AugmentAgent/data.db` → the new DB, and `~/.local/share/augmentagent` → the new share dir.
   Known code that falls back to the repo-root path: `crates/augmentagent-channel-core/src/reasoner.rs` (`resolve_db_path`; it canonicalizes, which is fine) and `src/db.ts` (`process.cwd()/data.db`).
-  The bundled SQLite resolves symlinked DB paths and puts `-wal`/`-shm` next to the real file. A test asserts that no `data.db` opener passes `O_NOFOLLOW`. Today only `yolo_threads.rs` uses it, on other files.
+  The bundled SQLite resolves symlinked DB paths and puts `-wal`/`-shm` next to the real file. A test (`crates/augmentagent-store/tests/store_volume_move.rs`) asserts that no `data.db` opener passes `O_NOFOLLOW`. Today only `yolo_threads.rs` uses it, on other files.
 - **Procedure:**
   1. `systemctl --user stop 'augmentagent*'`, including the `.socket` units, and mask `augmentagent-update.timer`. Leave `resource-watch` running; it doesn't open the DB.
   2. Confirm `fuser ~/AugmentAgent/data.db*` shows nothing.

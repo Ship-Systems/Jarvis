@@ -209,3 +209,10 @@ test('bare http(s) URLs are clickable links', () => {
   // Underscores and asterisks in a URL are not emphasis.
   assert.equal(renderMarkdown('https://e.com/a_b*c*d'), `<p>${a('https://e.com/a_b*c*d')}</p>`);
 });
+
+test('relative links are left as written unless the caller resolves them', () => {
+  assert.equal(renderMarkdown('[a](x.md)'), '<p>[a](x.md)</p>');
+  const pageHref = (target) => (target === 'x.md' ? '/people/x' : null);
+  assert.equal(renderMarkdown('[a](x.md) [b](y.md)', { pageHref }), '<p><a href="/people/x">a</a> b</p>');
+  assert.equal(renderMarkdown('[a](mailto:x)', { pageHref }), '<p>[a](mailto:x)</p>');
+});

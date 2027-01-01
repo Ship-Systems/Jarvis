@@ -6,6 +6,7 @@
 //! knows *where* files go and how to name them.
 
 pub mod ask_context;
+pub mod claimed_identity;
 pub mod crm;
 pub mod crm_contacts;
 pub mod crm_mcp;
@@ -21,7 +22,9 @@ pub mod layout;
 pub mod locks;
 pub mod migrate;
 pub mod normalize;
+mod page_sources;
 pub mod person_consolidate;
+pub mod person_save;
 pub mod reader;
 #[cfg(test)]
 mod reader_tests;
@@ -29,13 +32,15 @@ pub mod resolve;
 pub mod roles;
 pub mod search;
 pub mod slug;
+pub mod source_claims;
+pub mod source_review;
 pub mod strength;
 pub mod tags;
 pub mod touch;
 
 pub use crm::{merge_person_page, MergeResult, PersonPatch};
 pub use duplicates::{find_duplicates, DuplicateGroup, Evidence};
-pub use identity::{Identities, IdentityIndex, PersonPage};
+pub use identity::{identity_keys, page_name, read_person_page, Identities, IdentityIndex, PersonPage};
 pub use graph::{build_graph, WikiGraph};
 pub use index::{rebuild_index, IndexStats};
 pub use layout::WikiLayout;

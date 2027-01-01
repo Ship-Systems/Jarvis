@@ -19,6 +19,7 @@
     {"issue": 1242, "capabilities": ["voice"], "tests": ["parses_approve_synonyms"], "status": "blocked", "reason": "Voice parity is not complete.", "blocker_issue": 1242}
   ],
   "owner_commands": {
+    "text": {"status": "blocked", "blocker_issue": 1236},
     "autoship": {"status": "blocked", "blocker_issue": 1236},
     "help": {"status": "blocked", "blocker_issue": 1236},
     "status": {"status": "blocked", "blocker_issue": 1236},

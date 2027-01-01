@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-wiki = { path = "../augmentagent-wiki" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
 augmentagent-approval-discord = { path = "../augmentagent-approval-discord" }
 

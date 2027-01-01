@@ -57,7 +57,7 @@ pub struct Query {
     #[arg(long)]
     pub end: Option<String>,
 }
-fn environment() -> Result<String> {
+pub(crate) fn environment() -> Result<String> {
     let env = std::env::var("PLAID_ENV").unwrap_or_else(|_| "production".into());
     if !matches!(env.as_str(), "production" | "sandbox") {
         bail!("PLAID_ENV must be production or sandbox");
@@ -239,6 +239,7 @@ pub async fn worker_tick(db: &Path, wiki: Option<&Path>) -> Result<Value> {
         match poll_session(&client, &store, &KeyringVault, &env, &session.id).await {
             Ok(SessionOutcome::Linked { items: linked }) => {
                 info!("finance session {} linked {} item(s)", session.id, linked.len());
+                store.link_authorized(&env, &session.id, &linked)?;
                 items.extend(linked);
             }
             Ok(SessionOutcome::Expired) => {
@@ -267,12 +268,17 @@ pub async fn worker_tick(db: &Path, wiki: Option<&Path>) -> Result<Value> {
 pub async fn worker_loop(
     db: PathBuf,
     wiki: Option<PathBuf>,
+    store: std::sync::Arc<augmentagent_store::Store>,
+    broker: std::sync::Arc<dyn augmentagent_approval_discord::ApprovalBroker>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
             _ = tokio::time::sleep(WORKER_INTERVAL) => {}
+        }
+        if let Err(e) = crate::finance_links::tick(&db, &store, broker.as_ref()).await {
+            warn!("bank link requests not processed: {e:#}");
         }
         let (db, wiki) = (db.clone(), wiki.clone());
         let tick = tokio::task::spawn_blocking(move || {

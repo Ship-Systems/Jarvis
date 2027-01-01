@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use augmentagent_channel_core::dm_alert::{self, DmAlertPolicy, DmEvent};
 use augmentagent_store::{PhoneIdentity, Store};
+use augmentagent_wiki::person_save::{save_person_page, SaveError};
 use augmentagent_wiki::{
     get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, PersonPatch,
     WikiLayout,
@@ -29,6 +30,8 @@ pub struct ImessageReport {
     pub pages_updated: usize,
     pub noop: usize,
     pub skipped: usize,
+    /// Pages left as they were because the result was not safe to save (#3658).
+    pub rejected: usize,
     pub phones_indexed: usize,
     /// DMs whose page was found by full-name match rather than by phone or
     /// identity index (see `ImessageSyncer::resolve_by_name`).
@@ -47,6 +50,19 @@ pub struct ImessageDiff {
     /// Existing people pages that share one or more name tokens with an
     /// unassociated iMessage contact. Suggestions never attach an identity.
     pub suggested_pages: Vec<String>,
+}
+
+/// `false` when the page itself could not be saved: logged, and the batch goes
+/// on. The disk failing ends it.
+fn saved_or_skipped(saved: Result<(), SaveError>, slug: &str) -> Result<bool> {
+    match saved {
+        Ok(()) => Ok(true),
+        Err(e) if e.is_page_specific() => {
+            warn!(slug, problem = %e, "imessage sync: page skipped");
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Person-page backfill. Dry-run by default (`apply: false`): full report,
@@ -160,6 +176,25 @@ impl ImessageSyncer<'_> {
                 }
             }
 
+            if self.apply && (merged.changed || bumped) {
+                let saved =
+                    save_person_page(&existing_path, existing.as_deref(), &content, merged.unnamed);
+                if !saved_or_skipped(saved, &slug)? {
+                    // Nor is the phone indexed: it would point at a page that
+                    // does not list it.
+                    report.rejected += 1;
+                    report.diffs.push(ImessageDiff {
+                        title,
+                        slug: Some(slug),
+                        action: "rejected".into(),
+                        last_message: last_date.map(str::to_string),
+                        filled: Vec::new(),
+                        suggested_pages,
+                    });
+                    continue;
+                }
+            }
+
             let action = if merged.created {
                 report.pages_created += 1;
                 "create"
@@ -172,12 +207,6 @@ impl ImessageSyncer<'_> {
             };
 
             if self.apply {
-                if merged.changed || bumped {
-                    if let Some(parent) = existing_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&existing_path, &content)?;
-                }
                 if handle.starts_with('+') {
                     self.store.upsert_phone_identity(&PhoneIdentity {
                         phone: handle.clone(),
@@ -226,10 +255,14 @@ impl ImessageSyncer<'_> {
             ));
             let merged = merge_person_page(Some(&existing), &patch);
             if merged.changed {
-                report.pages_updated += 1;
                 if self.apply {
-                    std::fs::write(&path, &merged.content)?;
+                    let saved = save_person_page(&path, Some(&existing), &merged.content, false);
+                    if !saved_or_skipped(saved, &slug)? {
+                        report.rejected += 1;
+                        continue;
+                    }
                 }
+                report.pages_updated += 1;
                 report.diffs.push(ImessageDiff {
                     title: conv.title.clone(),
                     slug: Some(slug),
@@ -640,7 +673,9 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
             .first()
             .cloned()
             .unwrap_or_else(|| conv.identifier.clone()),
-        to: String::new(),
+        // A group's members: ingest may only give a page to someone the chat
+        // itself names (#3418).
+        to: if conv.is_group() { conv.participants.join(", ") } else { String::new() },
         cc: String::new(),
         attachments: Vec::new(),
         subject: format!("iMessage: {} ({} new)", conv.title, delta.new_entries.len()),
@@ -654,6 +689,16 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
         platform: "imessage".into(),
         kind: if conv.is_group() { "group" } else { "dm" }.into(),
     }
+}
+
+/// The stored message ids behind a [`batched_delta_email`], each with its own
+/// trust verdict.
+pub fn delta_message_ids(delta: &PollDelta) -> Vec<String> {
+    delta
+        .new_entries
+        .iter()
+        .map(|(idx, entry)| synthetic_imessage_email(&delta.conversation, *idx, entry).message_id)
+        .collect()
 }
 
 #[cfg(test)]
@@ -705,6 +750,48 @@ mod tests {
     }
 
     const DM_MD: &str = "---\ntitle: 'John Smith'\n---\n\n### [2026-08-20T10:00:00-04:00] me\nhey\n\n### [2026-08-26T11:00:00-04:00] +14155550123\nyo\n";
+
+    /// The merge refuses a stub holding anything it cannot carry, so the page
+    /// this sync writes (here twice, as the poll does) has to stay mergeable.
+    #[test]
+    fn a_synced_contact_stub_merges_without_loss() {
+        let (dir, layout, store) = fresh_env();
+        for md in [DM_MD.to_string(), format!("{DM_MD}\n### [2026-08-27T11:00:00-04:00] me\nok\n")] {
+            let bundle = fixture_bundle(dir.path(), &[("+14155550123", "John_Smith", "John Smith", &md)]);
+            ImessageSyncer { bundle: &bundle, layout: &layout, store: &store, apply: true }
+                .run()
+                .unwrap();
+        }
+        let stub =
+            std::fs::read_to_string(layout.people_dir().join("john_smith_at_contact.md")).unwrap();
+        let target = "---\nkind: person\nidentities:\n  phone: [\"+14155550123\"]\n---\n\n# J\n";
+        let merged = augmentagent_wiki::crm::merge_stub_into(target, &stub, "john_smith_at_contact");
+        assert!(merged.left_behind.is_empty(), "{:?}\n{stub}", merged.left_behind);
+    }
+
+    /// #3658 — a page with broken front matter is not in the index, so the
+    /// backfill lands on its file by slug and could only write it broken again.
+    #[test]
+    fn rejected_save_leaves_the_file_and_index_rows_untouched() {
+        let (dir, layout, store) = fresh_env();
+        let path = layout.people_dir().join("john_smith_at_contact.md");
+        let broken = "---\nkind: person\nupdated: 2026-01-02\n- id: x\n---\n\n# John Smith\n";
+        std::fs::write(&path, broken).unwrap();
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[
+                ("+14155550123", "John_Smith", "John Smith", DM_MD),
+                ("+14155550124", "Sam_Roe", "Sam Roe", DM_MD),
+            ],
+        );
+        let report = ImessageSyncer { bundle: &bundle, layout: &layout, store: &store, apply: true }
+            .run()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        assert!(store.lookup_person_by_phone("+14155550123").unwrap().is_none());
+        assert!(store.lookup_person_by_phone("+14155550124").unwrap().is_some());
+        assert_eq!((report.pages_created, report.pages_updated, report.rejected), (1, 0, 1));
+    }
 
     #[test]
     fn backfill_creates_page_with_last_message_date() {
@@ -1429,6 +1516,10 @@ mod tests {
         };
         let email = batched_delta_email(&delta);
         assert_eq!(email.message_id, "imessage:+14155550123:batch:6");
+        assert_eq!(
+            delta_message_ids(&delta),
+            ["imessage:+14155550123:5", "imessage:+14155550123:6"]
+        );
         assert!(email.body.contains("first") && email.body.contains("second"));
         assert_eq!(email.date, "2026-08-26T11:06:00-04:00");
         assert_eq!(email.platform, "imessage");

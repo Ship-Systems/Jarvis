@@ -28,6 +28,8 @@ use augmentagent_docs::inbound::{self, InboundKind};
 use augmentagent_docs::{extract_text, DocKind, OcrClient};
 
 use crate::broker::BrokerState;
+use crate::owner_work::owner_work;
+use crate::turn_queue::Push;
 use crate::custom_id::{CustomId, Verb};
 use crate::layout::{
     approval_message, extract_feedback, extract_fill_values, fill_ask_modal, fill_feedback,
@@ -118,6 +120,66 @@ pub struct Handler {
 }
 
 impl Handler {
+    /// Answer the clicks the relay recorded while no daemon was connected.
+    fn answer_recorded_clicks(&self, ctx: &Context) {
+        let Some(store) = self.state.store.clone().filter(|_| self.state.query_handler.is_some()) else { return };
+        let handler = Handler { state: Arc::clone(&self.state) };
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + crate::click_relay::LOOK_FOR;
+            while tokio::time::Instant::now() < until {
+                for click in crate::click_relay::untaken(&store) {
+                    info!(interaction_id = %click.id(), "answering a click made while disconnected");
+                    let (handler, ctx) = (Handler { state: Arc::clone(&handler.state) }, ctx.clone());
+                    tokio::spawn(async move { handler.interaction_create(ctx, click).await });
+                }
+                // The relay may leave: this session now sees every click.
+                if let Err(error) = store.discord_gateway_ready("daemon", chrono::Utc::now().timestamp_millis()) {
+                    warn!("could not report the Discord connection: {error}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
+    }
+
+    /// Handle the owner messages no process took: sent during a restart, or
+    /// while this connection was down. See `catch_up`.
+    fn answer_missed_messages(&self, ctx: &Context) {
+        let (Some(owner), Some(store)) = (self.state.allowed_user_id, self.state.store.clone()) else { return };
+        if self.state.query_handler.is_none() {
+            return;
+        }
+        let handler = Handler { state: Arc::clone(&self.state) };
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let max_age = crate::catch_up::MAX_AGE.as_millis() as i64;
+            let since = match store.discord_catch_up_since(chrono::Utc::now().timestamp_millis(), max_age) {
+                Ok(since) => since,
+                Err(error) => return warn!("cannot look for missed Discord messages: {error}"),
+            };
+            let channels = handler.state.conversation_channels();
+            for attempt in 1..=5u32 {
+                // An unreadable receipt counts as taken: never answer twice.
+                let taken = |id| store.discord_message_taken(id).unwrap_or(true);
+                match crate::catch_up::missed_messages(&ctx.http, owner, &channels, since, taken).await {
+                    Ok(missed) => {
+                        if !missed.is_empty() {
+                            info!(count = missed.len(), "answering Discord messages sent while disconnected");
+                        }
+                        for message in missed {
+                            handler.message(ctx.clone(), message).await;
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        warn!(attempt, "could not look for missed Discord messages: {error}");
+                        tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt) * 5)).await;
+                    }
+                }
+            }
+        });
+    }
+
     async fn voice_command_reply(&self, ctx: &Context, command: &CommandInteraction) -> String {
         if !is_authorized(self.state.allowed_user_id, command.user.id) {
             return "Only the configured owner can control Discord voice.".into();
@@ -182,10 +244,19 @@ impl Handler {
                     Ok(bound) => bound,
                     Err(error) => return format!("Could not read voice conversation: {error}"),
                 };
-                if let Some(existing) = &bound {
-                    if existing.uncertain {
-                        return "The native conversation has an uncertain turn. Inspect it before starting voice.".into();
+                // A session that broke off is replaced, as for a text message.
+                if bound.as_ref().is_some_and(|existing| existing.uncertain) {
+                    let forgotten = augmentagent_store::SurfacePlatform::new("discord")
+                        .and_then(|platform| augmentagent_store::SurfaceAccountRef::new(platform, guild.clone()))
+                        .and_then(|account| augmentagent_store::SurfaceConversationRef::new(account, channel.clone(), None))
+                        .map_err(|error| error.to_string())
+                        .and_then(|chat| store.forget_native_session(&chat).map_err(|error| error.to_string()));
+                    if let Err(error) = forgotten {
+                        return format!("Could not start a fresh voice conversation: {error}");
                     }
+                    bound = None;
+                }
+                if let Some(existing) = &bound {
                     if requested_agent.is_some_and(|agent| agent != existing.provider) {
                         return format!("This conversation is already bound to {} session {}; starting another agent would break continuity.",
                             existing.provider, existing.native_session_id);
@@ -382,6 +453,327 @@ pub fn interrupted_turn_target(
     Some((ChannelId::new(channel), message))
 }
 
+#[cfg(test)]
+#[path = "query_turn_tests.rs"]
+mod query_turn_tests;
+
+/// A message for the model, already past every command dispatcher.
+pub(crate) struct QueryMessage {
+    message: Message,
+    user_text: String,
+    images: Vec<Attachment>,
+    text_files: Vec<Attachment>,
+    docs: Vec<Attachment>,
+    compute_files: Vec<Attachment>,
+    rejected: Vec<RejectedAttachment>,
+    /// The trusted webhook that relayed it (#2398).
+    relay: Option<u64>,
+    yolo_thread: bool,
+    full_mode: bool,
+    /// Its receipt was given back while it waits, so it must be taken again.
+    released: bool,
+}
+
+/// Whether to answer a message that waited (#390). `admitted` is false once
+/// the daemon is stopping: a message whose receipt was given back is then left
+/// for the next process, and one whose receipt could not be is answered now,
+/// because nobody else will find it.
+fn answers_waiting_message(store: Option<&augmentagent_store::Store>, message_id: u64, channel_id: u64, released: bool, admitted: bool) -> bool {
+    let (Some(store), true) = (store, released) else { return true };
+    admitted
+        && store
+            .discord_take_message(message_id, channel_id, chrono::Utc::now().timestamp_millis())
+            .unwrap_or_else(|error| {
+                // Answering without a receipt beats not answering.
+                warn!(message_id, "could not record a Discord message as taken: {error}");
+                true
+            })
+}
+
+/// Answer a conversation's messages, one turn at a time, until none waits.
+async fn answer_conversation(state: Arc<BrokerState>, http: Arc<Http>, channel_id: ChannelId) {
+    // The wait for the rest of a burst must not look like silence.
+    let typing = Arc::clone(&http);
+    tokio::spawn(async move { let _ = channel_id.broadcast_typing(&typing).await; });
+    while let Some(mut batch) = state.turn_queue.next(channel_id.get()).await {
+        let work = owner_work().admit();
+        batch.retain(|m| answers_waiting_message(
+            state.store.as_deref(), m.message.id.get(), channel_id.get(), m.released, work.is_some()));
+        if batch.is_empty() {
+            continue;
+        }
+        // Its own task, so a panic ends this turn and not the conversation.
+        if let Err(error) = owner_work().spawn(run_query_turn(Arc::clone(&state), Arc::clone(&http), batch)).await {
+            warn!(%channel_id, "discord query turn failed: {error}");
+        }
+    }
+}
+
+/// Answer `batch` (never empty, oldest first, one conversation) with one reply
+/// to its last message.
+async fn run_query_turn(state: Arc<BrokerState>, http: Arc<Http>, batch: Vec<QueryMessage>) {
+    let (Some(handler), Some(last)) = (state.query_handler.clone(), batch.last()) else { return };
+    let (relay, yolo_thread, full_mode) = (last.relay, last.yolo_thread, last.full_mode);
+    let relayed = relay.is_some();
+    let channel_id = last.message.channel_id;
+    let msg_id = last.message.id;
+    let guild_id = last.message.guild_id.map(|guild| guild.get());
+    let bot_user_id = state.bot_user_id.get().copied();
+    let allowed_user_id = state.allowed_user_id;
+    let wiki_root = state.wiki_root.clone();
+    let voice_bridge = state.voice_bridge.clone();
+    let store = state.store.clone();
+    let phone_context = crate::phone::PhoneCommandContext {
+        guild_id,
+        bot_user_id: bot_user_id.map(|id| id.get()).unwrap_or(0),
+        channel_id: channel_id.get(),
+        author_id: last.message.author.id.get(),
+        message_id: msg_id.get(),
+    };
+    let ids: Vec<u64> = batch.iter().map(|m| m.message.id.get()).collect();
+    // #2914 — this turn's `aa-img-<msg_id>-*` files (images and their
+    // `.name` sidecars) go when the turn ends, however it ends.
+    let image_cleanup: Vec<_> = ids.iter()
+        .map(|id| crate::owner_images::TurnImageCleanup::new(crate::owner_images::IMAGE_TMP_DIR, *id))
+        .collect();
+    // Fetch recent messages in this channel/DM so follow-up questions
+    // see the prior exchange. Bounded by age + char cap inside the fn.
+    // #2219 — everything this turn does runs under the yolo flag when
+    // the message is in a yolo thread; the isolation checks key on it.
+    let history = crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, fetch_history(
+        &http,
+        channel_id,
+        None,
+        bot_user_id,
+        allowed_user_id,
+        |role, id| is_earlier_context(role, id, &ids),
+    )))
+    .await
+    .unwrap_or_else(|_| { warn!("fetch conversation history failed"); String::new() });
+
+    let signable_root = signable_root(wiki_root.as_deref(), allowed_user_id);
+    let mut prompts = Vec::with_capacity(batch.len());
+    let mut downloaded_txts = Vec::new();
+    // The documents' originals are deleted when these drop, after the turn.
+    let mut extracted = Vec::with_capacity(batch.len());
+    let mut compute_files = Vec::new();
+    let mut rejected = Vec::new();
+    for message in batch {
+        let id = message.message.id.get();
+        // Download attachments to /tmp so the reasoner's Read tool can open
+        // them. Partial success is fine — we proceed with whatever landed
+        // and warn about the rest. PDF/DOCX attachments are converted to
+        // text via pdftotext/pandoc and join the text files so the prompt
+        // path treats them uniformly.
+        // #2219 — a yolo turn takes no attachments: PDF and DOCX
+        // attachments are registered under the wiki, which normal turns
+        // read, and the model is text-only.
+        let had_attachments = !message.images.is_empty() || !message.text_files.is_empty() || !message.docs.is_empty();
+        // #2398 — nor does a relayed query: documents are registered
+        // under the wiki, which is a change the owner did not make.
+        let (images, text_files, docs) = if yolo_thread || relayed {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (message.images, message.text_files, message.docs)
+        };
+        let images = download_images(&images, id).await;
+        let mut texts = download_text_files(&text_files, id).await;
+        let docs = extract_doc_attachments(&docs, id, signable_root).await;
+        // #2914/#995 — the owner's own files (images, text files and
+        // document originals, not the extractions) are archived to S3 and
+        // indexed (a silent no-op without a bucket); yolo and relayed
+        // turns have none here.
+        let archived = if allowed_user_id.is_some() && !relayed && !yolo_thread {
+            let today = chrono::Utc::now().with_timezone(&crate::timeparse::owner_zone()).date_naive();
+            let conversation = channel_id.get().to_string();
+            let source = crate::owner_images::TurnSource {
+                surface: "discord",
+                conversation: &conversation,
+                turn: id,
+                date: today,
+            };
+            let files = owner_files(&images, &texts, &docs);
+            crate::owner_images::archive_owner_files(&source, &files).await
+        } else {
+            Vec::new()
+        };
+        texts.extend(docs.text.iter().cloned());
+        let mut prompt = build_owner_prompt(&message.user_text, &images, &texts, &archived);
+        if yolo_thread && had_attachments {
+            prompt.push_str("\n[attachments are not available in a yolo thread]");
+        }
+        if let Some(webhook_id) = relay {
+            if had_attachments {
+                prompt.push_str("\n[attachments on a relayed message are not read]");
+            }
+            prompt = format!("{}{prompt}", crate::relay::prompt_note(webhook_id));
+        }
+        for notice in &docs.notices {
+            prompt.push('\n');
+            prompt.push_str(notice);
+        }
+        // Empty when only a compute file was sent; it is named below.
+        if !prompt.trim().is_empty() {
+            prompts.push(prompt);
+        }
+        downloaded_txts.extend(texts);
+        extracted.push(docs);
+        compute_files.extend(message.compute_files);
+        rejected.extend(message.rejected);
+    }
+    let mut current = prompts.join("\n");
+    let compute_inputs = match crate::compute_inputs::download(&compute_files).await {
+        Ok(inputs) => inputs,
+        Err(_) => {
+            current.push_str("\nRaw compute attachments could not be imported. Do not claim to have computed results from unavailable inputs.");
+            None
+        }
+    };
+    let selected = compute_inputs.as_ref().map(|inputs| inputs.files.clone()).unwrap_or_default();
+    if !selected.is_empty() {
+        current.push_str(&format!("\nRaw files selected for computeInputs (alias to original attachment name): {}", serde_json::to_string(&compute_inputs.as_ref().expect("nonempty selection").labels).unwrap_or_default()));
+    }
+
+    // #125: Liveness signal. Discord's typing indicator auto-expires
+    // after ~10s, so we kick one off immediately and re-broadcast on a
+    // ~9s tick until the reasoner returns. Failures here are cosmetic
+    // (network blip, missing perm) — log and keep going so a typing
+    // glitch never blocks the actual reply.
+    //
+    // #132 / #201 — Build the per-request audit context so the
+    // reasoner can record tool calls into the NDJSON audit log and
+    // post side-channel notifications back to THIS channel on
+    // high-risk tool calls (Write/Edit/Bash/...).
+    let audit_ctx = crate::AuditCtx {
+        session_id: format!("{}:{}", channel_id, msg_id),
+        guild_id,
+        http: Some(http.clone()),
+        channel_id: Some(channel_id),
+        owner_authorized: allowed_user_id.is_some(),
+    };
+    let followup = crate::interaction::ReplyFollowup::default();
+    let result = followup.scope(run_with_typing_progress(
+        &http,
+        channel_id,
+        full_mode && crate::interaction::full_mode_enabled(),
+        crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, crate::interaction::owner_history(
+            // Every caller has checked that this is an owner conversation.
+            allowed_user_id.is_some(),
+            crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current))))),
+    )).await;
+    // Every message posted for a yolo turn starts with this line.
+    // A reply to a relayed query says so on its first line.
+    let yolo_tag = if yolo_thread {
+        Some(handler.yolo_tag())
+    } else {
+        relayed.then(|| crate::relay::REPLY_TAG.to_string())
+    };
+    info!(%channel_id, %msg_id, success = result.is_ok(), "discord query completed");
+
+    // Best-effort cleanup. Tempfiles aren't load-bearing for the reply
+    // we're about to post, so we tolerate failures.
+    drop(image_cleanup);
+    for path in downloaded_txts.iter().map(|f| &f.path) {
+        if let Err(e) = tokio::fs::remove_file(path).await {
+            warn!("failed to remove tempfile {}: {e}", path.display());
+        }
+    }
+
+    let footer = format_rejection_footer(&rejected);
+
+    match result {
+        Ok(answer) => {
+            // #2413 — refuse the answer whole before any of it is
+            // prepared, posted or spoken.
+            if let Some(classification) = unsendable_reply_classification(&answer) {
+                warn!(%channel_id, %msg_id, classification, "withheld generated reply");
+                let mut notice = withheld_reply_notice(classification);
+                if let Some(tag) = &yolo_tag {
+                    notice = format!("{tag}\n{notice}");
+                }
+                let builder = CreateMessage::new()
+                    .content(notice)
+                    .reference_message(MessageReference::from((channel_id, msg_id)));
+                if let Err(post_err) = channel_id.send_message(&*http, builder).await {
+                    warn!("failed to post withheld-reply notice: {post_err}");
+                }
+                return;
+            }
+            // #440 — pull `ATTACH:` markers out of the answer and
+            // deliver the referenced wiki files on the first chunk.
+            let (mut answer, attachments) =
+                crate::attachments::prepare_answer_delivery(&answer, wiki_root.as_deref())
+                    .await;
+            if let Some(f) = &footer {
+                // Append before chunking so a long answer's footer
+                // still ends up in the final Discord message.
+                answer.push_str("\n\n");
+                answer.push_str(f);
+            }
+            let chunks = split_drafts_for_discord(&answer);
+            let chunks = match &yolo_tag {
+                Some(tag) => crate::owner_text::tag_chunks(tag, chunks, DISCORD_MSG_LIMIT),
+                None => chunks,
+            };
+            let delivered = send_chunks_reply_chain(
+                &http,
+                channel_id,
+                msg_id,
+                chunks,
+                attachments,
+                "wiki answer chunk",
+            )
+            .await;
+            followup.complete(delivered);
+            let final_spoken = handler.take_final_spoken(&audit_ctx.session_id);
+            // #2218 — an answer in a yolo thread is never spoken.
+            let yolo_thread = augmentagent_store::yolo_threads::closed_to_normal_turns(
+                augmentagent_store::yolo_threads::mark(channel_id.get()), true);
+            if !final_spoken && !yolo_thread && !answer.trim().is_empty() && answer.len() <= 12_000 {
+                if let (Some(bridge), Some(guild)) = (&voice_bridge, guild_id) {
+                    let guild = guild.to_string();
+                    let conversation = format!("{guild}:{}", channel_id.get());
+                    if bridge.binding(&guild).as_ref().is_some_and(|binding|
+                        binding.conversation_id == conversation) {
+                        if let Err(error) = bridge.speak(&guild, &conversation,
+                            &format!("{}:final", audit_ctx.session_id), &answer).await {
+                            warn!("could not speak Discord text reply: {error}");
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            // #1626 — the owner sees this text in Discord; keep it in
+            // the daemon log too so a failed turn can be diagnosed
+            // without correlating Discord and the store by hand.
+            warn!(%channel_id, %msg_id, error = %e, "discord query failed");
+            let interrupted = store.as_deref().is_some_and(|store| {
+                store
+                    .discord_turn_interrupted(&channel_id.to_string(), &audit_ctx.session_id)
+                    .unwrap_or_else(|error| {
+                        warn!("could not read interrupted-turn state: {error}");
+                        false
+                    })
+            });
+            let mut err_msg = failed_turn_reply(&e, interrupted);
+            if let Some(tag) = &yolo_tag {
+                err_msg = format!("{tag}\nfailed: {err_msg}");
+            }
+            if let Some(f) = &footer {
+                err_msg.push_str("\n\n");
+                err_msg.push_str(f);
+            }
+            let builder = CreateMessage::new()
+                .content(err_msg)
+                .reference_message(MessageReference::from((channel_id, msg_id)));
+            if let Err(post_err) = channel_id.send_message(&*http, builder).await {
+                warn!("failed to post wiki error: {post_err}");
+            }
+        }
+    }
+}
+
 #[serenity::async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
@@ -482,6 +874,9 @@ impl EventHandler for Handler {
                 }
             });
         }
+
+        self.answer_recorded_clicks(&ctx);
+        self.answer_missed_messages(&ctx);
 
         // One-shot scrollback sweep: delete approval cards whose actions are
         // already resolved. Catches cards left from previous runs or from
@@ -597,6 +992,25 @@ impl EventHandler for Handler {
         let in_query_channel = is_query_conversation(&ctx, &msg, &self.state.conversation_channels()).await;
         if !is_dm && !in_query_channel {
             return;
+        }
+
+        // From here the message is a request. While the daemon stops it is left
+        // untaken for the next process, which finds it (`catch_up`); a message
+        // both the gateway and the catch-up deliver is handled once.
+        let Some(_work) = owner_work().admit() else {
+            info!(channel_id = %msg.channel_id, msg_id = %msg.id, "stopping: message left for the next process");
+            return;
+        };
+        if self.state.turn_queue.is_waiting(msg.channel_id.get(), msg.id.get()) {
+            return;
+        }
+        if let Some(store) = &self.state.store {
+            match store.discord_take_message(msg.id.get(), msg.channel_id.get(), chrono::Utc::now().timestamp_millis()) {
+                Ok(true) => {}
+                Ok(false) => return,
+                // Answering without a receipt beats not answering.
+                Err(error) => warn!(msg_id = %msg.id, "could not record a Discord message as taken: {error}"),
+            }
         }
 
         let user_text = msg.content.trim().to_string();
@@ -765,7 +1179,7 @@ impl EventHandler for Handler {
             let msg_id = msg.id;
             let bot_user_id = self.state.bot_user_id.get().copied();
             let allowed_user_id = self.state.allowed_user_id;
-            tokio::spawn(async move {
+            owner_work().spawn(async move {
                 let reply = match (ops, cmd) {
                     (_, JournalCmd::Usage) => JOURNAL_USAGE.to_string(),
                     (None, _) => JOURNAL_NOT_CONFIGURED.to_string(),
@@ -820,7 +1234,7 @@ impl EventHandler for Handler {
             let http = ctx.http.clone();
             let channel_id = msg.channel_id;
             let msg_id = msg.id;
-            tokio::spawn(async move {
+            owner_work().spawn(async move {
                 let reply = crate::process_loops::handle(&text, allowlist_active).await;
                 for chunk in chunk_for_discord(&reply) {
                     let builder = CreateMessage::new()
@@ -884,251 +1298,46 @@ impl EventHandler for Handler {
             yolo_thread,
             owner_conversation: is_dm || in_query_channel,
         });
-        let handler = Arc::clone(handler);
-        let ctx_for_history = ctx.clone();
-        let http = ctx.http.clone();
+        info!(channel_id = %msg.channel_id, msg_id = %msg.id, "discord query received");
         let channel_id = msg.channel_id;
-        let msg_id = msg.id;
-        let guild_id = msg.guild_id.map(|guild| guild.get());
-        let bot_user_id = self.state.bot_user_id.get().copied();
-        let allowed_user_id = self.state.allowed_user_id;
-        let wiki_root = self.state.wiki_root.clone();
-        let voice_bridge = self.state.voice_bridge.clone();
-        let store = self.state.store.clone();
-
-        info!(%channel_id, %msg_id, "discord query received");
-        tokio::spawn(async move {
-            // #2914 — this turn's `aa-img-<msg_id>-*` files (images and their
-            // `.name` sidecars) go when the turn ends, however it ends.
-            let image_cleanup = crate::owner_images::TurnImageCleanup::new(
-                crate::owner_images::IMAGE_TMP_DIR,
-                msg_id.get(),
-            );
-            // Fetch recent messages in this channel/DM so follow-up questions
-            // see the prior exchange. Bounded by age + char cap inside the fn.
-            // #2219 — everything this turn does runs under the yolo flag when
-            // the message is in a yolo thread; the isolation checks key on it.
-            let history = crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, fetch_conversation_context(
-                &ctx_for_history,
-                channel_id,
-                msg_id,
-                bot_user_id,
-                allowed_user_id,
-            )))
-            .await;
-
-            // Download attachments to /tmp so the reasoner's Read tool can open
-            // them. Partial success is fine — we proceed with whatever landed
-            // and warn about the rest. PDF/DOCX attachments are converted to
-            // text via pdftotext/pandoc and join downloaded_txts so the prompt
-            // path treats them uniformly.
-            // #2219 — a yolo turn takes no attachments: PDF and DOCX
-            // attachments are registered under the wiki, which normal turns
-            // read, and the model is text-only.
-            let had_attachments = !images.is_empty() || !text_files.is_empty() || !docs.is_empty();
-            // #2398 — nor does a relayed query: documents are registered
-            // under the wiki, which is a change the owner did not make.
-            let (images, text_files, docs) = if yolo_thread || relayed {
-                (Vec::new(), Vec::new(), Vec::new())
-            } else {
-                (images, text_files, docs)
-            };
-            let downloaded_imgs = download_images(&images, msg_id.get()).await;
-            let mut downloaded_txts = download_text_files(&text_files, msg_id.get()).await;
-            let signable_root = signable_root(wiki_root.as_deref(), allowed_user_id);
-            let extracted_docs = extract_doc_attachments(&docs, msg_id.get(), signable_root).await;
-            // #2914/#995 — the owner's own files (images, text files and
-            // document originals, not the extractions) are archived to S3 and
-            // indexed (a silent no-op without a bucket); yolo and relayed
-            // turns have none here.
-            let archived = if allowed_user_id.is_some() && !relayed && !yolo_thread {
-                let today = chrono::Utc::now().with_timezone(&crate::timeparse::owner_zone()).date_naive();
-                let conversation = channel_id.get().to_string();
-                let source = crate::owner_images::TurnSource {
-                    surface: "discord",
-                    conversation: &conversation,
-                    turn: msg_id.get(),
-                    date: today,
-                };
-                let files = owner_files(&downloaded_imgs, &downloaded_txts, &extracted_docs);
-                crate::owner_images::archive_owner_files(&source, &files).await
-            } else {
-                Vec::new()
-            };
-            downloaded_txts.extend(extracted_docs.text.iter().cloned());
-            let mut current = build_owner_prompt(&user_text, &downloaded_imgs, &downloaded_txts, &archived);
-            if yolo_thread && had_attachments {
-                current.push_str("\n[attachments are not available in a yolo thread]");
-            }
-            if let Some(webhook_id) = relay {
-                if had_attachments {
-                    current.push_str("\n[attachments on a relayed message are not read]");
-                }
-                current = format!("{}{current}", crate::relay::prompt_note(webhook_id));
-            }
-            for notice in &extracted_docs.notices {
-                current.push('\n');
-                current.push_str(notice);
-            }
-            let compute_inputs = match crate::compute_inputs::download(&compute_files).await {
-                Ok(inputs) => inputs,
-                Err(_) => {
-                    current.push_str("\nRaw compute attachments could not be imported. Do not claim to have computed results from unavailable inputs.");
-                    None
-                }
-            };
-            let selected = compute_inputs.as_ref().map(|inputs| inputs.files.clone()).unwrap_or_default();
-            if !selected.is_empty() {
-                current.push_str(&format!("\nRaw files selected for computeInputs (alias to original attachment name): {}", serde_json::to_string(&compute_inputs.as_ref().expect("nonempty selection").labels).unwrap_or_default()));
-            }
-
-            // #125: Liveness signal. Discord's typing indicator auto-expires
-            // after ~10s, so we kick one off immediately and re-broadcast on a
-            // ~9s tick until the reasoner returns. Failures here are cosmetic
-            // (network blip, missing perm) — log and keep going so a typing
-            // glitch never blocks the actual reply.
-            //
-            // #132 / #201 — Build the per-request audit context so the
-            // reasoner can record tool calls into the NDJSON audit log and
-            // post side-channel notifications back to THIS channel on
-            // high-risk tool calls (Write/Edit/Bash/...).
-            let audit_ctx = crate::AuditCtx {
-                session_id: format!("{}:{}", channel_id, msg_id),
-                guild_id,
-                http: Some(http.clone()),
-                channel_id: Some(channel_id),
-                owner_authorized: allowed_user_id.is_some(),
-            };
-            let followup = crate::interaction::ReplyFollowup::default();
-            let result = followup.scope(run_with_typing_progress(
-                &http,
-                channel_id,
-                full_mode && crate::interaction::full_mode_enabled(),
-                crate::interaction::full_mode_turn(full_mode, crate::interaction::yolo_turn(yolo_thread, crate::interaction::owner_history(
-                    allowed_user_id.is_some() && (is_dm || in_query_channel),
-                    crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current))))),
-            )).await;
-            // Every message posted for a yolo turn starts with this line.
-            // A reply to a relayed query says so on its first line.
-            let yolo_tag = if yolo_thread {
-                Some(handler.yolo_tag())
-            } else {
-                relayed.then(|| crate::relay::REPLY_TAG.to_string())
-            };
-            info!(%channel_id, %msg_id, success = result.is_ok(), "discord query completed");
-
-            // Best-effort cleanup. Tempfiles aren't load-bearing for the reply
-            // we're about to post, so we tolerate failures.
-            drop(image_cleanup);
-            for path in downloaded_txts.iter().map(|f| &f.path) {
-                if let Err(e) = tokio::fs::remove_file(path).await {
-                    warn!("failed to remove tempfile {}: {e}", path.display());
-                }
-            }
-
-            let footer = format_rejection_footer(&rejected);
-
-            match result {
-                Ok(answer) => {
-                    // #2413 — refuse the answer whole before any of it is
-                    // prepared, posted or spoken.
-                    if let Some(classification) = unsendable_reply_classification(&answer) {
-                        warn!(%channel_id, %msg_id, classification, "withheld generated reply");
-                        let mut notice = withheld_reply_notice(classification);
-                        if let Some(tag) = &yolo_tag {
-                            notice = format!("{tag}\n{notice}");
-                        }
-                        let builder = CreateMessage::new()
-                            .content(notice)
-                            .reference_message(MessageReference::from((channel_id, msg_id)));
-                        if let Err(post_err) = channel_id.send_message(&*http, builder).await {
-                            warn!("failed to post withheld-reply notice: {post_err}");
-                        }
-                        return;
-                    }
-                    // #440 — pull `ATTACH:` markers out of the answer and
-                    // deliver the referenced wiki files on the first chunk.
-                    let (mut answer, attachments) =
-                        crate::attachments::prepare_answer_delivery(&answer, wiki_root.as_deref())
-                            .await;
-                    if let Some(f) = &footer {
-                        // Append before chunking so a long answer's footer
-                        // still ends up in the final Discord message.
-                        answer.push_str("\n\n");
-                        answer.push_str(f);
-                    }
-                    let chunks = split_drafts_for_discord(&answer);
-                    let chunks = match &yolo_tag {
-                        Some(tag) => crate::owner_text::tag_chunks(tag, chunks, DISCORD_MSG_LIMIT),
-                        None => chunks,
-                    };
-                    let delivered = send_chunks_reply_chain(
-                        &http,
-                        channel_id,
-                        msg_id,
-                        chunks,
-                        attachments,
-                        "wiki answer chunk",
-                    )
-                    .await;
-                    followup.complete(delivered);
-                    let final_spoken = handler.take_final_spoken(&audit_ctx.session_id);
-                    // #2218 — an answer in a yolo thread is never spoken.
-                    let yolo_thread = augmentagent_store::yolo_threads::closed_to_normal_turns(
-                        augmentagent_store::yolo_threads::mark(channel_id.get()), true);
-                    if !final_spoken && !yolo_thread && !answer.trim().is_empty() && answer.len() <= 12_000 {
-                        if let (Some(bridge), Some(guild)) = (&voice_bridge, guild_id) {
-                            let guild = guild.to_string();
-                            let conversation = format!("{guild}:{}", channel_id.get());
-                            if bridge.binding(&guild).as_ref().is_some_and(|binding|
-                                binding.conversation_id == conversation) {
-                                if let Err(error) = bridge.speak(&guild, &conversation,
-                                    &format!("{}:final", audit_ctx.session_id), &answer).await {
-                                    warn!("could not speak Discord text reply: {error}");
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    // #1626 — the owner sees this text in Discord; keep it in
-                    // the daemon log too so a failed turn can be diagnosed
-                    // without correlating Discord and the store by hand.
-                    warn!(%channel_id, %msg_id, error = %e, "discord query failed");
-                    let interrupted = store.as_deref().is_some_and(|store| {
-                        store
-                            .discord_turn_interrupted(&channel_id.to_string(), &audit_ctx.session_id)
-                            .unwrap_or_else(|error| {
-                                warn!("could not read interrupted-turn state: {error}");
-                                false
-                            })
-                    });
-                    let mut err_msg = failed_turn_reply(&e, interrupted);
-                    if let Some(tag) = &yolo_tag {
-                        err_msg = format!("{tag}\nfailed: {err_msg}");
-                    }
-                    if let Some(f) = &footer {
-                        err_msg.push_str("\n\n");
-                        err_msg.push_str(f);
-                    }
-                    let builder = CreateMessage::new()
-                        .content(err_msg)
-                        .reference_message(MessageReference::from((channel_id, msg_id)));
-                    if let Err(post_err) = channel_id.send_message(&*http, builder).await {
-                        warn!("failed to post wiki error: {post_err}");
-                    }
-                }
-            }
-        });
+        let mut message = QueryMessage {
+            message: msg, user_text, images, text_files, docs, compute_files, rejected,
+            relay, yolo_thread, full_mode, released: false,
+        };
+        let state = Arc::clone(&self.state);
+        // Only the owner's own conversation is one line of thought. A relayed
+        // question and a yolo message each stay a turn of their own.
+        if yolo_thread || relayed {
+            owner_work().spawn(run_query_turn(state, Arc::clone(&ctx.http), vec![message]));
+            return;
+        }
+        // #390 — it now waits for its turn. Until that starts it counts as not
+        // taken, so a process that dies first leaves it for the next one.
+        let id = message.message.id.get();
+        message.released = self.state.store.as_ref().is_some_and(|store| store.discord_release_message(id).is_ok());
+        if self.state.turn_queue.push(channel_id.get(), id, message) == Push::Start {
+            owner_work().spawn(answer_conversation(state, Arc::clone(&ctx.http), channel_id));
+        }
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        // A click exists only on this connection: it is finished even while stopping.
+        let _work = owner_work().track();
+        // Another session (the click relay, an overlapping daemon) may have
+        // delivered the same click: the first to take it answers it.
+        if let Some(store) = &self.state.store {
+            match store.discord_take_message(interaction.id().get(), 0, chrono::Utc::now().timestamp_millis()) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => warn!("could not record a Discord click as taken: {error}"),
+            }
+        }
         match interaction {
             Interaction::Command(command) if command.data.name == "voice" => {
                 let defer = CreateInteractionResponse::Defer(
                     CreateInteractionResponseMessage::new().ephemeral(true),
                 );
-                if let Err(error) = command.create_response(&ctx.http, defer).await {
+                if let Err(error) = first_answer(&ctx.http, command.id, &command.token, defer).await {
                     warn!("could not acknowledge Discord voice command: {error}");
                     return;
                 }
@@ -1150,7 +1359,7 @@ impl EventHandler for Handler {
                 let audience = crate::crm_cmd::crm_audience(surface);
                 let private = audience == augmentagent_wiki::crm_contacts::Audience::Owner;
                 let defer = CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(!private));
-                if let Err(error) = command.create_response(&ctx.http, defer).await {
+                if let Err(error) = first_answer(&ctx.http, command.id, &command.token, defer).await {
                     warn!("could not acknowledge Discord /crm command: {error}");
                     return;
                 }
@@ -1158,8 +1367,11 @@ impl EventHandler for Handler {
                     "Only the configured owner can use /crm.".to_string()
                 } else {
                     match (self.state.wiki_root.clone(), crate::crm_cmd::parse_crm(&command)) {
+                        (_, Some(crate::crm_cmd::CrmSub::FollowUps)) => crate::crm_cmd::follow_ups_reply(
+                            self.state.store.as_deref(), audience, &crate::timeparse::owner_zone(),
+                        ),
                         (None, _) => "The CRM needs a wiki directory (--wiki-dir).".to_string(),
-                        (_, None) => "Use `/crm who`, `drifting`, `tag` or `stats`.".to_string(),
+                        (_, None) => "Use `/crm who`, `drifting`, `tag`, `stats` or `followups`.".to_string(),
                         (Some(root), Some(sub)) => {
                             let today = chrono::Local::now().date_naive();
                             // A tag edit holds the same per-page lock as wiki ingest.
@@ -1233,6 +1445,38 @@ impl EventHandler for Handler {
                     followup(&ctx, &comp, &text).await;
                     return;
                 }
+                // #3643 — keep, view/edit or remove a wiki claim whose source
+                // was deleted: owner-only.
+                if comp.data.custom_id.starts_with(crate::source_review::CUSTOM_ID_PREFIX) {
+                    use crate::source_review::{edit_modal, handle_control, Control};
+                    if !is_authorized(self.state.allowed_user_id, comp.user.id) {
+                        ack_ephemeral(&ctx, &comp, "Only the configured owner can review wiki claims.").await;
+                        return;
+                    }
+                    let (Some(control), Some(store)) = (Control::parse(&comp.data.custom_id), self.state.store.as_ref()) else {
+                        ack_ephemeral(&ctx, &comp, "This wiki review cannot be decided here.").await;
+                        return;
+                    };
+                    let root = self.state.wiki_root.as_deref();
+                    if let Control::Edit(id) = control {
+                        match edit_modal(store, root, id) {
+                            Ok(modal) => {
+                                if let Err(e) = owner_component_response(&ctx, &comp, CreateInteractionResponse::Modal(modal)).await {
+                                    warn!("failed to open wiki claim editor: {e}");
+                                }
+                            }
+                            Err(why) => ack_ephemeral(&ctx, &comp, &why).await,
+                        }
+                        return;
+                    }
+                    if let Err(e) = defer_ephemeral(&ctx, &comp).await {
+                        warn!("failed to defer wiki review: {e}");
+                        return;
+                    }
+                    let text = handle_control(store, root, &control, None).await;
+                    followup(&ctx, &comp, &text).await;
+                    return;
+                }
                 let Some(cid) = CustomId::parse(&comp.data.custom_id) else {
                     debug!("unrecognized custom_id: {}", comp.data.custom_id);
                     return;
@@ -1283,7 +1527,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = dispatch_component_approval(&comp_clone, allowed, handler).await;
                             match deliver_approval_outcome(&ctx_clone.http,&comp_clone,&outcome,&action_id).await {
                                 Ok(posted)=>mirror_interaction_output(&ctx_clone,posted,comp_clone.user.id,comp_clone.guild_id).await,
@@ -1304,7 +1548,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => h.skip(&action_id).await,
                                 None => ApprovalActionOutcome::Failed {
@@ -1401,7 +1645,7 @@ impl EventHandler for Handler {
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
 
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             // Enforce the iteration cap before doing the work.
                             let already = store_for_capture
                                 .as_ref()
@@ -1603,7 +1847,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => h.schedule(&action_id, at_ms).await,
                                 None => ApprovalActionOutcome::Failed {
@@ -1644,7 +1888,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => match verb {
                                     Verb::SendNow => h.send_now(&action_id).await,
@@ -1695,7 +1939,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => h.recompose(&action_id).await,
                                 None => ApprovalActionOutcome::Failed {
@@ -1781,7 +2025,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let outcome = match handler {
                                 Some(h) => h.calendar_decline(&action_id).await,
                                 None => ApprovalActionOutcome::Failed {
@@ -1822,7 +2066,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let text = show_conversation_text(reader.as_deref(), &action_id).await;
                             if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
                                 show_conversation_followup(&text)).await
@@ -1844,7 +2088,7 @@ impl EventHandler for Handler {
                         let action_id = cid.action_id.clone();
                         let ctx_clone = ctx.clone();
                         let comp_clone = comp.clone();
-                        tokio::spawn(async move {
+                        owner_work().spawn(async move {
                             let text = open_rework_thread(&ctx_clone.http, store.as_deref(), query, state, &action_id).await;
                             if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
                                 show_conversation_followup(&text)).await
@@ -1853,12 +2097,45 @@ impl EventHandler for Handler {
                             }
                         });
                     }
+                    Verb::SaveRule => {
+                        crate::save_rule::handle(&ctx, &comp, self.state.action_handler.clone(), cid.action_id.clone()).await;
+                    }
                     Verb::ReviseModal | Verb::FillAskModal | Verb::ScheduleModal => {
                         debug!("unexpected modal verb on component interaction");
                     }
                 }
             }
             Interaction::Modal(modal) => {
+                // #3643 — an edited wiki claim.
+                if modal.data.custom_id.starts_with(crate::source_review::CUSTOM_ID_PREFIX) {
+                    let reply = |text: &str| CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new().content(text).ephemeral(true));
+                    if !is_authorized(self.state.allowed_user_id, modal.user.id) {
+                        let _ = owner_modal_response(&ctx, &modal, reply("Not authorized.")).await;
+                        return;
+                    }
+                    let (Some(control), Some(store)) = (
+                        crate::source_review::Control::parse(&modal.data.custom_id),
+                        self.state.store.as_ref(),
+                    ) else {
+                        let _ = owner_modal_response(&ctx, &modal, reply("This wiki review cannot be decided here.")).await;
+                        return;
+                    };
+                    let defer = CreateInteractionResponse::Defer(
+                        CreateInteractionResponseMessage::new().ephemeral(true));
+                    if let Err(e) = owner_modal_response(&ctx, &modal, defer).await {
+                        warn!("failed to defer wiki claim edit: {e}");
+                        return;
+                    }
+                    let text = extract_feedback(&modal.data.components);
+                    let text = crate::source_review::handle_control(
+                        store, self.state.wiki_root.as_deref(), &control, text).await;
+                    let followup = CreateInteractionResponseFollowup::new().content(text).ephemeral(true);
+                    if let Err(e) = owner_modal_followup(&ctx, &modal, followup).await {
+                        warn!("failed to answer wiki claim edit: {e}");
+                    }
+                    return;
+                }
                 let Some(cid) = CustomId::parse(&modal.data.custom_id) else {
                     return;
                 };
@@ -1906,7 +2183,7 @@ impl EventHandler for Handler {
                     let action_id = cid.action_id.clone();
                     let ctx_clone = ctx.clone();
                     let modal_clone = modal.clone();
-                    tokio::spawn(async move {
+                    owner_work().spawn(async move {
                         let at_ms = match crate::timeparse::parse_send_at_in(
                             &input,
                             chrono::Utc::now().with_timezone(&crate::timeparse::owner_zone()),
@@ -1993,7 +2270,7 @@ impl EventHandler for Handler {
                 let ctx_clone = ctx.clone();
                 let modal_clone = modal.clone();
 
-                tokio::spawn(async move {
+                owner_work().spawn(async move {
                     // Snapshot the pre-Revise action BEFORE calling revise — the
                     // revise call mutates `actions.draftBody` in-place, so a
                     // post-call read would return the new draft. (#37) The email
@@ -2113,8 +2390,7 @@ impl EventHandler for Handler {
                         // #1190 — lead the reposted card with the 🔁 Revise-
                         // result header so it can never be read as a coincidental
                         // 🚩 triage notice.
-                        let msg = approval_message(&action_id, &email, &draft, count)
-                            .content(revise_result_prefix());
+                        let msg = crate::layout::revised_approval_message(&action_id, &email, &draft, count);
                         match approval_channel.send_message(&ctx_clone.http, msg).await {
                             Ok(_) => new_card_posted = true,
                             Err(e) => warn!(
@@ -2252,15 +2528,52 @@ async fn mirror_interaction_output(ctx:&Context,mut message:Message,actor:UserId
         warn!("owner iMessage private reply mirror failed: {error}");
     }
 }
+/// Discord's code for a click that already has its first answer.
+const ALREADY_ACKNOWLEDGED: isize = 40060;
+/// Discord opens a form only as the first answer to a click.
+const FORM_AFTER_RESTART: &str = "Jarvis was restarting when you clicked this. Click it again to open the form.";
+
+/// Give a click its first answer. When Jarvis started slowly the click relay
+/// has already told Discord to wait, so the answer goes into that reply.
+async fn first_answer(
+    http: &Http,
+    id: serenity::all::InteractionId,
+    token: &str,
+    response: CreateInteractionResponse,
+) -> Result<(), serenity::Error> {
+    use serenity::all::{Builder, HttpError};
+    match response.clone().execute(http, (id, token)).await {
+        Err(serenity::Error::Http(HttpError::UnsuccessfulRequest(refusal)))
+            if refusal.error.code == ALREADY_ACKNOWLEDGED => {}
+        answered => return answered,
+    }
+    let reply = match &response {
+        CreateInteractionResponse::Message(message) => {
+            let mut reply = serde_json::to_value(message)?;
+            // Set by the relay's acknowledgement; an edit cannot change them.
+            if let Some(fields) = reply.as_object_mut() {
+                fields.remove("flags");
+                fields.remove("tts");
+            }
+            reply
+        }
+        CreateInteractionResponse::Modal(_) => serde_json::json!({ "content": FORM_AFTER_RESTART }),
+        // A deferred answer follows by itself.
+        _ => return Ok(()),
+    };
+    http.edit_original_interaction_response(token, &reply, Vec::new()).await?;
+    Ok(())
+}
+
 async fn owner_component_response(ctx:&Context,comp:&serenity::all::ComponentInteraction,response:CreateInteractionResponse)->Result<(),serenity::Error> {
     let visible=matches!(&response,CreateInteractionResponse::Message(_));
-    comp.create_response(&ctx.http,response).await?;
+    first_answer(&ctx.http,comp.id,&comp.token,response).await?;
     if visible {if let Ok(message)=comp.get_response(&ctx.http).await {mirror_interaction_output(ctx,message,comp.user.id,comp.guild_id).await;}}
     Ok(())
 }
 async fn owner_modal_response(ctx:&Context,modal:&serenity::all::ModalInteraction,response:CreateInteractionResponse)->Result<(),serenity::Error> {
     let visible=matches!(&response,CreateInteractionResponse::Message(_));
-    modal.create_response(&ctx.http,response).await?;
+    first_answer(&ctx.http,modal.id,&modal.token,response).await?;
     if visible {if let Ok(message)=modal.get_response(&ctx.http).await {mirror_interaction_output(ctx,message,modal.user.id,modal.guild_id).await;}}
     Ok(())
 }
@@ -2852,6 +3165,8 @@ fn classify_custom_id(raw: &str) -> Option<(String, SweptKind)> {
         // #3108 — a read-only view control; the card's Approve button
         // already classifies it.
         | Verb::ShowConversation
+        // #808 — rides on a card that Approve already classifies.
+        | Verb::SaveRule
         // #3491 — opens a thread; the card's Approve button classifies it.
         | Verb::Rework
         // #2295 — heartbeat controls target heartbeat items, not actions.
@@ -3350,30 +3665,10 @@ fn signable_root(wiki_root: Option<&Path>, allowed_user_id: Option<UserId>) -> O
 /// as-is. Returns the prompt note naming the staged path, or `None` (logged)
 /// when staging fails; the text extraction still proceeds either way.
 fn stage_signable_upload(root: &Path, filename: &str, bytes: &[u8]) -> Option<String> {
-    let staged = augmentagent_docs::signing::state_root().and_then(|state| {
-        augmentagent_docs::signing::stage_owner_upload(root, &state, filename, bytes)
-    });
-    match staged {
-        Ok(path) if path.extension().and_then(|e| e.to_str()) == Some("docx") => {
-            info!(file = %filename, path = %path.display(), "owner Word document staged for signing");
-            Some(format!(
-                "original Word document saved unchanged at {}; to sign this exact file run `augmentagent doc sign-lines {}` then `augmentagent doc sign {} --out <new-signed.docx> --line <n>` (or --anchor-text \"<text of that line>\")",
-                path.display(),
-                path.display(),
-                path.display()
-            ))
-        }
-        Ok(path) => {
-            info!(file = %filename, path = %path.display(), "owner PDF staged for signing");
-            Some(format!(
-                "original PDF saved unchanged at {}; to sign this exact file run `augmentagent doc sign-lines {}` then `augmentagent doc sign {} --out <new-signed.pdf> --page <n> --anchor-text \"<text under the line>\"`",
-                path.display(),
-                path.display(),
-                path.display()
-            ))
-        }
+    match augmentagent_docs::signing::state_root() {
+        Ok(state) => crate::signable_upload::stage_signable_upload(root, &state, filename, bytes),
         Err(e) => {
-            warn!(file = %filename, "stage owner PDF for signing failed: {e:#}");
+            warn!(file = %filename, "stage owner document for signing failed: {e:#}");
             None
         }
     }
@@ -3609,6 +3904,26 @@ pub async fn fetch_owner_history(
     bot_user_id: Option<UserId>,
     allowed_user_id: Option<UserId>,
 ) -> anyhow::Result<String> {
+    fetch_history(http, channel_id, before, bot_user_id, allowed_user_id, |_, _| true).await
+}
+
+/// Whether a message is context for a turn answering `batch` (#390). The reply
+/// to an earlier turn may have been posted after the batch was sent, so it is
+/// not cut off at the batch's first message. The owner's later messages are
+/// questions for a later turn.
+fn is_earlier_context(role: &str, id: u64, batch: &[u64]) -> bool {
+    !batch.contains(&id) && (role != "user" || batch.iter().max().is_none_or(|last| id < *last))
+}
+
+/// [`fetch_owner_history`] with only the messages `keep(role, id)` accepts.
+async fn fetch_history(
+    http: &serenity::http::Http,
+    channel_id: ChannelId,
+    before: Option<MessageId>,
+    bot_user_id: Option<UserId>,
+    allowed_user_id: Option<UserId>,
+    keep: impl Fn(&str, u64) -> bool,
+) -> anyhow::Result<String> {
     // #2218 — a yolo thread's messages are history for yolo turns only. Every
     // caller that is not one (phone bootstrap, iMessage owner, voice start)
     // gets nothing, so they cannot seed a normal turn with yolo content. An
@@ -3652,6 +3967,9 @@ pub async fn fetch_owner_history(
             // conversation context.
             continue;
         };
+        if !keep(role, m.id.get()) {
+            continue;
+        }
         let mut body = m.content.trim().to_string();
         if !m.attachments.is_empty() {
             if !body.is_empty() {
@@ -4050,7 +4368,7 @@ mod tests {
         let delivery = &source[preparation..];
         let send = delivery.find("send_chunks_reply_chain(").expect("wiki answer send");
         assert!(delivery[..send].contains("split_drafts_for_discord(&answer)"));
-        assert!(delivery[send..].contains("chunks,\n                        attachments,"));
+        assert!(delivery[send..].contains("chunks,\n                attachments,"));
     }
 
     // #1396 — where the owner is told about a turn a restart interrupted.
@@ -4122,8 +4440,8 @@ mod tests {
         // The refusal precedes every outbound step of the answer path:
         // delivery preparation, chunking, the post, and the voice bridge.
         let src = include_str!("event_handler.rs");
-        let start = src.find("async fn message(&self, ctx: Context").expect("message handler");
-        let handler = &src[start..start + src[start..].find("\n    }\n").expect("handler end")];
+        let start = src.find("async fn run_query_turn(").expect("query turn");
+        let handler = &src[start..start + src[start..].find("\n}\n").expect("query turn end")];
         let gate = handler
             .find("unsendable_reply_classification(&answer)")
             .expect("the answer path must carry the #2413 gate");

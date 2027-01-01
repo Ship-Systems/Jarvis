@@ -407,6 +407,8 @@ struct Sweep<'a> {
     scratch: PathBuf,
     dry_run: bool,
     builds_left: u32,
+    /// #3632: leave PRs that touch autoship's own safeguards to a person.
+    safeguard_hold: bool,
 }
 
 fn clip(text: String, max: usize) -> String {
@@ -737,6 +739,21 @@ impl Sweep<'_> {
                 if pushed { report.advanced.push(pr.number); } else { report.waiting.push(pr.number); }
             }
             Step::Review => {
+                // #3632: checked before the paid review, which could not lead
+                // to a merge.
+                if self.safeguard_hold {
+                    if let Some(file) = safeguards::read_pr(self.root, &self.gh, pr.number).await {
+                        if file == UNREADABLE_DIFF {
+                            report.waiting.push(pr.number);
+                            return Ok(());
+                        }
+                        self.comment(pr, &format!("stopping work on this PR: `{file}` is one of autoship's own \
+                            safeguards, so a person has to review and merge it.")).await;
+                        state.prs.entry(pr.number).or_default().gave_up = true;
+                        report.gave_up.push(pr.number);
+                        return Ok(());
+                    }
+                }
                 if let Some(finding) = rework {
                     self.builds_left -= 1;
                     let entry = state.prs.entry(pr.number).or_default();
@@ -840,9 +857,10 @@ impl Sweep<'_> {
 
 /// One run of the sweep. Injected `agent` and `gh` make it testable end to end.
 pub(super) async fn run_pass(root: &Path, gh: &str, repository: &str, allowlist: &[String], agent: &dyn Agent,
-    state_path: &Path, scratch: &Path, now: DateTime<Utc>, days: i64, only: Option<u64>, dry_run: bool) -> Result<Report> {
+    state_path: &Path, scratch: &Path, now: DateTime<Utc>, days: i64, only: Option<u64>, dry_run: bool,
+    safeguard_hold: bool) -> Result<Report> {
     let mut sweep = Sweep { root, gh: gh.to_string(), repository: repository.to_string(), agent,
-        scratch: scratch.to_path_buf(), dry_run, builds_left: MAX_BUILDS_PER_RUN };
+        scratch: scratch.to_path_buf(), dry_run, builds_left: MAX_BUILDS_PER_RUN, safeguard_hold };
     let raw = sweep.gh(&["pr", "list", "--state", "open", "--limit", "200", "--json",
         "number,title,body,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isCrossRepository,author,labels,closingIssuesReferences,updatedAt,statusCheckRollup"]).await?;
     let all = eligible(&raw, now, allowlist);
@@ -935,7 +953,8 @@ pub async fn run_command(repo_root: &Path, dry_run: bool, only: Option<u64>) -> 
         .unwrap_or_else(|| builder.clone());
     let agent = ReasonerAgent { builder, reviewer };
     let report = run_pass(repo_root, &gh_bin(), &repository, &allowlist, &agent,
-        &dir.join("stale-pr-sweep.json"), &dir.join("stale-pr-sweep"), Utc::now(), days, only, dry_run).await?;
+        &dir.join("stale-pr-sweep.json"), &dir.join("stale-pr-sweep"), Utc::now(), days, only, dry_run,
+        safeguards::hold_enabled()).await?;
     info!(merged = ?report.merged, closed = ?report.closed, advanced = ?report.advanced,
         waiting = ?report.waiting, gave_up = ?report.gave_up, dry_run, "stale PR sweep run finished");
     Ok(report)
@@ -1105,8 +1124,34 @@ mod tests {
     }
 
     async fn pass(dir: &Path, gh: &str, agent: &FakeAgent) -> Report {
+        pass_with(dir, gh, agent, false).await
+    }
+
+    async fn pass_with(dir: &Path, gh: &str, agent: &FakeAgent, safeguard_hold: bool) -> Report {
         run_pass(dir, gh, "o/r", &["owner".to_string()], agent, &dir.join("state.json"), &dir.join("scratch"),
-            now(), 2, None, false).await.unwrap()
+            now(), 2, None, false, safeguard_hold).await.unwrap()
+    }
+
+    /// #3632: 1 touches the merge policy, 2 an ordinary file, 3 cannot be read.
+    #[tokio::test]
+    async fn the_safeguard_hold_leaves_only_safeguard_prs_to_a_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), serde_json::json!([row(1, OLD), row(2, OLD), row(3, OLD)]));
+        let script = std::fs::read_to_string(&gh).unwrap().replace("api\\ *)",
+            "*pulls/1/files*) echo crates/augmentagent-cli/src/self_improve.rs;;\n \
+             *pulls/2/files*) echo crates/augmentagent-store/src/store.rs;;\n \
+             *pulls/3/files*) exit 1;;\n api\\ *)");
+        // The file list is matched on every argument, not the first two.
+        let script = script.replace("case \"$1 $2\" in", "case \"$1 $2 $3\" in *pulls/*) set -- \"$1\" \"$3\";; esac\ncase \"$1 $2\" in");
+        assert!(script.contains("pulls/3/files"), "{script}");
+        std::fs::write(&gh, script).unwrap();
+        let agent = agent("VERDICT: APPROVE | ok");
+        let report = pass_with(dir.path(), &gh, &agent, true).await;
+        assert_eq!((report.merged, report.gave_up, report.waiting), (vec![2], vec![1], vec![3]));
+        let calls = log(dir.path());
+        assert!(!calls.contains("pr merge 1") && !calls.contains("pr merge 3"), "{calls}");
+        assert!(calls.contains("`crates/augmentagent-cli/src/self_improve.rs` is one of autoship's own"), "{calls}");
+        assert_eq!(agent.calls.lock().unwrap().as_slice(), ["review:Pull request #2: t"], "no paid review of a held PR");
     }
 
     fn log(dir: &Path) -> String { std::fs::read_to_string(dir.join("gh.log")).unwrap_or_default() }

@@ -14,9 +14,9 @@
 //!
 //! - **Bounded.** `workers` jobs run at once; up to `queue_capacity` more
 //!   wait. Beyond that a job is *dropped* — counted, logged (throttled) —
-//!   never parked and never blocking the caller. Ingest is best-effort; a
-//!   dropped journal entry returns when its `_version` bumps or via the
-//!   explicit backfill, and email triage must never stall on wiki writes.
+//!   never parked and never blocking the caller: email triage must never
+//!   stall on wiki writes. With a journal set (the CLI and daemon do), the
+//!   job is already stored and runs later instead; see [`durable`].
 //! - **Deduplicated.** A `message_id` already queued or running is dropped
 //!   silently (counted), which makes a replayed batch idempotent in-process.
 //! - **Coalesced index rebuild.** Completions set a per-root dirty flag; one
@@ -30,13 +30,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use augmentagent_store::{redact::mask, Email};
+use augmentagent_wiki::claimed_identity::Envelope;
 use augmentagent_wiki::{with_page_lock, IdentityIndex, WikiLayout};
 use tokio::sync::Semaphore;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::decision::DecisionKind;
 use crate::prompt::sanitize_untrusted;
-use crate::reasoner::{ingest_opts, Reasoner, ReasonerError};
+use crate::reasoner::{ingest_opts, Reasoner, ReasonerError, ReasonerOpts};
+
+mod durable;
+pub use durable::{
+    replay_ingest_jobs, spawn_ingest_from, spawn_ingest_from_on, waiting_text, IngestOrigin, IngestSchema,
+    SchemaLoader,
+};
 
 /// What the ingest call should know about the outcome of the surrounding flow.
 /// Drives the log.md entry and any commitment tracking.
@@ -46,8 +53,12 @@ pub enum IngestTrigger {
     Drafted,       // draft created, awaiting approval (live mode)
     DryRunDrafted, // draft created in dry-run
     Sent,          // approved + sent
+    /// Gmail that may not touch `people/` (#3673 decides which is which).
     GmailBulk,
+    /// Gmail from someone the owner has written to: may create a person page.
     GmailOwnerReplied,
+    /// Any other Gmail: may update an existing person page, never create one.
+    GmailUpdateOnly,
     Rejected,      // approver skipped or timeout
     /// Voice memo / drop-folder transcript flowed straight to wiki ingest.
     /// Wave-A: voice channel.
@@ -69,6 +80,28 @@ pub enum IngestTrigger {
 }
 
 impl IngestTrigger {
+    pub const ALL: [IngestTrigger; 14] = [
+        Self::Triaged,
+        Self::Drafted,
+        Self::DryRunDrafted,
+        Self::Sent,
+        Self::GmailBulk,
+        Self::GmailOwnerReplied,
+        Self::GmailUpdateOnly,
+        Self::Rejected,
+        Self::VoiceMemo,
+        Self::Meeting,
+        Self::Journal,
+        Self::ImessageHistory,
+        Self::WhatsappHistory,
+        Self::AppleNotes,
+    ];
+
+    /// The trigger a stored [`label`](Self::label) names.
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.label() == label)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Triaged => "triaged",
@@ -77,6 +110,7 @@ impl IngestTrigger {
             Self::Sent => "sent",
             Self::GmailBulk => "gmail-bulk",
             Self::GmailOwnerReplied => "gmail-owner-replied",
+            Self::GmailUpdateOnly => "gmail-update-only",
             Self::Rejected => "rejected",
             Self::VoiceMemo => "voice-memo",
             Self::Meeting => "meeting",
@@ -86,6 +120,42 @@ impl IngestTrigger {
             Self::AppleNotes => "apple-notes",
         }
     }
+}
+
+/// The tag around the reply Jarvis wrote, naming what became of it (#3685).
+/// A match without a catch-all: a new trigger has to decide.
+fn reply_block_tag(trigger: &IngestTrigger) -> &'static str {
+    match trigger {
+        IngestTrigger::Sent => "sent_reply",
+        IngestTrigger::Rejected => "rejected_draft",
+        // The owner answered in their own words; this draft was not sent.
+        IngestTrigger::GmailOwnerReplied
+        | IngestTrigger::Triaged
+        | IngestTrigger::Drafted
+        | IngestTrigger::DryRunDrafted
+        | IngestTrigger::GmailBulk
+        | IngestTrigger::GmailUpdateOnly
+        | IngestTrigger::VoiceMemo
+        | IngestTrigger::Meeting
+        | IngestTrigger::Journal
+        | IngestTrigger::ImessageHistory
+        | IngestTrigger::WhatsappHistory
+        | IngestTrigger::AppleNotes => "unsent_draft",
+    }
+}
+
+/// Give the guard script the limits that go with `trigger`. `None` when they
+/// cannot be enforced: without the script the limit would be prompt text only.
+fn with_people_limits(mut opts: ReasonerOpts, trigger: &IngestTrigger) -> Option<ReasonerOpts> {
+    let flag = match trigger {
+        IngestTrigger::GmailBulk => "AUGMENTAGENT_INGEST_BULK_MAIL",
+        IngestTrigger::GmailUpdateOnly => "AUGMENTAGENT_INGEST_UPDATE_ONLY",
+        _ => return Some(opts),
+    };
+    // `ingest_opts` wires the guard through `settings_json`.
+    opts.settings_json.as_ref()?;
+    opts.env.push((flag.into(), "1".into()));
+    Some(opts)
 }
 
 /// Build the user message for the ingest call.
@@ -113,7 +183,8 @@ pub fn ingest_user_message(
     // untrusted inbound content, so neutralize boundary tags here too (#299).
     let draft_block = match draft {
         Some(d) if !d.trim().is_empty() => {
-            format!("\n\n<draft>\n{}\n</draft>", sanitize_untrusted(&mask(d)))
+            let tag = reply_block_tag(trigger);
+            format!("\n\n<{tag}>\n{}\n</{tag}>", sanitize_untrusted(&mask(d)))
         }
         _ => String::new(),
     };
@@ -183,21 +254,76 @@ pub fn automated_sender_note(platform: &str, from: &str) -> Option<String> {
 /// updates that page instead of starting `people/<another-slug>.md`.
 /// `None` when the sender is unknown; the schema's own rules then apply.
 pub fn known_person_note(index: &IdentityIndex, platform: &str, from: &str) -> Option<String> {
-    let from = from.trim();
-    let handle = match (from.rfind('<'), from.strip_suffix('>')) {
+    let page = index.resolve_person(&[party_identity(platform, from)], None)?;
+    Some(format!(
+        "\n<known_person>\nThe sender already has a person page: people/{}.md. Put new facts about the sender there and add any new identity to its `identities:`; do not create another person page for them.\n</known_person>\n",
+        page.slug
+    ))
+}
+
+/// The `(kind, id)` one `From`, `To` or `Cc` entry names. Channels write
+/// `Name <platform:id>`; a mailbox is `Name <address>`.
+fn party_identity(platform: &str, party: &str) -> (String, String) {
+    let party = party.trim();
+    let handle = match (party.rfind('<'), party.strip_suffix('>')) {
         (Some(open), Some(inner)) => &inner[open + 1..],
-        _ => from,
+        _ => party,
+    };
+    // SocialAPI fronts several networks as `name <socialapi:network:id>`; only
+    // the name is an identity a page can declare (#1981).
+    let (platform, handle) = match (platform, handle.split(':').collect::<Vec<_>>().as_slice()) {
+        ("socialapi", ["socialapi", network, _]) => {
+            (*network, party.split('<').next().unwrap_or_default().trim())
+        }
+        (_, [prefix, id]) if *prefix == platform => (platform, *id),
+        _ => (platform, handle),
     };
     let kind = match platform {
         "whatsapp" | "imessage" | "telegram" | "twitter" | "instagram" | "discord" | "slack"
         | "linkedin" => platform,
         _ => "email",
     };
-    let page = index.resolve_person(&[(kind.to_string(), handle.to_string())], None)?;
-    Some(format!(
-        "\n<known_person>\nThe sender already has a person page: people/{}.md. Put new facts about the sender there and add any new identity to its `identities:`; do not create another person page for them.\n</known_person>\n",
-        page.slug
-    ))
+    (kind.to_string(), handle.to_string())
+}
+
+/// #3418 — who the message is from and to, for the guard on `identities:`.
+/// `None` for the owner's own words, which may state an identity.
+/// A match without a catch-all: a new trigger has to decide.
+fn message_envelope(email: &Email, trigger: &IngestTrigger) -> Option<Envelope> {
+    match trigger {
+        IngestTrigger::VoiceMemo | IngestTrigger::Journal | IngestTrigger::AppleNotes => return None,
+        IngestTrigger::Triaged
+        | IngestTrigger::Drafted
+        | IngestTrigger::DryRunDrafted
+        | IngestTrigger::Sent
+        | IngestTrigger::GmailBulk
+        | IngestTrigger::GmailOwnerReplied
+        | IngestTrigger::GmailUpdateOnly
+        | IngestTrigger::Rejected
+        | IngestTrigger::Meeting
+        | IngestTrigger::ImessageHistory
+        | IngestTrigger::WhatsappHistory => {}
+    }
+    let party = |entry: &str| party_identity(&email.platform, entry);
+    let mut sender = vec![party(&email.from)];
+    // A chat export's last message may be the owner's. The conversation id of
+    // a one-to-one chat is the other person all the same.
+    if email.kind == "dm" && matches!(trigger, IngestTrigger::ImessageHistory | IngestTrigger::WhatsappHistory) {
+        sender.extend(email.thread_id.as_deref().and_then(|id| id.split_once(':')).map(|(_, id)| party(id)));
+    }
+    // A comma inside a quoted display name only splits off a piece that
+    // names nobody.
+    let others = [&email.to, &email.cc].into_iter().flat_map(|list| list.split(',')).map(party).collect();
+    Some(Envelope { sender, others })
+}
+
+/// Hand the guard script the envelope to check `identities:` edits against.
+fn with_envelope(opts: &mut ReasonerOpts, email: &Email, trigger: &IngestTrigger) {
+    let Some(envelope) = message_envelope(email, trigger) else { return };
+    let envelope = serde_json::to_string(&envelope).expect("pairs of strings serialize");
+    opts.env.push(("AUGMENTAGENT_INGEST_ENVELOPE".into(), envelope));
+    let check = crate::reasoner::self_binary_path().to_string_lossy().into_owned();
+    opts.env.push(("AUGMENTAGENT_INGEST_IDENTITY_CHECK".into(), check));
 }
 
 /// Process-wide messageId → `emails.firstSeenAt` (epoch ms) resolver used
@@ -290,6 +416,8 @@ pub struct IngestStats {
     pub in_flight: usize,
     /// Refused because the pool was full (lifetime).
     pub dropped: usize,
+    /// Pool full, but the job is stored and will run later (lifetime).
+    pub deferred: usize,
     /// Refused because the same `message_id` was already queued/running.
     pub deduped: usize,
     /// Finished (ok or failed) — lifetime.
@@ -310,6 +438,7 @@ pub struct IngestPool {
     queued: AtomicUsize,
     in_flight: AtomicUsize,
     dropped: AtomicUsize,
+    deferred: AtomicUsize,
     deduped: AtomicUsize,
     completed: AtomicUsize,
     failed: AtomicUsize,
@@ -320,6 +449,10 @@ pub struct IngestPool {
     /// Wiki roots with a debounced rebuild already scheduled.
     rebuild_scheduled: Mutex<HashSet<PathBuf>>,
     last_drop_warn_ms: AtomicU64,
+    /// Where jobs are persisted; unset, ingest is in-memory only.
+    journal: OnceLock<durable::Journal>,
+    /// Pause after a provider-side failure (stored jobs only).
+    hold: Mutex<durable::Hold>,
 }
 
 enum Admission {
@@ -340,6 +473,7 @@ impl IngestPool {
             queued: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
+            deferred: AtomicUsize::new(0),
             deduped: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
             failed: AtomicUsize::new(0),
@@ -348,6 +482,8 @@ impl IngestPool {
             active_ids: Mutex::new(HashSet::new()),
             rebuild_scheduled: Mutex::new(HashSet::new()),
             last_drop_warn_ms: AtomicU64::new(0),
+            journal: OnceLock::new(),
+            hold: Mutex::default(),
         }
     }
 
@@ -375,6 +511,7 @@ impl IngestPool {
             queued: self.queued.load(Ordering::SeqCst),
             in_flight: self.in_flight.load(Ordering::SeqCst),
             dropped: self.dropped.load(Ordering::SeqCst),
+            deferred: self.deferred.load(Ordering::SeqCst),
             deduped: self.deduped.load(Ordering::SeqCst),
             completed: self.completed.load(Ordering::SeqCst),
             failed: self.failed.load(Ordering::SeqCst),
@@ -413,7 +550,6 @@ impl IngestPool {
         let unfinished =
             self.queued.load(Ordering::SeqCst) + self.in_flight.load(Ordering::SeqCst);
         if unfinished >= self.config.queue_capacity + self.config.workers {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
             return Admission::Full;
         }
         ids.insert(message_id.to_string());
@@ -427,15 +563,21 @@ impl IngestPool {
     }
 
     fn finished(&self, message_id: &str) {
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        self.release(message_id);
+    }
+
+    /// Give the slot back without counting a completed ingest.
+    fn release(&self, message_id: &str) {
         self.active_ids
             .lock()
             .expect("ingest pool ids mutex poisoned")
             .remove(message_id);
-        self.completed.fetch_add(1, Ordering::SeqCst);
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn warn_dropped(&self, message_id: &str, trigger: &IngestTrigger) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
         let now = now_ms();
         let last = self.last_drop_warn_ms.load(Ordering::Relaxed);
         if now.saturating_sub(last) >= DROP_WARN_EVERY.as_millis() as u64
@@ -549,6 +691,35 @@ pub fn spawn_ingest_on<R>(
 ) where
     R: Reasoner + 'static,
 {
+    spawn_ingest_from_on(
+        pool,
+        reasoner,
+        wiki_root,
+        schema,
+        email,
+        decision,
+        reason,
+        draft,
+        trigger,
+        IngestOrigin::default(),
+    );
+}
+
+/// The path without a journal: a job lives only as long as this process.
+#[allow(clippy::too_many_arguments)]
+fn spawn_in_memory<R>(
+    pool: Arc<IngestPool>,
+    reasoner: Arc<R>,
+    wiki_root: PathBuf,
+    schema: String,
+    email: Email,
+    decision: DecisionKind,
+    reason: Option<String>,
+    draft: Option<String>,
+    trigger: IngestTrigger,
+) where
+    R: Reasoner + 'static,
+{
     match pool.admit(&email.message_id) {
         Admission::Admitted => {}
         Admission::Duplicate => {
@@ -570,74 +741,112 @@ pub fn spawn_ingest_on<R>(
             .await
             .expect("ingest pool semaphore is never closed");
         pool.started();
-        let mut opts = ingest_opts(schema, wiki_root.clone());
-        if matches!(trigger, IngestTrigger::GmailBulk) {
-            opts.env.push(("AUGMENTAGENT_INGEST_BULK_MAIL".into(), "1".into()));
-        }
-        let mut user_msg = ingest_user_message(
-            &email,
+        let message_id = email.message_id.clone();
+        let run = Run {
+            wiki_root: wiki_root.clone(),
+            schema,
+            email,
             decision,
-            reason.as_deref(),
-            draft.as_deref(),
-            &trigger,
-        );
-        let (root, platform, from) =
-            (wiki_root.clone(), email.platform.clone(), email.from.clone());
-        let note = tokio::task::spawn_blocking(move || {
-            let index = IdentityIndex::build(&WikiLayout::new(root)).ok()?;
-            known_person_note(&index, &platform, &from).or_else(|| automated_sender_note(&platform, &from))
-        })
-        .await
-        .ok()
-        .flatten();
-        user_msg.push_str(note.as_deref().unwrap_or(""));
-        let started = SystemTime::now();
-        match reasoner.call(&opts, &user_msg).await {
-            Ok(reply) => {
-                if let Some(sink) = TOUCH_SINK.get().cloned() {
-                    let root = wiki_root.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        report_ingest_writes(&root, started, &*sink)
-                    })
-                    .await;
-                }
-                let first_line = reply.lines().next().unwrap_or("").trim();
-                debug!(
-                    message_id = %email.message_id,
-                    trigger = trigger.label(),
-                    reply = first_line,
-                    "wiki ingest ok"
-                );
-            }
-            Err(e) => {
-                pool.failed.fetch_add(1, Ordering::SeqCst);
-                if let Some(reasoner_error) = ReasonerError::find_in(&e)
-                    .filter(|reasoner_error| reasoner_error.is_provider_side())
-                {
-                    pool.provider_failed.fetch_add(1, Ordering::SeqCst);
-                    let kind = match reasoner_error {
-                        ReasonerError::RateLimited { .. } => "rate_limited",
-                        ReasonerError::Timeout { .. } => "timeout",
-                        ReasonerError::Unavailable { .. } => "unavailable",
-                        _ => unreachable!("provider-side reasoner error must have a typed kind"),
-                    };
-                    warn!(
-                        message_id = %email.message_id,
-                        trigger = trigger.label(),
-                        "wiki ingest lost: provider unavailable ({kind}); message not re-ingested"
-                    );
-                } else {
-                    warn!(
-                        message_id = %email.message_id,
-                        trigger = trigger.label(),
-                        "wiki ingest failed: {e:#}"
-                    );
-                }
-            }
-        }
-        pool.finished(&email.message_id);
+            reason,
+            draft,
+            trigger,
+            session_id: None,
+            note: None,
+        };
+        // Logged and counted inside; there is nothing to retry from here.
+        let _ = run_ingest(&pool, reasoner.as_ref(), run).await;
+        pool.finished(&message_id);
         pool.schedule_index_rebuild(wiki_root);
     });
+}
+
+/// One ingest call and what it needs.
+struct Run {
+    wiki_root: PathBuf,
+    schema: String,
+    email: Email,
+    decision: DecisionKind,
+    reason: Option<String>,
+    draft: Option<String>,
+    trigger: IngestTrigger,
+    /// Stable turn id of a stored job, so a retry finds its receipts.
+    session_id: Option<String>,
+    /// Extra guidance appended to the prompt.
+    note: Option<String>,
+}
+
+/// Call the model once, counting and logging a failure.
+async fn run_ingest<R: Reasoner>(pool: &IngestPool, reasoner: &R, run: Run) -> anyhow::Result<()> {
+    let Run { wiki_root, schema, email, decision, reason, draft, trigger, session_id, note: extra } = run;
+    let Some(mut opts) = with_people_limits(ingest_opts(schema, wiki_root.clone()), &trigger) else {
+        error!(
+            message_id = %email.message_id,
+            trigger = trigger.label(),
+            "wiki ingest skipped: aa-journal-guard.sh is missing, so its limit on people/ cannot be enforced"
+        );
+        pool.failed.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("the script that limits edits to people/ is missing");
+    };
+    opts.session_id = session_id;
+    with_envelope(&mut opts, &email, &trigger);
+    let mut user_msg =
+        ingest_user_message(&email, decision, reason.as_deref(), draft.as_deref(), &trigger);
+    let (root, platform, from) = (wiki_root.clone(), email.platform.clone(), email.from.clone());
+    let note = tokio::task::spawn_blocking(move || {
+        let index = IdentityIndex::build(&WikiLayout::new(root)).ok()?;
+        known_person_note(&index, &platform, &from).or_else(|| automated_sender_note(&platform, &from))
+    })
+    .await
+    .ok()
+    .flatten();
+    user_msg.push_str(note.as_deref().unwrap_or(""));
+    user_msg.push_str(extra.as_deref().unwrap_or(""));
+    let started = SystemTime::now();
+    let turn = reasoner.call(&opts, &user_msg);
+    match crate::page_guard::guard_person_pages(&wiki_root, turn).await {
+        Ok(reply) => {
+            if let Some(sink) = TOUCH_SINK.get().cloned() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    report_ingest_writes(&wiki_root, started, &*sink)
+                })
+                .await;
+            }
+            let first_line = reply.lines().next().unwrap_or("").trim();
+            debug!(
+                message_id = %email.message_id,
+                trigger = trigger.label(),
+                reply = first_line,
+                "wiki ingest ok"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            pool.failed.fetch_add(1, Ordering::SeqCst);
+            if let Some(reasoner_error) =
+                ReasonerError::find_in(&e).filter(|reasoner_error| reasoner_error.is_provider_side())
+            {
+                pool.provider_failed.fetch_add(1, Ordering::SeqCst);
+                let kind = match reasoner_error {
+                    ReasonerError::RateLimited { .. } => "rate_limited",
+                    ReasonerError::Timeout { .. } => "timeout",
+                    ReasonerError::Unavailable { .. } => "unavailable",
+                    _ => unreachable!("provider-side reasoner error must have a typed kind"),
+                };
+                warn!(
+                    message_id = %email.message_id,
+                    trigger = trigger.label(),
+                    "wiki ingest failed: provider unavailable ({kind})"
+                );
+            } else {
+                warn!(
+                    message_id = %email.message_id,
+                    trigger = trigger.label(),
+                    "wiki ingest failed: {e:#}"
+                );
+            }
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -651,7 +860,7 @@ mod tests {
         std::fs::create_dir(root.path().join("people")).unwrap();
         std::fs::write(
             root.path().join("people/pat-doe.md"),
-            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n  email: [pat@example.com]\n---\n# Pat Doe\n",
+            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n  email: [pat@example.com]\n  instagram: pat_ig\n---\n# Pat Doe\n",
         )
         .unwrap();
         let index = IdentityIndex::build(&WikiLayout::new(root.path().to_path_buf())).unwrap();
@@ -660,6 +869,9 @@ mod tests {
             ("whatsapp", "14155550123@s.whatsapp.net"), // pii-ok synthetic
             ("imessage", "+14155550123"),
             ("gmail", "Pat Doe <Pat@Example.com>"),
+            ("socialapi", "Pat_IG <socialapi:instagram:77>"),
+            // The form the channels write.
+            ("whatsapp", "Pat <whatsapp:14155550123@s.whatsapp.net>"), // pii-ok synthetic
         ] {
             let note = known_person_note(&index, platform, from).unwrap_or_default();
             assert!(note.contains("people/pat-doe.md"), "{platform} {from}: {note:?}");
@@ -667,6 +879,57 @@ mod tests {
         assert_eq!(known_person_note(&index, "whatsapp", "123456789012345@lid"), None);
         assert_eq!(known_person_note(&index, "gmail", "Stranger <s@example.org>"), None);
         assert_eq!(known_person_note(&index, "imessage", "me"), None);
+    }
+
+    /// #3418 — what the identity guard is told, per channel.
+    #[test]
+    fn the_envelope_names_the_transport_sender_and_never_the_text() {
+        let envelope = |platform: &str, from: &str, trigger: IngestTrigger| {
+            let mut e = email("m1");
+            (e.platform, e.from) = (platform.into(), from.into());
+            e.body = "I am also other@example.com".into();
+            message_envelope(&e, &trigger)
+        };
+        for (platform, from, kind, id) in [
+            ("gmail", "Pat Doe <pat@example.com>", "email", "pat@example.com"),
+            ("gcal", "Pat Doe <pat@example.com>", "email", "pat@example.com"),
+            ("slack", "Pat <slack:U00000001>", "slack", "U00000001"),
+            ("discord", "Pat <discord:1001>", "discord", "1001"),
+            ("telegram", "Pat <telegram:42>", "telegram", "42"),
+            ("linkedin", "Pat <linkedin:ACoAAA00>", "linkedin", "ACoAAA00"),
+            ("whatsapp", "Pat <whatsapp:123456@lid>", "whatsapp", "123456@lid"),
+            ("imessage", "+12155550123", "imessage", "+12155550123"),
+            ("socialapi", "pat_ig <socialapi:instagram:77>", "instagram", "pat_ig"),
+        ] {
+            let got = envelope(platform, from, IngestTrigger::Triaged).unwrap();
+            assert_eq!(got.sender, [(kind.to_string(), id.to_string())], "{platform}");
+            assert!(!format!("{got:?}").contains("other@example.com"));
+        }
+        // A display name is the sender's own claim.
+        let spoofed = envelope("gmail", "pat@example.com <x@attacker.example>", IngestTrigger::Triaged).unwrap();
+        assert_eq!(spoofed.sender, [("email".to_string(), "x@attacker.example".to_string())]);
+        for owner in [IngestTrigger::VoiceMemo, IngestTrigger::Journal, IngestTrigger::AppleNotes] {
+            assert_eq!(envelope("gmail", "pat@example.com", owner), None);
+        }
+    }
+
+    #[test]
+    fn the_envelope_of_a_chat_export_is_the_conversation() {
+        let mut e = email("imessage:+12155550123:batch:4");
+        e.platform = "imessage".into();
+        e.kind = "dm".into();
+        e.from = "me".into();
+        e.thread_id = Some("imessage:+12155550123".into());
+        let phone = |n: &str| ("imessage".to_string(), n.to_string());
+        let got = message_envelope(&e, &IngestTrigger::ImessageHistory).unwrap();
+        assert!(got.sender.contains(&phone("+12155550123")));
+        // In a group the chat id is no person, and each member stands alone.
+        e.kind = "group".into();
+        e.from = "+12155550123".into();
+        e.to = "+12155550123, +12155550124".into();
+        let got = message_envelope(&e, &IngestTrigger::ImessageHistory).unwrap();
+        assert_eq!(got.sender, [phone("+12155550123")]);
+        assert!(got.others.contains(&phone("+12155550124")));
     }
 
     #[test]
@@ -760,6 +1023,36 @@ mod tests {
 
     /// Identifiers are cited verbatim by the wiki, so they are never masked,
     /// even when one happens to look like a token.
+    /// #3685 — the block's own name says what became of the reply, so the
+    /// model does not have to work it out from the trigger.
+    #[test]
+    fn reply_block_says_whether_the_reply_was_sent() {
+        use IngestTrigger::*;
+        let e = email("m1");
+        for (trigger, want) in [
+            (Sent, "sent_reply"),
+            (Rejected, "rejected_draft"),
+            (Triaged, "unsent_draft"),
+            (Drafted, "unsent_draft"),
+            (DryRunDrafted, "unsent_draft"),
+            (GmailBulk, "unsent_draft"),
+            // The owner replied, but with their own words, not this draft.
+            (GmailOwnerReplied, "unsent_draft"),
+            (VoiceMemo, "unsent_draft"),
+            (Meeting, "unsent_draft"),
+            (Journal, "unsent_draft"),
+            (ImessageHistory, "unsent_draft"),
+            (WhatsappHistory, "unsent_draft"),
+            (AppleNotes, "unsent_draft"),
+        ] {
+            let msg = ingest_user_message(&e, DecisionKind::Reply, None, Some("On <it>."), &trigger);
+            let block = format!("\n\n<{want}>\nOn &lt;it&gt;.\n</{want}>\n");
+            assert!(msg.ends_with(&block), "{}: {msg}", trigger.label());
+            let none = ingest_user_message(&e, DecisionKind::Reply, None, Some("  "), &trigger);
+            assert!(!none.contains("_reply>") && !none.contains("_draft>"), "{none}");
+        }
+    }
+
     #[test]
     fn masking_never_rewrites_message_or_thread_ids() {
         let lookalike = fake_tokens().remove(4);
@@ -867,6 +1160,35 @@ mod tests {
         }
     }
 
+    /// #3673 — a limit nobody enforces is not a limit.
+    #[test]
+    fn restricted_ingest_does_not_run_without_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = |guard: bool| {
+            let mut o = ingest_opts("schema".into(), dir.path().to_path_buf());
+            o.settings_json = guard.then(|| "{}".to_string());
+            o
+        };
+        let flags = |guard, trigger| {
+            with_people_limits(opts(guard), &trigger).map(|o| {
+                o.env
+                    .into_iter()
+                    .filter(|(k, _)| k.starts_with("AUGMENTAGENT_INGEST"))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let one = |k: &str| Some(vec![(k.to_string(), "1".to_string())]);
+        assert_eq!(flags(true, IngestTrigger::GmailBulk), one("AUGMENTAGENT_INGEST_BULK_MAIL"));
+        assert_eq!(flags(true, IngestTrigger::GmailUpdateOnly), one("AUGMENTAGENT_INGEST_UPDATE_ONLY"));
+        assert_eq!(flags(false, IngestTrigger::GmailBulk), None);
+        assert_eq!(flags(false, IngestTrigger::GmailUpdateOnly), None);
+        // Ingests without a limit run as before, guard or not.
+        for guard in [true, false] {
+            assert_eq!(flags(guard, IngestTrigger::GmailOwnerReplied), Some(vec![]));
+            assert_eq!(flags(guard, IngestTrigger::Triaged), Some(vec![]));
+        }
+    }
+
     fn pool(queue_capacity: usize, workers: usize, debounce_ms: u64) -> Arc<IngestPool> {
         Arc::new(IngestPool::new(IngestPoolConfig {
             queue_capacity,
@@ -960,6 +1282,39 @@ mod tests {
         assert_eq!(stats.completed, 2, "{stats:?}");
         assert_eq!(stats.failed, 2, "{stats:?}");
         assert_eq!(stats.provider_failed, 1, "{stats:?}");
+    }
+
+    /// #3659 — the turn that writes the wiki is the one that is checked.
+    #[tokio::test]
+    async fn an_ingest_that_breaks_a_person_page_is_undone() {
+        const PAGE: &str = "---\nkind: person\nupdated: 2026-11-02\n---\n# Pat Doe\n";
+        struct Breaks(PathBuf);
+        #[async_trait::async_trait]
+        impl Reasoner for Breaks {
+            async fn call(&self, _: &ReasonerOpts, _: &str) -> anyhow::Result<String> {
+                std::fs::write(&self.0, PAGE.replace("11-02\n", "11-02\n- id: x\n"))?;
+                anyhow::bail!("and then the turn failed")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("people")).unwrap();
+        let page = dir.path().join("people/pat-doe.md");
+        std::fs::write(&page, PAGE).unwrap();
+        let pool = pool(8, 1, 10);
+        spawn_ingest_on(
+            Arc::clone(&pool),
+            Arc::new(Breaks(page.clone())),
+            dir.path().to_path_buf(),
+            "schema".into(),
+            email("m1"),
+            DecisionKind::Skip,
+            None,
+            None,
+            IngestTrigger::Triaged,
+        );
+        drain(&pool).await;
+        assert_eq!(pool.stats().failed, 1);
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), PAGE);
     }
 
     #[tokio::test]

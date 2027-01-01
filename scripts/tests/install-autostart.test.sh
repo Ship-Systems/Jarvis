@@ -61,7 +61,7 @@ has_line() { grep -qx -- "$2" "$1"; }
 # never builds and keeps 4096.
 expect_directives() {
   local unit="$1" label="$2" nofile="$3"
-  for d in "MemoryHigh=8G" "MemoryMax=10G" "MemorySwapMax=0" "TasksMax=2048" "LimitNOFILE=$nofile" "OOMPolicy=continue"; do
+  for d in "MemoryHigh=8G" "MemoryMax=10G" "MemorySwapMax=0" "TasksMax=2048" "LimitNOFILE=$nofile" "OOMPolicy=continue" "TimeoutStopSec=16800" "KillMode=mixed"; do
     if has_line "$unit" "$d"; then ok "$label renders $d"; else bad "$label renders $d" "missing from $unit"; fi
   done
 }

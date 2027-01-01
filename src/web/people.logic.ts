@@ -362,10 +362,17 @@ export interface Person {
   name: string;
   score: number | null;
   band: Band;
+  /** The day the strength figures were worked out. */
   computed: string | null;
+  /** They are more than STALE_SCORE_DAYS old. */
+  computedStale: boolean;
   msgs365d: number | null;
+  /** Aged to today; null when unknown or never. */
   daysSinceLast: number | null;
+  /** Scored, but nothing was ever received from them. */
+  neverHeard: boolean;
   responsiveness: number | null;
+  /** null = unknown, 0 = nothing owed, else days waiting on the owner. */
   awaitingReplyDays: number | null;
   breakdown: { dm: number | null; email: number | null; groupMsgs: number | null; sharedGroups: number | null };
   channels: string[];
@@ -388,9 +395,21 @@ export interface Person {
   driftThreshold: number | null;
 }
 
-export interface LiveContact {
-  /** Newest message from them (not the owner's own sends) in message_index. */
-  theirLastMs?: number | null;
+/** A `crm_strength` row: everything `crm score` worked out for one person. */
+export interface StrengthRow {
+  score: number;
+  msgs365d: number;
+  dm: number;
+  email: number;
+  groupMsgs: number;
+  sharedGroups: number;
+  /** Counted at `computedMs`; 9000 or more means never heard from. */
+  daysSinceTheirLast: number;
+  responsiveness: number | null;
+  /** 0 = nothing owed. */
+  unansweredDays: number;
+  channels: string[];
+  computedMs: number;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -412,8 +431,10 @@ export function strengthBand(score: number | null): Band {
 
 /** Strength a person needs before going quiet counts as drifting, unless the owner set a cadence. */
 export const DRIFT_MIN_SCORE = 50;
-/** score.py writes 9999 when nothing was ever received from the person: unknown, not quiet. */
+/** `crm score` writes 9999 when nothing was ever received from the person: unknown, not quiet. */
 const NEVER_HEARD = 9000;
+/** Nothing in the repo schedules `crm score`, so figures older than this say so. */
+const STALE_SCORE_DAYS = 3;
 
 /** Drifting = a strong relationship (or one the owner gave a cadence) that has gone quiet. */
 export function isDrifting(
@@ -445,10 +466,11 @@ function displayName(slug: string, data: Record<string, unknown>, body: string):
   return slug.replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-function elapsedDays(computed: string | null, now: number): number {
-  if (!computed) return 0;
+/** When the page's mirror was computed (UTC midnight for a bare date), or null. */
+function mirrorComputedMs(computed: string | null): number | null {
+  if (!computed) return null;
   const t = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(computed) ? `${computed}T00:00:00Z` : computed);
-  return Number.isFinite(t) ? Math.max(0, Math.floor((now - t) / DAY_MS)) : 0;
+  return Number.isFinite(t) ? t : null;
 }
 
 export function toPerson(
@@ -456,24 +478,40 @@ export function toPerson(
   data: Record<string, unknown>,
   body: string,
   now: number,
-  live: LiveContact = {},
+  row: StrengthRow | null = null,
 ): Person {
-  const s = isObj(data.strength) ? data.strength : {};
-  const score = num(s.score);
-  const computed = str(s.computed);
-  // `days_since_last` is the pre-#2791 name; tolerated for older pages.
-  const atCompute = num(s.days_since_their_last) ?? num(s.days_since_last);
-  const candidates: number[] = [];
-  if (atCompute !== null) candidates.push(atCompute + elapsedDays(computed, now));
-  if (live.theirLastMs) candidates.push(Math.max(0, Math.floor((now - live.theirLastMs) / DAY_MS)));
-  const daysSinceLast = candidates.length ? Math.min(...candidates) : null;
+  // The database row has every figure; the page mirrors a few of them for a
+  // person without one. Both come from the same `crm score` run, so one or the
+  // other is used whole, never a mix.
+  const m = isObj(data.strength) ? data.strength : {};
+  const mirrored = str(m.computed);
+  const st = row ?? {
+    score: num(m.score),
+    msgs365d: num(m.msgs_365d),
+    dm: num(m.dm),
+    email: num(m.email),
+    groupMsgs: num(m.group_msgs),
+    sharedGroups: num(m.shared_groups),
+    // `days_since_last` is the pre-#2791 name; tolerated for older pages.
+    daysSinceTheirLast: num(m.days_since_their_last) ?? num(m.days_since_last),
+    responsiveness: num(m.responsiveness),
+    unansweredDays: num(m.unanswered_days),
+    channels: strList(m.channels),
+    computedMs: mirrorComputedMs(mirrored),
+  };
+  const score = st.score;
+  // Day counts were right when they were computed; bring them to today.
+  const age = st.computedMs === null ? 0 : Math.max(0, now - st.computedMs);
+  const ageDays = Math.floor(age / DAY_MS);
+  const neverHeard = st.daysSinceTheirLast !== null && st.daysSinceTheirLast >= NEVER_HEARD;
+  const daysSinceLast = st.daysSinceTheirLast === null || neverHeard ? null : st.daysSinceTheirLast + ageDays;
+  const owed = st.unansweredDays;
 
   const tagsUser = Array.isArray(data.tags_user) || typeof data.tags_user === "string" ? tagList(data.tags_user) : null;
   const tagsClassifier = tagList(data.tags);
   const cadence = typeof data.cadence === "string" && data.cadence in CADENCE_DAYS ? data.cadence : null;
   const driftThreshold = driftThresholdDays(cadence);
-  const unanswered = num(s.unanswered_days);
-  const resp = num(s.responsiveness);
+  const resp = st.responsiveness;
 
   const identities: Identities = {};
   if (isObj(data.identities)) {
@@ -508,13 +546,16 @@ export function toPerson(
     name: displayName(slug, data, body),
     score,
     band: strengthBand(score),
-    computed,
-    msgs365d: num(s.msgs_365d),
+    computed: row ? new Date(row.computedMs).toISOString().slice(0, 10) : mirrored,
+    computedStale: age > STALE_SCORE_DAYS * DAY_MS,
+    msgs365d: st.msgs365d,
     daysSinceLast,
+    neverHeard,
     responsiveness: resp !== null && resp >= 0 && resp <= 1 ? resp : null,
-    awaitingReplyDays: unanswered !== null && unanswered > 0 ? unanswered : null,
-    breakdown: { dm: num(s.dm), email: num(s.email), groupMsgs: num(s.group_msgs), sharedGroups: num(s.shared_groups) },
-    channels: strList(s.channels),
+    // Another day passes only while something is owed.
+    awaitingReplyDays: owed === null || owed < 0 ? null : owed > 0 ? owed + ageDays : 0,
+    breakdown: { dm: st.dm, email: st.email, groupMsgs: st.groupMsgs, sharedGroups: st.sharedGroups },
+    channels: st.channels,
     tags: tagsUser ?? tagsClassifier,
     tagsSource: tagsUser ? "user" : "classifier",
     tagsUser,
@@ -565,7 +606,9 @@ export interface ExportPerson {
   band: Band;
   msgs365d: number | null;
   daysSinceLast: number | null;
+  neverHeard: boolean;
   responsiveness: number | null;
+  /** null = unknown, 0 = nothing owed, else days waiting on the owner. */
   awaitingReplyDays: number | null;
   drifting: boolean;
   breakdown: Person["breakdown"];
@@ -593,6 +636,7 @@ export function sanitizeForExport(p: Person): ExportPerson {
     band: c.band,
     msgs365d: c.msgs365d,
     daysSinceLast: c.daysSinceLast,
+    neverHeard: c.neverHeard,
     responsiveness: c.responsiveness,
     awaitingReplyDays: c.awaitingReplyDays,
     drifting: c.drifting,
@@ -653,6 +697,8 @@ export interface Filters {
   band: Band | undefined;
   drifting: boolean;
   q: string | undefined;
+  /** Also the pages that name no person ([`isNonPerson`]). */
+  all: boolean;
   sort: Sort;
   dir: "asc" | "desc";
 }
@@ -670,9 +716,43 @@ export function parseFilters(query: Record<string, unknown>): Filters {
     band: (BANDS as readonly string[]).includes(band) ? (band as Band) : undefined,
     drifting: one("drifting") === "1" || one("drifting") === "true",
     q: one("q").trim() || undefined,
+    all: one("all") === "1",
     sort,
     dir,
   };
+}
+
+/** Local parts of a company's or a mailing system's address. The same list as
+ * `AUTOMATED_LOCAL_PARTS` in crates/augmentagent-channel-core/src/ingest.rs. */
+export const AUTOMATED_LOCAL_PARTS = [
+  "noreply", "no-reply", "donotreply", "do-not-reply", "notifications", "notification", "notify",
+  "newsletter", "newsletters", "news", "digest", "mailer", "marketing", "promo", "promotions",
+  "offers", "deals", "updates", "update", "alerts", "alert", "receipts", "receipt", "billing",
+  "invoice", "invoices", "support", "hello", "info", "team", "bounce", "bounces", "etickets",
+  "orders", "shipping", "account", "accounts", "security", "events", "rewards", "membership",
+];
+
+const isAutomatedAddress = (address: string): boolean => {
+  const local = address.trim().toLowerCase().split("@")[0];
+  return AUTOMATED_LOCAL_PARTS.some((p) => local === p || [".", "-", "_"].some((sep) => local.startsWith(p + sep)));
+};
+
+/** Only a number or a messaging id: `+12155550100`, `1215…@lid`. */
+const isBareHandle = (name: string): boolean => {
+  const local = name.split("@")[0];
+  return (local.match(/\d/g) ?? []).length >= 5 && !/\p{L}/u.test(local);
+};
+
+/** A page under people/ that names no person (#3050): only a number, or only
+ * automated addresses. Kept out of the lists, never out of its own page. Any
+ * mark by the owner or any message from the owner makes it a person. One-way
+ * senders stay: the counts here cover a year, too little to tell. */
+export function isNonPerson(p: Person, activity?: Activity): boolean {
+  if (p.close || p.cadence || p.tagsUser !== null || (activity && activity.sent > 0)) return false;
+  if (isBareHandle(p.name) && isBareHandle(p.slug)) return true;
+  const kinds = Object.keys(p.identities);
+  const emails = [p.identities.email ?? []].flat();
+  return emails.length > 0 && kinds.every((k) => k === "email") && emails.every(isAutomatedAddress);
 }
 
 export function filterPeople(people: Person[], f: Partial<Filters>): Person[] {

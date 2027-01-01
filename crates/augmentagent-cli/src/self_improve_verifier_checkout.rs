@@ -56,12 +56,12 @@ pub(super) async fn materialize(
         receipt["schema_version"] == 1 && receipt["head"].as_str() == Some(head),
         "committed verifier export binding mismatch"
     );
-    let source_mtime = receipt["source_mtime"]
+    let source_mtime = receipt["source_mtime_ns"]
         .as_u64()
-        .context("committed source timestamp unavailable")?;
+        .context("exported source timestamp unavailable")?;
     let modified = std::time::UNIX_EPOCH
-        .checked_add(std::time::Duration::from_secs(source_mtime))
-        .context("invalid committed timestamp")?;
+        .checked_add(std::time::Duration::from_nanos(source_mtime))
+        .context("invalid export timestamp")?;
     // Baseline harnesses intentionally do not belong to the original commit.
     // Overlay only independently pinned bytes, never a worker directory walk.
     for path in registration
@@ -81,8 +81,8 @@ pub(super) async fn materialize(
             std::fs::create_dir_all(target.parent().context("verifier file lacks parent")?)?;
             std::fs::write(&target, &expected)?;
         }
-        // Identical immutable inputs retain identical mtimes and pathnames,
-        // so a fresh clean export does not invalidate Cargo's warm cache.
+        // One stamp for the whole export: every file is newer than anything
+        // built from an earlier checkout at this pathname (#1807).
         std::fs::File::open(&target)?
             .set_times(std::fs::FileTimes::new().set_modified(modified))?;
     }
@@ -93,4 +93,23 @@ pub(super) async fn materialize(
         "candidate changed while exporting verifier source"
     );
     Ok(source)
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    /// #1807: the replay lives beside the exporter; this puts it in the gate.
+    #[test]
+    fn cargo_never_reuses_artifacts_of_an_earlier_checkout() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = std::process::Command::new("python3")
+            .arg(root.join("scripts/test-autoship-verifier-checkout.py"))
+            .arg("CommittedSource.test_cargo_rebuilds_a_reconstructed_source_with_an_old_commit_time")
+            .env("PATH", std::env::join_paths(
+                std::path::Path::new(env!("CARGO")).parent().into_iter().map(std::path::Path::to_path_buf)
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && !log.contains("skipped"), "{log}");
+    }
 }

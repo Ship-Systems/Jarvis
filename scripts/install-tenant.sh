@@ -91,6 +91,8 @@ Environment=PATH=$SERVICE_PATH
 ExecStart=$BIN --db $DATA_DIR/data.db --wiki-dir $DATA_DIR/wiki serve --no-email true --dry-run false --interval-secs 120
 Restart=on-failure
 RestartSec=10
+KillMode=mixed
+TimeoutStopSec=16800
 # #902 — die alone: killed inside this cgroup, never the desktop session.
 MemoryHigh=$MEMORY_HIGH
 MemoryMax=$MEMORY_MAX

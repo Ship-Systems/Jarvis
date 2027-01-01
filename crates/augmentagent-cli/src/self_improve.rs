@@ -119,6 +119,8 @@ mod integration;
 #[cfg(test)]
 #[path = "self_improve_integration_tests.rs"]
 mod integration_tests;
+#[path = "self_improve_safeguards.rs"]
+mod safeguards;
 #[path = "self_improve_policy_hold.rs"]
 mod policy_hold;
 #[path = "self_improve_enqueue.rs"]
@@ -1439,6 +1441,7 @@ pub(crate) fn scope_opts(worktree: PathBuf) -> augmentagent_channel_core::Reason
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: None,
     }
 }
 
@@ -2102,6 +2105,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
         let (issue_body, author) = issue_facts(repo_root, issue).await;
         let research_filed = is_research_filed(&issue_body);
         let gated = pr_gated_path(repo_root, pr).await;
+        let safeguard = safeguards::in_pr(repo_root, &gh_bin(), pr).await;
         // Ratebudget: an unchanged red PR is not re-read. Pending CI
         // counts as enqueueable: the merge queue waits for it.
         let ci = gh_budget::sweep_checks(pr, gh_budget::ci_fingerprint(row),
@@ -2136,6 +2140,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 // is the third time I made exactly this mistake on this PR.
                 research_filed,
                 receipt_gated_file: gated,
+                safeguard_file: safeguard,
                 lgtm_overrides_receipt: std::env::var("AUGMENTAGENT_AUTOPR_LGTM_OVERRIDES_RECEIPT")
                     .ok(),
                 // The ISSUE's author, not the repo owner. Assuming the owner
@@ -2785,6 +2790,9 @@ struct MergePolicy {
     research_filed: bool,
     /// The receipt-gated file this diff touches, if any (#823).
     receipt_gated_file: Option<String>,
+    /// #3632 — autoship's own safeguard this diff touches. Read only while
+    /// `AUGMENTAGENT_AUTOPR_SAFEGUARD_HOLD` is on, so it is `None` by default.
+    safeguard_file: Option<String>,
     lgtm_overrides_receipt: Option<String>,
     issue_author: String,
     repo_owner: Option<String>,
@@ -2824,11 +2832,13 @@ fn merge_policy_blocker(p: &MergePolicy) -> Option<&'static str> {
 /// The owner delegated owner reviews (2026-12-15): an approved PR goes to the
 /// merge queue. Complexity, research-filed issues, the issue author and
 /// receipt-gated files no longer hold it; they are only reported. What still
-/// holds: the automerge switch, a missing approval, and (when
-/// `owner_hold` is on) a diff touching prompts or `reasoner.rs`.
+/// holds: the automerge switch, a missing approval, and, when their settings are
+/// on, a diff touching autoship's safeguards (#3632) or one touching prompts or
+/// `reasoner.rs` (`owner_hold`).
 fn merge_policy_blocker_with(p: &MergePolicy, owner_hold: bool) -> Option<&'static str> {
     if !p.automerge_enabled { return Some("automerge-disabled"); }
     if !p.reviews_approved { return Some("review-required"); }
+    if p.safeguard_file.is_some() { return Some("safeguard-hold"); }
     if owner_hold && p.receipt_gated_file.as_deref().is_some_and(owner_gated) {
         return Some("owner-gate-hold");
     }
@@ -2960,7 +2970,7 @@ fn sweep_verdict(c: &SweepCandidate) -> SweepVerdict {
         crate::autoship_review::ReviewMode::Nightly => nightly_merge_policy(&c.policy),
     };
     if !may_automerge(&policy) {
-        return skip("the merge policy withholds it (automerge off, or the owner gate hold is on)");
+        return skip("the merge policy withholds it (automerge off, or the owner gate or safeguard hold is on)");
     }
     SweepVerdict::Merge
 }
@@ -3691,6 +3701,7 @@ fn review_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: None,
     }
 }
 
@@ -3897,6 +3908,7 @@ fn codex_review_opts(worktree: PathBuf, system_prompt: &str) -> augmentagent_cha
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: None,
     }
 }
 
@@ -5386,6 +5398,7 @@ fn fix_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: None,
     }
 }
 
@@ -8362,6 +8375,7 @@ async fn resume_draft_pr(
                 reviews_approved: independent.approved(),
                 research_filed: issue.research_filed,
                 receipt_gated_file: touches_verify_gated_path(&names),
+                safeguard_file: safeguards::in_worktree(&worktree).await,
                 lgtm_overrides_receipt: std::env::var("AUGMENTAGENT_AUTOPR_LGTM_OVERRIDES_RECEIPT").ok(),
                 issue_author: issue.author.clone(),
                 repo_owner: merge_policy_owner(repo_root).await,
@@ -8409,15 +8423,16 @@ async fn resume_draft_pr(
             resume_gate::record_lgtm(pr, reviewed_head, &resume_gate::local_main(&worktree).await);
             if !policy_allows {
                 // Only explicit config holds now: the automerge switch or the
-                // owner gate (`AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD`).
+                // owner gate (`AUGMENTAGENT_AUTOPR_OWNER_GATE_HOLD`), or the
+                // safeguard hold (`AUGMENTAGENT_AUTOPR_SAFEGUARD_HOLD`).
                 workflow.transition(Stage::Held, "resume_deferred", "resume_preserved_work", 0).await?;
                 notify_review_unless(workflow.legacy_notice_suppressed(), &format!(
-                    "📝 resumed draft has double LGTM, held by config (automerge off or owner gate): {} — PR #{pr}",
+                    "📝 resumed draft has double LGTM, held by config (automerge off, owner gate or safeguard hold): {} — PR #{pr}",
                     issue.title
                 ))
                 .await;
                 return Ok(RunReport::built(format!(
-                    "PR #{pr}: double LGTM, held by config (automerge off or owner gate)"
+                    "PR #{pr}: double LGTM, held by config (automerge off, owner gate or safeguard hold)"
                 )));
             }
             if !manual_routing::permit_mutation(repo_root,pr,Some(issue_no),expected_head.is_none(),&mut workflow).await? {
@@ -10468,6 +10483,7 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
     // Open the PR. Draft + human merge for everyone; owner-authored issues
     // auto-merge when the owner opted in AND the scoper graded the work
     // simple/medium (#653 — hard work always gets human eyes).
+    let safeguard = safeguards::in_worktree(&worktree).await;
     let automerge = {
         // #1029 — one policy, shared with the merge sweep. Two copies drift,
         // and the drift is silent: a PR the fresh path would never merge gets
@@ -10484,6 +10500,7 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
             reviews_approved: independent.approved(),
             research_filed: issue.research_filed,
             receipt_gated_file: gated.clone(),
+            safeguard_file: safeguard.clone(),
             lgtm_overrides_receipt: std::env::var("AUGMENTAGENT_AUTOPR_LGTM_OVERRIDES_RECEIPT").ok(),
             issue_author: issue.author.clone(),
             repo_owner: owner,
@@ -10510,6 +10527,12 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
              the local gate and independent reviews approved this change, \
              and the owner-enabled merge policy permits it. {}",
             RABBIT_NOT_WAITED_FOR
+        ),
+        _ if safeguard.is_some() && independent.approved() => format!(
+            "Draft — a person must review and merge. `{}` is one of autoship's own \
+             safeguards, and `AUGMENTAGENT_AUTOPR_SAFEGUARD_HOLD` keeps those for \
+             the owner.",
+            safeguard.as_deref().unwrap_or_default()
         ),
         // #823 — name the file, so the reviewer knows why this is a draft
         // even though the grade alone would have merged it.
@@ -17767,6 +17790,7 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
             reviews_approved: true,
             research_filed: false,
             receipt_gated_file: None,
+            safeguard_file: None,
             lgtm_overrides_receipt: Some("1".into()),
             issue_author: "nolanmak".into(),
             repo_owner: Some("nolanmak".into()),
@@ -17871,6 +17895,19 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         assert!(!owner_gate_hold_value(Some("0")));
         assert!(owner_gate_hold_value(Some("1")));
         assert!(owner_gate_hold_value(Some("true")));
+    }
+
+    /// #3632: a diff touching autoship's safeguards waits for the owner, in the
+    /// nightly mode too, which clears the receipt gate.
+    #[test]
+    fn a_touched_safeguard_holds_an_approved_pr() {
+        let mut p = policy(Complexity::Simple);
+        assert_eq!(merge_policy_blocker_with(&p, false), None, "no safeguard file, no hold");
+        p.safeguard_file = Some("crates/augmentagent-cli/src/self_improve.rs".into());
+        assert_eq!(merge_policy_blocker_with(&p, false), Some("safeguard-hold"));
+        assert!(!may_automerge(&nightly_merge_policy(&p)));
+        p.reviews_approved = false;
+        assert_eq!(merge_policy_blocker_with(&p, false), Some("review-required"), "revisions still go on");
     }
 
     /// The gated-file reader names an owner-gated file when the diff has one,
@@ -18718,6 +18755,7 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         for (field, assumed) in [
             ("research_filed", "research_filed: false"),
             ("receipt_gated_file", "receipt_gated_file: None"),
+            ("safeguard_file", "safeguard_file: None"),
         ] {
             assert!(
                 !body.contains(assumed),

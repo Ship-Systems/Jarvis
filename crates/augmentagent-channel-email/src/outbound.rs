@@ -47,7 +47,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use augmentagent_store::{Email, Store};
 
@@ -342,13 +342,31 @@ impl<G: GmailApi> OutboundObserver<G> {
             {
                 Ok(v) => v,
                 Err(e) => {
-                    warn!(
-                        account = %account.entity_id,
-                        "outbound observer: fetch_sent_history failed: {e}"
-                    );
+                    let failures = self
+                        .store
+                        .record_outbound_poll_failure(&account.entity_id, &e.to_string(), wallclock_ms())
+                        .unwrap_or_else(|store_error| {
+                            warn!(account = %account.entity_id, "outbound observer: recording the failure failed: {store_error:#}");
+                            0
+                        });
+                    if failures >= augmentagent_store::outbound_observer_health::FAILING_AFTER {
+                        error!(
+                            "outbound observer for {} has failed {failures} polls in a row; out-of-band \
+                             replies on this account are not being detected: {e}",
+                            account.entity_id,
+                        );
+                    } else {
+                        warn!(account = %account.entity_id, "outbound observer: fetch_sent_history failed: {e}");
+                    }
                     continue;
                 }
             };
+            if let Err(e) = self.store.record_outbound_poll_ok(&account.entity_id, wallclock_ms()) {
+                warn!(
+                    account = %account.entity_id,
+                    "outbound observer: failed to record fetch success: {e:#}"
+                );
+            }
             if fetched.is_empty() {
                 continue;
             }
@@ -554,6 +572,39 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     (y as i32, m as u32, d as u32)
 }
 
+/// Returns the newest owner reply after the inbound message. Provider ordering
+/// is not trusted, and unparseable dates do not qualify.
+pub fn owner_replied_on_thread(
+    messages: &[Email],
+    owner_addresses: &[String],
+    inbound_ms: i64,
+) -> Option<i64> {
+    let mut newest_owner_reply: Option<i64> = None;
+
+    for message in messages {
+        let timestamp = parse_rfc2822_or_ms(&message.date);
+        if timestamp <= inbound_ms {
+            continue;
+        }
+        let sender = bare_address(&message.from);
+        if owner_addresses.iter().any(|owner| {
+            !owner.trim().is_empty() && bare_address(owner).eq_ignore_ascii_case(sender)
+        }) {
+            newest_owner_reply = Some(newest_owner_reply.map_or(timestamp, |newest| newest.max(timestamp)));
+        }
+    }
+
+    newest_owner_reply
+}
+
+fn bare_address(value: &str) -> &str {
+    value
+        .rsplit_once('<')
+        .and_then(|(_, rest)| rest.strip_suffix('>'))
+        .unwrap_or(value)
+        .trim()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +628,47 @@ mod tests {
             platform: "gmail".into(),
             kind: "dm".into(),
         }
+    }
+
+    #[test]
+    fn owner_replied_on_thread_detects_newer_owner_message() {
+        let mut older = mk_email("older", Some("thread"), "account");
+        older.from = "Owner Example <owner@example.com>".into();
+        older.date = "1714000000100".into();
+        let mut newest = mk_email("newest", Some("thread"), "account");
+        newest.from = "OWNER@example.com".into();
+        newest.date = "1714000000300".into();
+
+        assert_eq!(
+            owner_replied_on_thread(
+                &[newest, older],
+                &["owner@example.com".into()],
+                1_714_000_000_200,
+            ),
+            Some(1_714_000_000_300),
+        );
+    }
+
+    #[test]
+    fn owner_replied_on_thread_detects_an_owner_reply_before_a_later_message() {
+        let mut older_owner = mk_email("older", Some("thread"), "account");
+        older_owner.from = "owner@example.com".into();
+        older_owner.date = "1714000000250".into();
+        let mut newer_other = mk_email("other", Some("thread"), "account");
+        newer_other.from = "other@example.com".into();
+        newer_other.date = "1714000000300".into();
+        let mut invalid_owner = mk_email("invalid", Some("thread"), "account");
+        invalid_owner.from = "owner@example.com".into();
+        invalid_owner.date = "not a date".into();
+
+        assert_eq!(
+            owner_replied_on_thread(
+                &[older_owner, newer_other, invalid_owner],
+                &["owner@example.com".into()],
+                1_714_000_000_200,
+            ),
+            Some(1_714_000_000_250),
+        );
     }
 
     // --- classifier tests (the issue's required unit coverage) ---
@@ -692,12 +784,14 @@ mod tests {
 
     struct FakeGmail {
         sent_by_entity: Mutex<HashMap<String, Vec<Email>>>,
+        failing_entities: Mutex<HashSet<String>>,
     }
 
     impl FakeGmail {
         fn new() -> Self {
             Self {
                 sent_by_entity: Mutex::new(HashMap::new()),
+                failing_entities: Mutex::new(HashSet::new()),
             }
         }
     }
@@ -727,6 +821,11 @@ mod tests {
             _since_iso: Option<&str>,
             _max_total: u32,
         ) -> Result<Vec<Email>, GmailError> {
+            if self.failing_entities.lock().unwrap().contains(entity_id) {
+                return Err(GmailError::Composio {
+                    message: "synthetic fetch failure".into(),
+                });
+            }
             Ok(self
                 .sent_by_entity
                 .lock()
@@ -800,6 +899,26 @@ mod tests {
             }
         }
         (Arc::new(Store::open(file.path()).unwrap()), file)
+    }
+
+    #[tokio::test]
+    async fn poll_once_records_fetch_failure_streak_per_account() {
+        let (store, _f) = mk_store(&["failing", "healthy"]);
+        let gmail = Arc::new(FakeGmail::new());
+        gmail.failing_entities.lock().unwrap().insert("failing".into());
+
+        OutboundObserver::new(Arc::clone(&store), gmail, 50)
+            .poll_once()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.outbound_observer_health("failing").unwrap().unwrap().consecutive_failures,
+            1
+        );
+        assert!(
+            store.outbound_observer_health("healthy").unwrap().unwrap().last_ok_ms.is_some()
+        );
     }
 
     /// First tick on a fresh cursor seeds last_seen without emitting

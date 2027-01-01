@@ -317,9 +317,18 @@ async fn reconcile_one(repo:&Path,repository:&str,store:&mut crate::autoship_wor
                         Err(check)=>warn!(workflow=%id,"no-diff publication check inconclusive: {check:#}"),
                     }
                 }
-                if snapshot.checkpoint.stage==crate::autoship_workflow::Stage::Publish
-                    && now.saturating_sub(snapshot.progress_at_ms)>=PUBLICATION_HOLD_LIFETIME_MS {
-                    return abandon_publication(repo,guard,id,&request,&error,now).await;
+                let create=guard.pending_operations()?.into_iter().find(|operation|operation.kind==OperationKind::CreatePr);
+                let attempts=match &create {Some(operation)=>guard.publication_dispatch(operation)?.map_or(0,|(attempts,_,_)|attempts),None=>0};
+                // Only a create that really ran is counted or classified: a
+                // tick inside the visibility backoff dispatches nothing. The
+                // first refusal may be a branch GitHub has not indexed yet.
+                let give_up=if attempts>=2 && permanent_create_refusal(&error) {Some("publication_refused")}
+                    else if attempts>=PUBLICATION_ATTEMPT_CAP && format!("{error:#}").starts_with(CREATE_UNCONFIRMED) {Some("publication_attempts_exhausted")}
+                    else if snapshot.checkpoint.stage==crate::autoship_workflow::Stage::Publish
+                        && now.saturating_sub(snapshot.progress_at_ms)>=PUBLICATION_HOLD_LIFETIME_MS {Some("publication_abandoned")}
+                    else {None};
+                if let Some(reason)=give_up {
+                    return abandon_publication(repo,guard,id,&request,&error,reason,now).await;
                 }
                 guard.transition(crate::autoship_workflow::Stage::Publish,"remote_publication_unconfirmed","await_publication_reconcile",now+60_000).await?;
                 warn!(workflow=%id,"publication reconciliation deferred: {error:#}");
@@ -366,15 +375,35 @@ async fn already_on_main(github:&mut impl Github,request:&PendingPublication,pau
 /// that no longer exists (404).
 const PUBLICATION_HOLD_LIFETIME_MS:i64=24*60*60*1000;
 
+/// Create attempts for one publication before it is given up (#3206). With the
+/// visibility backoff this is most of a day; the lifetime above is measured
+/// from the last progress, which unrelated events can move.
+const PUBLICATION_ATTEMPT_CAP:i64=24;
+const CREATE_UNCONFIRMED:&str="publication intent retained; free same-identity reconciliation will retry";
+
+/// #3206: whether GitHub refused the create itself for a reason the same head
+/// and base will hit again. `No commits between` alone is not enough: the
+/// compare in `already_on_main` decides that case.
+fn permanent_create_refusal(error:&anyhow::Error)->bool {
+    let text=format!("{error:#}");
+    text.starts_with(CREATE_UNCONFIRMED) && !text.contains("already exists")
+        && ["must be a branch","can't be blank","Validation Failed"].iter().any(|refusal|text.contains(refusal))
+}
+
 /// Give the stuck publication up exactly once: drop the retained intent (so
 /// no tick retries it), send the unchanged candidate back to re-verification,
 /// which re-reads the real remote, and leave one comment for the owner.
-async fn abandon_publication(repo:&Path,mut guard:workflow::WorkflowGuard,id:&str,request:&PendingPublication,error:&anyhow::Error,now:i64)->Result<()> {
+async fn abandon_publication(repo:&Path,mut guard:workflow::WorkflowGuard,id:&str,request:&PendingPublication,error:&anyhow::Error,reason:&str,now:i64)->Result<()> {
     guard.forget_publication()?;
-    guard.transition(crate::autoship_workflow::Stage::Reconcile,"publication_abandoned","reverify_candidate",now).await?;
+    guard.transition(crate::autoship_workflow::Stage::Reconcile,reason,"reverify_candidate",now).await?;
     guard.finish()?;
-    warn!(workflow=%id,"publication gave up after a day without progress; candidate returned to re-verification: {error:#}");
-    let body=format!("Auto-PR gave up publishing `{}` at `{}`: no pull request was confirmed for over a day. \
+    let why=match reason {
+        "publication_refused"=>"GitHub refuses to open a pull request for this branch, and trying again cannot change that".to_owned(),
+        "publication_attempts_exhausted"=>format!("no pull request was confirmed after {PUBLICATION_ATTEMPT_CAP} attempts"),
+        _=>"no pull request was confirmed for over a day".to_owned(),
+    };
+    warn!(workflow=%id,%reason,"publication gave up; candidate returned to re-verification: {error:#}");
+    let body=format!("Auto-PR gave up publishing `{}` at `{}`: {why}. \
         The verified candidate goes back to re-verification instead of retrying every tick. Last error:\n```\n{}\n```",
         request.branch,request.head,truncate(&format!("{error:#}"),1000));
     if let Err(comment)=backoff_comment(repo,request.issue,&body).await {
@@ -500,7 +529,7 @@ pub(super) async fn publish(
             match found {
                 Some(found)=>found,
                 None=>return Err(response.err().unwrap_or_else(||anyhow::anyhow!("publication response not yet visible"))
-                    .context("publication intent retained; free same-identity reconciliation will retry")),
+                    .context(CREATE_UNCONFIRMED)),
             }
         }
     };
@@ -2113,18 +2142,41 @@ else:sys.exit(2)
         assert_eq!(gh.creates, 0);
     }
 
+    #[test]
+    fn only_repeatable_create_refusals_are_permanent() {
+        let refused=|text:&str|permanent_create_refusal(&anyhow::anyhow!("{text}").context(CREATE_UNCONFIRMED));
+        for text in ["GraphQL: Head sha can't be blank, Head ref must be a branch (createPullRequest)",
+            "GraphQL: Base ref must be a branch (createPullRequest)","HTTP 422: Validation Failed (https://api.github.com/graphql)",
+            // GitHub's text when the head branch does not exist.
+            "Head sha can't be blank, No commits between main and agent-fix/issue-1, Head ref must be a branch"] {
+            assert!(refused(text),"{text}");
+        }
+        for text in ["GraphQL: was submitted too quickly (createPullRequest)","dial tcp: connection refused","HTTP 502",
+            "publication response not yet visible",
+            // Decided by the compare in `already_on_main`, never by the text.
+            "GraphQL: No commits between main and agent-fix/issue-1 (createPullRequest)",
+            // The other PR is adopted once the listing shows it.
+            "Validation Failed: a pull request for branch \"agent-fix/issue-1\" already exists"] {
+            assert!(!refused(text),"{text}");
+        }
+        assert!(!permanent_create_refusal(&anyhow::anyhow!("Validation Failed")),"only the create call itself is classified");
+    }
+
     /// Production shape: nolanmak/jarvis#2391, #2673, #2745 (create keeps
     /// failing, so the capped visibility backoff re-arms every hour forever)
     /// and #2616 (its branch is gone, so every pass reads a 404). A retained
     /// publication that has made no progress for a day is given up once,
     /// with one issue comment, and the candidate goes back to re-verification
     /// instead of being retried on every tick.
+    ///
+    /// #3206: a refusal GitHub repeats for the same head and base, or the
+    /// attempt cap, ends it without waiting out the day.
     #[tokio::test]
     async fn unconfirmed_publication_gives_up_once_after_its_lifetime() {
         const CHILD:&str="AUTOSHIP_PUBLICATION_LIFETIME_FIXTURE";
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            for mode in ["create-fails","branch-missing"] {
+            for mode in ["create-fails","branch-missing","refused","capped"] {
             let root=augmentagent_test_support::canonical_tempdir("autoship-publication-lifetime-").unwrap();let gh=root.path().join("gh.py");
             augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/env python3
 import json,os,pathlib,sys
@@ -2140,6 +2192,7 @@ elif a[:1]==['api'] and '/git/ref/heads/' in a[1]:
     print(json.dumps({'object':{'sha':(root/'head').read_text()}}))
 elif a[:2]==['pr','create']:
     with (root/'creates').open('a') as f:f.write('create\n')
+    if mode=='refused': print("pull request create failed: GraphQL: Head sha can't be blank, Base sha can't be blank, Head ref must be a branch (createPullRequest)",file=sys.stderr);sys.exit(1)
     print('GraphQL: was submitted too quickly (createPullRequest)',file=sys.stderr);sys.exit(1)
 elif a[:2]==['pr','list']: print('[]')
 else:sys.exit(2)
@@ -2179,16 +2232,23 @@ else:sys.exit(2)
         let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
         assert!(store.has_pending_publication(&id).unwrap(),"a fresh failure must keep its retained intent");
         assert_eq!(lines("comments"),0);
-        // A day later with no progress (only re-armed backoffs or 404s), the
-        // hold has outlived any visibility or transient explanation.
-        db().execute("UPDATE workflow SET progress_at=progress_at-25*3600*1000",[]).unwrap();
+        let mode=std::env::var("AUTOSHIP_PUBLICATION_LIFETIME_MODE").unwrap();
+        match mode.as_str() {
+            // The first refusal may be a branch GitHub has not indexed yet.
+            "refused"=>assert_eq!(lines("creates"),1),
+            "capped"=>{db().execute("UPDATE publication_dispatch SET attempt=?1",[PUBLICATION_ATTEMPT_CAP-1]).unwrap();}
+            // A day later with no progress (only re-armed backoffs or 404s), the
+            // hold has outlived any visibility or transient explanation.
+            _=>{db().execute("UPDATE workflow SET progress_at=progress_at-25*3600*1000",[]).unwrap();}
+        }
         db().execute("UPDATE publication_dispatch SET dispatched_at=dispatched_at-2*3600*1000",[]).unwrap();
         due();
         reconcile_pending(&repo,false).await.unwrap();
         assert!(!store.has_pending_publication(&id).unwrap(),"an expired publication hold must be released");
         let after=store.snapshot(&id).unwrap().unwrap();
+        let reason=match mode.as_str() {"refused"=>"publication_refused","capped"=>"publication_attempts_exhausted",_=>"publication_abandoned"};
         assert_eq!((after.checkpoint.stage,after.checkpoint.next.reason.as_str(),after.checkpoint.next.action.as_str()),
-            (crate::autoship_workflow::Stage::Reconcile,"publication_abandoned","reverify_candidate"));
+            (crate::autoship_workflow::Stage::Reconcile,reason,"reverify_candidate"));
         assert_eq!(after.checkpoint.binding.head,head,"giving up publication keeps the verified candidate");
         assert_eq!(lines("comments"),1,"exactly one owner-visible comment");
         assert!(std::fs::read_to_string(root.join("comments")).unwrap().contains("publication"));

@@ -377,6 +377,9 @@ apply_update() {
           log "restarting daemon via launchctl kickstart -k $LABEL"
           if restart_agent "$LABEL"; then
             record_restart
+            # Only behind a verified daemon restart: a failed one is retried
+            # every tick and must not bounce the tenants each time (#1254).
+            restart_tenant_agents
           else
             RESTART_FAILURES=$((RESTART_FAILURES + 1))
           fi
@@ -411,6 +414,7 @@ apply_update() {
           # failure so the stamp is withheld and the next tick retries.
           RESTART_FAILURES=$((RESTART_FAILURES + 1))
         else
+          ensure_stop_timeout "$SYSTEMD_UNIT"
           log "restarting daemon via systemctl --user restart $SYSTEMD_UNIT"
           # #1571 — proof now includes "and it is running the binary we
           # built"; a bounce onto anything else is a pinned deploy.

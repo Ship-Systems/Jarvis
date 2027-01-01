@@ -609,6 +609,20 @@
     "evidence": null
   },
   {
+    "id": "cli:discord-click-relay",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Internal: started by a stopping daemon as its own transient systemd user unit; records Discord clicks on a separate gateway session until the next daemon is connected, which answers them.",
+    "macos_target": "The same, started as a detached process group because launchd has no transient units; launchd must leave it running when it restarts the daemon.",
+    "prerequisites": [
+      "Rust CLI",
+      "Discord bot token",
+      "live daemon restart"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/pull/3765",
+    "test_plan": "Run cargo test -p augmentagent-approval-discord click_relay on native Linux and macOS, then use a harmless button during a daemon restart; record OS, architecture and result.",
+    "status": "unverified"
+  },
+  {
     "id": "cli:doc",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent doc; record its command-specific effects and authorization.",
@@ -707,6 +721,20 @@
     "evidence": null
   },
   {
+    "id": "cli:follow-up",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux exposes augmentagent follow-up; record its command-specific effects and authorization.",
+    "macos_target": "Mac exposes augmentagent follow-up with the same results, side effects and guards.",
+    "prerequisites": [
+      "Rust CLI",
+      "selected feature credentials or synthetic fixtures"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/3675",
+    "test_plan": "Run augmentagent follow-up --help on both hosts, then add a synthetic behavior/guard test for this command.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:gdrive",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent gdrive; record its command-specific effects and authorization.",
@@ -717,6 +745,19 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
     "test_plan": "Run augmentagent gdrive --help on both hosts, then add a synthetic behavior/guard test for this command.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:guide",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux exposes augmentagent guide; it prints embedded query-mode command manuals and has no side effects.",
+    "macos_target": "Mac exposes augmentagent guide with the same embedded manuals.",
+    "prerequisites": [
+      "Rust CLI"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run augmentagent guide and augmentagent guide email on both hosts; guide_cmd tests cover the output.",
     "status": "unverified",
     "evidence": null
   },
@@ -939,7 +980,7 @@
       "Rust CLI"
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/3474",
-    "test_plan": "Run augmentagent recall guide on both hosts and compare its output with schema/recall-guide.md.",
+    "test_plan": "Run augmentagent recall guide on both hosts and compare its output with schema/guides/recall.md.",
     "status": "unverified",
     "evidence": null
   },
@@ -2780,16 +2821,16 @@
     "evidence": null
   },
   {
-    "id": "route:dashboard:GET:/relationships",
+    "id": "route:dashboard:GET:/people/signals",
     "source": "src/dashboard.ts",
-    "linux_baseline": "Linux dashboard serves GET /relationships with its current auth and response contract.",
-    "macos_target": "Mac dashboard serves GET /relationships with equivalent auth and response contract.",
+    "linux_baseline": "Linux dashboard serves GET /people/signals with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /people/signals with equivalent auth and response contract.",
     "prerequisites": [
       "Node dashboard",
       "synthetic session and database"
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
-    "test_plan": "Exercise GET /relationships in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "test_plan": "Exercise GET /people/signals in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },
@@ -4023,6 +4064,34 @@
     "test_plan": "Covered by sync_source_watchdog_test's uninstall case; confirm on a real Mac that the job is gone and the stores remain."
   },
   {
+    "id": "cli:outlook",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Device-code sign-in saves a grant only for the requested mailbox; status reports connected, revoked or missing.",
+    "macos_target": "Device-code sign-in saves a grant only for the requested mailbox; status reports connected, revoked or missing.",
+    "prerequisites": [
+      "Rust CLI",
+      "synthetic database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1474",
+    "test_plan": "Run cargo test -p augmentagent-cli --bin augmentagent outlook_cmd on native Linux and macOS; record OS, architecture and result.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:finance-link-tool",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Owner-only Discord MCP tools file a bank-link request and read its status; no URL, token or bank credential reaches the process.",
+    "macos_target": "Owner-only Discord MCP tools file a bank-link request and read its status; no URL, token or bank credential reaches the process.",
+    "prerequisites": [
+      "Rust CLI",
+      "synthetic database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1474",
+    "test_plan": "Run cargo test -p augmentagent-cli --bin augmentagent finance_link on native Linux and macOS; record OS, architecture and result.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:composio-auth-tool",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Owner-gated MCP start, live status, and verified completion of Composio consent; selected DB credentials and port reach the child.",
@@ -4411,6 +4480,62 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise GET /relationships in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/brainPage:GET:/api/web/brain/turns/:id",
+    "source": "src/web/brainPage.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/brain/turns/:id with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/brain/turns/:id with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/brain/turns/:id in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/brainHistory:GET:/web/brain/page/history",
+    "source": "src/web/brainHistory.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/brain/page/history with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/brain/page/history with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/brain/page/history in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/brainHistory:GET:/web/brain/page/diff",
+    "source": "src/web/brainHistory.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/brain/page/diff with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/brain/page/diff with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/brain/page/diff in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/brainHistory:GET:/web/brain/page/sources",
+    "source": "src/web/brainHistory.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/brain/page/sources with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/brain/page/sources with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/brain/page/sources in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },
@@ -4975,6 +5100,34 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2873",
     "test_plan": "Exercise POST /web/inbox/:id/act in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:maps",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux builds and exercises maps through its implemented command contract.",
+    "macos_target": "Mac users can run maps with equivalent outcome, errors and data safety.",
+    "prerequisites": [
+      "Rust CLI",
+      "Google Maps Platform key when enabled"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run cargo test -p augmentagent-cli --bin augmentagent maps:: on Linux and macOS (mock server); one controlled lookup with a provider key.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "cli:ingest-identity-check",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux runs ingest-identity-check from scripts/aa-journal-guard.sh before every person page edit.",
+    "macos_target": "Mac runs the same check through the same script with equivalent refusals.",
+    "prerequisites": [
+      "Rust CLI",
+      "jq"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run cargo test -p augmentagent-cli --test ingest_identity_cli on Linux and macOS.",
     "status": "unverified",
     "evidence": null
   }

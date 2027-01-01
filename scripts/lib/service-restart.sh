@@ -97,6 +97,28 @@ restart_unit() {
   return 0
 }
 
+# On SIGTERM the daemon first finishes the owner requests it is working on
+# (UNIT_STOP_TIMEOUT in crates/augmentagent-cli/src/main.rs). systemd's default
+# 90 s would kill it, and the request, part-way. So would its default KillMode,
+# which signals every process of the unit at once, the model writing the answer
+# included; `mixed` signals only the daemon and kills leftovers after it exits.
+# Units installed before
+# install-autostart.sh wrote the setting get it as a drop-in. Never fails: a
+# deploy without it only falls back to the default.
+STOP_TIMEOUT_SECS=16800
+ensure_stop_timeout() {
+  local dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$1.d" body
+  body=$(printf '[Service]\nKillMode=mixed\nTimeoutStopSec=%s' "$STOP_TIMEOUT_SECS")
+  [ "$(cat "$dir/70-stop-timeout.conf" 2>/dev/null)" = "$body" ] && return 0
+  if mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$body" > "$dir/70-stop-timeout.conf" \
+    && systemctl --user daemon-reload >>"${LOG:-/dev/null}" 2>&1; then
+    _sr_log "installed KillMode=mixed and TimeoutStopSec=$STOP_TIMEOUT_SECS for $1"
+  else
+    _sr_log "could not install TimeoutStopSec for $1; a long owner request may be cut off"
+  fi
+  return 0
+}
+
 # --- #1079: the same proof for a launchd agent (macOS) ----------------------
 #
 # `launchctl kickstart -k` is the launchd restart. Same evidence as
@@ -144,6 +166,21 @@ restart_agent() {
     return 1
   fi
   _sr_log "restarted $label (pid $before -> $after)"
+  return 0
+}
+
+# #1254 — tenant agents run the same binary, so they need a bounce after a
+# rebuild too. Only running ones: a tenant that is loaded but has never started
+# is waiting for its credentials, and one that crashed is relaunched by launchd
+# on the new binary anyway. Best effort, as on Linux: a failure is logged by
+# name and never fails the update.
+restart_tenant_agents() {
+  local label
+  while read -r label; do
+    [ -n "$label" ] || continue
+    restart_agent "$label" || _sr_log "tenant restart $label failed (continuing)"
+  done < <(launchctl list 2>/dev/null \
+    | awk '$1 ~ /^[0-9]+$/ && $3 ~ /^com\.nolanmak\.augmentagent\.tenant-[a-z0-9-]+$/ { print $3 }')
   return 0
 }
 

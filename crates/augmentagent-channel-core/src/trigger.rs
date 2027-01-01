@@ -176,6 +176,10 @@ impl<S: InboundSource + 'static> Trigger for InboundMessageTrigger<S> {
 #[async_trait]
 pub trait WorkItemHandler: Send + Sync {
     async fn handle(&self, item: WorkItem) -> anyhow::Result<()>;
+
+    /// Called after a tick's last item, even when there were none, and before
+    /// the next fetch. For follow-up work that must not overlap the batch.
+    async fn batch_finished(&self) {}
 }
 
 /// Generic driver: ticks a [`Trigger`], dispatches each [`WorkItem`] through a
@@ -230,6 +234,7 @@ impl<T: Trigger + 'static, H: WorkItemHandler + 'static> ChannelRunner<T, H> {
             }
             handled += 1;
         }
+        self.handler.batch_finished().await;
         Ok(handled)
     }
 

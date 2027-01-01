@@ -27,8 +27,8 @@
 //!
 //! **Scope.** "The same journal" means the same turn identity
 //! (`ReasonerOpts::session_id`). Only callers with a stable per-turn id get
-//! retry protection: channel queries through the Discord broker and `/loop`
-//! runs. Callers without one (wiki ingest, digests, the auto-PR builder) get
+//! retry protection: channel queries through the Discord broker, `/loop` runs
+//! and stored wiki ingest. Callers without one (digests, the auto-PR builder) get
 //! a fresh journal per call, so a retry from them is a new request.
 //!
 //! This module only reads the journal. `handoff.rs` owns the layout and the

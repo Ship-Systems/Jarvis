@@ -1,0 +1,107 @@
+name: Full suite
+
+# Every Rust, Python and shell test on macOS and Linux (#2986). Pull requests
+# run selected suites, so a test nothing selects can stay broken unnoticed. The
+# Linux job is the baseline: a test red on both hosts is not a macOS bug.
+#
+# This only reports. It is not PR validation, no pull request or merge group
+# starts it, and it must not become a required check while it can be red.
+# Nightly and by hand (`gh workflow run full-suite.yml`), not on every push to
+# main: a two-hour macOS job would hold one of the few hosted macOS runners
+# almost all day (docs/ci/macos-batching.md).
+
+on:
+  schedule:
+    # After the 07:23 cache warm and the 08:53 macOS suites.
+    - cron: '23 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-suite:
+    name: full-suite (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    concurrency:
+      group: full-suite-${{ matrix.os }}-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      AUGMENTAGENT_GH_DISABLE: '1'
+      AUGMENTAGENT_PHONE_ENABLED: '0'
+      # A Linux runner that cannot enforce the sandbox fails its tests instead
+      # of skipping them. macOS has no such sandbox and skips with the reason.
+      REQUIRE_ENFORCEABLE_SANDBOX: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.94.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci
+          env-vars: ImageOS
+          save-if: false
+      # Linux uses the image's own Python, Node and npm, like bridge-suites.yml:
+      # the command sandbox lets a program read /usr but not
+      # /opt/hostedtoolcache, where setup-python and setup-node install.
+      - name: Python (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Node (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      # Code Mode's Rust tests run real programs in it.
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        with:
+          deno-version: 2.7.14
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.1'
+          cache-dependency-path: sidecars/wa-sidecar/go.sum
+      - name: Packages the suites need (Linux)
+        if: runner.os == 'Linux'
+        run: python3 scripts/ci-apt-install.py fonts-liberation poppler-utils libseccomp2 ripgrep python3-packaging python3-yaml openssl
+      - name: Packages the suites need (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install --cask font-liberation
+          # coreutils: the handoff hook needs gtimeout.
+          brew install poppler coreutils
+          python3 -m pip install packaging==26.0 pyyaml==6.0.3
+          # The system Python, which the CLI's tests name by path.
+          /usr/bin/python3 -m pip install --user pyyaml==6.0.3
+      - name: PDF runtime
+        run: python3 scripts/pdf-runtime.py
+      - name: Computer-use sidecar dependencies
+        working-directory: sidecars/computer-use
+        run: npm ci
+      - name: WhatsApp sidecar for the Rust contract tests
+        working-directory: sidecars/wa-sidecar
+        run: |
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/wa-sidecar" .
+          echo "AUGMENTAGENT_WA_SIDECAR_TEST_BIN=$RUNNER_TEMP/wa-sidecar" >> "$GITHUB_ENV"
+      - name: Run every suite
+        timeout-minutes: 105
+        run: python3 scripts/full_suite.py --out "$RUNNER_TEMP/full-suite"
+      - name: Upload the summary and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-suite-${{ matrix.os }}
+          path: ${{ runner.temp }}/full-suite
+          retention-days: 14

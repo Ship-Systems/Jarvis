@@ -1113,6 +1113,7 @@ mod tests {
     static GH_DISABLE_INIT: std::sync::Once = std::sync::Once::new();
     fn disable_gh_for_tests() {
         GH_DISABLE_INIT.call_once(|| {
+            let _env = crate::test_env::test_env_lock();
             // SAFETY: set once at module init before any test runs; no
             // concurrent reads of this var.
             std::env::set_var("AUGMENTAGENT_GH_DISABLE", "1");

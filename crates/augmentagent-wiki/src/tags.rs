@@ -364,6 +364,50 @@ pub fn apply_findings(page: &str, findings: &[TagFinding], today: &str) -> Optio
     rewrite(page, &next, &CLASSIFIER_KEYS)
 }
 
+/// Add the classifier tags and evidence on `from` to `page`, for a merge that
+/// deletes `from`. The nightly job cannot be relied on to find them again: it
+/// reads recent messages only. `tags_user` and `page`'s own review date stay.
+/// `None` when nothing changes, or when `page` holds a classifier tag this
+/// module would drop: the merge then finds `from`'s tags missing and refuses.
+pub fn carry_classifier_tags(page: &str, from: &str) -> Option<String> {
+    let (current, other) = (PageTags::from_page(page), PageTags::from_page(from));
+    let mut next = current.clone();
+    for tag in other.tags {
+        if !next.tags.contains(&tag) {
+            next.tags.push(tag);
+        }
+    }
+    for (tag, ids) in other.tag_evidence {
+        let kept = next.tag_evidence.entry(tag).or_default();
+        for id in ids {
+            if kept.len() < MAX_EVIDENCE_PER_TAG && !kept.contains(&id) {
+                kept.push(id);
+            }
+        }
+    }
+    if next == current || has_unknown_classifier_tag(page) {
+        return None;
+    }
+    next.tags
+        .sort_by_key(|t| VOCABULARY.iter().position(|v| v == t));
+    rewrite(page, &next, &CLASSIFIER_KEYS)
+}
+
+/// True when `tags` or `tag_evidence` names a tag outside the vocabulary,
+/// which [`PageTags`] does not hold and [`rewrite`] would therefore delete.
+fn has_unknown_classifier_tag(page: &str) -> bool {
+    let Some(raw) = split_front_matter(page)
+        .and_then(|(front, _)| serde_yaml_ng::from_str::<RawTags>(front).ok())
+    else {
+        return false;
+    };
+    let mut names = raw.tags.as_ref().map(string_list).unwrap_or_default();
+    if let Some(serde_yaml_ng::Value::Mapping(m)) = &raw.tag_evidence {
+        names.extend(m.keys().filter_map(scalar));
+    }
+    names.iter().any(|t| !is_known_tag(t.trim()))
+}
+
 /// The romantic rule (owner decision on #2793): at least two of three concrete
 /// signals, each with evidence ids. In-person + flirtation is the strong pair.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

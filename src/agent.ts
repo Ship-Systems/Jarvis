@@ -252,7 +252,7 @@ const meetupTool = (tool as any)({
   name: "meetup_events",
   description: `List a Meetup group's events via Meetup's API (no auth needed for public groups). Available actions:
 - list_events: Fetch a group's events. params: { urlname: string (group slug from meetup.com/<urlname>/, e.g. "code-coffee-philly"), kind?: "upcoming" | "past" (default "upcoming"), limit?: number (default all) }
-Returns JSON: { totalCount, count, events: [{ id, title, url, status, dateTime, endTime, isOnline, eventType, going, venue, recurrence }] }`,
+Returns JSON (totalCount null means unknown: say "at least count", never "count of count"): { totalCount, count, events: [{ id, title, url, status, dateTime, endTime, isOnline, eventType, going, venue, recurrence }] }`,
   parameters: z.object({
     action: z.enum(["list_events"]),
     params: z.record(z.string(), z.unknown()),

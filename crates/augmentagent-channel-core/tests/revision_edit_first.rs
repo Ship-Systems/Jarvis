@@ -1,7 +1,8 @@
 //! #2012 — a revision is one edit call; retrieval only when the model asks.
 use augmentagent_channel_core::draft_workflow::{
-    parse_edit_response, redraft_with, EditResponse, RevisionConfig,
+    parse_edit_response, redraft_with, redraft_with_calendar, EditResponse, RevisionConfig,
 };
+use augmentagent_channel_core::providers::ProviderKind;
 use augmentagent_channel_core::{Reasoner, ReasonerOpts};
 use augmentagent_store::{ActionStatus, Email, Store};
 use serde_json::{json, Value};
@@ -91,6 +92,8 @@ impl Recorder {
 impl Reasoner for Recorder {
     async fn call(&self, opts: &ReasonerOpts, prompt: &str) -> anyhow::Result<String> {
         let kind = kind_of(opts, prompt);
+        // What the real adapters report when they serve a call.
+        augmentagent_channel_core::serving::note(ProviderKind::Codex, &format!("{kind:?}"));
         self.calls.lock().unwrap().push((kind, prompt.to_string()));
         match kind {
             Kind::Edit => {
@@ -298,6 +301,41 @@ async fn reused_wiki_path_outside_the_wiki_is_never_read() {
     assert!(!agent.prompt(Kind::Edit).contains("TOP SECRET"));
 }
 
+struct BrokenCalendar;
+
+#[async_trait::async_trait]
+impl augmentagent_channel_core::draft_evidence::CalendarLookup for BrokenCalendar {
+    async fn events(
+        &self,
+        _: chrono::DateTime<chrono::Utc>,
+        _: chrono::DateTime<chrono::Utc>,
+        _: &str,
+    ) -> anyhow::Result<Vec<augmentagent_channel_core::draft_evidence::CalendarFact>> {
+        anyhow::bail!("events.list → 500")
+    }
+}
+
+/// #2626 — a calendar that cannot be read is a gap the owner sees, never a
+/// failed revision.
+#[tokio::test]
+async fn api_error_becomes_unavailable_gap_not_revision_failure() {
+    let f = fixture();
+    let agent = Recorder::default()
+        .edit("NEEDS_CONTEXT: the meeting link")
+        .evidence(json!({"action":"calendar_events","after":"2026-12-11T00:00:00Z","before":"2026-12-12T00:00:00Z","query":"planning","reason":"find the link"}))
+        .evidence(json!({"action":"ready","facts":[],"gaps":[]}))
+        .full("Hey! Friday works. Link to follow.");
+    let draft = redraft_with_calendar(
+        Some(&BrokenCalendar), &f.store, &agent, &f.email, &f.action, PREVIOUS, "add the meeting link",
+        Some(&f.wiki), "Write a reply",
+    )
+    .await
+    .unwrap();
+    assert!(draft.contains("Friday works"), "{draft}");
+    let gaps = receipts(&f).last().unwrap()["gaps"].to_string();
+    assert!(gaps.contains("calendar unavailable: events.list → 500"), "{gaps}");
+}
+
 #[tokio::test]
 async fn needs_context_escalates_to_retrieval_once() {
     let f = fixture();
@@ -437,6 +475,25 @@ async fn prior_owner_instructions_reach_the_edit_call() {
     let prompt = agent.prompt(Kind::Edit);
     assert!(prompt.contains("Keep it brief"));
     assert!(prompt.contains("add an exclamation mark"));
+}
+
+/// #667 — the stored revision names the model whose words the owner sees, not
+/// the one that looked things up or the one that failed first.
+#[tokio::test]
+async fn the_recorded_revision_names_the_model_that_wrote_it() {
+    let stamp = |f: &Fixture, draft: &str| {
+        f.store.record_revision_triple(&f.action, PREVIOUS, "note", draft).unwrap();
+        f.store.list_revisions_for_action(&f.action).unwrap().pop().unwrap().model_id
+    };
+    let f = fixture();
+    let draft = revise(&f, &Recorder::default().edit("Friday."), "shorter", config()).await;
+    assert_eq!(stamp(&f, &draft), "codex/Edit");
+
+    let f = fixture();
+    let agent = Recorder::default().edit_err().evidence(json!({"action":"ready","facts":[],"gaps":[]})).full("Friday, then.");
+    let draft = revise(&f, &agent, "warmer", config()).await;
+    assert_eq!(agent.kinds().last(), Some(&Kind::Full));
+    assert_eq!(stamp(&f, &draft), "codex/Full");
 }
 
 #[tokio::test]

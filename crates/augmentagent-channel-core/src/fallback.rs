@@ -905,6 +905,15 @@ impl FallbackReasoner {
                 tracing::debug!(provider = name, %until, "provider latched; skipping");
                 continue;
             }
+            // #668 — last check before the provider is really called.
+            if let Some(until) =
+                if routed { None } else { crate::provider_budget::charge(&self.latch, entry.kind, Utc::now()) }
+            {
+                skipped_latched += 1;
+                soonest_reset = Some(soonest_reset.map_or(until, |s| s.min(until)));
+                diagnostics.push(format!("{name}: skipped (daily call budget used)"));
+                continue;
+            }
             let mut resumed_message = match &opts.handoff_path {
                 Some(path) => crate::handoff::resume_message(path, user_message)?,
                 None => user_message.to_string(),
@@ -1893,7 +1902,31 @@ mod tests {
             session_id: None,
             handoff_path: None,
             full_mode: false,
+            caller: None,
         }
+    }
+
+    /// #668 — a long primary outage must not spend without limit on a
+    /// provider that bills per call.
+    #[tokio::test]
+    async fn a_fallback_past_its_daily_budget_is_not_called() {
+        let _env = test_env_lock();
+        std::env::set_var(crate::provider_budget::DAILY_CALLS_ENV, "gemini=2");
+        let dir = tempfile::tempdir().unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        let (claude, gemini) = (Scripted::err(rate_limited), Scripted::ok("served"));
+        let chain = FallbackReasoner::for_tests(
+            vec![(ProviderKind::Claude, claude), (ProviderKind::Gemini, gemini.clone())],
+            latch.clone(),
+        );
+        let mut answers = Vec::new();
+        for _ in 0..4 {
+            answers.push(chain.call(&text_only_opts(), "hi").await.is_ok());
+        }
+        std::env::remove_var(crate::provider_budget::DAILY_CALLS_ENV);
+        assert_eq!(answers, [true, true, false, false]);
+        assert_eq!(gemini.calls.load(Ordering::SeqCst), 2);
+        assert!(latch.latched_until("gemini").is_some());
     }
 
     fn rate_limited() -> anyhow::Error {
@@ -2457,6 +2490,41 @@ mod tests {
         assert!(reset <= soonest);
         assert!(display.contains(&format!("soonest cooldown reset {}", reset.format("%Y-%m-%d %H:%M UTC"))), "{display}");
         assert_eq!(claude.count() + codex.count(), 0);
+    }
+
+    /// #664 — Claude's guards (wiki scope, read-only SocialAPI) are PreToolUse
+    /// hooks. Gemini and Cerebras have no port of them that is proven to fail
+    /// closed, so a preset that relies on one is refused rather than failed
+    /// over without its guard. Before allowing a provider here, port the
+    /// guards and pass the escape probes of #664.
+    #[tokio::test]
+    async fn a_provider_without_a_ported_guard_never_serves_a_guarded_preset() {
+        let _env = test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = || std::path::PathBuf::from(dir.path());
+        std::env::set_var("AUGMENTAGENT_SOCIALAPI_MCP_READONLY", "1");
+        let socialapi = crate::reasoner::socialapi_draft_opts("s".into(), Some(root()));
+        std::env::remove_var("AUGMENTAGENT_SOCIALAPI_MCP_READONLY");
+        for (name, opts) in [
+            ("ask", crate::reasoner::ask_opts(root(), root())),
+            ("ingest", crate::reasoner::ingest_opts("s".into(), root())),
+            ("resume", crate::reasoner::resume_opts(root())),
+            ("socialapi", socialapi),
+        ] {
+            assert!(opts.settings_json.is_some(), "{name} carries its guard as a hook");
+            let latch = latch_in(&dir);
+            latch.latch("claude", Utc::now() + chrono::Duration::minutes(5), "synthetic quota");
+            let (gemini, cerebras) = (Scripted::ok("unguarded"), Scripted::ok("unguarded"));
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, Scripted::ok("must not spawn") as Arc<dyn Reasoner>),
+                (ProviderKind::Gemini, gemini.clone()), (ProviderKind::Cerebras, cerebras.clone()),
+            ], latch);
+            let error = chain.call(&opts, "synthetic turn").await.unwrap_err().to_string();
+            for provider in ["gemini", "cerebras"] {
+                assert!(error.contains(&format!("{provider}: skipped (")) && error.contains("unsupported"), "{name}: {error}");
+            }
+            assert_eq!(gemini.count() + cerebras.count(), 0, "{name}");
+        }
     }
 
     #[tokio::test]

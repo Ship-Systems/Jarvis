@@ -17,11 +17,15 @@ pub mod conversation;
 pub mod conversation_card;
 pub mod interaction;
 pub mod owner_text;
+pub mod owner_work;
+pub mod turn_queue;
 #[cfg(test)]
 mod yolo_isolation_tests;
 pub mod voice_bridge;
 pub mod voice_tool;
 mod broker;
+mod catch_up;
+pub mod click_relay;
 mod crm_cmd;
 mod custom_id;
 mod event_handler;
@@ -41,6 +45,7 @@ pub mod phone_delivery;
 mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
+mod save_rule;
 pub mod register;
 pub mod rework;
 pub mod relay;
@@ -49,6 +54,8 @@ mod surface;
 mod presets;
 // #1289 — outcome copy and cross-surface card sync shared with Slack.
 pub mod outcome;
+pub mod source_review;
+pub mod signable_upload;
 pub mod sync;
 // #501 — deterministic send-time parsing. Public module: the event handler's
 // select/modal arms resolve here, and `augmentagent-channel-core` re-exports
@@ -247,6 +254,8 @@ pub trait HeartbeatActionHandler: Send + Sync {
 pub enum OwnerDm {
     /// Deliver a link as a Discord link button rather than in message content.
     Link { url: String },
+    /// A plain message.
+    Text { body: String },
 }
 
 /// Post a fresh approval card to Discord. Non-blocking: returns once the
@@ -296,6 +305,23 @@ pub trait ApprovalBroker: Send + Sync {
         email: &Email,
         reason: &str,
     ) -> Result<(), ApprovalError>;
+
+    /// [`Self::post_flag_notice`] for a caller that retries (#3670). `key`
+    /// names the notice durably: however often it is retried, the dashboard
+    /// Inbox gets one entry. `Ok` means a surface other than the Inbox
+    /// accepted it; with no such surface this is an error, not a success.
+    async fn post_notice_once(
+        &self,
+        key: &str,
+        email: &Email,
+        reason: &str,
+    ) -> Result<(), ApprovalError> {
+        let _ = key;
+        if !self.is_available() || !self.can_post_notices() {
+            return Err(ApprovalError::NotReady);
+        }
+        self.post_flag_notice(email, reason).await
+    }
 
     /// Post a heartbeat card with owner controls. Brokers that do not expose
     /// Discord controls retain the plain notice fallback.
@@ -432,6 +458,16 @@ pub trait ApprovalBroker: Send + Sync {
     ) -> Result<(), ApprovalError> {
         self.post_digest("Trusted contacts changed", &notice.text()).await
     }
+
+    /// #3643 — wiki claims whose source was deleted, for the owner to keep,
+    /// edit or remove. The default posts the text as a digest (no buttons;
+    /// `augmentagent wiki reviews` still works).
+    async fn post_source_review(
+        &self,
+        notice: &source_review::SourceReviewNotice,
+    ) -> Result<(), ApprovalError> {
+        self.post_digest(notice.title(), &notice.text()).await
+    }
 }
 
 /// No-op broker for dry-run mode; returns immediately.
@@ -439,6 +475,14 @@ pub struct NoopBroker;
 
 #[async_trait]
 impl ApprovalBroker for NoopBroker {
+    /// Nothing is delivered, so a caller that retries must not stop here
+    /// (#3670). The post calls still return `Ok` for everyone else.
+    fn is_available(&self) -> bool {
+        false
+    }
+    fn can_post_notices(&self) -> bool {
+        false
+    }
     async fn post_approval(
         &self,
         _: &str,
@@ -460,6 +504,58 @@ impl ApprovalBroker for NoopBroker {
 #[cfg(test)]
 mod approval_broker_tests {
     use super::*;
+
+    fn notice() -> Email {
+        Email {
+            attachments: Vec::new(),
+            to: String::new(),
+            cc: String::new(),
+            message_id: "follow_up:1".into(),
+            thread_id: None,
+            from: "Robin".into(),
+            subject: "No reply yet".into(),
+            body: String::new(),
+            date: String::new(),
+            account_entity_id: None,
+            platform: "proactive".into(),
+            kind: "notice".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn noop_broker_is_not_available() {
+        assert!(!NoopBroker.is_available());
+        assert!(!NoopBroker.can_post_notices());
+        let error = NoopBroker.post_notice_once("k", &notice(), "r").await;
+        assert!(matches!(error, Err(ApprovalError::NotReady)));
+        // Existing callers still see their posts succeed.
+        assert!(NoopBroker.post_flag_notice(&notice(), "r").await.is_ok());
+        assert!(NoopBroker.post_approval("a", &notice(), "d").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn surfaces_that_are_all_unavailable_are_not_available() {
+        use crate::sync::MultiSurfaceBroker;
+        struct Up;
+        #[async_trait]
+        impl ApprovalBroker for Up {
+            async fn post_approval(&self, _: &str, _: &Email, _: &str) -> Result<(), ApprovalError> {
+                Ok(())
+            }
+            async fn post_flag_notice(&self, _: &Email, _: &str) -> Result<(), ApprovalError> {
+                Ok(())
+            }
+        }
+        let down = MultiSurfaceBroker::new(vec![("discord", std::sync::Arc::new(NoopBroker))]);
+        assert!(!down.is_available() && !down.can_post_notices());
+        assert!(down.post_notice_once("k", &notice(), "r").await.is_err());
+        let up = MultiSurfaceBroker::new(vec![
+            ("discord", std::sync::Arc::new(NoopBroker)),
+            ("slack", std::sync::Arc::new(Up)),
+        ]);
+        assert!(up.is_available() && up.can_post_notices());
+        assert!(up.post_notice_once("k", &notice(), "r").await.is_ok());
+    }
 
     #[tokio::test]
     async fn post_owner_dm_default_is_unsupported() {
@@ -560,6 +656,14 @@ pub trait ApprovalActionHandler: Send + Sync {
         ApprovalActionOutcome::Failed {
             message: "rescheduling is not supported by this handler".into(),
         }
+    }
+
+    /// #808 — keep the newest Revise feedback on this action as a standing
+    /// writing rule. `Ok` is the confirmation, `Err` why nothing was saved.
+    /// Never touches the action itself.
+    async fn save_feedback_rule(&self, action_id: &str) -> Result<String, String> {
+        let _ = action_id;
+        Err("saving rules is not supported by this handler".into())
     }
 
     /// #1203 — "Recompose" on the recovery ephemeral: restore a superseded

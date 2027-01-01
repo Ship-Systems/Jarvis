@@ -9,7 +9,7 @@
 //! - `getMe` — sanity-check the token and learn `bot_username` / `bot_id`.
 //! - `getUpdates` — long-poll inbound messages with an `offset` cursor.
 //! - `sendMessage` — outbound from approved drafts.
-//! - `getFile` — file-metadata fetch used by #66 (voice memos).
+//! - `getFile` — file-metadata fetch, and the download of that file (photos).
 //!
 //! `base_url` is overridable so unit tests can point the client at a
 //! `mockito::Server`.
@@ -154,6 +154,26 @@ impl TelegramBotClient {
     pub async fn get_file(&self, file_id: &str) -> Result<File, TelegramBotError> {
         let value = self.call("getFile", json!({ "file_id": file_id })).await?;
         serde_json::from_value(value).map_err(Into::into)
+    }
+
+    /// Download a file `getFile` named, refusing one over `max_bytes`. The
+    /// URL carries the bot token, so it is kept out of every error.
+    pub async fn download_file(&self, file_path: &str, max_bytes: u64) -> Result<Vec<u8>, TelegramBotError> {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-/".contains(&b);
+        if file_path.is_empty() || file_path.contains("..") || !file_path.bytes().all(plain) {
+            return Err(TelegramBotError::Shape("unexpected file path".into()));
+        }
+        let url = format!("{}/file/bot{}/{}", self.base_url, self.bot_token, file_path);
+        let hide = |e: reqwest::Error| TelegramBotError::Http(e.without_url());
+        let mut resp = self.http.get(&url).send().await.map_err(hide)?.error_for_status().map_err(hide)?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(hide)? {
+            if (bytes.len() + chunk.len()) as u64 > max_bytes {
+                return Err(TelegramBotError::Shape(format!("file is larger than {max_bytes} bytes")));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     /// Internal: POST to `<base_url>/bot<token>/<method>` and unwrap the
@@ -316,5 +336,21 @@ mod tests {
         let f = client.get_file("AwACAg").await.unwrap();
         assert_eq!(f.file_id, "AwACAg");
         assert_eq!(f.file_path.as_deref(), Some("voice/file_1.oga"));
+    }
+
+    #[tokio::test]
+    async fn downloads_are_bounded_and_errors_never_show_the_token() {
+        let mut server = mockito::Server::new_async().await;
+        let _file = server.mock("GET", "/file/bot123:ABC/photos/a.jpg").with_body("12345").create_async().await;
+        let _gone = server.mock("GET", "/file/bot123:ABC/photos/gone.jpg").with_status(404).create_async().await;
+        let client = TelegramBotClient::with_base_url("123:ABC", server.url()).unwrap();
+        assert_eq!(client.download_file("photos/a.jpg", 5).await.unwrap(), b"12345");
+        for (path, max) in [("photos/a.jpg", 4), ("photos/gone.jpg", 5), ("", 5), ("../bot/getMe", 5), ("a?b=c", 5), ("a b", 5)] {
+            let error = client.download_file(path, max).await.unwrap_err();
+            assert!(!format!("{error} {error:?}").contains("123:ABC"), "{path}: {error:?}");
+        }
+        let unreachable = TelegramBotClient::with_base_url("123:ABC", "http://127.0.0.1:1").unwrap();
+        let error = unreachable.download_file("photos/a.jpg", 5).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("123:ABC"), "{error:?}");
     }
 }

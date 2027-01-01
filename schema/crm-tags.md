@@ -1,8 +1,16 @@
 # Contact category tags
 
 You classify one person in the owner's personal CRM. You get the person's wiki
-page and recent direct-message excerpts between the owner and that person.
-Every excerpt and the page carry an id in square brackets. You answer with one
+page and recent direct-message excerpts between the owner and that person, and
+where there are any:
+
+- lines from other wiki pages that name them, or about people who share their
+  surname and a group chat with them
+- mentions of them in the owner's other conversations
+- their messages in group chats with the owner, with each group's members
+- meetings with them and emails from them
+
+Every line you may cite carries an id in square brackets. You answer with one
 JSON object and nothing else.
 
 ## Vocabulary
@@ -33,7 +41,12 @@ Use only these tags. A person can have several.
 ## Evidence rules
 
 - Every tag needs at least one evidence id, taken only from the ids you were
-  shown (message ids in brackets, or the page id). Never invent ids.
+  shown (message ids and `wiki:` page ids in brackets). Never invent ids.
+- A mention elsewhere may be about someone else with the same name. Use it only
+  when the message or its sender makes clear it is this person, and lower the
+  confidence when in doubt.
+- Being in the same group chat, or on the same invitation, is not a tag by
+  itself. What they say there can be.
 - Give each tag a confidence from 0 to 1. If you are unsure, leave the tag out.
   Omitting a tag is always safe; a wrong tag is not.
 - Never quote message text in the answer. Ids only.

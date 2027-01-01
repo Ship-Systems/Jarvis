@@ -238,6 +238,7 @@ fn independent_review_is_exact_head_and_late_response_is_fenced() {
             reviews_approved: approval.reviewed,
             research_filed: false,
             receipt_gated_file: None,
+            safeguard_file: None,
             lgtm_overrides_receipt: None,
             issue_author: "owner".into(),
             repo_owner: Some("owner".into()),

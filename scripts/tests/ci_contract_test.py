@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Behavior fixtures never run actual CI builds or mutate host packages."""
-import argparse,copy,hashlib,shutil,importlib.util,json,os,subprocess,sys,tempfile,unittest
+import argparse,copy,hashlib,shlex,shutil,importlib.util,json,os,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[2]
@@ -46,7 +46,7 @@ class ContractTests(unittest.TestCase):
   with patch.object(ci,'prerequisite_check',return_value=[]):
    plan=ci.plan(c,self.args(ROOT,changed_file=['scripts/ci-contract.json'],probe_prerequisites=True,vm_runtime=True))
   rows={row['command_id']:row for row in plan['checks'] if row.get('platform')=='linux' and 'command_id' in row}
-  for identifier in ['rust/pdf/5','rust/pdf/6','rust/pdf/10','rust/pdf/14','model-router/adapter-compose/1','model-router/codex-redirect/2','model-router/codex-redirect/4','computer-use/browser/6','platform/platform/36','privacy/privacy/5']:
+  for identifier in ['rust/pdf/5','rust/pdf/6','rust/pdf/10','rust/pdf/14','model-router/adapter-compose/1','model-router/codex-redirect/2','model-router/codex-redirect/4','computer-use/browser/6','platform/platform-host/13','privacy/privacy/5']:
    self.assertEqual(rows[identifier]['status'],'remote_required',identifier)
   for identifier in ['model-router/pinned-gateway/2','rust/pdf/7','rust/pdf/8','rust/pdf/9','model-router/codex-redirect/3','model-router/installer/3','computer-use/browser/8']:
    self.assertEqual(rows[identifier]['status'],'ready',identifier)
@@ -115,14 +115,14 @@ class ContractTests(unittest.TestCase):
  def test_changed_workflow_needs_external_authority_but_retains_local_checks(self):
   with tempfile.TemporaryDirectory() as d:
    root=Path(d);c=self.fixture(root);(root/'.github/workflows/new.yml').write_text('new')
-   checks=ci.plan(c,self.args(root))['checks'];self.assertEqual(checks[0]['status'],'remote_required');self.assertEqual(checks[1]['status'],'ready')
+   checks=ci.plan(c,self.args(root,platform=sys.platform))['checks'];self.assertEqual(checks[0]['status'],'remote_required');self.assertEqual(checks[1]['status'],'ready')
  def test_missing_version_and_setup_are_never_green_or_executed(self):
   with tempfile.TemporaryDirectory() as d:
    root=Path(d);c=self.fixture(root);c['workflows']['.github/workflows/test.yml']['jobs']['check']['steps'].insert(0,{'uses':'actions/setup-node@pinned','with':{'node-version':'22'}})
    with patch.object(ci.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'v18.0.0','')):
-    self.assertEqual(ci.plan(c,self.args(root,probe_prerequisites=True))['checks'][0]['status'],'prerequisite_hold')
+    self.assertEqual(ci.plan(c,self.args(root,platform=sys.platform,probe_prerequisites=True))['checks'][0]['status'],'prerequisite_hold')
    c=self.fixture_body(c,'sudo apt-get install -y private-package')
-   self.assertEqual(ci.plan(c,self.args(root))['checks'][0]['status'],'remote_required')
+   self.assertEqual(ci.plan(c,self.args(root,platform=sys.platform))['checks'][0]['status'],'remote_required')
  def test_ci_apt_helper_is_setup_and_only_probed_locally(self):
   body='python3 scripts/ci-apt-install.py poppler-utils python3-yaml'
   self.assertTrue(ci.host_setup(body))
@@ -375,10 +375,11 @@ class ContractTests(unittest.TestCase):
     self.assertIn('github.ref',policy['group'],where)
     groups.add((source.name if 'github.workflow' in policy['group'] else '')+policy['group']);seen[where]=job.get('needs')
   self.assertEqual(set(seen),{'macos.yml:channels-macos','macos.yml:platform-macos','rust.yml:macos-check','rust-cache.yml:warm',
-   'dashboard-sessions.yml:sessions-macos','model-router.yml:installer-macos','computer-use.yml:browser-macos'})
+   'dashboard-sessions.yml:sessions-macos','model-router.yml:installer-macos','computer-use.yml:browser-macos',
+   'full-suite.yml:full-suite'})
   # One group per workflow-level policy and one per batched job: no two
   # different macOS jobs replace each other's waiting run.
-  self.assertEqual(len(groups),6)
+  self.assertEqual(len(groups),7)
   self.assertEqual({k:v for k,v in seen.items() if v},{'dashboard-sessions.yml:sessions-macos':['sessions'],'model-router.yml:installer-macos':['installer','mac-paths'],
    'computer-use.yml:browser-macos':['browser']})
   # A new macOS job cannot enter a contract workflow unbatched.
@@ -387,6 +388,125 @@ class ContractTests(unittest.TestCase):
    shutil.copyfile(ROOT/'scripts/ci-contract.json',root/'scripts/ci-contract.json')
    target=root/'.github/workflows/privacy.yml';target.write_text(target.read_text().rstrip()+'\n  extra-macos:\n    runs-on: macos-latest\n    steps:\n      - run: "true"\n')
    with self.assertRaisesRegex(ValueError,'macOS batching policy'):sync.generate(root)
+
+class SplitJobTests(unittest.TestCase):
+ """#1848: splitting a job for wall clock must not lose or repeat a command."""
+ def setUp(self):self.contract=json.loads((ROOT/'scripts/ci-contract.json').read_text())
+ def bodies(self,workflow,job):
+  steps=self.contract['workflows']['.github/workflows/'+workflow]['jobs'][job]['steps']
+  return [self.contract['commands'][s['command_id']]['body'] for s in steps if 'command_id' in s and s.get('if')!=LINUX_ONLY]
+ def test_the_platform_parts_run_every_command_the_macos_job_does(self):
+  build='cargo build -p augmentagent-cli --bin augmentagent'
+  parts=[self.bodies('platform.yml',job) for job in ('platform','platform-surfaces','platform-host')]
+  self.assertEqual([part.count(build) for part in parts],[1,1,1])
+  self.assertEqual(sum(parts,[]),self.bodies('macos.yml','platform-macos'))
+  rest=[body for body in sum(parts,[]) if body!=build]
+  self.assertEqual(len(rest),len(set(rest)),'a command runs in two parts')
+  self.assertGreater(min(map(len,parts)),5)
+ def test_the_channel_parts_run_every_command_the_macos_job_does(self):
+  parts=[self.bodies('rust.yml',job) for job in ('channels','channels-bridges','phone')]
+  self.assertEqual(sum(parts,[]),self.bodies('macos.yml','channels-macos'))
+  # channels keeps the Linux-only approval, finance, autonomy and heartbeat steps.
+  steps=[s for s in self.contract['workflows']['.github/workflows/rust.yml']['jobs']['channels']['steps'] if 'command_id' in s]
+  self.assertEqual({s.get('if') for s in steps},{LINUX_ONLY})
+  self.assertEqual([s['command_id'] for s in steps],['rust/channels/'+str(n) for n in range(3,21)])
+
+class FullSuiteTests(unittest.TestCase):
+ """#2986: the whole suite runs at night on both hosts and never on a PR."""
+ def setUp(self):
+  self.flow=yaml_load(ROOT/'.github/workflows/full-suite.yml');self.job=self.flow['jobs']['full-suite']
+ def test_full_suite_workflow_runs_only_on_schedule_and_dispatch(self):
+  events=self.flow.get('on',self.flow.get(True))
+  self.assertEqual(set(events),{'schedule','workflow_dispatch'})
+  policy=self.job['concurrency']
+  self.assertIs(policy['cancel-in-progress'],False);self.assertIn('matrix.os',policy['group'])
+  self.assertNotIn('concurrency',self.flow)
+  # Not a check any pull request or merge group can wait for.
+  self.assertNotIn('full-suite',(ROOT/'scripts/ci-targeted.py').read_text())
+ def test_full_suite_jobs_mirror_each_other(self):
+  self.assertEqual(list(self.flow['jobs']),['full-suite'])
+  self.assertEqual(self.job['strategy'],{'fail-fast':False,'matrix':{'os':['macos-latest','ubuntu-latest']}})
+  host=[s for s in self.job['steps'] if 'runner.os' in str(s.get('if',''))]
+  self.assertEqual([(s['name'],s['if']) for s in host],[
+   ('Python (macOS)',"runner.os == 'macOS'"),('Node (macOS)',"runner.os == 'macOS'"),
+   ('Packages the suites need (Linux)',"runner.os == 'Linux'"),('Packages the suites need (macOS)',"runner.os == 'macOS'")])
+  runs=[s['run'] for s in self.job['steps'] if s not in host and 'full_suite.py' in s.get('run','')]
+  self.assertEqual(runs,['python3 scripts/full_suite.py --out "$RUNNER_TEMP/full-suite"'])
+ def test_full_suite_linux_provisions_what_bridge_suites_and_the_cli_job_do(self):
+  # The first run was red only because the runner lacked these: 33 compute
+  # tests could not import packaging, ten Rust tests found no Deno, and the
+  # sandbox tests could not read Python, Node and npm under /opt/hostedtoolcache.
+  steps=self.job['steps'];commands=json.loads((ROOT/'scripts/ci-contract.json').read_text())['commands']
+  linux=next(s for s in steps if s.get('name')=='Packages the suites need (Linux)')['run'].split()
+  for step in ('bridge-suites/bridge-suites/1','rust/cli/5','rust/cli/8'):
+   self.assertLessEqual(set(commands[step]['body'].split()[2:]),set(linux),step)
+  for action in ('actions/setup-python@','actions/setup-node@'):
+   self.assertEqual([s['if'] for s in steps if s.get('uses','').startswith(action)],["runner.os == 'macOS'"],action)
+  deno=[s['with']['deno-version'] for s in steps if s.get('uses','').startswith('denoland/setup-deno@')]
+  rust=yaml_load(ROOT/'.github/workflows/rust.yml')['jobs']['cli']['steps']
+  self.assertEqual(deno,[s['with']['deno-version'] for s in rust if s.get('uses','').startswith('denoland/setup-deno@')])
+  # A runner that loses Landlock or libseccomp turns red instead of skipping.
+  self.assertEqual(self.job['env']['REQUIRE_ENFORCEABLE_SANDBOX'],"${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}")
+ def test_full_suite_uploads_its_summary_even_when_red(self):
+  upload=[s for s in self.job['steps'] if s.get('uses','').startswith('actions/upload-artifact@')]
+  self.assertEqual([s['if'] for s in upload],['always()'])
+  run=next(s for s in self.job['steps'] if 'full_suite.py' in s.get('run',''))
+  self.assertLess(run['timeout-minutes'],self.job['timeout-minutes'],'the upload needs time after a hang')
+ def test_full_suite_restores_the_warm_cache_without_writing(self):
+  cache=next(s for s in self.job['steps'] if s.get('uses','').startswith('Swatinem/rust-cache@'))
+  warm=yaml_load(ROOT/'.github/workflows/rust-cache.yml')['jobs']['warm']
+  self.assertEqual(cache['with'],{'shared-key':'ci','env-vars':'ImageOS','save-if':False})
+  self.assertEqual({k:v for k,v in self.job['env'].items() if k.startswith('CARGO')},warm['env'])
+
+class FullSuiteRunnerTests(unittest.TestCase):
+ def runner(self):
+  s=importlib.util.spec_from_file_location('full_suite',ROOT/'scripts/full_suite.py');m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+ def test_failures_are_named_for_each_kind_of_suite(self):
+  f=self.runner().failures
+  self.assertEqual(f('test a::ok ... ok\ntest a::bad ... FAILED\ntest a::bad ... FAILED\n'),['a::bad'])
+  self.assertEqual(f('FAIL: test_x (mod.Case.test_x)\nERROR: test_y (mod.Case.test_y)\n'),['test_x (mod.Case.test_x)','test_y (mod.Case.test_y)'])
+  self.assertEqual(f('all good\n'),[])
+ def test_macos_suites_get_a_temporary_directory_without_a_symlink(self):
+  # /var and /tmp are links on macOS, and SQLite opened without following
+  # links refuses every path under them: 500 tests failed on the first run.
+  m=self.runner()
+  with patch.object(m.sys,'platform','darwin'),patch.dict(os.environ,{'TMPDIR':'/var/folders/x'}):
+   env=m.environment()
+   self.addCleanup(shutil.rmtree,env['TMPDIR'])
+   self.assertEqual(env['TMPDIR'],os.path.realpath(env['TMPDIR']));self.assertLess(len(env['TMPDIR']),40,'Unix sockets')
+   self.assertEqual({k:v for k,v in env.items() if k!='TMPDIR'},{k:v for k,v in os.environ.items() if k!='TMPDIR'})
+  with patch.object(m.sys,'platform','linux'):self.assertEqual(m.environment(),dict(os.environ))
+ def test_a_suite_that_hangs_is_stopped_with_its_children_and_reported(self):
+  m=self.runner()
+  with tempfile.TemporaryDirectory() as d:
+   out=Path(d)/'out';mark=Path(d)/'alive'
+   with patch('builtins.print'),patch.object(m,'LIMIT_SECS',{'hang':1}):
+    self.assertEqual(m.run([('hang',['sh','-c','echo "test a::bad ... FAILED"; (sleep 3; touch '+shlex.quote(str(mark))+') & wait']),('later',['true'])],out),1)
+   text=(out/'summary.md').read_text()
+   self.assertIn('- hang: failed (stopped after 1 s)\n  - a::bad\n- later: passed',text)
+   time.sleep(3);self.assertFalse(mark.exists())
+ def test_the_long_suite_runs_last_and_ends_before_the_job_does(self):
+  m=self.runner();names=[name for name,_ in m.suites()]
+  self.assertEqual(names[-1],'cargo');self.assertIn('python',names)
+  job=yaml_load(ROOT/'.github/workflows/full-suite.yml')['jobs']['full-suite']
+  step=next(s for s in job['steps'] if 'full_suite.py' in s.get('run',''))
+  self.assertLess(sum(m.LIMIT_SECS.values())/60,step['timeout-minutes'])
+ def test_every_suite_runs_and_the_summary_lists_what_failed(self):
+  m=self.runner()
+  with tempfile.TemporaryDirectory() as d:
+   out=Path(d)/'out'
+   suites=[('cargo',['sh','-c','echo "test a::bad ... FAILED"; exit 1']),('later',['sh','-c','exit 0']),
+           ('silent',['sh','-c','exit 3']),('missing',['/nonexistent/tool'])]
+   with patch('builtins.print'):self.assertEqual(m.run(suites,out),1)
+   text=(out/'summary.md').read_text()
+   for line in ['- cargo: failed (exit 1)','  - a::bad','- later: passed','- silent: failed (exit 3)','- missing: failed (could not start)']:
+    self.assertIn(line,text)
+   self.assertIn('a::bad',(out/'cargo.log').read_text())
+   with patch('builtins.print'):self.assertEqual(m.run([('later',['true'])],out),0)
+ def test_the_real_list_covers_rust_python_and_every_shell_suite(self):
+  names=[name for name,_ in self.runner().suites()]
+  self.assertEqual([names[0],names[-1]],['python','cargo'])
+  self.assertEqual(names[1:-1],sorted('shell-'+p.name for p in (ROOT/'scripts/tests').glob('*.test.sh')))
 
 class RetiredBrowserStack(unittest.TestCase):
  def test_ci_no_longer_builds_the_playwright_browser_sidecar(self):
@@ -408,8 +528,8 @@ def yaml_load(path):
 # job runs every step of its twins except those marked Linux-only; shared
 # checkout/toolchain/cache setup appears once. It may add `runner.os ==
 # 'macOS'` steps of its own.
-MIRRORS={('.github/workflows/macos.yml','channels-macos'):[('.github/workflows/rust.yml','channels'),('.github/workflows/rust.yml','phone')],
-         ('.github/workflows/macos.yml','platform-macos'):[('.github/workflows/platform.yml','platform')],
+MIRRORS={('.github/workflows/macos.yml','channels-macos'):[('.github/workflows/rust.yml','channels'),('.github/workflows/rust.yml','channels-bridges'),('.github/workflows/rust.yml','phone')],
+         ('.github/workflows/macos.yml','platform-macos'):[('.github/workflows/platform.yml','platform'),('.github/workflows/platform.yml','platform-surfaces'),('.github/workflows/platform.yml','platform-host')],
          ('.github/workflows/dashboard-sessions.yml','sessions-macos'):[('.github/workflows/dashboard-sessions.yml','sessions')],
          ('.github/workflows/model-router.yml','installer-macos'):[('.github/workflows/model-router.yml','installer')],
          ('.github/workflows/computer-use.yml','browser-macos'):[('.github/workflows/computer-use.yml','browser')]}

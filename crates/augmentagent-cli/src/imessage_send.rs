@@ -409,7 +409,7 @@ pub(crate) fn run_outbox(store: &Store, op: &OutboxOp) -> anyhow::Result<()> {
         }
         OutboxOp::Health => {
             let now = chrono::Utc::now().timestamp_millis();
-            let health = store.owner_text_health(now, 120_000)?;
+            let health = store.owner_text_health(now, augmentagent_store::owner_alerts::OWNER_TEXT_TIMEOUT_MS)?;
             let threshold = std::env::var("AUGMENTAGENT_ALERT_STARVED_MIN_TRIAGED")
                 .ok()
                 .and_then(|value| value.parse::<i64>().ok())
@@ -601,7 +601,7 @@ pub(crate) async fn notify_outbox_failures(
 ) -> anyhow::Result<usize> {
     let mut posted = 0;
     let now = chrono::Utc::now().timestamp_millis();
-    let health = store.owner_text_health(now, 120_000)?;
+    let health = store.owner_text_health(now, augmentagent_store::owner_alerts::OWNER_TEXT_TIMEOUT_MS)?;
     if health.enabled && !health.healthy && store.claim_owner_text_health_notice(now, 600_000)? {
         broker.post_digest("Owner text delivery degraded", &format!(
             "{}. Discord alert reminders remain active. Last confirmed send: {}.",
@@ -818,6 +818,21 @@ mod tests {
             )
         );
         assert_eq!(status(&f.store, &id), "sending");
+    }
+
+    /// #2861: the queued send names the surface the owner approved it on.
+    #[tokio::test]
+    async fn imessage_approval_records_the_surface_it_came_from() {
+        let f = fixture(true);
+        f.store.allow_imessage_outbound(PHONE).unwrap();
+        let id = seed(&f.store, PHONE, "yes! 8pm?");
+        let out = augmentagent_approval_discord::deciding(
+            "web",
+            crate::ApprovalActionHandler::approve(&f.approver, &id),
+        )
+        .await;
+        assert!(matches!(out, ApprovalActionOutcome::Approved), "{out:?}");
+        assert_eq!(f.store.action_status_source(&id).unwrap().as_deref(), Some("web"));
     }
 
     // ---- #1640: scheduled iMessage sends ----

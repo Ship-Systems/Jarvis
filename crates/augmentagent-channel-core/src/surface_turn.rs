@@ -5,7 +5,7 @@
 //! [`run_surface_turn`]:
 //!
 //! 1. loads the conversation's native binding (`surface_conversations`) and
-//!    refuses to continue a session marked uncertain;
+//!    replaces a session marked uncertain with a fresh one;
 //! 2. picks the provider: the bound one, else the selection (default
 //!    Claude). A selection other than Claude or Codex keeps the legacy
 //!    history-in-prompt route, with no native session and no claim;
@@ -70,6 +70,12 @@ pub struct SurfaceTurnRequest<'a> {
     /// Recorded on a new binding: the agent's working directory.
     pub cwd: &'a str,
 }
+
+/// Heads the first prompt after a turn that broke off, so its work is checked
+/// before any of it is repeated.
+const BROKEN_TURN_NOTE: &str = "[The previous request in this conversation broke off part-way and was not \
+run again. It may have done some of its work: before repeating anything it asked for that sends, posts, \
+pays or changes something, check whether that already happened.]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SurfaceTurnOutcome {
@@ -323,9 +329,16 @@ where
         return Ok(SurfaceTurnOutcome::Cancelled);
     };
     let discord = chat.account().platform().as_str() == "discord";
-    let binding = store.surface_conversation(chat)?;
-    if binding.as_ref().is_some_and(|item| item.uncertain) {
-        anyhow::bail!("Native conversation has an uncertain turn; inspect it before continuing");
+    let mut binding = store.surface_conversation(chat)?;
+    // An earlier turn broke off part-way. Its session is not continued and the
+    // turn is never re-run, but the owner's next message is still answered: in
+    // a fresh session, told what happened.
+    let after_broken_turn =
+        binding.as_ref().is_some_and(|item| item.uncertain) || store.has_broken_turn(chat)?;
+    if after_broken_turn {
+        tracing::warn!(turn_id = %turn.turn_id(), "native session is uncertain; starting a fresh one");
+        store.forget_native_session(chat)?;
+        binding = None;
     }
     let selection = select()?;
     let native = match &binding {
@@ -395,7 +408,7 @@ where
         }
         selected
     };
-    let session = NativeSession::from_id(
+    let mut session = NativeSession::from_id(
         provider,
         binding.as_ref().map(|item| item.native_session_id.clone()),
     )?;
@@ -404,6 +417,9 @@ where
     } else {
         legacy_prompt(&history, request.current)
     };
+    if after_broken_turn {
+        prompt = format!("{BROKEN_TURN_NOTE}\n\n{prompt}");
+    }
     // Persist the claim before the CLI can run tools. If the daemon dies
     // before recording a result or native ID, restart must not silently
     // submit this turn a second time.
@@ -435,7 +451,7 @@ where
             handler_dispatched_at_ms, "surface native turn handler dispatched");
     }
     let run = CURRENT.scope(Arc::clone(&session), respond(prompt));
-    let answered = match cancel {
+    let mut answered = match cancel {
         Some(token) => tokio::select! {
             biased;
             _ = token.cancelled() => None,
@@ -443,6 +459,39 @@ where
         },
         None => Some(run.await),
     };
+    // The CLI no longer has the bound session, and refused before doing
+    // anything: answer the same message in a fresh one, with the history.
+    let session_missing = binding.is_some() && answered.as_ref().is_some_and(|result| {
+        result.as_ref().err().is_some_and(|error| matches!(
+            crate::reasoner::ReasonerError::find_in(error),
+            Some(crate::reasoner::ReasonerError::SessionMissing { .. })
+        ))
+    });
+    if session_missing {
+        tracing::warn!(turn_id = %turn_id, provider = %provider.name(),
+            "native session is gone; answering in a fresh one");
+        store.forget_native_session(chat)?;
+        binding = None;
+        session = NativeSession::new(provider)?;
+        let load = load_history.take();
+        let current = Arc::clone(&session);
+        let respond = &mut respond;
+        let rerun = async move {
+            let history = match load {
+                Some(load) => load().await?,
+                None => String::new(),
+            };
+            CURRENT.scope(current, respond(legacy_prompt(&history, request.current))).await
+        };
+        answered = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => None,
+                result = rerun => Some(result),
+            },
+            None => Some(rerun.await),
+        };
+    }
     let answer_completed_at_ms = now_ms();
     if discord {
         tracing::info!(turn_id = %turn_id, guild = %account, channel = %conversation,

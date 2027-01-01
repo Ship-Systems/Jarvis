@@ -162,8 +162,14 @@ where
                 record("empty", ms, chars);
                 return None;
             }
+            let web_turn = turn
+                .keys()
+                .and_then(|k| k.turn_id.strip_prefix("web:").map(str::to_string));
             for event in touches {
-                augmentagent_wiki::touch::record(&store, event);
+                match &web_turn {
+                    Some(id) => augmentagent_wiki::touch::record_for_turn(&store, event, id),
+                    None => augmentagent_wiki::touch::record(&store, event),
+                }
             }
             record("ok", ms, chars);
             Some(context)

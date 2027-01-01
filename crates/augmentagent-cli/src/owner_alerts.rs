@@ -22,6 +22,15 @@ pub(crate) enum Op {
         #[arg(long)]
         input: std::path::PathBuf,
     },
+    /// Per local day and source: messages assessed, alerts raised and what
+    /// became of them, and why the rest were declined. Counts only.
+    Stats {
+        /// Local days to report, today included.
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..=i64::from(augmentagent_store::alert_stats::MAX_DAYS)))]
+        days: u32,
+        #[arg(long)]
+        json: bool,
+    },
     /// Persist the reminder schedule across restarts.
     Policy {
         #[arg(long, default_value_t = 600)]
@@ -92,6 +101,15 @@ pub(crate) async fn run(
     let now = chrono::Utc::now().timestamp_millis();
     match op {
         Op::Calibrate { input } => return calibrate(input),
+        Op::Stats { days, json } => {
+            let timezone = augmentagent_channel_email::owner_alerts::timezone();
+            let report = store.owner_alert_stats(now, *days, &timezone)?;
+            if *json {
+                println!("{}", serde_json::json!({"version":1,"timezone":timezone,"days":report}));
+            } else {
+                print!("{}", stats_table(&report, &timezone));
+            }
+        }
         Op::Priority {
             sender,
             urgency,
@@ -236,6 +254,34 @@ pub(crate) async fn run(
         }
     }
     Ok(())
+}
+
+fn stats_table(days: &[augmentagent_store::alert_stats::DayStats], timezone: &str) -> String {
+    let mut out = format!(
+        "Owner alerts by local day ({timezone})\n{:<10}  {:<10} {:>8} {:>8} {:>5} {:>7} {:>6} {:>9} {:>5} {:>4} {:>7}  {}\n",
+        "date", "source", "assessed", "critical", "high", "routine", "texted", "cancelled", "seen", "done", "expired", "declined"
+    );
+    for day in days {
+        if day.sources.is_empty() {
+            out.push_str(&format!("{:<10}  no activity\n", day.date));
+        }
+        for row in &day.sources {
+            let mut declined = row.declined.to_string();
+            if !row.decline_reasons.is_empty() {
+                let reasons: Vec<_> = row.decline_reasons.iter().map(|(reason, n)| format!("{reason} {n}")).collect();
+                declined.push_str(&format!(" ({})", reasons.join(", ")));
+            }
+            if row.outcome_unrecorded > 0 {
+                declined.push_str(&format!("; {} with no recorded outcome", row.outcome_unrecorded));
+            }
+            out.push_str(&format!(
+                "{:<10}  {:<10} {:>8} {:>8} {:>5} {:>7} {:>6} {:>9} {:>5} {:>4} {:>7}  {declined}\n",
+                day.date, row.source, row.assessed, row.alerts_critical, row.alerts_high, row.alerts_routine,
+                row.texted, row.texts_cancelled, row.acknowledged, row.resolved, row.expired
+            ));
+        }
+    }
+    out
 }
 
 #[path = "owner_alert_calibration.rs"]

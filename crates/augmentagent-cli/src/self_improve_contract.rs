@@ -1162,6 +1162,7 @@ mod tests {
         }
     }
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "verifiers run in the Linux-only command sandbox (#2753)")]
     async fn real_isolated_python_assertion_and_protected_write() {
         // This tiny Python boundary fixture does not need the production Cargo
         // scratch reserve. Isolate its declared floor from other test processes.
@@ -2168,6 +2169,7 @@ mod workflow_tests {
     use crate::autoship_contract::{Criterion, PathScope, Verifier, VerifierCommand};
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "verifiers run in the Linux-only command sandbox (#2753)")]
     async fn candidate_only_test_markers_cannot_certify_a_production_red_green_transition() {
         let root = augmentagent_test_support::canonical_tempdir("acceptance-root-").unwrap();
         let target = augmentagent_test_support::canonical_tempdir("acceptance-target-").unwrap();
@@ -2233,6 +2235,7 @@ mod workflow_tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "verifiers run in the Linux-only command sandbox (#2753)")]
     async fn real_baseline_noop_candidate_green_and_harness_tamper() {
         let root = augmentagent_test_support::canonical_tempdir("acceptance-root-").unwrap();
         let target = augmentagent_test_support::canonical_tempdir("acceptance-target-").unwrap();

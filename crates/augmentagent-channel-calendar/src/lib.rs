@@ -12,13 +12,16 @@ pub mod alerts;
 pub mod candidates;
 pub mod channel;
 pub mod filter;
+pub mod finish;
 pub mod gcal;
 pub mod google_direct;
 pub mod outlook;
 pub mod guest;
+pub mod meeting_texts;
 pub mod recurrence;
 pub mod repeat;
 pub mod reschedule;
+pub mod invitations;
 pub mod rsvp;
 pub mod trigger;
 pub mod types;
@@ -37,6 +40,7 @@ pub use channel::{
     PollOutcome,
 };
 pub use filter::{passes_filter, SkipReason};
+pub use finish::{finish_poll, require_all_accounts};
 pub use gcal::{
     ensure_organizer_accepted, CalendarApi, CalendarError, ComposioCalendarClient,
     CreatedEvent, EventDraft, RsvpResponse,

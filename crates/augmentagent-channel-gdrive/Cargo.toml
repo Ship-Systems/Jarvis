@@ -12,11 +12,9 @@ augmentagent-approval-discord = { path = "../augmentagent-approval-discord" }
 
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-async-trait = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
 md-5 = "0.10"
@@ -25,3 +23,7 @@ md-5 = "0.10"
 tempfile = "3"
 mockito = "1"
 rusqlite = { workspace = true }
+
+[package.metadata.cargo-machete]
+# The md-5 package's library is named md5, which machete does not match.
+ignored = ["md-5"]

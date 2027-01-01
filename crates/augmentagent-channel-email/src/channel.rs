@@ -8,6 +8,7 @@
 //!
 //! Cost win: skips and flags never pay the Opus premium.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,21 +39,51 @@ use crate::gmail::{
     extract_bare_email, split_recipients, ComposeIdentity, DraftReconciliation, GmailApi,
 };
 use crate::outbound::parse_rfc2822_or_ms;
-use crate::sigextract::{is_cc_only_bystander, is_event_blast, is_human_sender, is_meeting_invite};
+use crate::sigextract::{
+    invite_when, is_cc_only_bystander, is_event_blast, is_human_sender, is_meeting_invite,
+};
 use crate::verification_code::is_verification_code_email;
 
-fn gmail_ingest_trigger(store: &Store, email: &Email, fallback: IngestTrigger) -> IngestTrigger {
+/// Who may write `people/` from this email (#3673). First match wins:
+///
+/// | Sender | `people/` |
+/// |---|---|
+/// | automated | no |
+/// | the owner wrote to this address, or replied in this thread | create and update |
+/// | list mail (`List-Id`) or Gmail's Promotions | no |
+/// | anyone else | update an existing page |
+///
+/// `scripts/aa-journal-guard.sh` enforces it. Evidence that cannot be read
+/// never permits creating a page.
+fn gmail_ingest_trigger(store: &Store, email: &Email) -> IngestTrigger {
     if !is_human_sender(&email.from, &email.body) {
         return IngestTrigger::GmailBulk;
     }
+    let known = |what: &str, found: augmentagent_store::StoreResult<bool>| {
+        found.unwrap_or_else(|error| {
+            warn!(message_id = %email.message_id, %error, "could not check {what} for wiki ingest");
+            false
+        })
+    };
+    let sender = augmentagent_trust::handle::sender_handle("gmail", &email.from);
+    let wrote_to = store
+        .owner_sent_recipient("gmail", augmentagent_trust::handle::bare(&sender))
+        .map(|row| row.is_some());
+    if known("whether the owner wrote to this sender", wrote_to) {
+        return IngestTrigger::GmailOwnerReplied;
+    }
     if let (Some(account), Some(thread)) = (&email.account_entity_id, &email.thread_id) {
-        match store.gmail_thread_has_owner_send(account, thread) {
-            Ok(true) => return IngestTrigger::GmailOwnerReplied,
-            Ok(false) => {}
-            Err(error) => warn!(%error, "could not check owner reply evidence for wiki ingest"),
+        if known("owner replies in this thread", store.gmail_thread_has_owner_send(account, thread)) {
+            return IngestTrigger::GmailOwnerReplied;
         }
     }
-    fallback
+    let promotions = store
+        .email_labels(&email.message_id)
+        .map(|labels| labels.is_some_and(|l| l.iter().any(|x| x == "CATEGORY_PROMOTIONS")));
+    if known("the List-Id header", store.email_has_list_header(&email.message_id)) || known("Gmail labels", promotions) {
+        return IngestTrigger::GmailBulk;
+    }
+    IngestTrigger::GmailUpdateOnly
 }
 
 /// Default inbound poll cadence. Was 120s; raised to 300s in the Composio
@@ -60,6 +91,11 @@ fn gmail_ingest_trigger(store: &Store, email: &Email, fallback: IngestTrigger) -
 /// cheap, but every tick still costs one fetch per connected mailbox, and
 /// five minutes is well inside the triage SLA.
 pub const DEFAULT_POLL_SECS: u64 = 300;
+
+/// #3655 — stored mail tried again per poll tick, and failures before a
+/// message is flagged for the owner instead.
+const UNTRIAGED_BATCH: usize = 20;
+const UNTRIAGED_MAX_ATTEMPTS: i64 = 5;
 
 #[derive(Clone, Debug)]
 pub struct GmailChannelConfig {
@@ -147,6 +183,7 @@ pub struct GmailChannel<G: GmailApi, R: Reasoner> {
     /// #1127 — optional similarity pre-filter consulted before the triage
     /// reasoner call. `None` (the default) means every message is triaged.
     prefilter: Option<Arc<dyn crate::prefilter::TriagePrefilter>>,
+    cooldowns: crate::cooldown_log::CooldownLog,
 }
 
 /// The meeting transcript repository, when `AUGMENTAGENT_TRANSCRIPTS_DIR`
@@ -201,6 +238,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             reasoner,
             approvals,
             config,
+            cooldowns: Default::default(),
             wiki_schema,
             gh_issue_runner: Arc::new(GhCliIssueRunner::new()),
             prefilter: None,
@@ -270,7 +308,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             return;
         };
         // Classified on the message as received, before the gate edits it.
-        let trigger = gmail_ingest_trigger(&self.store, email, trigger);
+        let trigger = gmail_ingest_trigger(&self.store, email);
         // D14 — wiki ingest through the gate: quarantined mail is never
         // written, an unknown sender's links are removed first.
         let mut email = email.clone();
@@ -294,8 +332,9 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         );
     }
 
-    async fn retry_guard_email(&self, item: &RetryableReply, entity_id: &str) -> anyhow::Result<augmentagent_store::Email> {
-        let mut email = item.email.clone();
+    /// `stored` with the To, Cc and attachments its row alone does not carry.
+    async fn retry_guard_email(&self, stored: &Email, entity_id: &str) -> anyhow::Result<augmentagent_store::Email> {
+        let mut email = stored.clone();
         if let Some((to, cc, attachments)) = self.store.email_retry_guard_context(&email.message_id)? {
             email.to = to;
             email.cc = cc;
@@ -393,7 +432,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 "retrying reply"
             );
 
-            let email = match self.retry_guard_email(&item, &entity_id).await {
+            let email = match self.retry_guard_email(&item.email, &entity_id).await {
                 Ok(email) => email,
                 Err(error) => {
                     self.record_retry_failure(&item, &item.email, new_count, &error).await?;
@@ -421,6 +460,95 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
             attempted += 1;
         }
         Ok(attempted)
+    }
+
+    /// #3655 — offer stored mail that was never triaged to the ordinary triage
+    /// path again. The poll loop calls this once its batch is done; `handled`
+    /// names that batch's messages, which already had their turn. Returns how
+    /// many messages were tried.
+    ///
+    /// Every message tried here is marked in the store first, and the autonomy
+    /// gate holds a marked message, so a reply always waits for the owner.
+    async fn retry_untriaged(&self, draft_skill: &str, learned: &str, handled: &HashSet<String>) -> anyhow::Result<usize> {
+        let now = now_millis();
+        let waiting = |rows: Vec<Email>| rows.into_iter().filter(|e| !handled.contains(&e.message_id)).collect::<Vec<_>>();
+        let expired = waiting(self.store.expired_untriaged_emails(now, 500)?);
+        let mut due = waiting(self.store.untriaged_emails(now, UNTRIAGED_BATCH + handled.len())?);
+        due.truncate(UNTRIAGED_BATCH);
+        if expired.is_empty() && due.is_empty() {
+            return Ok(0);
+        }
+        if let Some(until) = self.reasoner.chain_latched_until() {
+            info!("untriaged mail pass deferred: every reasoner provider latched until {until}");
+            return Ok(0);
+        }
+        self.flag_expired_untriaged(&expired).await?;
+
+        let mut tried = 0usize;
+        for stored in due {
+            let id = stored.message_id.clone();
+            let entity_id = stored.account_entity_id.clone().unwrap_or_default();
+            // Counted first, so a crash in the middle still counts.
+            let attempts = self.store.begin_triage_retry(&id)?;
+            tried += 1;
+            let result = match self.retry_guard_email(&stored, &entity_id).await {
+                Ok(email) => self.process_email(draft_skill, learned, &entity_id, email).await.map(|_| ()),
+                Err(e) => Err(e.context("recipients unavailable")),
+            };
+            let Err(error) = result else { continue };
+            if self.reasoner.chain_latched_until().is_some() {
+                // This attempt is what found the outage; it does not count.
+                self.store.forgive_triage_retry(&id)?;
+                warn!(message_id = %id, "untriaged mail pass stopped, provider is down: {error:#}");
+                break;
+            }
+            warn!(message_id = %id, attempts, "untriaged mail attempt failed: {error:#}");
+            // Past triage the failure has an action row, and the reply retry owns it.
+            if attempts >= UNTRIAGED_MAX_ATTEMPTS && !self.store.has_open_action(&id)? {
+                let reason = format!("Jarvis couldn't read this email after {attempts} attempts. Please check it in Gmail.");
+                self.flag_untriaged(&stored, &reason)?;
+                if let Err(e) = self.approvals.post_flag_notice(&stored, &reason).await {
+                    warn!(message_id = %id, "untriaged mail notice failed: {e}");
+                }
+            }
+        }
+        Ok(tried)
+    }
+
+    /// Mail still untriaged after seven days is flagged, never silently
+    /// dropped, with one notice for the whole pass.
+    async fn flag_expired_untriaged(&self, expired: &[Email]) -> anyhow::Result<()> {
+        if expired.is_empty() {
+            return Ok(());
+        }
+        for email in expired {
+            self.flag_untriaged(email, "Jarvis couldn't read this email within seven days.")?;
+        }
+        let count = match expired.len() {
+            1 => "1 email".to_string(),
+            n => format!("{n} emails"),
+        };
+        let listed: String = expired.iter().take(5).map(|e| format!("\n• {}: {}", e.from, e.subject)).collect();
+        let more = if expired.len() > 5 { "\n• and more" } else { "" };
+        let reason = format!("Jarvis couldn't read {count} within seven days. Please check in Gmail:{listed}{more}");
+        let summary = Email {
+            message_id: format!("untriaged-expired:{}", now_millis()),
+            thread_id: None, from: "Jarvis".into(), to: String::new(), cc: String::new(), attachments: Vec::new(),
+            subject: "Unread by Jarvis".into(), body: String::new(), date: String::new(),
+            account_entity_id: None, platform: "gmail".into(), kind: "notice".into(),
+        };
+        if let Err(e) = self.approvals.post_flag_notice(&summary, &reason).await {
+            warn!("expired mail notice failed: {e}");
+        }
+        Ok(())
+    }
+
+    fn flag_untriaged(&self, email: &Email, reason: &str) -> anyhow::Result<()> {
+        self.store.log_flagged_action(
+            &email.message_id, email.thread_id.as_deref(), &email.from, &email.subject, Some(&email.body), reason,
+        )?;
+        self.store.mark_email_processed(&email.message_id, TriageResult::Flag)?;
+        Ok(())
     }
 
     async fn sweep_due_composes(&self) -> anyhow::Result<()> {
@@ -548,14 +676,15 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 .store
                 .gmail_inbound_cursor_ms(&account.entity_id)
                 .unwrap_or(None);
-            match self
+            let fetched = self
                 .gmail
                 .fetch_unread_since(&account.entity_id, since_ms, self.config.per_account_limit)
-                .await
-            {
-                Ok(emails) => {
-                    outcome.emails_checked += emails.len();
-                    for email in emails {
+                .await;
+            self.cooldowns.observe(&account.entity_id, &fetched);
+            match fetched {
+                Ok(fetched) => {
+                    outcome.emails_checked += fetched.messages.len();
+                    for email in fetched.messages {
                         match self
                             .process_email(&skill.system, &learned, &account.entity_id, email)
                             .await
@@ -578,6 +707,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                         }
                     }
                 }
+                Err(e) if crate::cooldown_log::is_cooldown(&e) => {}
                 Err(e) => {
                     outcome.errors += 1;
                     error!(account = %account.entity_id, "fetch_unread failed: {e}");
@@ -1768,7 +1898,10 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         email: &augmentagent_store::Email,
         existing_action_id: Option<&str>,
     ) -> anyhow::Result<DispatchOutcome> {
-        let reason = "meeting invite (no draft)";
+        let when = invite_when(&email.body);
+        let reason =
+            format!("meeting invite (no draft): {}", when.as_deref().unwrap_or("time not found in invite"));
+        let reason = reason.as_str();
         match existing_action_id {
             Some(id) => {
                 self.store.update_action_status(
@@ -1946,6 +2079,21 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         // so the card never renders half-parsed markup. A Gmail body has no
         // such luxury, so it gets the strict scrub on top.
         let gmail_body = augmentagent_approval_discord::strip_assumes_for_send(&human_draft);
+        // #1451 — a number that is somebody else's never becomes a Gmail
+        // draft. The error names the line only: it renders on the card.
+        let participants: Vec<String> =
+            crate::gmail::split_recipients(&email.from).into_iter().chain(cc.iter().cloned()).collect();
+        if let Err(e) = crate::provenance::refuse_untraceable_phones(
+            &self.store,
+            self.config.wiki_root.as_deref(),
+            crate::provenance::Mode::from_env(),
+            &gmail_body,
+            &participants,
+            Some(&email.body),
+        ) {
+            self.record_initial_failure(&action_id, &email, "draft-content", &e.to_string())?;
+            return Err(e);
+        }
         let subject = reply_subject(&email.subject);
         let draft_id = match existing_draft_id {
             Some(d) => d,
@@ -2209,6 +2357,9 @@ pub struct GmailWorkHandler<G: GmailApi, R: Reasoner + 'static> {
     draft_skill: String,
     /// Learned-patterns text, loaded once (mirrors `poll_once`'s `learned`).
     learned: String,
+    /// Messages handled in the current tick, so the untriaged pass that
+    /// follows does not try one twice.
+    handled: std::sync::Mutex<HashSet<String>>,
 }
 
 impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailWorkHandler<G, R> {
@@ -2219,6 +2370,7 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> GmailWorkHandler<G, R> {
             channel,
             draft_skill: skill.system,
             learned,
+            handled: Default::default(),
         }
     }
 }
@@ -2234,6 +2386,7 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> WorkItemHandler for GmailWork
         // empty string only if absent — `process_email`'s thread-fetch /
         // dispatch tolerate it the same way the loop would for a NULL.
         let entity_id = email.account_entity_id.clone().unwrap_or_default();
+        self.handled.lock().expect("handled ids poisoned").insert(email.message_id.clone());
         // Mirror poll_once's per-email error handling: log + swallow so one
         // bad message never aborts the tick (ChannelRunner also logs+counts).
         match self
@@ -2246,6 +2399,17 @@ impl<G: GmailApi + 'static, R: Reasoner + 'static> WorkItemHandler for GmailWork
                 error!("gmail handle (channel-runner): process_email failed: {e:#}");
                 Ok(())
             }
+        }
+    }
+
+    /// Runs in the poll loop, not the retry ticker, so it never picks up mail
+    /// still waiting in a long batch.
+    async fn batch_finished(&self) {
+        let handled = std::mem::take(&mut *self.handled.lock().expect("handled ids poisoned"));
+        match self.channel.retry_untriaged(&self.draft_skill, &self.learned, &handled).await {
+            Ok(0) => {}
+            Ok(n) => info!(tried = n, "untriaged mail pass complete"),
+            Err(e) => error!("untriaged mail pass failed: {e:#}"),
         }
     }
 }
@@ -3322,13 +3486,13 @@ fn trust_fixture_email(id: &str, from: &str, body: &str) -> Email {
         assert_eq!(store.email_guard_history("m-reply").unwrap(), "", "a reply quoting the email is triaged normally");
     }
 
-    #[test]
-    fn wiki_contact_policy_requires_human_mail_and_account_scoped_reply() {
-        let (store, _file) = tmp_store();
-        let mut email = Email {
+    // --- #3673: who may get a person page from an email ---
+
+    fn cold_email() -> Email {
+        Email {
             message_id: "fixture-inbound".into(),
             thread_id: Some("fixture-thread".into()),
-            from: "Example Person <casey@example.com>".into(),
+            from: "Example Person <Casey@example.com>".into(),
             to: String::new(),
             cc: String::new(),
             attachments: Vec::new(),
@@ -3338,14 +3502,72 @@ fn trust_fixture_email(id: &str, from: &str, body: &str) -> Email {
             account_entity_id: Some("fixture-account".into()),
             platform: "gmail".into(),
             kind: "dm".into(),
-        };
-        let classify = |email: &Email| gmail_ingest_trigger(&store, email, IngestTrigger::Triaged);
+        }
+    }
+
+    #[test]
+    fn cold_sender_cannot_create_a_page() {
+        let (store, _file) = tmp_store();
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailUpdateOnly));
+        // A reply from another of the owner's accounts is not this thread.
         store.record_outbound_thread_event("other-account", "other-send", Some("fixture-thread"), 1).unwrap();
-        assert!(matches!(classify(&email), IngestTrigger::Triaged));
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailUpdateOnly));
+    }
+
+    #[test]
+    fn sender_the_owner_replied_to_in_this_thread_can_create_a_page() {
+        let (store, _file) = tmp_store();
         store.record_self_sent_message("fixture-send", Some("fixture-thread"), Some("fixture-account"), None).unwrap();
-        assert!(matches!(classify(&email), IngestTrigger::GmailOwnerReplied));
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailOwnerReplied));
+    }
+
+    #[test]
+    fn sender_the_owner_wrote_to_in_another_thread_can_create_a_page() {
+        let (store, _file) = tmp_store();
+        store.record_owner_sent("gmail", "casey@example.com", 1).unwrap();
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailOwnerReplied));
+        // Another platform's evidence is not an email address.
+        let (store, _file) = tmp_store();
+        store.record_owner_sent("imessage", "casey@example.com", 1).unwrap();
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailUpdateOnly));
+    }
+
+    #[test]
+    fn list_mail_from_a_human_looking_address_is_barred() {
+        let by_header = |s: &Store| s.record_email_list_header("fixture-inbound", 1).unwrap();
+        let by_label = |s: &Store| s.record_email_labels("fixture-inbound", &["INBOX".into(), "CATEGORY_PROMOTIONS".into()], 1).unwrap();
+        for mark in [&by_header as &dyn Fn(&Store), &by_label] {
+            let (store, _file) = tmp_store();
+            mark(&store);
+            assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailBulk));
+            // Unless the owner has written to the sender.
+            store.record_owner_sent("gmail", "casey@example.com", 1).unwrap();
+            assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailOwnerReplied));
+        }
+    }
+
+    #[test]
+    fn automated_sender_stays_barred_even_if_the_owner_wrote_to_it() {
+        let (store, _file) = tmp_store();
+        let mut email = cold_email();
         email.from = "Newsletter <noreply@example.com>".into();
-        assert!(matches!(classify(&email), IngestTrigger::GmailBulk));
+        store.record_owner_sent("gmail", "noreply@example.com", 1).unwrap();
+        store.record_self_sent_message("fixture-send", Some("fixture-thread"), Some("fixture-account"), None).unwrap();
+        assert!(matches!(gmail_ingest_trigger(&store, &email), IngestTrigger::GmailBulk));
+    }
+
+    #[test]
+    fn lookup_failure_denies_creation() {
+        for table in ["owner_sent_recipients", "email_list_headers", "email_labels"] {
+            let (store, _file) = tmp_store();
+            store.with_conn(|c| c.execute_batch(&format!("DROP TABLE {table}"))).unwrap();
+            assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailUpdateOnly), "{table}");
+        }
+        // What can still be read counts: list mail stays barred.
+        let (store, _file) = tmp_store();
+        store.record_email_list_header("fixture-inbound", 1).unwrap();
+        store.with_conn(|c| c.execute_batch("DROP TABLE owner_sent_recipients")).unwrap();
+        assert!(matches!(gmail_ingest_trigger(&store, &cold_email()), IngestTrigger::GmailBulk));
     }
 
     /// #222: a Partiful "Registration Confirmed" event blast where the
@@ -3513,6 +3735,36 @@ Where: Microsoft Teams
         assert!(flags[0].1.contains("meeting invite"));
         // Terminally processed — the next tick must not re-spawn a draft.
         assert!(store.is_email_complete("m-invite").unwrap());
+    }
+
+    /// #498 — the heads-up says when the meeting is, or that the invite does
+    /// not say.
+    #[tokio::test]
+    async fn meeting_invite_flag_reason_carries_time() {
+        for (header, want) in [
+            ("When: Tue Dec 1, 3pm-3:30pm ET\n", "meeting invite (no draft): Tue Dec 1, 3pm-3:30pm ET"),
+            ("", "meeting invite (no draft): time not found in invite"),
+        ] {
+            let (store, _f) = tmp_store();
+            let mut email = threaded_inbound();
+            email.body = format!("Microsoft Teams meeting\n{header}Join the meeting now\n");
+            assert!(is_meeting_invite(&email.subject, &email.body, &[]));
+            store.upsert_email(&email).unwrap();
+            let broker = Arc::new(RecordingBroker::default());
+            let ch = GmailChannel::new(
+                store.clone(),
+                Arc::new(StubGmail { emails: vec![] }),
+                Arc::new(ScriptedReasoner::new([])),
+                broker.clone(),
+                GmailChannelConfig { skill_dir: PathBuf::from("/tmp/nonexistent-skill"), dry_run: false, ..Default::default() },
+            );
+            ch.suppress_meeting_invite(&email, None).await.unwrap();
+            assert_eq!(broker.flag_posts.lock().unwrap()[0].1, want);
+            let stored: String = store
+                .with_conn(|c| c.query_row("SELECT errorMessage FROM actions", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(stored, want);
+        }
     }
 
     /// #834 REGRESSION (queued/retried traffic). `dispatch_reply` runs AFTER
@@ -4340,6 +4592,29 @@ Where: Microsoft Teams
     #[tokio::test]
     async fn a_whitespace_only_draft_errors_without_a_draft() {
         dispatch_refuses_a_textless_draft(" \n".into()).await;
+    }
+
+    /// #1451 — the drafter reads the wiki, so it can also put a contact's
+    /// private number into an ordinary reply.
+    #[tokio::test]
+    async fn a_draft_carrying_a_strangers_phone_number_never_reaches_gmail_or_a_card() {
+        let (store, _f, gmail, broker) = scrub_fixture();
+        store
+            .upsert_phone_identity(&augmentagent_store::PhoneIdentity {
+                phone: "+14155550122".into(), // pii-ok: synthetic
+                person_slug: "dana-roe".into(),
+                display_name: Some("Dana Roe".into()),
+                source: "test".into(),
+            })
+            .unwrap();
+        let err = scrub_channel(store, gmail.clone(), broker.clone())
+            .dispatch_reply("acc1", threaded_inbound(), "Sure, my cell is 415-555-0122.".into(), None) // pii-ok: synthetic
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("#1451") && !err.contains("0122") && !err.contains("Dana"), "{err}");
+        assert!(gmail.recorded_body.lock().unwrap().is_none());
+        assert!(broker.bodies.lock().unwrap().is_empty());
     }
 
     async fn dispatch_refuses_a_textless_draft(draft: String) {

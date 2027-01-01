@@ -88,6 +88,7 @@ code for you, watches for things on a schedule, and can build its own fixes.
 
 - **Proactive CRM.** A scheduled engine surfaces stale contacts, unmet
   commitments, and upcoming events as nudges, backed by the person wiki.
+  Off by default; turn on "Relationship nudges" in the dashboard's Settings.
 - **Owner alerts.** Urgent email and meeting preparation are raised right
   away, with follow-ups until you acknowledge them. See
   [Owner alerts](docs/OWNER_ALERTS.md).
@@ -405,6 +406,22 @@ rebuilds the Rust and Node sides when their sources change, and bounces each
 unit independently. Routine deploys go through this auto-updater — don't
 restart units by hand for ordinary pulls, and don't deploy from a feature
 branch.
+
+**What a restart means for your requests.** On SIGTERM the daemon keeps
+serving until nothing you asked for is running (a chat turn, a button, a phone
+call), then stops; the next process is up about a second later. A dashboard
+message sent in between waits for it, a phone webhook queues in the systemd
+socket, and a Discord message is read back and answered when the new process
+connects (up to an hour back, each message once). A Discord button or slash
+command used in that second is written down by a small relay process with its
+own connection, and the new process answers it within Discord's 3-second
+limit. If the new process is slower, the relay asks Discord to wait, so the
+answer still arrives; only a button that opens a form needs a second click. A request is never cut off by a restart: the stop waits longer than the
+request's own time limit (2 hours by default). If you raise
+`AUGMENTAGENT_FULL_MODE_TIMEOUT_SECS` or `AUGMENTAGENT_REASONER_TIMEOUT_SECS`
+past that, a restart can still end a longer one.
+`scripts/tests/restart-smoke.py` restarts a real daemon under load to check
+this.
 
 ## Configuration
 

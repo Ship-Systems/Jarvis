@@ -24,12 +24,14 @@ import path from "path";
 import { Router, type Request, type Response } from "express";
 import { barChart, columnChart, esc, meter, SERIES_COLORS, stackedColumns } from "./charts.logic";
 import { platformLabel } from "./fragments";
+import { renderMarkdown } from "./markdown.logic";
 import {
   attributeActivity,
   BANDS,
   CADENCES,
   computeStats,
   filterPeople,
+  isNonPerson,
   kanbanByStage,
   kanbanByRole,
   kanbanByTag,
@@ -51,6 +53,7 @@ import {
   type FieldValue,
   type Person,
   type PersonActivity,
+  type StrengthRow,
 } from "./people.logic";
 import type { ReadDb } from "./readDb";
 import { webReadDb } from "./routes";
@@ -143,6 +146,19 @@ function readPages(wikiDir: string, signature: string): Snapshot {
     pages.set(f.slice(0, -3), { slug: f.slice(0, -3), file, data: fm.data, body: fm.body });
   }
   return { signature, pages };
+}
+
+/** A link from one person page to another, relative to `people/` or the wiki root. */
+const PERSON_LINK = /^(?:\.\/|(?:\.\.\/)?people\/)?([A-Za-z0-9][A-Za-z0-9_.-]*)\.md(?:#.*)?$/;
+
+/** The page body as HTML; links to other person pages work, other relative links are text (#3665). */
+function notesHtml(page: Page, pages: Map<string, Page>): string {
+  return renderMarkdown(page.body, {
+    pageHref: (target) => {
+      const slug = PERSON_LINK.exec(target)?.[1];
+      return slug && pages.has(slug) ? `/people/${encodeURIComponent(slug)}` : null;
+    },
+  });
 }
 
 const isLive = (p: Page) => p.data.status !== "deprecated" && p.data.status !== "draft" && !p.data.redirect;
@@ -347,14 +363,26 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
     return value;
   };
 
+  const strengthRows = (): Map<string, StrengthRow> => {
+    try {
+      return db().crmStrength();
+    } catch (err) {
+      console.error("[people] crm_strength read failed:", err);
+      return new Map();
+    }
+  };
+
   const load = () => {
     const t = now();
     const s = snapshot();
     const activity = activityFor(s, t);
+    const strength = strengthRows();
     const people = [...s.pages.values()]
       .filter(isLive)
-      .map((p) => toPerson(p.slug, p.data, p.body, t, { theirLastMs: activity.get(p.slug)?.activity.theirLastMs }));
-    return { t, s, activity, people };
+      .map((p) => toPerson(p.slug, p.data, p.body, t, strength.get(p.slug)));
+    // The lists and the stats are about people; a single page always opens.
+    const listed = people.filter((p) => !isNonPerson(p, activity.get(p.slug)?.activity));
+    return { t, s, activity, people, listed };
   };
 
   const findPage = (slug: string): { page: Page; s: Snapshot } => {
@@ -385,13 +413,14 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
   const edit = (slug: string, parse: (current: Person) => PersonEdit): Person => {
     const { page } = findPage(slug);
     if (!isLive(page)) throw notFound();
-    const current = toPerson(page.slug, page.data, page.body, now());
+    const row = strengthRows().get(page.slug);
+    const current = toPerson(page.slug, page.data, page.body, now(), row);
     const e = parse(current);
     const raw = fs.readFileSync(page.file, "utf8");
     writeAtomic(page.file, applyEdit(raw, e));
     snap = null;
     const fm = parseFrontmatter(fs.readFileSync(page.file, "utf8"));
-    return toPerson(page.slug, fm?.data ?? {}, fm?.body ?? "", now());
+    return toPerson(page.slug, fm?.data ?? {}, fm?.body ?? "", now(), row);
   };
 
   const sendJsonError = (res: Response, err: unknown) => {
@@ -437,8 +466,9 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
   // --- HTML (owner view) ---
 
   router.get("/people", html((req, res) => {
-    const { people } = load();
+    const { people: everyone, listed } = load();
     const f = parseFilters(req.query as Record<string, unknown>);
+    const people = f.all ? everyone : listed;
     const list = sortPeople(filterPeople(people, f), f.sort, f.dir);
     const view = req.query.view === "kanban" ? "kanban" : "table";
     const group = view === "kanban" && req.query.group === "role" ? "role" : "tag";
@@ -448,6 +478,7 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
       ...viewLocals(res),
       people: list,
       total: people.length,
+      notPeople: everyone.length - listed.length,
       driftingCount: people.filter((p) => p.drifting).length,
       filters: f,
       view,
@@ -463,7 +494,7 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
   router.get("/relationships", (_req, res) => res.redirect(302, "/people/stats"));
 
   router.get("/people/stats", html((_req, res) => {
-    const { t, people, activity } = load();
+    const { t, listed: people, activity } = load();
     const stats = computeStats(people, activity, t);
     res.render("web/people-stats", {
       ...viewLocals(res),
@@ -498,6 +529,8 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
       return;
     }
     html((_q, r) => {
+      const { pages } = snapshot();
+      const page = pages.get(slug);
       const colors: Record<string, string> = {};
       const labels: Record<string, string> = {};
       d.timeline.channels.forEach((c, i) => {
@@ -509,6 +542,7 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
         ...d,
         active: "",
         saved: req.query.saved === "1",
+        notes: page ? notesHtml(page, pages) : "",
         timelineChart: stackedColumns("Messages per week by channel", d.timeline.weeks, d.timeline.channels, colors, labels),
       });
     })(req, res);
@@ -523,15 +557,15 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
   // --- JSON (owner-only tags stripped) ---
 
   router.get("/api/people", json((req) => {
-    const { people } = load();
+    const { people, listed } = load();
     const f = parseFilters(req.query as Record<string, unknown>);
-    const scrubbed = people.map(stripOwnerOnly);
+    const scrubbed = (f.all ? people : listed).map(stripOwnerOnly);
     return { people: sortPeople(filterPeople(scrubbed, f), f.sort, f.dir).map(sanitizeForExport) };
   }));
 
   router.get("/api/people/stats", json(() => {
-    const { t, people, activity } = load();
-    return computeStats(people.map(stripOwnerOnly), activity, t);
+    const { t, listed, activity } = load();
+    return computeStats(listed.map(stripOwnerOnly), activity, t);
   }));
 
   router.get("/api/people/export", json((req, res) => {

@@ -6,22 +6,28 @@ mod crm_cmd;
 mod crm_enrich;
 mod wiki_graph_memory;
 mod team_coverage;
+mod owner_rule_save;
 // #2284 — cross-channel owner-reply rule of the stale-approval sweep.
 mod owner_reply_sweep;
 mod linkedin_archive;
 mod disk_pressure;
+mod disk_scan;
 mod digest_coverage;
 mod autoship_worktree_cleanup;
 mod document_signing;
 mod loop_mailer;
+mod maps;
 mod loop_spec;
 #[cfg(test)]
 mod test_env;
 #[cfg(test)]
 mod provider_migration_tests;
+mod owner_reply_check;
 mod model_tool;
+mod event_draft;
 mod yolo_command;
 mod yolo_turn;
+mod follow_up_cmd;
 mod full_mode_turn;
 mod web;
 #[cfg(test)]
@@ -29,6 +35,8 @@ mod yolo_isolation_tests;
 #[cfg(test)]
 mod yolo_acceptance_tests;
 mod composio_auth_tool;
+mod outlook_cmd;
+mod calendar_lookup;
 mod calendar_rsvp;
 mod calendar_reschedule;
 mod calendar_repeat;
@@ -50,6 +58,7 @@ mod web_owner_commands;
 mod conversation_sources;
 mod web_attachments;
 mod uploads_cmd;
+mod ingest_jobs_cmd;
 mod web_surface;
 mod web_fill_ask;
 mod web_surface_transport;
@@ -83,7 +92,12 @@ mod web_surface_action_tests;
 #[cfg(test)]
 mod web_inbox_tests;
 #[cfg(test)]
+mod wiki_reviews_tests;
+#[cfg(test)]
 mod calendar_approval_tests;
+#[cfg(test)]
+mod revise_recipient_tests;
+
 #[cfg(test)]
 mod calendar_live_tests;
 #[cfg(test)]
@@ -180,6 +194,7 @@ mod socialapi_compose_identity;
 #[cfg(test)]
 mod socialapi_compose_identity_approver_tests;
 mod messages_cmd;
+mod guide_cmd;
 mod provider_auth_watch;
 mod embeddings_cmd;
 mod triage_prefilter_cmd;
@@ -189,6 +204,7 @@ mod imessage_owner;
 mod whatsapp_owner;
 mod imessage_compose;
 mod whatsapp_compose;
+mod whatsapp_cli;
 mod owner_alerts;
 mod latch_notices;
 mod autopr_eval;
@@ -249,13 +265,19 @@ mod autoship_role_override {
 }
 mod doctor;
 mod env_cfg;
+mod fallback_digest;
 mod gmail_attach;
+mod gmail_drafts;
 mod google_cmd;
 mod gateway_cmd;
 mod gdrive_query;
 mod repo_docs;
 mod wiki_attach;
+mod wiki_reviews;
 mod finance;
+mod finance_link_tool;
+mod finance_links;
+mod text_command;
 mod handoff_prune;
 mod heartbeat_cmd;
 mod installers;
@@ -318,6 +340,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Print a query-mode command manual (#2302). Read-only. With no topic,
+    /// lists the topics.
+    Guide {
+        /// Topic to print, e.g. `email`, `calendar`, `loops`.
+        topic: Option<String>,
+    },
     /// Gateway settings for interactive native CLI wrappers.
     Gateway {
         #[command(subcommand)]
@@ -515,6 +543,12 @@ enum Cmd {
         #[command(subcommand)]
         op: TelegramBotOp,
     },
+    /// Connect an Outlook mailbox (#2640). The daemon reads it only when
+    /// `AUGMENTAGENT_OUTLOOK_ACCOUNT` names a connected account.
+    Outlook {
+        #[command(subcommand)]
+        op: outlook_cmd::Op,
+    },
     /// WhatsApp channel via whatsmeow Go sidecar (#74). All ops are stubs in
     /// foundation/swarm-v1; impls land in the whatsapp feature PR.
     Whatsapp {
@@ -665,7 +699,12 @@ enum Cmd {
         #[command(subcommand)]
         op: ComposeOp,
     },
-    /// Proactive CRM scanner (#81): stale-contact / stale-commitment /
+    /// Reminders to follow up with someone unless they reply first (#3675).
+    FollowUp {
+        #[command(subcommand)]
+        op: follow_up_cmd::FollowUpOp,
+    },
+    /// Proactive CRM scanner (#81): stale-contact /
     /// event-reminder rules over wiki + sqlite. All ops stubs in
     /// foundation/swarm-v1.
     Proactive {
@@ -974,9 +1013,19 @@ enum Cmd {
     /// each remote-handoff link it receives there to the owner in Discord.
     /// Run `tabagent config handoff.webhook "$(augmentagent tabagent-handoff-url)"`.
     TabagentHandoffUrl,
+    /// Internal: record Discord clicks while the daemon restarts. Started by a
+    /// stopping daemon; ends when the next one is connected.
+    #[command(hide = true)]
+    DiscordClickRelay,
     /// Internal owner-authorized MCP server for Composio hosted consent links.
     #[command(hide = true)]
     ComposioAuthTool,
+    /// Internal MCP server that files a bank-link request for the owner.
+    #[command(hide = true)]
+    FinanceLinkTool {
+        #[arg(long)]
+        environment: String,
+    },
     /// Internal conversation-bound MCP server for Discord speech.
     #[command(hide = true)]
     VoiceTool,
@@ -1001,9 +1050,24 @@ enum Cmd {
         #[arg(long)]
         provider_id: Option<String>,
     },
+    /// Look up distances, travel times and places on Google Maps. Read-only.
+    ///
+    /// Needs GOOGLE_MAPS_API_KEY; lookups are billed to it (#1751).
+    Maps {
+        #[command(subcommand)]
+        op: maps::Op,
+    },
     /// Internal owner-DM-bound computation MCP facade.
     #[command(hide = true)]
     ComputeTool,
+    /// Internal: scripts/aa-journal-guard.sh asks whether a wiki ingest edit
+    /// adds an identity the message was not sent from (#3418). Reads the hook
+    /// event on stdin and prints why the edit is refused, or nothing.
+    #[command(hide = true)]
+    IngestIdentityCheck {
+        #[arg(long)]
+        page: PathBuf,
+    },
     /// #655/#667 — one live round-trip through the provider fallback chain.
     /// Builds the production reasoner (AUGMENTAGENT_REASONER_CHAIN +
     /// eligibility checks), sends a trivial text-only prompt, and prints the
@@ -1366,6 +1430,14 @@ enum DiskOp {
         /// Idle days an artifact needs before a `--cap-mb` trim takes it.
         #[arg(long, requires = "cap_mb")]
         stale_days: Option<f64>,
+    },
+    /// Measure what fills the disk: bytes per owned path, and paths nothing
+    /// owns that grew by 500 MiB or more since the last scan (#3495). Writes
+    /// `disk-scan.json` in the state dir and removes nothing.
+    Scan {
+        /// Machine-readable output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Free space on every filesystem that holds build output or state
     /// (#1409), one line per mount, with what lives there.
@@ -1810,7 +1882,7 @@ enum WhatsappOp {
 
 #[derive(Subcommand)]
 enum CalendarOp {
-    /// Print query-mode Calendar command guidance. Read-only.
+    /// Print the query-mode Calendar manual (`augmentagent guide calendar`). Read-only.
     Guide,
     /// One-shot historical event ingest into the wiki Meeting log.
     /// Phase 2 — Phase 1 ships PollOnce only.
@@ -2008,10 +2080,12 @@ enum CrmOp {
 #[derive(Subcommand)]
 enum PersonOp {
     /// Fold an auto-created contact stub (`*_at_contact.md`) into a canonical
-    /// person page: move its identities + `## Source` lines (fill-blanks via
-    /// `merge_person_page`), delete the stub, and repoint `identity_phone`
-    /// rows so future syncs resolve to the surviving page. Dry-run JSON
-    /// report by default; `--apply` writes.
+    /// person page: move its identities, `## Profile` rows, `## Source` lines
+    /// (fill-blanks via `merge_person_page`) and `do_not_contact`, delete the
+    /// stub, and repoint `identity_phone` rows so future syncs resolve to the
+    /// surviving page. Dry-run JSON report by default; `--apply` writes, and
+    /// refuses when `left_behind` names anything the stub holds beyond that,
+    /// unless `--discard-rest` says to delete it.
     Merge {
         /// Slug of the stub to fold in (must end in `_at_contact`).
         from: String,
@@ -2020,6 +2094,9 @@ enum PersonOp {
         /// Write the target page, delete the stub, repoint the phone index.
         #[arg(long)]
         apply: bool,
+        /// With --apply: merge even though everything in `left_behind` is lost.
+        #[arg(long, requires = "apply")]
+        discard_rest: bool,
     },
     /// Print and persist high-confidence person merge suggestions for review.
     SuggestMerges {
@@ -2039,6 +2116,9 @@ enum PersonOp {
         #[arg(long)]
         json: bool,
     },
+    /// #3180 — list the person pages without a `name:`, one slug per line.
+    /// Reads the wiki only and calls no model.
+    Unnamed,
     /// #3319 — fold `## Merged from <slug>` blocks on person pages back into
     /// one section per heading: the page's own text first, repeated
     /// paragraphs and bullets once, empty absorbed sections dropped, and a
@@ -2378,7 +2458,7 @@ enum MeetupOp {
 
 #[derive(Subcommand)]
 enum GdriveOp {
-    /// Print query-mode Google Drive command guidance. Read-only.
+    /// Print the query-mode Google Drive manual (`augmentagent guide gdrive`). Read-only.
     Guide,
     /// Upload a local file (up to 5 MB) as a new Drive file.
     Upload {
@@ -2769,7 +2849,7 @@ enum DocOp {
 
 #[derive(Subcommand)]
 enum GmailOp {
-    /// Print query-mode Gmail command guidance. Read-only.
+    /// Print the query-mode Gmail manual (`augmentagent guide email`). Read-only.
     Guide,
     /// Search all connected Gmail accounts with a Gmail query string
     /// (e.g. `from:jeremy@acme.example.com`, `subject:deadline after:2026/04/01`).
@@ -2793,6 +2873,21 @@ enum GmailOp {
         /// throttled account.
         #[arg(long)]
         account: Option<String>,
+    },
+    /// List drafts with the ids other commands take (#403): draftId for
+    /// `update-draft`, `send` and `delete-draft`, messageId, and threadId (`-`
+    /// for a draft that is not a reply). `gmail search in:draft` shows only
+    /// message ids.
+    ListDrafts {
+        /// Restrict to one account: its entity id (exact) or part of its email.
+        /// Every connected account by default.
+        #[arg(long)]
+        account: Option<String>,
+        /// Max drafts per account.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+        json: bool,
     },
     /// List a message's attachments (#937): index, filename, MIME type, and
     /// the attachmentId that `get-attachment` needs. Message ids come from
@@ -2946,6 +3041,14 @@ enum GmailOp {
         /// Must be between 2 minutes and 60 days out.
         #[arg(long)]
         send_at: Option<String>,
+        /// #1374 — hold this email until the event card with this action id is
+        /// decided, then post its card with the event's real Meet link in
+        /// place of `{{meet_link}}`. Needs AUGMENTAGENT_DRAFT_MEET_LINK=1.
+        #[arg(long, requires = "body_without_link", conflicts_with_all = ["attach", "send_at"])]
+        after_event: Option<String>,
+        /// The body to use when that event is skipped, fails or has no link.
+        #[arg(long, requires = "after_event")]
+        body_without_link: Option<String>,
     },
     /// Replace an existing draft's content. Composio has no update-in-place
     /// tool (#382), so this creates a replacement draft and deletes the old
@@ -3112,8 +3215,10 @@ enum LinkedinOp {
         #[arg(long, default_value_t = 10)]
         max_pages: usize,
     },
-    /// Read paginated live history, including group and owner messages.
+    /// Read paginated live history, including group and owner messages. With an
+    /// expired session, says who the thread is with from the stored archive.
     Thread {
+        /// Conversation URN, or a linkedin.com/messaging/thread/<id>/ link.
         conversation_urn: String,
         #[arg(long)]
         cursor: Option<String>,
@@ -3529,6 +3634,15 @@ enum WikiOp {
         #[arg(long)]
         include_memory: bool,
     },
+    /// Review wiki claims whose source message or note was deleted (#3643).
+    ///
+    /// Without a subcommand, lists the claims waiting for a decision by page
+    /// and line. Nothing in the wiki changes until you keep, edit or remove
+    /// a claim.
+    Reviews {
+        #[command(subcommand)]
+        op: Option<wiki_reviews::Op>,
+    },
     /// Rank knowledge gaps from the wiki graph (#3099).
     ///
     /// Ghosts (missing pages, most linked first), orphan pages, people with
@@ -3541,6 +3655,45 @@ enum WikiOp {
         /// Entries listed per section in the summary.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+    /// List stored wiki-ingest jobs: waiting, running, failed or withheld.
+    ///
+    /// A job is stored before it runs and removed when it succeeds. Failed
+    /// and withheld ones are kept for 30 days. Ids and errors only, never
+    /// message text.
+    Jobs {
+        /// Give every failed job a fresh set of attempts; the daemon runs them.
+        #[arg(long)]
+        retry: bool,
+        /// Jobs listed, failed ones first.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Report which `people/` pages are not people, and act on a reviewed list (#3050).
+    ///
+    /// Proposes organizations to move, one-way senders to deprecate and pages
+    /// named only by a number. A page is kept when the owner ever wrote to
+    /// them, or when there is any doubt. Prints counts; the names go to
+    /// `--out`, a new private file outside the wiki. Nothing changes without
+    /// both `--list` and `--apply`.
+    PeopleAudit {
+        /// Where to write the page list. It must not exist yet.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write the list as JSON instead of Markdown.
+        #[arg(long, requires = "out")]
+        json: bool,
+        /// A `--json` report after review: delete the rows to keep as they
+        /// are. Prints what would change; add --apply to do it.
+        #[arg(long, conflicts_with = "out")]
+        list: Option<PathBuf>,
+        /// Change the pages in --list: organizations move to orgs/, the others
+        /// are marked deprecated. Every page is saved to an undo file first.
+        #[arg(long, requires = "list")]
+        apply: bool,
+        /// Put back what --apply changed, from the undo file it named.
+        #[arg(long, conflicts_with_all = ["out", "list", "apply"])]
+        undo: Option<PathBuf>,
     },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// navigator with separate catalogs for the core wiki directories.
@@ -3555,12 +3708,12 @@ enum WikiOp {
 
 #[derive(Subcommand)]
 enum RecallOp {
-    /// Print the recall-tool selection and usage guide.
+    /// Print the recall manual (`augmentagent guide recall`). Read-only.
     Guide,
 }
 
 fn recall_guide() -> &'static str {
-    include_str!("../../../schema/recall-guide.md")
+    guide_cmd::alias("recall")
 }
 
 fn print_recall_guide(mut writer: impl std::io::Write) -> Result<()> {
@@ -3750,17 +3903,58 @@ async fn drain_and_name(tasks: Vec<Tracked>, shutdown: CancellationToken, budget
 const PHONE_STOP_BUDGET: Duration =
     Duration::from_secs(augmentagent_phone::runtime::SHUTDOWN_BUDGET.as_secs() + 2);
 
-/// Drain the runners, then stop the phone transport last. Twilio gives a webhook 15s, and the
-/// drain can take `DRAIN_BUDGET` (20s): stopping the phone listener at SIGTERM left mid-deploy
-/// calls queued in the systemd socket past that timeout. Serving through the drain keeps the
-/// queue for the next process down to its own stop and start.
-async fn drain_then_stop_phone<T: Into<Tracked>>(
+/// After SIGTERM the daemon carries on as normal until no owner request is running, for at
+/// most this long. A turn has its own time limit (2 h by default, `reasoner_timeout_for`), so
+/// waiting past that limit means a turn is never cut off by a deploy and a stuck one ends itself.
+const QUIET_BUDGET: Duration = Duration::from_secs(130 * 60);
+/// With the runners stopped, requests that arrived meanwhile: how long new ones are still taken,
+/// then how long the running ones get.
+const CLOSE_SOFT: Duration = Duration::from_secs(5 * 60);
+const CLOSE_HARD: Duration = Duration::from_secs(125 * 60);
+/// Button clicks taken after the door closed.
+const LATE_WORK_BUDGET: Duration = Duration::from_secs(30);
+/// `TimeoutStopSec` of the daemon unit (`STOP_TIMEOUT_SECS` in scripts/lib/service-restart.sh);
+/// systemd kills the daemon, and any request it is finishing, after this.
+const UNIT_STOP_TIMEOUT: Duration = Duration::from_secs(16800);
+const _: () = assert!(
+    QUIET_BUDGET.as_secs() + DRAIN_BUDGET.as_secs() + CLOSE_SOFT.as_secs() + CLOSE_HARD.as_secs()
+        + web_surface_transport::STOP_BUDGET.as_secs() + LATE_WORK_BUDGET.as_secs()
+        + augmentagent_approval_discord::click_relay::START_BUDGET.as_secs()
+        + PHONE_STOP_BUDGET.as_secs() < UNIT_STOP_TIMEOUT.as_secs()
+);
+
+/// Work that holds no guard: a native turn on any surface, or a phone call, begun by this process.
+fn owner_busy_since(store: Arc<Store>, started_ms: i64) -> impl Fn() -> bool + Clone + Send + 'static {
+    move || {
+        store.owner_turn_pending_since(started_ms).unwrap_or(false)
+            || store.phone_active_calls().is_ok_and(|calls| calls.iter().any(|call| call.created_ms >= started_ms))
+    }
+}
+
+type ServedLast = Option<(tokio::task::JoinHandle<Result<()>>, CancellationToken)>;
+
+/// Drain the runners, then stop what the owner talks to, so a deploy's gap is only this
+/// process's exit and the next one's start:
+/// 1. the runners drain while Discord, the dashboard and the phone keep serving;
+/// 2. `finish_owner_work` lets running requests end and stops new ones being taken;
+/// 3. the dashboard socket stops, then the phone transport. Twilio gives a webhook 15s, less than
+///    the drain can take, so stopping the phone first left mid-deploy calls to time out.
+async fn drain_then_stop_serving<T: Into<Tracked>>(
     tasks: Vec<T>,
     shutdown: CancellationToken,
     budget: Duration,
-    phone: Option<(tokio::task::JoinHandle<Result<()>>, CancellationToken)>,
+    finish_owner_work: impl std::future::Future<Output = ()>,
+    web: ServedLast,
+    phone: ServedLast,
 ) -> Result<()> {
     let result = drain_daemon_tasks(tasks, shutdown, budget).await;
+    finish_owner_work.await;
+    if let Some((handle, stop)) = web {
+        stop.cancel();
+        if tokio::time::timeout(web_surface_transport::STOP_BUDGET + Duration::from_secs(1), handle).await.is_err() {
+            warn!("dashboard socket did not stop within its budget; exiting anyway");
+        }
+    }
     if let Some((handle, stop)) = phone {
         stop.cancel();
         match tokio::time::timeout(PHONE_STOP_BUDGET, handle).await {
@@ -3813,6 +4007,10 @@ async fn main() -> Result<()> {
         std::process::exit(compute_cli::run(args).await);
     }
     if let Cmd::ComputeTool = cli.cmd { return compute_tool::serve(); }
+    // Runs before every wiki page edit: no configuration, no database.
+    if let Cmd::IngestIdentityCheck { ref page } = cli.cmd {
+        return ingest_identity_check(page);
+    }
     let _ = dotenvy::dotenv();
     // #2422 — the iMessage poll loop resolves DM senders through the wiki
     // identity index. Export `--wiki-dir` here, before anything spawns,
@@ -3918,6 +4116,9 @@ async fn main() -> Result<()> {
     if let Cmd::ComposioAuthTool = cli.cmd {
         return composio_auth_tool::serve().await;
     }
+    if let Cmd::FinanceLinkTool { ref environment } = cli.cmd {
+        return finance_link_tool::serve(environment);
+    }
     if let Cmd::Crm { op: CrmOp::Mcp { owner } } = cli.cmd {
         // Before the tracing init below would matter: stdout is the MCP
         // channel, and nothing here logs to it.
@@ -3959,6 +4160,13 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Team { op: TeamOp::List { json } } = cli.cmd {
         return team_list(json);
+    }
+    if let Cmd::Maps { ref op } = cli.cmd {
+        return maps::run(op).await;
+    }
+    // #2302 — command guides are embedded text; no database.
+    if let Cmd::Guide { ref topic } = cli.cmd {
+        return guide_cmd::run(topic.as_deref());
     }
     if let Cmd::Newsletter { ref op } = cli.cmd {
         return newsletter::run(op).await;
@@ -4142,6 +4350,7 @@ async fn main() -> Result<()> {
                 },
                 &mut std::io::stdout().lock(),
             ),
+            DiskOp::Scan { json } => disk_scan::run(&repo_root, *json, &mut std::io::stdout().lock()),
             DiskOp::Status { json, unmanaged } => {
                 disk::run_status(&repo_root, *json, *unmanaged, &mut std::io::stdout().lock())
             }
@@ -4235,12 +4444,28 @@ async fn main() -> Result<()> {
             store.evidence_first_seen_at(id).ok().flatten()
         }));
     }
+    // Wiki ingest jobs are stored before they are queued, in every process
+    // that can start one; the daemon's replay loop finishes what is left.
+    augmentagent_channel_core::ingest::IngestPool::global().set_journal(
+        Arc::clone(&store),
+        ingest_jobs_cmd::schema_loader(wiki_schema_path(&cli)),
+    );
     // Brain view (#3094): ingest passes report the pages they wrote.
     {
         let store = Arc::clone(&store);
         augmentagent_channel_core::ingest::set_touch_sink(Arc::new(move |event| {
             augmentagent_wiki::touch::record(&store, event)
         }));
+    }
+    // #3647 — pages a dashboard answer opened, tied to its turn.
+    if let Some(wiki_root) = cli.wiki_dir.clone() {
+        let store = Arc::clone(&store);
+        augmentagent_channel_core::page_trace::install(
+            wiki_root,
+            Arc::new(move |event, turn: &str| {
+                augmentagent_wiki::touch::record_for_turn(&store, event, turn)
+            }),
+        );
     }
 
     match cli.cmd {
@@ -4744,9 +4969,23 @@ async fn main() -> Result<()> {
             // #1071 — a stop or restart sends SIGTERM. Without this the process dies at
             // once and every in-flight call leaves a lifecycle marker.
             let s3 = shutdown.clone();
+            let owner_work = augmentagent_approval_discord::owner_work::owner_work();
+            let owner_busy = owner_busy_since(Arc::clone(&store), chrono::Utc::now().timestamp_millis());
+            let term_busy = owner_busy.clone();
             tokio::spawn(async move {
                 match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                    Ok(mut term) => { term.recv().await; info!("SIGTERM received"); s3.cancel(); }
+                    Ok(mut term) => {
+                        term.recv().await;
+                        info!("SIGTERM received; finishing owner requests first");
+                        let started = std::time::Instant::now();
+                        // A second SIGTERM stops waiting.
+                        let quiet = tokio::select! {
+                            quiet = owner_work.wait_quiet(term_busy, QUIET_BUDGET) => quiet,
+                            _ = term.recv() => false,
+                        };
+                        info!(quiet, waited_secs = started.elapsed().as_secs(), "stopping");
+                        s3.cancel();
+                    }
                     Err(e) => warn!("SIGTERM handler unavailable; a stop may orphan markers: {e:#}"),
                 }
             });
@@ -4771,6 +5010,11 @@ async fn main() -> Result<()> {
                 }));
             }
             if !dry_run {
+                track(&mut tasks, tokio::spawn(augmentagent_channel_core::ingest::replay_ingest_jobs(
+                    augmentagent_channel_core::ingest::IngestPool::global(),
+                    build_reasoner(),
+                    shutdown.clone(),
+                )));
                 let sink = Arc::new(DiscordLatchNoticeSink {
                     broker: Arc::clone(&broker),
                 });
@@ -4780,7 +5024,7 @@ async fn main() -> Result<()> {
                 );
             }
             // The phone transport is stopped last, after the other runners drain
-            // (`drain_then_stop_phone`), so Twilio webhooks are answered during a stop.
+            // (`drain_then_stop_serving`), so Twilio webhooks are answered during a stop.
             let mut phone_task = None;
             let phone = if cli.wiki_dir.is_some() {
                 match phone_runtime::start(Arc::clone(&store), dry_run).await {
@@ -4811,8 +5055,11 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // Jarvis Dashboard socket: restart sweep, then listen.
+            // Jarvis Dashboard socket: restart sweep, then listen. Stopped after the
+            // runners drain (`drain_then_stop_serving`), like the phone.
+            let mut web_task = None;
             if !dry_run {
+                let web_stop = CancellationToken::new();
                 let web_store = store.clone();
                 let web_journal = journal_ops_from_env(&cli, &build_reasoner()).await;
                 if let Some(worker) = web_surface::start(cli.wiki_dir.as_ref(), store.clone(), |wiki| {
@@ -4835,8 +5082,8 @@ async fn main() -> Result<()> {
                         web_journal,
                     )) as Arc<dyn web_turn_runner::WebCommand>],
                     conversation_viewer.clone(),
-                    shutdown.clone()) {
-                    track(&mut tasks, worker);
+                    web_stop.clone()) {
+                    web_task = Some((worker, web_stop));
                 }
             }
 
@@ -4890,7 +5137,7 @@ async fn main() -> Result<()> {
             // accounts without a CLI step. Each tick skips while a `finance`
             // command holds the lock, and costs nothing with no live session.
             track(&mut tasks, tokio::spawn(finance::worker_loop(
-                db_path.clone(), cli.wiki_dir.clone(), shutdown.clone(),
+                db_path.clone(), cli.wiki_dir.clone(), Arc::clone(&store), Arc::clone(&broker), shutdown.clone(),
             )));
 
             // #1434 — task leases recover at startup and at most 30 seconds
@@ -4949,6 +5196,27 @@ async fn main() -> Result<()> {
                 track(&mut tasks, tokio::spawn(async move { runner.run(sd).await }));
             } else {
                 info!("proactive runner disabled: --wiki-dir not set");
+            }
+            // #3674 — "remind me about X unless they reply". Its own loop: the
+            // nudge switch, cap and quiet rules don't apply to what the owner
+            // asked for.
+            {
+                let mail: Arc<dyn augmentagent_proactive::follow_ups::ReplySearch> =
+                    match std::env::var("COMPOSIO_API_KEY") {
+                        Ok(key) if !no_email => Arc::new(follow_up_cmd::GmailReplySearch {
+                            store: Arc::clone(&store),
+                            gmail: Arc::new(ComposioClient::new(key)),
+                        }),
+                        _ => Arc::new(follow_up_cmd::NoMailbox),
+                    };
+                let runner = augmentagent_proactive::follow_ups::FollowUpRunner::new(
+                    Arc::clone(&store),
+                    Arc::clone(&broker),
+                    mail,
+                    dry_run,
+                );
+                let sd = shutdown.clone();
+                track(&mut tasks, tokio::spawn(async move { runner.run(sd).await }));
             }
             // #1317 — heartbeat: a periodic open-ended check-in against
             // `<wiki>/HEARTBEAT.md`, silent unless something needs the
@@ -5144,6 +5412,10 @@ async fn main() -> Result<()> {
                 ),
                 Err(e) => warn!("discord history disabled: {e:#}"),
             }
+            if let Some(outlook) = outlook_cmd::runner(&store, build_reasoner(), Arc::clone(&broker), cli.wiki_dir.clone()) {
+                let sd = shutdown.clone();
+                track(&mut tasks, tokio::spawn(async move { outlook.run(sd).await }));
+            }
             if let Some(dc) = discord_ch {
                 let sd = shutdown.clone();
                 track(&mut tasks, tokio::spawn(async move { dc.run(sd).await }));
@@ -5311,6 +5583,14 @@ async fn main() -> Result<()> {
                     info!("WhatsApp history disabled: AUGMENTAGENT_WHATSAPP_HISTORY_DIR not set")
                 }
                 Err(e) => warn!("WhatsApp history disabled: {e:#}"),
+            }
+            // #3643 — wiki claims whose source message or note was deleted.
+            if let Some(root) = cli.wiki_dir.clone().filter(|_| !dry_run) {
+                web_inbox::set_wiki_root(root.clone());
+                let (store_c, bk, sd) = (Arc::clone(&store), Arc::clone(&broker), shutdown.clone());
+                track(&mut tasks, tokio::spawn(async move {
+                    wiki_reviews::run_loop(store_c, bk, root, sd).await
+                }));
             }
             // #1062 — Apple Notes bundle → emails + wiki capture. Same gate
             // shape as WhatsApp history above.
@@ -5549,6 +5829,7 @@ async fn main() -> Result<()> {
                 // classifier version (and anything never classified) once per
                 // start, off the async runtime; resumable because it selects
                 // only stale rows. Also prunes 90-day-old link provenance.
+                event_draft::spawn(Arc::clone(&store));
                 {
                     let sweep_store = Arc::clone(&store);
                     tokio::task::spawn_blocking(move || {
@@ -5616,7 +5897,30 @@ async fn main() -> Result<()> {
                     }
                 });
             }
-            drain_then_stop_phone(tasks, shutdown, DRAIN_BUDGET, phone_task).await
+            let relay_store = (!dry_run && std::env::var_os("DISCORD_BOT_TOKEN").is_some()).then(|| Arc::clone(&store));
+            let finish_owner_work = async {
+                use augmentagent_approval_discord::owner_work::Closed;
+                // Still serving: clicks are covered before this process lets go.
+                if let Some(store) = relay_store {
+                    match (std::env::args_os().next(), std::env::current_dir()) {
+                        // Not current_exe(): after a deploy that is the replaced file.
+                        (Some(exe), Ok(cwd)) => {
+                            let ready = augmentagent_approval_discord::click_relay::start(
+                                &store, &cwd.join(exe), &cwd.join(store.db_path()), &cwd).await;
+                            info!(ready, "Discord click relay started");
+                        }
+                        _ => warn!("Discord click relay not started: no executable path"),
+                    }
+                }
+                if let Closed::StillRunning(n) = owner_work.close_when_idle(owner_busy, CLOSE_SOFT, CLOSE_HARD).await {
+                    warn!(requests = n, "stopping with owner requests unfinished");
+                }
+            };
+            let result = drain_then_stop_serving(tasks, shutdown, DRAIN_BUDGET, finish_owner_work, web_task, phone_task).await;
+            if !owner_work.wait_idle(LATE_WORK_BUDGET).await {
+                warn!("stopping with a late owner action unfinished");
+            }
+            result
         }
         Cmd::Transcripts { ref op } => match op {
             TranscriptsOp::Sync {
@@ -5672,7 +5976,17 @@ async fn main() -> Result<()> {
                 json,
                 include_memory,
             } => run_wiki_graph(&cli, Arc::clone(&store), *json, *include_memory),
+            WikiOp::Reviews { op } => {
+                let root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki reviews")?;
+                wiki_reviews::run(&store, &root, op.clone()).await
+            }
+            WikiOp::Jobs { retry, limit } => ingest_jobs_cmd::run(&store, *retry, *limit),
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
+            WikiOp::PeopleAudit { out, json, list, apply, undo } => match (list, undo) {
+                (Some(list), _) => run_wiki_people_apply(&cli, &store, list, *apply),
+                (_, Some(undo)) => run_wiki_people_undo(&cli, undo),
+                _ => run_wiki_people_audit(&cli, &store, out.as_deref(), *json),
+            },
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Recall { .. } => unreachable!("handled before database initialization"),
@@ -5711,15 +6025,19 @@ async fn main() -> Result<()> {
         Cmd::Session { .. } => unreachable!("handled before database initialization"),
         Cmd::LogRotate { .. } => unreachable!("handled before database initialization"),
         Cmd::OpsArchive { .. } => unreachable!("handled before database initialization"),
+        Cmd::Guide { .. } => unreachable!("handled before database initialization"),
         Cmd::Registry { .. } => unreachable!("handled before database initialization"),
         Cmd::Google { ref op } => google_cmd::run(store, op.clone()).await,
         Cmd::Gmail { ref op } => match op {
             GmailOp::Guide => {
-                print!("Gmail query guide\n\nStart with `augmentagent gmail accounts --json true` when account selection is unclear, and use search to locate the source message and its thread ID. Draft with `compose --post`; include the source thread and inbound message IDs for replies. `update-draft` replaces fields you do not repeat, so re-pass recipients and attachments. Use `get-attachment --deliver` for an original attachment. Do not use send unless the owner explicitly directs it after reviewing the draft. Search for an existing draft after a timeout before retrying, and keep recipient-facing content free of private tool metadata.\n");
+                print!("{}", guide_cmd::alias("email"));
                 Ok(())
             }
             GmailOp::Search { query, limit, full, account } => {
                 run_gmail_search(store, query.clone(), *limit, *full, account.clone()).await
+            }
+            GmailOp::ListDrafts { account, limit, json } => {
+                gmail_drafts::run_list_drafts(store, account.as_deref(), *limit, *json).await
             }
             GmailOp::RateReport { since, until, json } => {
                 run_gmail_rate_report(store, since.clone(), until.clone(), *json)
@@ -5755,7 +6073,21 @@ async fn main() -> Result<()> {
                 account, to, cc, bcc, subject, body, body_file, thread_id, json,
                 post, allow_duplicate, attach, reply_to_message_id, reply_to_from,
                 reply_to_subject, reply_to_body, reply_to_body_file, send_at,
+                after_event, body_without_link,
             } => {
+                if let Some(event) = after_event {
+                    let request = event_draft::Request {
+                        account: account.clone(), to: to.clone(), cc: cc.clone(), bcc: bcc.clone(), subject: subject.clone(),
+                        body: read_body(body.clone(), body_file.clone())?,
+                        body_without_link: body_without_link.clone().unwrap_or_default(),
+                        thread_id: thread_id.clone(), reply_to_message_id: reply_to_message_id.clone(),
+                        reply_to_from: reply_to_from.clone(), reply_to_subject: reply_to_subject.clone(),
+                        reply_to_body: read_optional_body(reply_to_body.clone(), reply_to_body_file.clone())?,
+                    };
+                    event_draft::save(&store, event_draft::enabled(), event, &request)?;
+                    println!("the email card will be posted after event card {event} is decided");
+                    return Ok(());
+                }
                 run_gmail_compose(
                     store,
                     account.clone(),
@@ -5879,7 +6211,15 @@ async fn main() -> Result<()> {
                 let (broker, _) = build_broker(&cli, Arc::clone(&store), !apply).await?;
                 run_linkedin_connections_sync(&cli, store, broker, *apply, *full).await
             }
-            op @ (LinkedinOp::RecentDms { .. } | LinkedinOp::Thread { .. }) => {
+            op @ LinkedinOp::Thread { conversation_urn, json, .. } => {
+                let (account, live) = match linkedin_archive::reader() {
+                    Ok(reader) => (Some(reader.mailbox().to_string()), dispatch_linkedin_read(op, &reader).await),
+                    Err(error) => (None, Err(error)),
+                };
+                print!("{}", linkedin_archive::thread_or_archive(&store, account.as_deref(), conversation_urn, *json, live)?);
+                Ok(())
+            }
+            op @ LinkedinOp::RecentDms { .. } => {
                 let reader = linkedin_archive::reader()?;
                 print!("{}", dispatch_linkedin_read(op, &reader).await?);
                 Ok(())
@@ -6079,6 +6419,7 @@ async fn main() -> Result<()> {
         // ----- wave-A foundation stubs --------------------------------
         // Each arm calls unimplemented! pointing at the relevant issue so
         // feature PRs know exactly which arm to fill.
+        Cmd::Outlook { ref op } => outlook_cmd::run(op).await,
         Cmd::TelegramBot { ref op } => match op {
             TelegramBotOp::Login { token } => {
                 run_telegram_bot_login(store, token.clone()).await
@@ -6117,25 +6458,14 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Whatsapp { op } => match op {
-            WhatsappOp::Login { .. }
-            | WhatsappOp::Status { .. }
-            | WhatsappOp::Devices { .. }
-            | WhatsappOp::Unlink { .. }
-            | WhatsappOp::ListChats { .. }
-            | WhatsappOp::Subscribe { .. }
-            | WhatsappOp::Subscriptions { .. }
-            | WhatsappOp::Unsubscribe { .. }
-            | WhatsappOp::AllowOutbound { .. }
-            | WhatsappOp::DenyOutbound { .. }
-            | WhatsappOp::AllowInbound { .. }
-            | WhatsappOp::DenyInbound { .. }
-            | WhatsappOp::PollOnce { .. } => {
-                unimplemented!("see issue #74 (whatsapp feature PR)")
-            }
             WhatsappOp::Compose(args) => {
                 whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
             }
             WhatsappOp::Outbox { op } => whatsapp_history::outbox_command(&store, &op),
+            op => {
+                println!("{}", whatsapp_cli::run(&store, &op)?);
+                Ok(())
+            }
         },
         Cmd::Journal { op } => match op {
             JournalOp::PollOnce { dry_run } => {
@@ -6190,8 +6520,9 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Person { ref op } => match op {
-            PersonOp::Merge { from, into, apply } => {
-                run_person_merge(&cli, store, from, into, *apply)?;
+            PersonOp::Merge { from, into, apply, discard_rest } => {
+                let discard = if *discard_rest { Discard::Everything } else { Discard::Nothing };
+                run_person_merge(&cli, store, from, into, *apply, discard)?;
                 Ok(())
             }
             PersonOp::Consolidate { slug, apply } => {
@@ -6203,6 +6534,11 @@ async fn main() -> Result<()> {
             PersonOp::Duplicates { json } => {
                 let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
                 print!("{}", person_duplicates_report(wiki, *json)?);
+                Ok(())
+            }
+            PersonOp::Unnamed => {
+                let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
+                print!("{}", person_unnamed_report(wiki)?);
                 Ok(())
             }
             PersonOp::SuggestMerges { limit, window_days } => {
@@ -6289,7 +6625,7 @@ async fn main() -> Result<()> {
         },
         Cmd::Calendar { op } => match op {
             CalendarOp::Guide => {
-                print!("Calendar query guide\n\nUse `list-events` for schedule lookup and trust its `now:` header when resolving relative dates; use the returned event IDs. Pass RFC3339 timestamps with an offset to create-event and reschedule. Create-event and reschedule only propose approval cards, so check availability before proposing a time. Use rsvp only after identifying the invite; a decline needs `--post true`.\n");
+                print!("{}", guide_cmd::alias("calendar"));
                 Ok(())
             }
             CalendarOp::Backfill { .. } => {
@@ -6617,7 +6953,7 @@ async fn main() -> Result<()> {
         },
         Cmd::Gdrive { ref op } => match op {
             GdriveOp::Guide => {
-                print!("Google Drive query guide\n\nUse `accounts --json true` before selecting among multiple accounts. Search with Drive v3 query syntax and actual file IDs; preserve `incompleteSearch`, pagination tokens, and source links. Use get for metadata and read only supported text formats. Upload only owner-requested wiki files with an explicit account and existing folder ID; search after a timeout before retrying.\n");
+                print!("{}", guide_cmd::alias("gdrive"));
                 Ok(())
             }
             GdriveOp::Accounts { json } => run_gdrive_accounts(store, *json),
@@ -6667,6 +7003,7 @@ async fn main() -> Result<()> {
                 .await
             }
         },
+        Cmd::FollowUp { ref op } => follow_up_cmd::run(op, &store, cli.wiki_dir.as_deref()),
         Cmd::Proactive { ref op } => match op {
             ProactiveOp::ScanOnce { dry_run, force } => {
                 run_proactive_scan_once(
@@ -6909,7 +7246,12 @@ async fn main() -> Result<()> {
         Cmd::WebTool { ref conversation, ref tools, ref unfiltered } => web::tool::serve(conversation, tools, unfiltered == "1").await,
         Cmd::TabagentTool { ref session, ref tools } => tabagent_tool::serve(session, tools).await,
         Cmd::TabagentHandoffUrl => tabagent_handoff::print_url(),
+        Cmd::DiscordClickRelay => {
+            let token = std::env::var("DISCORD_BOT_TOKEN").context("DISCORD_BOT_TOKEN is not set")?;
+            Ok(augmentagent_approval_discord::click_relay::run(&token, store).await?)
+        }
         Cmd::ComposioAuthTool => composio_auth_tool::serve().await,
+        Cmd::FinanceLinkTool { ref environment } => finance_link_tool::serve(environment),
         Cmd::Gateway { ref op } => gateway_cmd::run(op.clone()),
         Cmd::VoiceTool => voice_tool::serve(),
         Cmd::PhoneTool => Ok(augmentagent_phone::mcp::serve()?),
@@ -6920,6 +7262,8 @@ async fn main() -> Result<()> {
             chat_metrics::run(&store, since.as_deref(), platform.as_deref(), split.is_some()),
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
+        Cmd::Maps { .. } => unreachable!("handled before database initialization"),
+        Cmd::IngestIdentityCheck { .. } => unreachable!("handled before database initialization"),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
         Cmd::StalePrSweep { .. } => unreachable!("sweep dispatch precedes database initialization"),
         Cmd::ReasonerSelftest { ref prompt, ref profile, tool_probe } =>
@@ -8156,6 +8500,30 @@ fn body_for_gmail_write(body: String, subject: &str, inbound: Option<&str>) -> R
     }
 }
 
+/// #1451 — refuse a body carrying a phone number that is not its supposed
+/// owner's, or that belongs to somebody outside the message. Runs on the body
+/// as it would ship, before any provider call.
+fn refuse_untraceable_phones(
+    store: &Store,
+    body: &str,
+    to: &str,
+    copies: [&[String]; 2],
+    inbound: Option<&str>,
+) -> Result<()> {
+    use augmentagent_channel_email::{gmail::split_recipients, provenance};
+    let mut participants = split_recipients(to);
+    participants.extend(copies.into_iter().flatten().cloned());
+    let wiki = std::env::var_os("WIKI_ROOT").map(PathBuf::from);
+    provenance::refuse_untraceable_phones(
+        store,
+        wiki.as_deref(),
+        provenance::Mode::from_env(),
+        body,
+        &participants,
+        inbound,
+    )
+}
+
 /// #994 — the register gate on a Gmail body, keyed on the payload alone (not
 /// the env: `WIKI_ROOT` is also an owner-shell variable, `docs/PDF-GENERATION.md`).
 /// A `register:` receipt on the first line (the wiki-ask drafter's) is
@@ -8453,7 +8821,11 @@ async fn run_gmail_compose(
     // #994 — the inbound is read here, ahead of the body gate, so a reply
     // is held to the recipient's own casing before any Gmail write.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
-    let body_str = match body_for_gmail_write(body, &subject, inbound.as_deref()) {
+    let checked = body_for_gmail_write(body, &subject, inbound.as_deref()).and_then(|body| {
+        refuse_untraceable_phones(&store, &body, &to, [&cc, &bcc], inbound.as_deref())?;
+        Ok(body)
+    });
+    let body_str = match checked {
         Ok(body) => body,
         Err(error) => {
             if let Some(message_id) = reply_to_message_id.as_deref() {
@@ -9490,7 +9862,11 @@ async fn run_gmail_update_draft(
     // sent in lowercase behind a matching-but-misclassified receipt.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
     let body_str = body_for_gmail_write(read_body(body, body_file)?, &subject, inbound.as_deref())?;
+    refuse_untraceable_phones(&store, &body_str, &to, [&cc, &bcc], inbound.as_deref())?;
     let (entity_id, email) = resolve_gmail_entity_id(&store, account)?;
+    let api_key = std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
+    let gmail = ComposioClient::new(api_key);
+    let draft_id = gmail_drafts::real_draft_id(&gmail, &entity_id, draft_id).await;
     // #500 — refuse while a send of exactly this draft is in flight: update
     // is create-replacement + DELETE-old, which would yank the draft out
     // from under the Composio send. The window is short (bounded by
@@ -9501,8 +9877,6 @@ async fn run_gmail_update_draft(
              wait for the send to finish before updating it"
         );
     }
-    let api_key = std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let gmail = ComposioClient::new(api_key);
     // Update = create replacement + delete old (#382). Keep the reply
     // threaded: use the explicit --thread-id when given, otherwise detect
     // the old draft's thread. Detection is best-effort — a lookup failure
@@ -9524,7 +9898,7 @@ async fn run_gmail_update_draft(
         ensure_subject_matches_thread(&gmail, &entity_id, t, &subject).await?;
     }
     let (attachments, attachment_review, _attachment_snapshots) = upload_attach_if_given(&gmail, attach).await?;
-    let new_id = gmail
+    let updated = gmail
         .update_draft_with_attachment(
             &entity_id,
             &draft_id,
@@ -9538,6 +9912,7 @@ async fn run_gmail_update_draft(
         )
         .await
         .context("update_draft (create replacement + delete old) via Composio failed")?;
+    let new_id = updated.id.clone();
     // #419 card-sync — any pending approval card pointing at the replaced
     // draft would otherwise Approve a deleted id. Repoint it at the new
     // draft and refresh the stored body so Revise sees the current text.
@@ -9642,7 +10017,7 @@ async fn run_gmail_update_draft(
             None => eprintln!("{}", redraw_unconfigured_warning(&repointed_ids)),
         }
     }
-    println!("draft updated: new id={new_id} (replaces {draft_id}) account={email}");
+    println!("{}", gmail_drafts::update_summary(&updated, &draft_id, &email));
     if let Some(t) = thread_id {
         println!("thread:  {t}");
     }
@@ -9865,6 +10240,7 @@ async fn run_gmail_delete_draft(
     let (entity_id, email) = resolve_gmail_entity_id(&store, account)?;
     let api_key = std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
     let gmail = ComposioClient::new(api_key);
+    let draft_id = gmail_drafts::real_draft_id(&gmail, &entity_id, draft_id).await;
     gmail
         .delete_draft(&entity_id, &draft_id)
         .await
@@ -9899,6 +10275,7 @@ async fn run_gmail_send_now(
     // sent in lowercase behind a matching-but-misclassified receipt.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
     let body_str = body_for_gmail_write(read_body(body, body_file)?, &subject, inbound.as_deref())?;
+    refuse_untraceable_phones(&store, &body_str, &to, [&cc, &bcc], inbound.as_deref())?;
     let (entity_id, email) = resolve_gmail_entity_id(&store, account)?;
     let api_key = std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
     let gmail = ComposioClient::new(api_key);
@@ -10825,6 +11202,16 @@ async fn run_digest(
         Ok(None) => {}
         Err(error) => warn!("LinkedIn session state unavailable for the digest: {error:#}"),
     }
+    // #667 — appended too, so a quiet failover is in the digest every day it
+    // lasts.
+    let since = chrono::Utc::now() - chrono::Duration::hours(i64::from(since_hours));
+    if let Some(line) = fallback_digest::line(
+        &std::env::var("AUGMENTAGENT_REASONER_CHAIN").unwrap_or_default(),
+        &augmentagent_channel_core::token_usage::default_usage_log_path(),
+        since,
+    ) {
+        digest = format!("{}\n\n{line}", digest.trim_end());
+    }
     // Inbound trust D15 — appended after composition, like the LinkedIn
     // line: counts only, so no attacker-written text reaches the digest model.
     match store.quarantined_counts_since(since_ms) {
@@ -10908,7 +11295,9 @@ async fn run_resume_ingest(cli: &Cli, file: PathBuf) -> Result<()> {
 
     info!(wiki = %wiki_root.display(), file = %file.display(), "running resume ingest");
     let reasoner = build_reasoner();
-    let report = reasoner.call(&opts, &user_msg).await?;
+    let turn = reasoner.call(&opts, &user_msg);
+    let report =
+        augmentagent_channel_core::page_guard::guard_person_pages(&wiki_root, turn).await?;
     println!("{report}");
     Ok(())
 }
@@ -11005,7 +11394,7 @@ mod recall_guide_tests {
 
         let mut output = Vec::new();
         print_recall_guide(&mut output).unwrap();
-        assert_eq!(output, include_str!("../../../schema/recall-guide.md").as_bytes());
+        assert_eq!(output, include_str!("../../../schema/guides/recall.md").as_bytes());
     }
 }
 
@@ -11132,8 +11521,9 @@ async fn run_wiki_lint(cli: &Cli, store: Arc<Store>, out: Option<PathBuf>) -> Re
 
     // Computed freshness (#642) — mechanical, produced before the model
     // pass so the report carries it even if the reasoner has nothing to say.
-    let freshness_section =
+    let mut freshness_section =
         wiki_freshness_section(&wiki_root, &|id| store.evidence_first_seen_at(id).ok().flatten());
+    freshness_section.push_str(&wiki_reviews::report_line(&store.pages_awaiting_source_review()?));
 
     let reasoner = build_reasoner();
     let opts = augmentagent_channel_core::reasoner::lint_opts(schema, wiki_root.clone());
@@ -11298,6 +11688,7 @@ fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool, include_memory: bool
     let mut graph = augmentagent_wiki::build_graph(&wiki_root, &|id: &str| {
         store.evidence_first_seen_at(id).ok().flatten()
     })?;
+    graph.mark_review_pending(&store.pages_awaiting_source_review()?);
     if include_memory {
         let memory = wiki_graph_memory::load_memory(&store, &graph, &wiki_root)?;
         graph.add_memory(memory);
@@ -11364,6 +11755,132 @@ fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<(
     section("Stale hubs", report.stale_hubs.iter().map(|h| format!("{} ({} edges)", h.id, h.degree)).collect());
     section("Isolated clusters", report.isolated_clusters.iter().map(|c| c.join(", ")).collect());
     Ok(())
+}
+
+fn ingest_identity_check(page: &Path) -> Result<()> {
+    let envelope = std::env::var("AUGMENTAGENT_INGEST_ENVELOPE").context("AUGMENTAGENT_INGEST_ENVELOPE is not set")?;
+    let envelope = serde_json::from_str(&envelope).context("AUGMENTAGENT_INGEST_ENVELOPE does not parse")?;
+    let event = std::io::read_to_string(std::io::stdin())?;
+    if let Some(refused) = augmentagent_wiki::claimed_identity::check_tool_event(&event, page, &envelope)? {
+        print!("{refused}");
+    }
+    Ok(())
+}
+
+fn run_wiki_people_audit(cli: &Cli, store: &Store, out: Option<&Path>, json: bool) -> Result<()> {
+    let wiki_root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki people-audit")?;
+    let report = augmentagent_channel_core::people_audit::audit(store, &wiki_root)?;
+    if let Some(out) = out {
+        let body = if json { serde_json::to_string_pretty(&report)? } else { report.markdown() };
+        write_private_report(&wiki_root, out, &body)?;
+    }
+    println!("{}", report.summary());
+    Ok(())
+}
+
+/// Counts only, like the report: page names are not printed.
+fn print_people_outcome(what: &str, outcome: &augmentagent_channel_core::people_audit::apply::Outcome) {
+    let mut reasons = std::collections::BTreeMap::new();
+    for skipped in &outcome.skipped {
+        *reasons.entry(skipped.why).or_insert(0) += 1;
+    }
+    println!("{} pages {what}, {} left alone.", outcome.changed, outcome.skipped.len());
+    for (why, count) in reasons {
+        println!("  {count}: {why}");
+    }
+}
+
+fn run_wiki_people_apply(cli: &Cli, store: &Store, list: &Path, apply: bool) -> Result<()> {
+    use augmentagent_channel_core::people_audit::apply::{plan, Outcome};
+    let wiki_root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki people-audit")?;
+    let text = std::fs::read_to_string(list).with_context(|| format!("read {}", list.display()))?;
+    let list = serde_json::from_str(&text).context("--list takes the JSON report of `wiki people-audit --out <file> --json`")?;
+    let plan = plan(store, &wiki_root, &list)?;
+    println!("{}", plan.summary());
+    if !apply {
+        print_people_outcome("changed", &Outcome { skipped: plan.skipped, ..Default::default() });
+        println!("This was a dry run. Add --apply to change the pages.");
+        return Ok(());
+    }
+    let undo_dir = augmentagent_channel_core::state_dir::state_dir()
+        .context("no state directory for the undo file")?
+        .join("people-audit-undo");
+    let outcome = plan.apply(&wiki_root, &undo_dir)?;
+    print_people_outcome("changed", &outcome);
+    if let Some(file) = &outcome.undo_file {
+        println!("Undo: augmentagent --wiki-dir {} wiki people-audit --undo {}", wiki_root.display(), file.display());
+        println!("Then refresh the catalogs: augmentagent --wiki-dir {} wiki index --rebuild", wiki_root.display());
+    }
+    Ok(())
+}
+
+fn run_wiki_people_undo(cli: &Cli, undo_file: &Path) -> Result<()> {
+    let wiki_root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki people-audit")?;
+    print_people_outcome("put back", &augmentagent_channel_core::people_audit::apply::undo(&wiki_root, undo_file)?);
+    Ok(())
+}
+
+/// A new 0600 file outside the wiki, which is synced to a remote.
+fn write_private_report(wiki_root: &Path, out: &Path, body: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = parent.canonicalize().with_context(|| format!("no directory {}", parent.display()))?;
+    anyhow::ensure!(!parent.starts_with(wiki_root.canonicalize()?), "write the report outside the wiki: it lists names and the wiki is synced");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .with_context(|| format!("create {}", out.display()))?;
+    file.write_all(body.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod people_audit_command_tests {
+    use super::*;
+
+    #[test]
+    fn the_report_file_is_new_private_and_outside_the_wiki() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path().join("wiki");
+        std::fs::create_dir_all(wiki.join("people")).unwrap();
+        assert!(write_private_report(&wiki, &wiki.join("people/report.md"), "x").is_err());
+        let out = dir.path().join("report.md");
+        write_private_report(&wiki, &out, "x").unwrap();
+        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(write_private_report(&wiki, &out, "y").is_err(), "never overwrites");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "x");
+    }
+
+    #[test]
+    fn json_needs_a_file_so_names_are_never_printed() {
+        assert!(Cli::try_parse_from(["augmentagent", "wiki", "people-audit"]).is_ok());
+        assert!(Cli::try_parse_from(["augmentagent", "wiki", "people-audit", "--json"]).is_err());
+    }
+
+    #[test]
+    fn changing_pages_takes_a_list_and_a_second_flag() {
+        let parses = |args: &[&str]| Cli::try_parse_from(["augmentagent", "wiki", "people-audit"].iter().chain(args)).is_ok();
+        assert!(!parses(&["--apply"]));
+        assert!(parses(&["--list", "l.json"]) && parses(&["--list", "l.json", "--apply"]));
+        assert!(!parses(&["--undo", "u.json", "--apply"]) && parses(&["--undo", "u.json"]));
+
+        let dir = tempfile::tempdir().unwrap();
+        let wiki = dir.path().join("wiki");
+        std::fs::create_dir_all(wiki.join("people")).unwrap();
+        let page = "---\nkind: org\nname: Example Club\n---\n# Example Club\n";
+        std::fs::write(wiki.join("people/example-club.md"), page).unwrap();
+        let store = Store::open(dir.path().join("t.db")).unwrap();
+        let list = dir.path().join("reviewed.json");
+        std::fs::write(&list, r#"{"proposed":[{"slug":"example-club","class":"organization"}]}"#).unwrap();
+        let cli = Cli::parse_from(["augmentagent", "--wiki-dir", wiki.to_str().unwrap(), "wiki", "people-audit"]);
+        run_wiki_people_apply(&cli, &store, &list, false).unwrap();
+        assert_eq!(std::fs::read_to_string(wiki.join("people/example-club.md")).unwrap(), page);
+        assert!(!wiki.join("orgs").exists());
+    }
 }
 
 fn run_wiki_index(cli: &Cli, store: Arc<Store>, rebuild: bool) -> Result<()> {
@@ -11661,7 +12178,12 @@ async fn run_wiki_migrate(
                     let rendered = render_patch_lines(&filt.filtered, &today_iso)?;
                     let next = apply_patch(&body, &rendered)?;
                     if !dry_run {
-                        tokio::fs::write(&path_for_task, next.as_bytes()).await?;
+                        augmentagent_wiki::person_save::save_person_page_locked(
+                            &path_for_task,
+                            Some(&body),
+                            &next,
+                            false,
+                        )?;
                     }
                     Ok(MigrateOutcome::Migrated {
                         dropped: filt.dropped,
@@ -11986,9 +12508,20 @@ async fn wiki_sync_pull_reconciled(dir: &std::path::Path) -> Result<(bool, Strin
             &rebased,
         );
         if result.changed {
-            std::fs::write(&path, result.content)
-                .with_context(|| format!("write reconciled wiki page {}", path.display()))?;
-            changed += 1;
+            let saved = augmentagent_wiki::person_save::save_person_page(
+                &path,
+                Some(&rebased),
+                &result.content,
+                false,
+            );
+            match saved {
+                Ok(()) => changed += 1,
+                Err(e) if e.is_page_specific() => eprintln!("[wiki sync] {rel}: {e}"),
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("write reconciled wiki page {}", path.display()))
+                }
+            }
         }
     }
     if changed != 0 {
@@ -12291,21 +12824,22 @@ async fn run_transcripts_sync(
         .context("wiki schema not found; transcripts ingest needs schema/wiki-skill.md")?;
     for email in emails {
         let id = email.message_id.clone();
-        augmentagent_channel_core::ingest::spawn_ingest(
+        augmentagent_channel_core::ingest::spawn_ingest_from(
             Arc::clone(&reasoner),
             wiki_root.clone(),
             // The relevance gate rides on the schema for this platform only: a
             // recorded meeting is not a message addressed to anyone, and a
             // personal capture should leave no trace.
-            format!(
-                "{schema}\n{}",
-                augmentagent_channel_fotw::distill::RELEVANCE_GATE
-            ),
+            ingest_jobs_cmd::meeting_schema(&schema),
             email,
             augmentagent_channel_core::decision::DecisionKind::Meeting,
             Some("meeting transcript".to_string()),
             None,
             augmentagent_channel_core::ingest::IngestTrigger::Meeting,
+            augmentagent_channel_core::ingest::IngestOrigin {
+                schema: augmentagent_channel_core::ingest::IngestSchema::Meeting,
+                ..Default::default()
+            },
         );
         println!("[transcripts] ingesting {id}");
     }
@@ -12313,9 +12847,9 @@ async fn run_transcripts_sync(
         return Ok(());
     }
     // PR #922 — this is a one-shot process: returning while jobs are queued
-    // would drop the tokio runtime and kill them mid-ingest, after the dedup
-    // row already marked each meeting seen — never to be retried. Hold the
-    // process open until the pool drains. The pool itself (#899) keeps
+    // would drop the tokio runtime and kill them mid-ingest. The jobs are
+    // stored, so the daemon would finish them, but only where one runs. Hold
+    // the process open until the pool drains. The pool itself (#899) keeps
     // concurrency at its worker cap (2), so this cannot re-create the
     // 2026-08-31 `claude -p` burst; it only makes the process live as long
     // as its own jobs.
@@ -12328,15 +12862,15 @@ async fn run_transcripts_sync(
     if !drained {
         anyhow::bail!(
             "transcripts ingest did not drain in 15m ({} queued, {} in flight) — \
-             the recorded meetings will read as duplicates on the next run; \
-             delete their fotw:<id> rows from `emails` to retry",
+             the jobs are stored and the daemon will finish them; \
+             see `augmentagent wiki jobs`",
             stats.queued,
             stats.in_flight
         );
     }
     println!(
-        "[transcripts] ingest finished ({} completed, {} dropped, {} failed, {} provider-side)",
-        stats.completed, stats.dropped, stats.failed, stats.provider_failed
+        "[transcripts] ingest finished ({} completed, {} left for the daemon, {} failed, {} provider-side)",
+        stats.completed, stats.deferred, stats.failed, stats.provider_failed
     );
     Ok(())
 }
@@ -12830,6 +13364,7 @@ async fn run_reasoner_selftest(prompt: &str, profile: Option<&str>, tool_probe: 
         session_id: None,
         handoff_path: None,
         full_mode: false,
+        caller: None,
     };
     let probe = if tool_probe {
         let kind = selected.ok_or_else(|| anyhow::anyhow!("--tool-probe requires --profile"))?;
@@ -13013,6 +13548,16 @@ fn set_text_request(socket: &Path, action_id: &str, text: &str) -> Result<()> {
     )
 }
 
+/// #2825 — where the owner sees approval cards, for a turn from the app.
+fn surface_note(session_id: &str) -> &'static str {
+    if session_id.starts_with("web:") {
+        "The owner is using the Jarvis app. Approval cards show in its Approvals panel: \
+         tell them to look in Approvals, not in Discord.\n\n"
+    } else {
+        ""
+    }
+}
+
 fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
     // #389 — prepend the owner's standing rules as a highest-priority
     // block so they apply on the first attempt, every turn.
@@ -13029,25 +13574,35 @@ fn owner_prompt(wiki_root: &std::path::Path, question: &str) -> String {
     format!("{}{prompt}", now_awareness_line())
 }
 
-fn owner_rules_block(wiki_root: &std::path::Path) -> Option<String> {
-    // "Writing style preferences" = how drafts read; "Agent behavior rules"
-    // = how turns are conducted (deliverable placement, routing). The split
-    // is documented in schema/wiki-ask.md's durable-facts pass.
-    const SECTIONS: [&str; 2] = ["Writing style preferences", "Agent behavior rules"];
+/// "Writing style preferences" = how drafts read; "Agent behavior rules" =
+/// how turns are conducted (deliverable placement, routing). The split is
+/// documented in schema/wiki-ask.md's durable-facts pass.
+const OWNER_RULE_SECTIONS: [&str; 2] = [WRITING_RULES_SECTION, "Agent behavior rules"];
+const WRITING_RULES_SECTION: &str = "Writing style preferences";
 
-    let me = std::fs::read_to_string(wiki_root.join("about").join("me.md")).ok()?;
-    let sections: Vec<(&str, &str)> = SECTIONS
-        .iter()
+/// The non-empty owner-rule sections of `about/me.md`.
+fn owner_rule_sections(me: &str) -> Vec<(&'static str, &str)> {
+    OWNER_RULE_SECTIONS
+        .into_iter()
         .filter_map(|sec| {
-            let body = extract_md_section(&me, sec)?.trim();
-            (!body.is_empty()).then_some((*sec, body))
+            let body = extract_md_section(me, sec)?.trim();
+            (!body.is_empty()).then_some((sec, body))
         })
-        .collect();
+        .collect()
+}
+
+fn render_owner_rules(sec: &str, body: &str) -> String {
+    format!("### {sec}\n{body}\n\n")
+}
+
+fn owner_rules_block(wiki_root: &std::path::Path) -> Option<String> {
+    let me = std::fs::read_to_string(wiki_root.join("about").join("me.md")).ok()?;
+    let sections = owner_rule_sections(&me);
     if sections.is_empty() {
         return None;
     }
 
-    let rendered = |sec: &str, body: &str| format!("### {sec}\n{body}\n\n");
+    let rendered = render_owner_rules;
     // CHARACTERS, not bytes. The cap is named and documented in characters,
     // and `str::len()` counts UTF-8 bytes — so an owner writing accented
     // words, curly quotes or emoji had their rules cut thousands of
@@ -13277,7 +13832,15 @@ impl QueryHandler for WikiQuerier {
         let question = approval_context::inject(self.conversation_store.as_deref(), history_allowed, question)?;
         let question = question.as_str();
         let mut opts = ask_opts(self.wiki_root.clone(), self.repo_root.clone());
+        if let Some(note) = event_draft::prompt_note() {
+            opts.system_prompt.push_str(note);
+        }
+        opts.allowed_tools.extend(follow_up_cmd::grants(
+            history_allowed,
+            &self.repo_root.join("target/release/augmentagent"),
+        ));
         if history_allowed {
+            opts.system_prompt.push_str(follow_up_cmd::PROMPT_NOTE);
             if let Some(store)=self.conversation_store.as_ref() {
                 let db=store.db_path();
                 let db=if db.is_absolute() {db.to_path_buf()} else {std::env::current_dir()?.join(db)};
@@ -13327,6 +13890,12 @@ impl QueryHandler for WikiQuerier {
             opts.allowed_tools.iter().any(|tool| tool.starts_with("mcp__tabagent__")),
         );
         composio_auth_tool::configure(
+            &mut opts,
+            ctx,
+            &auth_bin,
+            self.conversation_store.as_ref().map(|store| store.db_path()),
+        )?;
+        finance_link_tool::configure(
             &mut opts,
             ctx,
             &auth_bin,
@@ -13398,7 +13967,7 @@ impl QueryHandler for WikiQuerier {
         } else {
             question
         };
-        let prompt = owner_prompt(&self.wiki_root, question);
+        let prompt = format!("{}{}", surface_note(&ctx.session_id), owner_prompt(&self.wiki_root, question));
         // #446 — see `wiki ask`: the Discord reply must carry every text block
         // the model emitted, not just the trailing wiki-filing receipt.
         // The dispatch override is resolved once, before the option set is
@@ -13609,6 +14178,15 @@ impl QueryHandler for WikiQuerier {
                 return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply));
             }
         }
+        // #1639 — `text Jane: …`. In a yolo thread bare words are plain text.
+        if augmentagent_store::yolo_threads::mark(cx.channel_id) == augmentagent_store::yolo_threads::ThreadMark::No {
+            if let Some(store) = &self.conversation_store {
+                let config = imessage_compose::ComposeConfig::from_env(Some(self.wiki_root.clone()));
+                if let Some(reply) = text_command::run(store, &config, text).await {
+                    return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(reply));
+                }
+            }
+        }
         // #2208 — `/search`: configuration only, never a vendor call.
         let (availability, _) = web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
         if let Some(reply) = web::command::run(
@@ -13765,7 +14343,10 @@ fn configure_newsletter_tools(
     // and `release` are deliberately NOT allowlisted: an approval binds an
     // audience and a release sends real email, so they stay owner-operated from
     // a terminal, never driven by the reasoner over untrusted research content.
-    for op in ["context-set", "context-get", "create", "brief", "research", "run", "cancel", "browser-task", "browser-tasks", "browser-task-get", "browser-task-cancel", "evidence", "feedback", "feedback-list", "rank", "rank-reset", "schedule-create", "schedule-list", "schedule-get", "schedule-edit", "schedule-run", "generate", "draft-submit", "draft", "deliveries"] {
+    for op in ["context-set", "context-get"]
+        .into_iter()
+        .chain(newsletter::AGENT_COMMANDS.iter().copied())
+    {
         opts.allowed_tools.push(format!("Bash(augmentagent newsletter {op} *)"));
         if let Some(bin) = &bin {
             opts.allowed_tools.push(format!("Bash({} newsletter {op} *)", bin.display()));
@@ -14211,6 +14792,63 @@ mod gmail_pii_guard_cli_tests {
         assert!(!format!("{observations:?}").contains(
             "Synthetic body containing 15555550123" // pii-ok: synthetic redaction assertion
         ));
+    }
+
+    /// #1451 — a contact's private number once reached a six-person email as
+    /// the owner's own. All three write commands refuse it before they look for
+    /// a provider, and the refusal repeats neither the digits nor the name.
+    #[tokio::test]
+    async fn every_gmail_write_refuses_someone_elses_phone_before_provider_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("state.db")).unwrap());
+        store
+            .upsert_phone_identity(&augmentagent_store::PhoneIdentity {
+                phone: "+14155550122".into(), // pii-ok: synthetic
+                person_slug: "dana-roe".into(),
+                display_name: Some("Dana Roe".into()),
+                source: "test".into(),
+            })
+            .unwrap();
+        let to = || vec!["client@example.test".to_string()];
+        let body = || Some("Team contacts:\nMy cell is (415) 555-0122".to_string()); // pii-ok: synthetic
+        let subject = || "Team contacts".to_string();
+        let errors = [
+            run_gmail_compose(
+                Arc::clone(&store), None, to(), vec![], vec![], subject(), body(), None, None, false, true, false,
+                vec![], Some("message-synthetic".into()), None, None, None, None, None,
+            )
+            .await
+            .unwrap_err(),
+            run_gmail_update_draft(
+                Arc::clone(&store), None, "draft-1".into(), to(), vec![], vec![], subject(), body(), None, None,
+                vec![], None, None,
+            )
+            .await
+            .unwrap_err(),
+            run_gmail_send_now(
+                Arc::clone(&store), None, to(), vec![], vec![], subject(), body(), None, None, vec![], None, None,
+            )
+            .await
+            .unwrap_err(),
+        ];
+        for error in errors {
+            let error = error.to_string();
+            assert!(error.contains("line 2") && error.contains("#1451"), "{error}");
+            assert!(!error.contains("0122") && !error.contains("Dana"), "{error}");
+        }
+        let guards = store.email_guards_since(0, 9).unwrap();
+        assert_eq!(guards.len(), 1);
+        assert_eq!(guards[0].guard, "gmail_pii_refusal");
+    }
+
+    /// #1451 — Revise writes a Gmail draft too, on a body the model just wrote.
+    #[test]
+    fn revise_checks_phone_ownership_before_the_draft_write() {
+        let src = include_str!("main.rs");
+        let start = src.find(concat!("async fn ", "run_revise(")).expect("revise");
+        let body = &src[start..start + src[start..].find("\n}\n").expect("fn end")];
+        let gate = body.find("refuse_untraceable_phones(").expect("revise must check phone ownership");
+        assert!(gate < body.find("_with_attachment(").expect("draft write"));
     }
 }
 
@@ -15495,7 +16133,11 @@ impl CliJournalOps {
                 Arc::clone(&self.reasoner),
                 root.clone(),
                 schema.clone(),
-                journal::channel::synthetic_journal_email(&entry, &text_for_replies),
+                // Stored until the ingest succeeds, so scrub it as the poller does.
+                journal::channel::synthetic_journal_email(
+                    &entry,
+                    &journal::scrub::scrub_secrets(&text_for_replies).0,
+                ),
                 DecisionKind::Capture,
                 Some("discord journaling session".to_string()),
                 None,
@@ -15987,7 +16629,7 @@ impl ReplyApprover {
         // LinkedIn has no server-side draft to swap — we just regenerate
         // text, update the action row, and re-post the card.
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -16090,7 +16732,7 @@ impl ReplyApprover {
         action: augmentagent_store::ActionWithEmail,
     ) -> ApprovalActionOutcome {
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -16340,7 +16982,7 @@ impl ReplyApprover {
         // text, update the action row in place, and let the broker re-post the
         // card. Mirrors `revise_discord` / `revise_linkedin`.
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -16447,7 +17089,7 @@ impl ReplyApprover {
         action: augmentagent_store::ActionWithEmail,
     ) -> ApprovalActionOutcome {
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -16592,7 +17234,7 @@ impl ReplyApprover {
         action: augmentagent_store::ActionWithEmail,
     ) -> ApprovalActionOutcome {
         let previous_draft = action.action.draft_body.clone().unwrap_or_default();
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -16851,6 +17493,10 @@ impl ApprovalActionHandler for ReplyApprover {
         self.audited(action_id, "back_to_queue", self.run_back_to_queue(action_id)).await
     }
 
+    async fn save_feedback_rule(&self, action_id: &str) -> std::result::Result<String, String> {
+        owner_rule_save::save(&self.store, self.wiki_root.as_deref(), action_id)
+    }
+
     async fn recompose(&self, action_id: &str) -> ApprovalActionOutcome {
         self.audited(action_id, "recompose", self.run_recompose(action_id)).await
     }
@@ -17055,6 +17701,9 @@ impl ReplyApprover {
         if action.email.platform == "document-signing" {
             return self.approve_document_signature(action_id, action).await;
         }
+        if action.email.platform == finance_links::PLATFORM {
+            return finance_links::approve(&self.store, action_id, &action);
+        }
         // A card is retained when Discord fails to deliver the first receipt.
         // Recover that receipt on a repeated click without creating/nudging again.
         if action.email.platform == "gcal" && action.email.kind == "create_event"
@@ -17076,6 +17725,9 @@ impl ReplyApprover {
         }
         if action.email.platform == "telegram" {
             return self.approve_telegram(action_id, action).await;
+        }
+        if action.email.platform == "outlook" {
+            return outlook_cmd::approve(&self.store, action_id, &action).await;
         }
         if action.email.platform == "github" {
             return self.approve_github(action_id, action).await;
@@ -17145,6 +17797,15 @@ impl ReplyApprover {
                 at_ms,
                 "approve: --send-at proposal already due; sending immediately"
             );
+        }
+
+        match owner_reply_check::retire_if_owner_replied(&self.store, self.gmail.as_ref(), entity_id, &action).await {
+            owner_reply_check::Verdict::Send => {}
+            owner_reply_check::Verdict::Retired(message) => {
+                self.trigger_next_nudge().await;
+                return ApprovalActionOutcome::Failed { message };
+            }
+            owner_reply_check::Verdict::Resolved => return Self::resolved_outcome(&self.store, action_id),
         }
 
         // #500 — claim the row (`pending → sending`) before the multi-second
@@ -17451,6 +18112,9 @@ impl ReplyApprover {
         action_id: &str,
         action: augmentagent_store::ActionWithEmail,
     ) -> ApprovalActionOutcome {
+        if let Some(outcome) = Self::recheck_identity_merge(store, wiki_root, action_id, &action) {
+            return outcome;
+        }
         // CAS `pending → sending` before ANY write — the wiki's or this row's:
         // a double-click must not run the merge twice (the second would fail on
         // the deleted stub), nor a racing Skip reject one that ran.
@@ -17474,7 +18138,8 @@ impl ReplyApprover {
             }
         };
         let (stub, into) = (&payload.stub_slug, &payload.candidate_slug);
-        match execute_person_merge(wiki_root, store, stub, into, true) {
+        let shown = payload.shown.as_ref().map_or(&[][..], |shown| &shown.left_behind);
+        match execute_person_merge_with(wiki_root, store, stub, into, true, Discard::Shown(shown)) {
             Ok(report) => {
                 let moved = report.moved.join(", ");
                 let filled = if moved.is_empty() { "nothing" } else { &moved };
@@ -17495,6 +18160,48 @@ impl ReplyApprover {
                 ApprovalActionOutcome::Failed { message: msg }
             }
         }
+    }
+
+    /// #3656 — the answer on the card is for the pages it described. If they
+    /// now say something else the card is retired (`superseded` is not
+    /// "settled", so the next scan raises a fresh one). If what the merge would
+    /// lose did not fit on the card, the owner has not seen all of it: the card
+    /// stays up and the merge is left to the command it names.
+    /// `None`: go ahead, or leave the failure to the merge itself to report.
+    fn recheck_identity_merge(
+        store: &Store,
+        wiki_root: Option<&Path>,
+        action_id: &str,
+        action: &augmentagent_store::ActionWithEmail,
+    ) -> Option<ApprovalActionOutcome> {
+        let raw = action.action.original_body.as_deref()?;
+        let card: IdentityMergePayload = serde_json::from_str(raw).ok()?;
+        let (from, into) = (&card.stub_slug, &card.candidate_slug);
+        let now = execute_person_merge(wiki_root, store, from, into, false).ok()?.shown;
+        if card.shown.as_ref() != Some(&now) {
+            let reason = "superseded: these pages changed after the card was posted, so nothing \
+                          was merged. The next scan raises a new card if they still match.";
+            return Some(
+                match store.try_resolve_action(
+                    action_id,
+                    ActionStatus::Superseded,
+                    decision_source(),
+                    Some(reason),
+                ) {
+                    Ok(_) => Self::resolved_outcome(store, action_id),
+                    Err(e) => ApprovalActionOutcome::Failed {
+                        message: format!("identity merge: retiring an outdated card failed: {e}"),
+                    },
+                },
+            );
+        }
+        leftovers_for_card(&now.left_behind).is_none().then(|| ApprovalActionOutcome::Failed {
+            message: format!(
+                "identity merge: nothing was changed. Deleting {from}.md would lose more than the \
+                 card could list. See all of it with `augmentagent person merge {from} {into}`, \
+                 and merge with `--apply --discard-rest`, or Skip.",
+            ),
+        })
     }
 
     /// #927 — Skip: no draft to delete and no platform to tell, so all it owes
@@ -17566,7 +18273,8 @@ impl ReplyApprover {
         if action.email.platform == "slack" {
             return self.skip_slack(action_id, action);
         }
-        if action.email.platform == "telegram" {
+        // Outlook has nothing in the mailbox to delete before Approve.
+        if matches!(action.email.platform.as_str(), "telegram" | "outlook") {
             return self.skip_telegram(action_id, action);
         }
         if action.email.platform == "github" {
@@ -17651,7 +18359,7 @@ impl ReplyApprover {
         if action.email.platform == "slack" {
             return self.revise_slack(action_id, feedback, action).await;
         }
-        if action.email.platform == "telegram" {
+        if matches!(action.email.platform.as_str(), "telegram" | "outlook") {
             return self
                 .revise_without_server_draft(action_id, feedback, action)
                 .await;
@@ -17716,7 +18424,7 @@ impl ReplyApprover {
                 .find(|a| a.entity_id == entity_id)
                 .map(|a| a.email),
         };
-        let to = match revise_recipient(
+        let mut to = match revise_recipient(
             envelope_to,
             &action.email.message_id,
             &action.email.from,
@@ -17730,7 +18438,7 @@ impl ReplyApprover {
         };
 
         // 1. Generate revised draft via reasoner.
-        let redraft = match augmentagent_channel_core::draft_workflow::redraft(
+        let redraft = match calendar_lookup::redraft(
             &self.store, self.reasoner.as_ref(), &action.email, action_id,
             &previous_draft, feedback, self.wiki_root.as_deref(), &self.draft_skill,
         ).await {
@@ -17745,8 +18453,9 @@ impl ReplyApprover {
         // `Subject:` line. Split it off before anything persists or sends the
         // text, so the header never lands in the body (#650) and the next
         // round's previous_draft stays clean.
-        let (new_subject, redraft) =
-            augmentagent_channel_core::prompt::split_redraft_subject(&redraft);
+        let (headers, redraft) =
+            augmentagent_channel_core::prompt::split_redraft_headers(&redraft, feedback);
+        let new_subject = headers.subject.clone();
 
         // 2. Create a fresh Gmail draft with the revised body, addressed with
         // the envelope resolved above.
@@ -17820,13 +18529,45 @@ impl ReplyApprover {
                 .map(augmentagent_channel_email::gmail::split_recipients)
                 .unwrap_or_default()
         };
-        let cc = envelope.as_ref().map(|env| split(&env.cc)).unwrap_or_default();
-        let bcc = envelope.as_ref().map(|env| split(&env.bcc)).unwrap_or_default();
+        let mut cc = envelope.as_ref().map(|env| split(&env.cc)).unwrap_or_default();
+        let mut bcc = envelope.as_ref().map(|env| split(&env.bcc)).unwrap_or_default();
+        // #2859 — recipients the owner's note named: To replaces, Cc and Bcc
+        // add. An address is listed once, in the strongest place.
+        let readdressed = !(headers.to.is_empty() && headers.cc.is_empty() && headers.bcc.is_empty());
+        if readdressed {
+            if !headers.to.is_empty() {
+                to = headers.to.join(", ");
+            }
+            cc.extend(headers.cc.iter().cloned());
+            bcc.extend(headers.bcc.iter().cloned());
+            let mut listed: std::collections::HashSet<String> =
+                augmentagent_channel_email::gmail::split_recipients(&to)
+                    .iter()
+                    .map(|a| a.to_lowercase())
+                    .collect();
+            cc.retain(|a| listed.insert(a.to_lowercase()));
+            bcc.retain(|a| listed.insert(a.to_lowercase()));
+        }
         // The redraft runs the same system prompt as the first draft, so it
         // may carry its own #785 assumes fence. Gmail gets the scrubbed body;
         // the persisted one keeps the fence so the reposted card can render
         // the warning against the NEW draft's assumptions.
         let gmail_redraft = augmentagent_approval_discord::strip_assumes_for_send(&redraft);
+        // #1451 — the redraft is new model text, so it can bring in a number
+        // the first draft did not have.
+        let participants: Vec<String> =
+            split(&Some(to.clone())).into_iter().chain(cc.iter().cloned()).chain(bcc.iter().cloned()).collect();
+        if let Err(e) = augmentagent_channel_email::provenance::refuse_untraceable_phones(
+            &self.store,
+            self.wiki_root.as_deref(),
+            augmentagent_channel_email::provenance::Mode::from_env(),
+            &gmail_redraft,
+            &participants,
+            Some(&action.email.body),
+        ) {
+            tracing::warn!(action_id, "revise: redraft refused by the phone ownership check");
+            return ApprovalActionOutcome::Failed { message: e.to_string() };
+        }
         // A subject that no longer names the inbound one cannot ride the
         // thread (Gmail would send under the thread's subject, #651): it
         // starts a new thread instead, which is what the user asked for.
@@ -17885,6 +18626,20 @@ impl ReplyApprover {
                     );
                 }
                 return Self::resolved_outcome(&self.store, action_id);
+            }
+        }
+        // #2859 — the card must name who the new draft goes to. If that
+        // cannot be saved, the row keeps its old draft and old recipients.
+        if readdressed {
+            if let Err(e) = self.store.set_action_envelope(
+                action_id, Some(&to), Some(&cc.join(", ")), Some(&bcc.join(", ")),
+            ) {
+                if let Err(e) = self.gmail.delete_draft(entity_id, &new_draft_id).await {
+                    tracing::warn!(action_id, new_draft_id, "revise: cleanup of orphan redraft failed: {e}");
+                }
+                return ApprovalActionOutcome::Failed {
+                    message: format!("could not save the new recipient; press Revise again before approving: {e}"),
+                };
             }
         }
         // The subject override is only meaningful next to the draft id it
@@ -19350,6 +20105,7 @@ fn build_socialapi_dm_channel(
         config: SocialApiDmConfig {
             dry_run,
             wiki_root: cli.wiki_dir.clone(),
+            wiki_schema: resolve_wiki_schema(cli),
             skill_dir: socialapi_triage_skill_dir(cli),
         },
     });
@@ -19655,12 +20411,36 @@ async fn run_linkedin_connections_sync(
 /// the guards, file IO, `updated:` carry-forward, and the `identity_phone`
 /// repoint that keeps future syncs from resurrecting the deleted stub. Every
 /// guard lives HERE, so Approve re-runs them all on an hours-old payload (#927).
+///
+/// The stub is deleted last, once the target is on disk: a run that dies
+/// part-way leaves a stub that merges again, never a fact that is gone.
 fn execute_person_merge(
     wiki_dir: Option<&Path>,
     store: &Store,
     from: &str,
     into: &str,
     apply: bool,
+) -> Result<PersonMergeReport> {
+    execute_person_merge_with(wiki_dir, store, from, into, apply, Discard::Nothing)
+}
+
+/// #3656 — what a merge may lose of the stub, by the names in `left_behind`.
+#[derive(Debug, Clone, Copy)]
+enum Discard<'a> {
+    Nothing,
+    /// Exactly what a card showed the owner, who approved it.
+    Shown(&'a [String]),
+    /// `--discard-rest`.
+    Everything,
+}
+
+fn execute_person_merge_with(
+    wiki_dir: Option<&Path>,
+    store: &Store,
+    from: &str,
+    into: &str,
+    apply: bool,
+    discard: Discard<'_>,
 ) -> Result<PersonMergeReport> {
     let ok_slug =
         |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
@@ -19700,22 +20480,57 @@ fn execute_person_merge(
 
     let mut repointed = 0usize;
     if apply {
-        if merged.changed || bumped {
-            std::fs::write(&into_path, &content)?;
+        // Nobody can agree to lose what cannot be read: a no-contact flag may
+        // be in there.
+        if let Err(problem) =
+            augmentagent_wiki::person_save::check_person_page(Some(&stub_src), &stub_src, true)
+        {
+            anyhow::bail!("refusing to merge '{from}': {problem}. Nothing was changed.");
         }
+        let agreed = match discard {
+            Discard::Nothing => merged.left_behind.is_empty(),
+            Discard::Shown(shown) => merged.left_behind == shown,
+            Discard::Everything => true,
+        };
+        anyhow::ensure!(
+            agreed,
+            "refusing to merge '{from}' into '{into}': deleting the stub would lose {}. Move \
+             that to people/{into}.md or remove it from the stub, then merge again, or add \
+             --discard-rest to lose it. Nothing was changed.",
+            merged.left_behind.join(", "),
+        );
+        if merged.changed || bumped {
+            augmentagent_wiki::person_save::save_person_page(
+                &into_path,
+                Some(&target_src),
+                &content,
+                false,
+            )
+            .with_context(|| format!("writing {}", into_path.display()))?;
+        }
+        repointed = store.repoint_phone_identity(from, into)?;
         std::fs::remove_file(&from_path)
             .with_context(|| format!("removing stub {}", from_path.display()))?;
-        repointed = store.repoint_phone_identity(from, into)?;
+    }
+    type Keys = std::collections::BTreeSet<augmentagent_wiki::IdentityKey>;
+    let as_text = |keys: Keys| keys.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let keys = |src: &str| augmentagent_wiki::identity_keys(src).into_iter().collect::<Keys>();
+    // A page named after a phone number names that person's number.
+    let own = |slug: &str, src: &str| {
+        &keys(src) | &augmentagent_wiki::normalize_identity("phone", slug).into_iter().collect()
+    };
+    let mut match_evidence = Some(MatchEvidence::FrontMatter);
+    let mut matched = as_text(&own(from, &stub_src) & &own(into, &target_src));
+    if matched.is_empty() {
+        matched = as_text(&page_merge_signals(from, &stub_src) & &page_merge_signals(into, &target_src));
+        match_evidence = (!matched.is_empty()).then_some(MatchEvidence::Body);
     }
     let display_name = |src: &str, slug: &str| {
-        src.lines()
-            .find_map(|l| l.strip_prefix("# ").map(str::trim))
-            .filter(|t| !t.is_empty())
-            .unwrap_or(slug)
-            .to_string()
+        augmentagent_wiki::page_name(src).unwrap_or_else(|| slug.to_string())
     };
     let stub_identities = augmentagent_wiki::crm::identity_summary(&stub_src);
     let target_identities = augmentagent_wiki::crm::identity_summary(&target_src);
+    let (stub_title, target_title) = (display_name(&stub_src, from), display_name(&target_src, into));
     Ok(PersonMergeReport {
         from: from.to_string(),
         into: into.to_string(),
@@ -19724,14 +20539,22 @@ fn execute_person_merge(
         updated_bumped: bumped,
         moved: merged.moved,
         phone_rows_repointed: repointed,
-        stub_title: display_name(&stub_src, from),
-        target_title: display_name(&target_src, into),
+        stub_title: stub_title.clone(),
+        target_title: target_title.clone(),
         last_message: stub_updated,
         evidence: augmentagent_wiki::crm::source_lines(&stub_src),
         target_evidence: augmentagent_wiki::crm::source_lines(&target_src),
         shared_identities: shared_identities(&stub_identities, &target_identities),
         stub_identities,
         target_identities,
+        shown: MergeShown {
+            match_evidence,
+            matched,
+            stub_keys: as_text(keys(&stub_src)),
+            target_keys: as_text(keys(&target_src)),
+            titles: [stub_title, target_title],
+            left_behind: merged.left_behind,
+        },
     })
 }
 
@@ -19787,10 +20610,47 @@ struct PersonMergeReport {
     stub_identities: Vec<(String, String)>,
     target_identities: Vec<(String, String)>,
     shared_identities: Vec<(String, String)>,
+    #[serde(flatten)]
+    shown: MergeShown,
 }
 
-fn run_person_merge(cli: &Cli, store: Arc<Store>, from: &str, into: &str, apply: bool) -> Result<()> {
-    let report = execute_person_merge(cli.wiki_dir.as_deref(), &store, from, into, apply)?;
+/// #3657 — where the identity that pairs two pages was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MatchEvidence {
+    /// Both pages list it, or are named after it: the only match auto mode
+    /// acts on.
+    FrontMatter,
+    /// At least one page only mentions it, so it may be someone else's.
+    Body,
+}
+
+/// #3656 — the facts a merge card asks the owner about. The card stores them
+/// and Approve merges only if they still hold. Message counts, dates and
+/// scores are left out on purpose: they move daily and change no answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct MergeShown {
+    /// `None` when nothing pairs the pages (a merge the owner typed).
+    match_evidence: Option<MatchEvidence>,
+    matched: Vec<String>,
+    stub_keys: Vec<String>,
+    target_keys: Vec<String>,
+    /// The names on the card, stub first.
+    titles: [String; 2],
+    /// What deleting the stub would lose; a merge refuses unless empty.
+    left_behind: Vec<String>,
+}
+
+fn run_person_merge(
+    cli: &Cli,
+    store: Arc<Store>,
+    from: &str,
+    into: &str,
+    apply: bool,
+    discard: Discard<'_>,
+) -> Result<()> {
+    let report =
+        execute_person_merge_with(cli.wiki_dir.as_deref(), &store, from, into, apply, discard)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
@@ -19804,6 +20664,9 @@ const IDENTITY_MERGE_KIND: &str = "identity_merge";
 struct IdentityMergePayload {
     stub_slug: String,
     candidate_slug: String,
+    /// Absent on cards raised before #3656, which then count as outdated.
+    #[serde(default)]
+    shown: Option<MergeShown>,
 }
 
 /// #927 — decided? A card is up (`pending`), it ran (`sent`), or Skip armed the
@@ -19823,6 +20686,13 @@ const MAX_CARD_SOURCE_LINES: usize = 4;
 const MAX_CARD_IDENTITIES: usize = 3;
 const MAX_CARD_VALUE: usize = 64;
 
+/// What the merge would lose, as one line for the card. `None` when it is too
+/// long to show whole: the owner cannot approve losing what they cannot read.
+fn leftovers_for_card(left_behind: &[String]) -> Option<String> {
+    let line = left_behind.join(", ");
+    (line.chars().count() <= 8 * MAX_CARD_VALUE).then_some(line)
+}
+
 /// #927 — synthesize the card, as `(card, payload for originalBody, draft)`.
 /// `from` is the stub's display name and `body` its evidence — what the owner
 /// judges. Neither is a mailbox and `thread_id` is `None`, which is why
@@ -19834,6 +20704,7 @@ fn build_identity_merge_card(
     let payload = serde_json::to_string(&IdentityMergePayload {
         stub_slug: report.from.clone(),
         candidate_slug: report.into.clone(),
+        shown: Some(report.shown.clone()),
     })
     .expect("IdentityMergePayload serializes");
     // How much history is at stake, off the `iMessage history: N messages
@@ -19895,15 +20766,40 @@ fn build_identity_merge_card(
             "Match: both pages carry {}\n",
             identity_list(&report.shared_identities),
         ));
+    } else if !report.shown.matched.is_empty() {
+        let shown: Vec<String> =
+            report.shown.matched.iter().take(MAX_CARD_IDENTITIES).map(|k| clip(k)).collect();
+        let shown = shown.join(", ");
+        evidence.push_str(&match report.shown.match_evidence {
+            Some(MatchEvidence::Body) => format!(
+                "Match: found only in page text ({shown}), not in both pages' identities. It may \
+                 be someone else's.\n",
+            ),
+            _ => format!("Match: both pages carry {shown}\n"),
+        });
     }
     let moved = report.moved.join(", ");
     let fills = if moved.is_empty() { "(nothing new — provenance only)" } else { &moved };
-    let draft = format!(
-        "Approve folds this stub into {} — moves its identities and Source \
-         lines onto the target (fill-blanks only), deletes the stub, and \
-         repoints its phone rows.\nfills: {fills}",
+    let mut draft = format!(
+        "Approve folds this stub into {} — moves its identities, Profile rows \
+         and Source lines onto the target (fill-blanks only), deletes the stub, \
+         and repoints its phone rows.\nfills: {fills}",
         report.into,
     );
+    if !report.shown.left_behind.is_empty() {
+        let command = format!("augmentagent person merge {} {}", report.from, report.into);
+        draft = match leftovers_for_card(&report.shown.left_behind) {
+            Some(lost) => format!(
+                "{draft}\nApprove also DELETES what the merge cannot carry: {lost}. To keep any \
+                 of it, move it to {}.md first, or Skip to keep both pages.",
+                report.into,
+            ),
+            None => format!(
+                "Approve will not run this merge: deleting the stub would lose more than fits on \
+                 this card. Full list: {command}\nMerge anyway: {command} --apply --discard-rest",
+            ),
+        };
+    }
     let email = augmentagent_store::Email {
         attachments: Vec::new(),
         to: String::new(),
@@ -19943,7 +20839,11 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
     let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
     let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
     let is_stub = |p: &&augmentagent_wiki::PersonPage| p.slug.ends_with("_at_contact");
-    let signals: Vec<_> = index.pages().iter().map(page_merge_signals).collect();
+    let signals: Vec<_> = index
+        .pages()
+        .iter()
+        .map(|page| page_merge_signals(&page.slug, &std::fs::read_to_string(&page.path).unwrap_or_default()))
+        .collect();
     let mut pairs: Vec<(String, String)> = index
         .pages()
         .iter()
@@ -19964,15 +20864,14 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
 }
 
 /// Body emails, `Intro:` lines, and phone-like page slugs remain useful merge
-/// signals until a later edit moves them into front matter.
-fn page_merge_signals(page: &augmentagent_wiki::PersonPage) -> std::collections::BTreeSet<augmentagent_wiki::IdentityKey> {
-    let mut signals: std::collections::BTreeSet<_> = page.keys.iter().cloned().collect();
-    if let Some(phone) = augmentagent_wiki::normalize_identity("phone", &page.slug) {
+/// signals until a later edit moves them into front matter. They suggest a
+/// pair; only a front-matter match is merged without asking.
+fn page_merge_signals(slug: &str, body: &str) -> std::collections::BTreeSet<augmentagent_wiki::IdentityKey> {
+    let mut signals: std::collections::BTreeSet<_> =
+        augmentagent_wiki::identity_keys(body).into_iter().collect();
+    if let Some(phone) = augmentagent_wiki::normalize_identity("phone", slug) {
         signals.insert(phone);
     }
-    let Ok(body) = std::fs::read_to_string(&page.path) else {
-        return signals;
-    };
     for token in body.split(|c: char| c.is_whitespace() || "<>()[]{}.,;:!?'\"".contains(c)) {
         if let Some(email) = augmentagent_wiki::normalize_identity("email", token) {
             signals.insert(email);
@@ -20007,6 +20906,17 @@ fn person_duplicates_report(wiki_dir: &Path, json: bool) -> Result<String> {
     Ok(out)
 }
 
+/// #3180 — `person unnamed`: the slugs, then a count.
+fn person_unnamed_report(wiki_dir: &Path) -> Result<String> {
+    let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
+    let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
+    let mut slugs = index.unnamed();
+    slugs.sort_unstable();
+    let mut out: String = slugs.iter().map(|slug| format!("{slug}\n")).collect();
+    out.push_str(&format!("{} page(s) without a name\n", slugs.len()));
+    Ok(out)
+}
+
 /// #927 — a first pass over a 1,300-page wiki must not bury the channel.
 const MAX_MERGE_CARDS_PER_SCAN: usize = 5;
 
@@ -20038,7 +20948,8 @@ const MAX_AUTO_MERGE_DIGEST_LINES: usize = 25;
 /// #927 — the unattended path, run after every iMessage poll (and by `person
 /// propose-merges`): suggest, then raise a card each. One bad pair must not
 /// swallow the scan. With `auto`, eligible pairs are merged on the spot and
-/// summarised in ONE digest instead of a card each.
+/// summarised in ONE digest instead of a card each. A pair matched only by body
+/// text, or whose stub holds something the merge would lose, gets a card.
 async fn run_merge_scan(
     wiki_dir: &Path,
     store: &Store,
@@ -20047,7 +20958,14 @@ async fn run_merge_scan(
 ) -> Result<MergeScan> {
     let mut scan = MergeScan::default();
     for (stub, canonical) in high_confidence_merge_candidates(wiki_dir)? {
-        if auto && auto_merge_eligible(&canonical) {
+        let certain = || {
+            execute_person_merge(Some(wiki_dir), store, &stub, &canonical, false)
+                .is_ok_and(|r| {
+                    r.shown.match_evidence == Some(MatchEvidence::FrontMatter)
+                        && r.shown.left_behind.is_empty()
+                })
+        };
+        if auto && auto_merge_eligible(&canonical) && certain() {
             match auto_apply_identity_merge(wiki_dir, store, &stub, &canonical) {
                 Ok(Some(r)) => scan.merged.push(format!("{} → {}", r.stub_title, r.target_title)),
                 Ok(None) => {}
@@ -20488,7 +21406,7 @@ async fn imessage_poll_loop(
             // Inbound trust D14: each entry gated for the wiki by its own verdict.
             .filter_map(|d| augmentagent_channel_imessage::gated_delta(&store, d))
         {
-            augmentagent_channel_core::ingest::spawn_ingest(
+            augmentagent_channel_core::ingest::spawn_ingest_from(
                 Arc::clone(&reasoner),
                 root.clone(),
                 schema.clone(),
@@ -20497,6 +21415,10 @@ async fn imessage_poll_loop(
                 Some("imessage history sync".to_string()),
                 None,
                 augmentagent_channel_core::ingest::IngestTrigger::ImessageHistory,
+                augmentagent_channel_core::ingest::IngestOrigin {
+                    sources: augmentagent_channel_imessage::delta_message_ids(&delta),
+                    ..Default::default()
+                },
             );
         }
     }
@@ -20664,6 +21586,7 @@ async fn run_backfill_signatures(
     // page for such senders; existing pages are still updated so we don't
     // silently lose data the human may have curated.
     let mut skipped_non_human = 0usize;
+    let mut rejected = 0usize;
     // De-dupe per sender within a run (latest sig wins; merge is fill-blanks
     // so order is immaterial, but skip redundant LLM calls).
     let mut seen_senders: std::collections::BTreeSet<String> =
@@ -20717,16 +21640,27 @@ async fn run_backfill_signatures(
             noop += 1;
             continue;
         }
+        if apply {
+            let saved = augmentagent_wiki::person_save::save_person_page(
+                &path,
+                existing.as_deref(),
+                &merged.content,
+                merged.unnamed,
+            );
+            match saved {
+                Ok(()) => {}
+                Err(e) if e.is_page_specific() => {
+                    warn!(page = ?path.file_stem(), problem = %e, "signature backfill: page skipped");
+                    rejected += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         if merged.created {
             created += 1;
         } else {
             updated += 1;
-        }
-        if apply {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, &merged.content)?;
         }
     }
 
@@ -20736,6 +21670,7 @@ async fn run_backfill_signatures(
         "created": created,
         "updated": updated,
         "noop": noop,
+        "rejected": rejected,
         "skipped_non_human": skipped_non_human,
         "deferred_low_confidence": digest_lines.len(),
         "applied": apply,
@@ -23452,12 +24387,13 @@ async fn run_calendar_poll_once(
     dry_run: bool,
 ) -> Result<()> {
     use augmentagent_channel_calendar::{
-        CalendarChannel, CalendarChannelConfig, ComposioCalendarClient,
+        finish_poll, CalendarChannel, CalendarChannelConfig, ComposioCalendarClient,
     };
 
-    let api_key =
-        std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let gcal = Arc::new(ComposioCalendarClient::new(api_key));
+    // Only accounts on Composio need the key; without it they fail alone.
+    let gcal = Arc::new(ComposioCalendarClient::with_optional_key(
+        std::env::var("COMPOSIO_API_KEY").ok(),
+    ));
     let rsvp_api = Arc::clone(&gcal);
     let rsvp_store = Arc::clone(&store);
     let reasoner = build_reasoner();
@@ -23486,12 +24422,19 @@ async fn run_calendar_poll_once(
         }
     };
 
+    // #1649 — opt-in phone texts before a meeting starts.
+    let meeting_text_lead_min = augmentagent_channel_calendar::meeting_texts::lead_minutes(
+        std::env::var("AUGMENTAGENT_ALERT_MEETINGS").ok().as_deref(),
+        std::env::var("AUGMENTAGENT_CALENDAR_INTERVAL_MIN").ok().as_deref(),
+    );
+
     let config = CalendarChannelConfig {
         dry_run,
         wiki_root: wiki_dir,
         wiki_schema_path,
         alert_lead_min,
         agenda_local_hour,
+        meeting_text_lead_min,
         ..Default::default()
     };
     let mut channel = CalendarChannel::new(store, gcal, reasoner, config);
@@ -23510,8 +24453,15 @@ async fn run_calendar_poll_once(
         Ok(report) => println!("{report:#?}"),
         Err(e) => warn!("calendar auto-accept pass failed: {e:#}"),
     }
-    ingest?;
-    Ok(())
+    // The events are already marked processed, so the process must outlive
+    // their person-page ingests (#3651, as `transcripts sync` does, #922).
+    finish_poll(
+        ingest,
+        &augmentagent_channel_core::ingest::IngestPool::global(),
+        std::time::Duration::from_secs(15 * 60),
+        dry_run,
+    )
+    .await
 }
 
 /// #396/#397 — calendar alerts. #1295: routed to Discord (the shared
@@ -23571,9 +24521,8 @@ async fn run_calendar_list_events(
     };
     use chrono::{DateTime, Local, Utc};
 
-    let api_key =
-        std::env::var("COMPOSIO_API_KEY").context("COMPOSIO_API_KEY env var required")?;
-    let client = ComposioCalendarClient::new(api_key);
+    let client =
+        ComposioCalendarClient::with_optional_key(std::env::var("COMPOSIO_API_KEY").ok());
 
     let now = Utc::now();
     let parse = |label: &str, s: &str| -> Result<DateTime<Utc>> {
@@ -23660,6 +24609,10 @@ async fn run_calendar_list_events(
         }
     }
 
+    let failed = per_account.iter().filter(|a| a.result.is_err()).count();
+    // Printed first: the accounts that worked are still the answer.
+    let finish = || augmentagent_channel_calendar::require_all_accounts(failed, per_account.len());
+
     // The owner's response, unless they organize it (organizers don't RSVP).
     let my_response = |p: &MeetingPayload| -> Option<String> {
         let me = p.attendees.iter().find(|a| a.is_self)?;
@@ -23735,7 +24688,7 @@ async fn run_calendar_list_events(
                 "accounts": accounts_json,
             }))?
         );
-        return Ok(());
+        return finish();
     }
 
     println!("now: {}", Local::now().format("%A %Y-%m-%d %H:%M %Z"));
@@ -23792,7 +24745,7 @@ async fn run_calendar_list_events(
             Err(msg) => println!("\naccount {}: ERROR — {}", a.email, msg),
         }
     }
-    Ok(())
+    finish()
 }
 
 /// #398 — propose a calendar event. Prints a preview, or with `--post true`
@@ -24401,7 +25354,7 @@ async fn run_proactive_scan_once(
     let runner = ProactiveRunner::new(store, broker, wiki_root, default_scans())
         .with_suppression(suppression)
         .with_opt_in_required(!force);
-    // dry_run=true ⇒ persist+dedup but never post a card.
+    // A dry run writes nothing and posts nothing.
     let report = runner.run_once(!dry_run).await;
     println!(
         "proactive scan: emitted={} persisted={} dispatched={} suppressed={} (dry_run={})",
@@ -24458,17 +25411,20 @@ fn run_proactive_snooze(store: Arc<Store>, id: String, days: u32) -> Result<()> 
     if store.snooze_signal(&id, now_ms(), days).context("snooze")? {
         println!("signal {id} snoozed {days}d");
     } else {
-        println!("no signal with id {id}");
+        println!("no signal with id {id}; nothing changed");
     }
     Ok(())
 }
 
 fn run_proactive_dismiss(store: Arc<Store>, id: String) -> Result<()> {
     use augmentagent_proactive::store_ext::ProactiveStore;
+    let signal = store.get_signal(&id).context("dismiss")?;
     if store.dismiss_signal(&id).context("dismiss")? {
+        let person = signal.and_then(|s| s.signal.person_slug);
         println!("signal {id} dismissed");
+        println!("{}", augmentagent_proactive::store_ext::dismissed_note(person.as_deref()));
     } else {
-        println!("no signal with id {id}");
+        println!("no signal with id {id}; nothing changed");
     }
     Ok(())
 }
@@ -24545,11 +25501,13 @@ fn build_voice_listener(
 /// Resolve the wiki maintenance schema text the same way the gcal/email
 /// channels do: explicit `--wiki-schema`, else `<repo>/schema/wiki-skill.md`.
 fn resolve_wiki_schema(cli: &Cli) -> Option<String> {
-    let path = cli
-        .wiki_schema
+    std::fs::read_to_string(wiki_schema_path(cli)).ok()
+}
+
+fn wiki_schema_path(cli: &Cli) -> PathBuf {
+    cli.wiki_schema
         .clone()
-        .or_else(|| Some(PathBuf::from("schema/wiki-skill.md")))?;
-    std::fs::read_to_string(path).ok()
+        .unwrap_or_else(|| PathBuf::from("schema/wiki-skill.md"))
 }
 
 async fn run_voice_poll_once(
@@ -26361,6 +27319,21 @@ mod person_duplicates_tests {
     use super::*;
 
     #[test]
+    fn person_unnamed_lists_pages_without_a_name() {
+        let wiki = tempfile::tempdir().unwrap();
+        let people = wiki.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        for (slug, name) in [("b", ""), ("a", ""), ("named", "name: Pat Doe\n")] {
+            let page = format!("---\nkind: person\n{name}---\n# Pat\n");
+            std::fs::write(people.join(format!("{slug}.md")), page).unwrap();
+        }
+        assert_eq!(
+            person_unnamed_report(wiki.path()).unwrap(),
+            "a\nb\n2 page(s) without a name\n"
+        );
+    }
+
+    #[test]
     fn report_lists_strong_and_suggested_groups_and_writes_nothing() {
         let wiki = tempfile::TempDir::new().unwrap();
         let people = wiki.path().join("people");
@@ -26647,6 +27620,367 @@ mod identity_merge_tests {
         assert!(!auto_merge_eligible("1-555-555-0100"));
     }
 
+    fn page_path(wiki: &Path, slug: &str) -> PathBuf {
+        wiki.join("people").join(format!("{slug}.md"))
+    }
+
+    /// Insert `line` at the end of a page's front matter.
+    fn add_front(wiki: &Path, slug: &str, line: &str) {
+        let page = std::fs::read_to_string(page_path(wiki, slug)).unwrap();
+        let page = page.replacen("\n---\n", &format!("\n{line}\n---\n"), 1);
+        std::fs::write(page_path(wiki, slug), page).unwrap();
+    }
+
+    /// Whichever way a merge is started, the owner's no-contact flag outlives
+    /// the stub it was set on.
+    #[tokio::test]
+    async fn do_not_contact_survives_the_cli_card_and_auto_merge() {
+        use clap::Parser;
+        for path in ["cli", "card", "auto"] {
+            let (store, _t, wiki) = seeded_env();
+            add_front(&wiki, STUB, "do_not_contact: true");
+            let (mut text, ..) = build_identity_merge_card(&dry_run(&store, &wiki));
+            (text.from, text.platform) = (PHONE.into(), "imessage".into());
+            let discord = RecordingBroker::default();
+            let store = Arc::new(store);
+            match path {
+                "cli" => {
+                    let dir = wiki.to_str().unwrap();
+                    let args =
+                        ["augmentagent", "--wiki-dir", dir, "person", "merge", STUB, TARGET, "--apply"];
+                    let cli = Cli::try_parse_from(args).unwrap();
+                    run_person_merge(&cli, Arc::clone(&store), STUB, TARGET, true, Discard::Nothing)
+                        .unwrap();
+                }
+                "card" => {
+                    run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+                    let (id, card) = discord.posts.lock().unwrap().remove(0);
+                    assert!(card.contains("do_not_contact"), "the card says the flag moves: {card}");
+                    let row = store.get_action_with_email(&id).unwrap().unwrap();
+                    let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+                    assert!(matches!(out, ApprovalActionOutcome::Approved));
+                }
+                _ => {
+                    let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+                    assert_eq!(scan.merged.len(), 1);
+                }
+            }
+            assert!(!page_path(&wiki, STUB).exists(), "{path}: the merge ran");
+            let refused = do_not_contact_refusal(Some(&wiki), &text);
+            assert!(refused.is_some_and(|m| m.contains(TARGET)), "{path}: the flag was lost");
+        }
+    }
+
+    /// A stub holding more than the merge carries: the CLI refuses, auto mode
+    /// asks instead of merging, and only an Approve on a card that named what
+    /// is lost goes through.
+    #[tokio::test]
+    async fn merge_with_uncarried_notes_changes_nothing() {
+        let (store, _t, wiki) = seeded_env();
+        store
+            .upsert_phone_identity(&PhoneIdentity {
+                phone: PHONE.into(),
+                person_slug: STUB.into(),
+                display_name: None,
+                source: "carddav".into(),
+            })
+            .unwrap();
+        add_front(&wiki, STUB, "tags_user: [romantic]");
+        let mut page = std::fs::read_to_string(page_path(&wiki, STUB)).unwrap();
+        page.push_str("\n## Commitments\n\n- owes the deposit back\n");
+        std::fs::write(page_path(&wiki, STUB), page).unwrap();
+        let read = || {
+            [STUB, TARGET].map(|slug| std::fs::read_to_string(page_path(&wiki, slug)).unwrap())
+        };
+        let before = read();
+        let untouched = || {
+            assert_eq!(read(), before);
+            assert_eq!(store.lookup_person_by_phone(PHONE).unwrap().unwrap().person_slug, STUB);
+        };
+
+        assert_eq!(
+            dry_run(&store, &wiki).shown.left_behind,
+            ["tags_user", "body text under `## Commitments`"]
+        );
+        let err = execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap_err().to_string();
+        assert!(err.contains("tags_user, body text under `## Commitments`"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        untouched();
+
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (1, 0), "auto mode asks");
+        assert!(discord.digests.lock().unwrap().is_empty());
+        let (id, card) = discord.posts.lock().unwrap().remove(0);
+        assert!(card.contains("Approve also DELETES"), "{card}");
+        assert!(card.contains("tags_user, body text under `## Commitments`"), "{card}");
+        assert!(!card.contains("romantic") && !card.contains("deposit"), "names only: {card}");
+        untouched();
+        let again = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((again.raised, again.merged.len()), (0, 0), "one card, not one per poll");
+
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+        assert!(matches!(out, ApprovalActionOutcome::Approved), "{out:?}");
+        assert!(!page_path(&wiki, STUB).exists());
+        assert_eq!(store.lookup_person_by_phone(PHONE).unwrap().unwrap().person_slug, TARGET);
+    }
+
+    /// #3656 — `--discard-rest` merges and loses the rest, but never the
+    /// no-contact flag, and never a stub nobody can read.
+    #[test]
+    fn discard_rest_merges_a_stub_with_leftovers() {
+        let merge = |store: &Store, wiki: &Path| {
+            execute_person_merge_with(Some(wiki), store, STUB, TARGET, true, Discard::Everything)
+        };
+        let (store, _t, wiki) = seeded_env();
+        add_front(&wiki, STUB, "do_not_contact: true\naliases: [Pat]");
+        let report = merge(&store, &wiki).unwrap();
+        assert_eq!(report.shown.left_behind, ["aliases"], "the report says what was lost");
+        assert!(!page_path(&wiki, STUB).exists());
+        let target = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        assert!(target.contains("do_not_contact: true"), "{target}");
+
+        let (store, _t, wiki) = seeded_env();
+        add_front(&wiki, STUB, "do_not_contact: true\n- id: x");
+        let before = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        let err = merge(&store, &wiki).unwrap_err().to_string();
+        assert!(err.contains("does not parse") && err.contains("Nothing was changed"), "{err}");
+        assert!(page_path(&wiki, STUB).exists());
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), before);
+    }
+
+    /// #3656 — a list that does not fit on the card cannot be approved there.
+    #[tokio::test]
+    async fn a_list_too_long_for_the_card_names_the_command_and_stays_pending() {
+        let (store, _t, wiki) = seeded_env();
+        let mut page = std::fs::read_to_string(page_path(&wiki, STUB)).unwrap();
+        for i in 0..40 {
+            page.push_str(&format!("\n## Section number {i}\n\nnote\n"));
+        }
+        std::fs::write(page_path(&wiki, STUB), &page).unwrap();
+        let discord = RecordingBroker::default();
+        run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+        let (id, card) = discord.posts.lock().unwrap().remove(0);
+        assert!(card.contains("--discard-rest") && card.contains("more than fits"), "{card}");
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+        assert!(
+            matches!(&out, ApprovalActionOutcome::Failed { message } if message.contains("--discard-rest")),
+            "{out:?}"
+        );
+        assert_eq!(status_of(&store, &id), "pending");
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, STUB)).unwrap(), page);
+    }
+
+    /// Leftovers cards share the scan's card limit; they are not extra.
+    #[tokio::test]
+    async fn auto_merge_with_leftovers_raises_a_card() {
+        let (store, _t, wiki) = seeded_env();
+        std::fs::remove_file(page_path(&wiki, STUB)).unwrap();
+        std::fs::remove_file(page_path(&wiki, TARGET)).unwrap();
+        for i in 0..MAX_MERGE_CARDS_PER_SCAN + 2 {
+            let ids = format!("identities:\n  phone: [\"+1555000010{i}\"]\n---\n\n# P{i}\n");
+            let write = |slug: String, front: &str| {
+                std::fs::write(page_path(&wiki, &slug), format!("---\nkind: person\n{front}{ids}")).unwrap();
+            };
+            write(format!("p{i}_at_contact"), "aliases: [Pat]\n");
+            write(format!("person-{i}"), "");
+        }
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (MAX_MERGE_CARDS_PER_SCAN, 0));
+        assert_eq!(discord.posts.lock().unwrap().len(), MAX_MERGE_CARDS_PER_SCAN);
+        let next = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!(next.raised, 2, "pending cards are left alone, the rest get theirs");
+    }
+
+    /// Approve answers the card the owner read. If the stub now holds other
+    /// leftovers, another identity or no longer matches, that card is retired
+    /// unmerged and the next scan asks again. Jobs that only refresh counts,
+    /// dates and scores must not retire it.
+    #[tokio::test]
+    async fn approve_refuses_when_the_stub_changed_after_the_card() {
+        type Edit = fn(String) -> String;
+        let edits: [(&str, Edit, bool); 6] = [
+            ("notes added", |p| format!("{p}\n## Notes\n\nMoved.\n"), true),
+            ("identity added", |p| p.replacen("  phone:", "  email: [l@example.com]\n  phone:", 1), true),
+            ("number corrected", |p| p.replace(PHONE, "+15550000009"), true),
+            ("card from before this check", |p| p, true),
+            ("another message", |p| format!("{p}- iMessage history: 413 messages through 2026-08-27 (SMS)\n"), false),
+            ("nightly score", |p| p.replacen("\n---\n", "\nstrength:\n  score: 9\n---\n", 1), false),
+        ];
+        for (what, edit, outdated) in edits {
+            let (store, _t, wiki) = seeded_env();
+            let discord = RecordingBroker::default();
+            run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+            let (id, _) = discord.posts.lock().unwrap().remove(0);
+            let stub = edit(std::fs::read_to_string(page_path(&wiki, STUB)).unwrap());
+            std::fs::write(page_path(&wiki, STUB), &stub).unwrap();
+            let target = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+            let mut row = store.get_action_with_email(&id).unwrap().unwrap();
+            if what.starts_with("card from before") {
+                row.action.original_body =
+                    Some(format!(r#"{{"stub_slug":"{STUB}","candidate_slug":"{TARGET}"}}"#));
+            }
+            let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+            if !outdated {
+                assert!(matches!(out, ApprovalActionOutcome::Approved), "{what}");
+                continue;
+            }
+            assert!(
+                matches!(&out, ApprovalActionOutcome::AlreadyResolved { status, detail: Some(d) }
+                    if status == "superseded" && d.contains("changed")),
+                "{what}: {out:?}"
+            );
+            assert_eq!(status_of(&store, &id), "superseded", "{what}");
+            assert_eq!(std::fs::read_to_string(page_path(&wiki, STUB)).unwrap(), stub, "{what}");
+            assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target, "{what}");
+            if what != "number corrected" {
+                let again = run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+                assert_eq!(again.raised, 1, "{what}: the next scan asks again");
+            }
+        }
+    }
+
+    /// The card names the target and lists its identities, so a target that
+    /// has become someone else since then is not the one the owner approved.
+    #[tokio::test]
+    async fn approve_refuses_when_the_target_changed_after_the_card() {
+        for (what, front, outdated) in [
+            ("renamed", "name: Karen Other", true),
+            ("nightly score", "strength:\n  score: 9", false),
+        ] {
+            let (store, _t, wiki) = seeded_env();
+            let discord = RecordingBroker::default();
+            run_merge_scan(&wiki, &store, &discord, false).await.unwrap();
+            let (id, _) = discord.posts.lock().unwrap().remove(0);
+            add_front(&wiki, TARGET, front);
+            let row = store.get_action_with_email(&id).unwrap().unwrap();
+            let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+            assert_eq!(matches!(out, ApprovalActionOutcome::Approved), !outdated, "{what}: {out:?}");
+            assert_eq!(page_path(&wiki, STUB).exists(), outdated, "{what}");
+            assert_eq!(status_of(&store, &id), if outdated { "superseded" } else { "sent" }, "{what}");
+        }
+        let (store, _t, wiki) = seeded_env();
+        let before = dry_run(&store, &wiki).shown;
+        let page = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        let page = page.replacen("identities:\n", "identities:\n  email: [other@example.com]\n", 1);
+        std::fs::write(page_path(&wiki, TARGET), page).unwrap();
+        assert_ne!(before, dry_run(&store, &wiki).shown, "another identity on the target");
+    }
+
+    /// A page named after a phone number names that person's number, so it
+    /// counts like front matter. A stub's own `name:` is what the card shows.
+    #[test]
+    fn a_phone_number_slug_counts_as_front_matter_evidence() {
+        let (store, _t, wiki) = seeded_env();
+        std::fs::write(page_path(&wiki, "15550000001"), "---\nkind: person\n---\n\n# Old page\n").unwrap();
+        let renamed = std::fs::read_to_string(page_path(&wiki, STUB))
+            .unwrap()
+            .replace("name: \"Landlord Philly\"", "name: Pat Landlord");
+        std::fs::write(page_path(&wiki, STUB), renamed).unwrap();
+        let report = execute_person_merge(Some(&wiki), &store, STUB, "15550000001", false).unwrap();
+        let (email, payload, _) = build_identity_merge_card(&report);
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["shown"]["match_evidence"], "front_matter");
+        assert!(email.body.contains(&format!("Match: both pages carry phone:{PHONE}")), "{}", email.body);
+        assert!(email.subject.contains("Pat Landlord"), "{}", email.subject);
+    }
+
+    /// The stub as it looks weeks later: contact-card fields, then the nightly
+    /// strength and tag jobs. If this stopped merging the feature would be dead.
+    #[tokio::test]
+    async fn an_ordinary_stub_the_nightly_jobs_touched_still_auto_merges() {
+        use augmentagent_channel_contacts::source::contact_patch;
+        use augmentagent_channel_contacts::vcard::VCard;
+        use augmentagent_wiki::{crm_contacts::Strength, merge_person_page, strength, tags};
+        let (store, _t, wiki) = seeded_env();
+        let card = VCard {
+            full_name: "Landlord Philly".into(),
+            organization: Some("Centra".into()),
+            address: Some("1 Main St, Anytown".into()),
+            ..Default::default()
+        };
+        let page = std::fs::read_to_string(page_path(&wiki, STUB)).unwrap();
+        let page =
+            merge_person_page(Some(&page), &contact_patch(&card, &[PHONE.into()], "2026-08-27")).content;
+        let score = Strength { score: 12.0, computed: Some("2026-08-28".into()), ..Default::default() };
+        let page = strength::apply(&page, &score).unwrap();
+        let found = tags::TagFinding { tag: "romantic".into(), evidence: vec!["m-1".into()] };
+        let page = tags::apply_findings(&page, &[found], "2026-08-28").unwrap();
+        std::fs::write(page_path(&wiki, STUB), &page).unwrap();
+        let (card, ..) = build_identity_merge_card(&dry_run(&store, &wiki));
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (0, 1), "{page}");
+        let merged = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        assert_eq!(augmentagent_wiki::PageTags::from_page(&merged).tags, ["romantic"]);
+        let said = format!("{}{}{:?}", card.subject, card.body, discord.digests.lock().unwrap());
+        assert!(!said.contains("romantic"), "tags are private: {said}");
+        assert!(merged.contains("- **Company:** Centra"), "{merged}");
+        assert!(merged.contains("address: 1 Main St, Anytown"), "{merged}");
+    }
+
+    /// A number in a page's prose may be someone else's (an assistant's, a
+    /// sibling's), so auto mode asks, and the card says where the match is.
+    #[tokio::test]
+    async fn body_only_match_is_not_auto_merged() {
+        let (store, _t, wiki) = seeded_env();
+        let target = format!("---\nkind: person\n---\n\n# Centra Associates\n\nAssistant: {PHONE}\n");
+        std::fs::write(page_path(&wiki, TARGET), &target).unwrap();
+        let discord = RecordingBroker::default();
+        let scan = run_merge_scan(&wiki, &store, &discord, true).await.unwrap();
+        assert_eq!((scan.raised, scan.merged.len()), (1, 0));
+        assert!(page_path(&wiki, STUB).exists());
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target);
+        let (id, card) = discord.posts.lock().unwrap().remove(0);
+        assert!(card.contains(&format!("Match: found only in page text (phone:{PHONE})")), "{card}");
+        assert!(!card.contains("both pages carry"), "{card}");
+        let stored = |id: &str| -> serde_json::Value {
+            let row = store.get_action_with_email(id).unwrap().unwrap();
+            serde_json::from_str(row.action.original_body.as_deref().unwrap()).unwrap()
+        };
+        assert_eq!(stored(&id)["shown"]["match_evidence"], "body");
+        // The owner can still say yes.
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        let out = ReplyApprover::approve_identity_merge(&store, Some(&wiki), &id, row);
+        assert!(matches!(out, ApprovalActionOutcome::Approved));
+        // A front-matter match, by contrast, never claims to be body text.
+        let (store, _t, wiki) = seeded_env();
+        let report = dry_run(&store, &wiki);
+        assert_eq!(report.shown.match_evidence, Some(MatchEvidence::FrontMatter));
+        assert_eq!(report.shown.matched, [format!("phone:{PHONE}")]);
+    }
+
+    /// The stub is deleted last, after the target is safely replaced: a merge
+    /// that dies part-way leaves the stub, and a re-run finishes the job.
+    #[test]
+    fn a_merge_that_dies_part_way_keeps_the_stub_and_the_flag() {
+        let (store, tmp, wiki) = seeded_env();
+        add_front(&wiki, STUB, "do_not_contact: true");
+        let before = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        // A second link to the old target sees any in-place (torn) write.
+        let old = tmp.path().join("old-target");
+        std::fs::hard_link(page_path(&wiki, TARGET), &old).unwrap();
+        let rename = |from: &str, to: &str| {
+            store
+                .with_conn(|c| c.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}")))
+                .unwrap();
+        };
+        rename("identity_phone", "identity_phone_gone");
+        execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap_err();
+        assert!(page_path(&wiki, STUB).exists(), "deleted before the merge finished");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), before, "target written in place");
+        let target = std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap();
+        assert!(target.contains("do_not_contact: true"), "{target}");
+        rename("identity_phone_gone", "identity_phone");
+        execute_person_merge(Some(&wiki), &store, STUB, TARGET, true).unwrap();
+        assert!(!page_path(&wiki, STUB).exists());
+        assert_eq!(std::fs::read_to_string(page_path(&wiki, TARGET)).unwrap(), target, "idempotent");
+        assert_eq!(std::fs::read_dir(wiki.join("people")).unwrap().count(), 1, "no temp file left");
+    }
+
     /// #968 — Discord hands `email.body` half of the embed's ~3.8K description,
     /// so a canonical page must not push the target section, or the Match line
     /// that closes the body, off the card — whether it is long because it
@@ -26657,8 +27991,8 @@ mod identity_merge_tests {
         let (store, _t, wiki) = seeded_env();
         let target = wiki.join("people").join(format!("{TARGET}.md"));
         let mut page = std::fs::read_to_string(&target).unwrap().replace(
-            "# Centra Associates",
-            &format!("# Centra Associates {}", "of Fishtown ".repeat(80)),
+            "Centra Associates",
+            &format!("Centra Associates {}", "of Fishtown ".repeat(80)),
         );
         page = page.replace(
             "  phone:",
@@ -26909,6 +28243,35 @@ async fn an_error_during_the_stop_does_not_cut_the_drain_short() {
     assert!(unwound.load(Ordering::SeqCst));
 }
 
+/// A deploy's order: the runners drain while the owner is still served, the owner's running
+/// request finishes, and only then do the dashboard socket and the phone stop.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_stop_finishes_the_owners_request_before_it_stops_serving() {
+    use augmentagent_approval_discord::owner_work::OwnerWork;
+    let work = Arc::new(OwnerWork::new());
+    let (shutdown, web_stop) = (CancellationToken::new(), CancellationToken::new());
+    let ws = web_stop.clone();
+    let web = tokio::spawn(async move { ws.cancelled().await; Ok(()) });
+    let request = work.admit().unwrap();
+    shutdown.cancel();
+    let start = tokio::time::Instant::now();
+    let stop = tokio::spawn({
+        let (work, web_stop) = (work.clone(), web_stop.clone());
+        async move {
+            let finish = async { work.close_when_idle(|| false, CLOSE_SOFT, CLOSE_HARD).await; };
+            drain_then_stop_serving(Vec::<Tracked>::new(), shutdown, DRAIN_BUDGET, finish, Some((web, web_stop)), None).await
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(!web_stop.is_cancelled() && !stop.is_finished(), "still serving while a request runs");
+    assert!(work.admit().is_some(), "and still taking new ones");
+    drop(request);
+    stop.await.unwrap().unwrap();
+    assert!(web_stop.is_cancelled() && work.admit().is_none());
+    assert!(start.elapsed() < Duration::from_secs(125));
+}
+
 /// Twilio gives a webhook 15s. Stopping the phone listener at SIGTERM left calls queued in the
 /// systemd socket for the whole drain (~20s), so a call that arrived mid-deploy failed. The phone
 /// transport must keep answering until the other runners have drained, then stop last; a runner
@@ -26931,7 +28294,7 @@ async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
     };
     let stop = tokio::time::Instant::now();
     shutdown.cancel();
-    drain_then_stop_phone(vec![slow_runner], shutdown.clone(), DRAIN_BUDGET, Some((phone, phone_stop)))
+    drain_then_stop_serving(vec![slow_runner], shutdown.clone(), DRAIN_BUDGET, async {}, None, Some((phone, phone_stop)))
         .await
         .unwrap();
     let phone_stopped = watcher.await.unwrap();
@@ -26944,8 +28307,8 @@ async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
     let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
     shutdown.cancel();
     let stop = tokio::time::Instant::now();
-    drain_then_stop_phone(vec![tokio::spawn(async { std::future::pending().await })],
-        shutdown.clone(), DRAIN_BUDGET, Some((phone, phone_stop.clone()))).await.unwrap();
+    drain_then_stop_serving(vec![tokio::spawn(async { std::future::pending().await })],
+        shutdown.clone(), DRAIN_BUDGET, async {}, None, Some((phone, phone_stop.clone()))).await.unwrap();
     assert!(phone_stop.is_cancelled() && stop.elapsed() >= DRAIN_BUDGET);
 
     // A failing runner still surfaces its error, and the phone is still stopped.
@@ -26953,7 +28316,7 @@ async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
     let ps = phone_stop.clone();
     let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
     let failed = vec![tokio::spawn(async { Err(anyhow::anyhow!("synthetic runner failure")) })];
-    assert!(drain_then_stop_phone(failed, CancellationToken::new(), DRAIN_BUDGET, Some((phone, phone_stop.clone())))
+    assert!(drain_then_stop_serving(failed, CancellationToken::new(), DRAIN_BUDGET, async {}, None, Some((phone, phone_stop.clone())))
         .await
         .is_err());
     assert!(phone_stop.is_cancelled());
@@ -26961,7 +28324,7 @@ async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
     // A phone transport that will not stop cannot hold the exit open past its own budget.
     let stop = tokio::time::Instant::now();
     let wedged_phone = tokio::spawn(async { std::future::pending().await });
-    drain_then_stop_phone(Vec::<Tracked>::new(), CancellationToken::new(), DRAIN_BUDGET,
+    drain_then_stop_serving(Vec::<Tracked>::new(), CancellationToken::new(), DRAIN_BUDGET, async {}, None,
         Some((wedged_phone, CancellationToken::new()))).await.unwrap();
     assert!(stop.elapsed() <= PHONE_STOP_BUDGET + Duration::from_secs(1));
     assert!(DRAIN_BUDGET + PHONE_STOP_BUDGET < Duration::from_secs(90),
@@ -27110,6 +28473,9 @@ pub(crate) mod test_support {
         }
     }
 }
+
+#[cfg(test)]
+mod whatsapp_cli_tests;
 
 #[cfg(test)]
 mod whatsapp_approval_tests;

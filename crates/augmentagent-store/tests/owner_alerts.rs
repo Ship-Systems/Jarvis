@@ -203,6 +203,35 @@ fn sender_health_expires_and_failure_notices_are_rate_limited() {
         .unwrap());
 }
 
+/// #2417: the check-in shares a busy database with the rest of Jarvis, so one
+/// slow call must not read as a dead sender while texts are still going out.
+#[test]
+fn a_recent_send_counts_as_a_live_sender_but_silence_and_errors_do_not() {
+    use augmentagent_store::owner_alerts::OWNER_TEXT_TIMEOUT_MS as TIMEOUT;
+    assert_eq!(TIMEOUT, 300_000);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.db")).unwrap();
+    store.record_owner_text_heartbeat(1_000, None).unwrap();
+    assert!(store.owner_text_health(1_000 + 60_000 + 120_000, TIMEOUT).unwrap().healthy, "one missed check-in");
+    store
+        .enqueue_imessage_outbox(&augmentagent_store::NewImessageOutboxItem {
+            action_id: "fixture", target: "+15555550100",
+            target_kind: augmentagent_store::ImessageTargetKind::Handle, service: "iMessage", body: "hello",
+        })
+        .unwrap();
+    let row = store.claim_imessage_outbox().unwrap().unwrap().id;
+    store.complete_imessage_outbox(row, &augmentagent_store::ImessageSendOutcome::Sent { message_guid: None }).unwrap();
+    let sent = store.owner_text_health(0, TIMEOUT).unwrap().last_success_at_ms.unwrap();
+    let health = store.owner_text_health(sent + TIMEOUT - 1, TIMEOUT).unwrap();
+    assert!(health.healthy, "{}", health.detail);
+    let health = store.owner_text_health(sent + TIMEOUT, TIMEOUT).unwrap();
+    assert!(!health.healthy, "no check-in and no send");
+    assert!(health.detail.contains("five minutes"), "{}", health.detail);
+    // A sender that reports its own failure is not excused by an older send.
+    store.record_owner_text_heartbeat(sent + 1, Some("Full Disk Access missing")).unwrap();
+    assert!(!store.owner_text_health(sent + 2, TIMEOUT).unwrap().healthy);
+}
+
 #[test]
 fn concurrent_schedulers_enqueue_and_claim_only_one_owner_text() {
     let dir = tempfile::tempdir().unwrap();
