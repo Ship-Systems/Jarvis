@@ -14,7 +14,7 @@
 //! from the very constants the generators render, so the guard cannot drift
 //! away from the text it guards against.
 
-use augmentagent_wiki::reader::{DRAFT_HINT_PREAMBLE, DRAFT_HINT_PREFER_WIKI};
+use augmentagent_wiki::reader::{DRAFT_HINT_PREAMBLE, DRAFT_HINT_PREFER_WIKI, MEETING_HINT_SUFFIX};
 
 use crate::prompt::{NOTES_HINT_PREFIX, NOTES_HINT_SUFFIX};
 
@@ -27,6 +27,7 @@ const LINE_MARKERS: &[(&str, &str)] = &[
     ("notes_hint_suffix", NOTES_HINT_SUFFIX),
     ("wiki_hint_preamble", DRAFT_HINT_PREAMBLE),
     ("wiki_hint_prefer_wiki", DRAFT_HINT_PREFER_WIKI),
+    ("meeting_hint", MEETING_HINT_SUFFIX),
 ];
 
 /// `(name, tag)` pairs whose echo costs everything from the opening tag's
@@ -289,6 +290,16 @@ mod tests {
         let out = scrub_internal_context(body);
         assert_eq!(out.body, "Thanks for the nudge — Thursday at 2 works on my end.\n\n");
         assert!(!out.is_empty());
+    }
+
+    /// #921 — a meeting's file name carries its title.
+    #[test]
+    fn an_echoed_meeting_hint_is_dropped() {
+        let out = scrub_internal_context(&format!(
+            "See you Friday.\n- meetings/2026-12-01-budget-cuts.md {MEETING_HINT_SUFFIX}\n"
+        ));
+        assert_eq!(out.body, "See you Friday.\n");
+        assert_eq!(out.markers, ["meeting_hint"]);
     }
 
     #[test]

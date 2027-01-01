@@ -87,7 +87,14 @@ Sections (create only the ones you have content for):
 - `## Relationship` — one-line summary of the user's relationship with this person
 - `## Recent threads` — bulleted list of thread IDs + one-line summaries, newest first, cap at 10
 - `## Commitments` — things the user has promised this person, or this person has promised the user (cite messageId for each)
-- `## Tone` — observed communication style (formal/casual, short/long, etc.) — informs future drafts
+- `## Tone` — how this person writes, specific enough to tell them from anyone else. "Professional, concise" fits half the inbox; leave it out. Look for:
+  - greeting and sign-off ("hey" and no sign-off; "Hi <name>," and "Best,")
+  - length and shape (one-liners, long paragraphs, lists)
+  - whether they mostly ask or mostly tell, and who starts the threads
+  - casing, punctuation, emoji, and phrases they repeat
+  - how directly they disagree or say no
+
+  Record a habit only once two of their own messages show it, and cite both: `- Opens with "hey", never signs off (m: <id>, m: <id>)`. Their quoted or forwarded text is not theirs. Do not guess at personality or mood, and do not record how fast they reply: you cannot see that. Update a habit in place when newer messages contradict it.
 
 **threads/`<id>`.md** — One page per thread only if there's ongoing substance worth tracking.
 
