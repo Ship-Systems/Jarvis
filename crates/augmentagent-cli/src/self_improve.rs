@@ -4354,6 +4354,13 @@ fn narrowed_only(before: &str, after: &str) -> bool {
     !a.is_empty() && a.is_subset(&b) && blast_radius_hit_in_diff(after).is_none()
 }
 
+/// Whether `head` differs from the commit the build started at.
+async fn changes_anything(worktree: &Path, base: &str, head: &str) -> Result<bool> {
+    let (ok, files, error) = run("git", &["diff", "--name-only", base, head, "--"], worktree).await?;
+    anyhow::ensure!(ok, "cannot compare the build with its base: {}", truncate(&error, 300));
+    Ok(!files.trim().is_empty())
+}
+
 /// #1491 — what a builder said when asked why it changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoChange {
@@ -10611,6 +10618,19 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
     // remote head that another actor might push during PR creation.
     let (head_ok, published_head, _) = run("git", &["rev-parse", "HEAD"], &worktree).await?;
     let published_head = if head_ok { published_head.trim() } else { "" };
+    // #3786 — a builder that changed nothing was pushed anyway. GitHub refused
+    // the PR ("No commits between"), and reconciliation then read the branch's
+    // own starting commit as proof that the fix was already on main, and closed
+    // the issue. Nothing to publish is a failed attempt, never a publication.
+    if !changes_anything(&worktree, candidate_base, published_head).await? {
+        if let Some(report) = capacity_accounting.report()? { return Ok(report); }
+        cleanup(worktree.clone(), branch.clone(), repo_root.to_path_buf()).await;
+        let attempts = record_attempt(repo_root, issue.number,
+            Some(rec(FailureKind::NoChanges, "build", "the build finished without changing any file", "", 0)))
+            .await.unwrap_or_else(|_| Tally::uncounted());
+        warn!(issue = issue.number, attempts = attempts.n, "build changed nothing; nothing published");
+        return Ok(RunReport::built(format!("issue #{}: builder made no changes (attempt {attempts}); no PR opened", issue.number)));
+    }
     // Persist the already-earned review before the uncertain remote mutation.
     if (qa_ok || independent.approved()) && park.is_none() && !repaired_after_review {
         if let Some(receipt)=independent.recorded_verdict() {
@@ -22121,6 +22141,41 @@ with (pathlib.Path(os.environ['AUTOSHIP_COMPLETE_INVENTORY_CHILD'])/'calls').ope
             assert_eq!(plan.billed, builder_called);
         }
         assert!(select_reviewer(&[Codex, Claude], Ok(None), |_| ReviewerStatus::Ready).is_err());
+    }
+
+    /// #3786 — an empty build was published, then its issue was closed as done.
+    #[tokio::test]
+    async fn an_empty_build_is_never_published() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path();
+        let git = |args: &'static [&'static str]| async move {
+            let (ok, out, err) = run("git", args, repo).await.unwrap();
+            assert!(ok, "{args:?}: {err}");
+            out.trim().to_owned()
+        };
+        git(&["init", "-q"]).await;
+        git(&["config", "user.name", "Fixture"]).await;
+        git(&["config", "user.email", "fixture@example.invalid"]).await;
+        std::fs::write(repo.join("source"), "before").unwrap();
+        git(&["add", "-A"]).await;
+        git(&["commit", "-qm", "base"]).await;
+        let base = git(&["rev-parse", "HEAD"]).await;
+        assert!(!changes_anything(repo, &base, &base).await.unwrap(), "the starting commit itself");
+        git(&["commit", "-q", "--allow-empty", "-m", "empty"]).await;
+        let empty = git(&["rev-parse", "HEAD"]).await;
+        assert!(!changes_anything(repo, &base, &empty).await.unwrap(), "a commit without a change");
+        std::fs::write(repo.join("source"), "after").unwrap();
+        git(&["commit", "-qam", "real"]).await;
+        let real = git(&["rev-parse", "HEAD"]).await;
+        assert!(changes_anything(repo, &base, &real).await.unwrap());
+        assert!(changes_anything(repo, &base, "not-a-commit").await.is_err(), "unreadable is not empty");
+
+        let src = include_str!("self_improve.rs");
+        let start = src.find("async fn run_selected(").expect("run_once");
+        let body = &src[start..start + src[start..].find("\n}\n").expect("end")];
+        let check = body.find("if !changes_anything(").expect("the empty-build check");
+        let push = body.find("publication::push_retained(").expect("the push");
+        assert!(check < push, "an empty build must stop before the push");
     }
 
     /// C4 — structural: the branch record is superseded where the push has
