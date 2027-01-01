@@ -166,6 +166,10 @@ pub fn allowed_for(kind: ProviderKind, class: CapabilityClass) -> bool {
 /// The env var the Opus presets have always read. See [`model_for`].
 pub const OPUS_MODEL_ENV: &str = "AUGMENTAGENT_OPUS_MODEL";
 
+/// Default Codex quality model, shared by every caller that pins one. ChatGPT
+/// logins drop old models: `~/.codex/models_cache.json` lists the live ones.
+pub const CODEX_QUALITY_MODEL: &str = "gpt-6.1-terra";
+
 /// Default tier→model map per provider. Every cell is overridable without a
 /// rebuild via `AUGMENTAGENT_MODEL_<PROVIDER>_<TIER>` (e.g.
 /// `AUGMENTAGENT_MODEL_CODEX_QUALITY=gpt-5.6-sol`) — the "swap models in and
@@ -213,7 +217,7 @@ pub fn model_for(kind: ProviderKind, tier: ModelTier) -> String {
         // Haiku presets still pin their own id.
         (ProviderKind::Claude, ModelTier::Quality) => crate::reasoner::OPUS_MODEL.into(),
         (ProviderKind::Claude, ModelTier::Fast) => "haiku".into(),
-        (ProviderKind::Codex, ModelTier::Quality) => "gpt-5.6-terra".into(),
+        (ProviderKind::Codex, ModelTier::Quality) => CODEX_QUALITY_MODEL.into(),
         (ProviderKind::Codex, ModelTier::Fast) => "gpt-5.6-luna".into(),
         (ProviderKind::Gemini, ModelTier::Quality) => "gemini-3.1-pro-preview".into(),
         (ProviderKind::Gemini, ModelTier::Fast) => "gemini-3.7-flash".into(),
@@ -392,6 +396,16 @@ mod tests {
             vec![ProviderKind::Claude, ProviderKind::Gemini]
         );
         assert_eq!(parsed.unknown, vec!["nope".to_string()]);
+    }
+
+    /// ChatGPT logins stopped serving gpt-5.6-terra on 2026-12-28 and every
+    /// autoship build failed until the default moved.
+    #[test]
+    fn codex_quality_default_is_a_model_chatgpt_logins_still_serve() {
+        assert_eq!(CODEX_QUALITY_MODEL, "gpt-6.1-terra");
+        if std::env::var_os("AUGMENTAGENT_MODEL_CODEX_QUALITY").is_none() {
+            assert_eq!(model_for(ProviderKind::Codex, ModelTier::Quality), CODEX_QUALITY_MODEL);
+        }
     }
 
     #[test]

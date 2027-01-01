@@ -533,7 +533,7 @@ pub async fn run(store: Arc<Store>, op: Op) -> Result<()> {
     let mut authorities = vec![];
     for case in experiment.source.clone() {
         let mut authority_opts = opts.clone();
-        authority_opts.model = Some("gpt-5.6-terra".into());
+        authority_opts.model = Some(augmentagent_channel_core::providers::CODEX_QUALITY_MODEL.into());
         authority_opts.system_prompt = AUTHORITY.into();
         let (raw, session, _) = native
             .call(
