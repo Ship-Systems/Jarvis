@@ -22,7 +22,7 @@ import uuid
 PROVIDER = 'codex'
 INFERENCE_KIND = 'responses'
 ALLOW_WEBSOCKET = True
-MODEL = 'gpt-5.6-terra'
+MODEL = 'gpt-6.1-terra'
 TOKEN = 'AUTOSHIP_VM_OK'
 PROMPT = 'Reply with exactly AUTOSHIP_VM_OK. Do not use tools, read files, or perform any other action.'
 FEATURES = ('shell_tool', 'apps', 'plugins', 'multi_agent', 'browser_use', 'computer_use',
