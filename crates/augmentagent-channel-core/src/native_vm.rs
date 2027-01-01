@@ -272,8 +272,9 @@ impl Inventory {
 }
 /// Whether a launcher holds this session's lock, for marker-only observation.
 /// On Linux this reads /proc/locks and never touches the lock, so it cannot
-/// make a concurrent launcher's non-blocking acquisition fail; evidence that
-/// cannot be read counts as running. A missing lock file was never launched.
+/// make a concurrent launcher's non-blocking acquisition fail. One read can miss
+/// a held lock, so only repeated absence counts as idle; evidence that cannot be
+/// read counts as running. A missing lock file was never launched.
 fn session_lock_observed(session:&Path)->Result<bool> {
     let lock=session.join("lock");
     let info=match lock.symlink_metadata() {
@@ -283,7 +284,7 @@ fn session_lock_observed(session:&Path)->Result<bool> {
     };
     ensure!(info.is_file(),"native session lock is not a file");
     #[cfg(target_os="linux")]
-    { Ok(std::fs::read_to_string("/proc/locks").map(|locks|flock_listed(&locks,info.ino())).unwrap_or(true)) }
+    { Ok(flock_observed(||std::fs::read_to_string("/proc/locks"),info.ino())) }
     #[cfg(not(target_os="linux"))]
     {
         let file=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&lock)?;
@@ -291,6 +292,17 @@ fn session_lock_observed(session:&Path)->Result<bool> {
         if free {unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_UN)};}
         Ok(!free)
     }
+}
+/// Consecutive /proc/locks reads that must all lack a lock before it is idle.
+#[cfg_attr(not(target_os="linux"),allow(dead_code))]
+const LOCK_ABSENT_READS:usize=5;
+/// Whether any of several lock table reads lists this inode. The kernel returns
+/// the table in pieces and resumes by position, so an unrelated lock released
+/// between pieces shifts the rest and can hide a held lock from that read. A
+/// listed inode or a failed read counts as running at once.
+#[cfg_attr(not(target_os="linux"),allow(dead_code))]
+fn flock_observed(mut read:impl FnMut()->std::io::Result<String>,inode:u64)->bool {
+    (0..LOCK_ABSENT_READS).any(|_|read().map_or(true,|locks|flock_listed(&locks,inode)))
 }
 /// A /proc/locks FLOCK entry on this inode. The device is deliberately not
 /// matched (procfs and stat disagree on some filesystems): a collision only
@@ -1416,6 +1428,21 @@ mod tests {
         }
         assert!(sessions.iter().all(|path|path.exists()),"locked runtimes are never touched");
         for lock in &locks {assert_eq!(unsafe{libc::flock(lock.as_raw_fd(),libc::LOCK_UN)},0);}
+    }
+    #[test]
+    fn one_lock_table_read_missing_a_held_lock_does_not_mark_it_idle() {
+        const OTHER:&str="1: FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF\n";
+        const HELD:&str="1: FLOCK  ADVISORY  WRITE 4242 103:02:5678 0 EOF\n";
+        let mut reads=0;
+        assert!(flock_observed(||{reads+=1;Ok(if reads==1 {OTHER} else {HELD}.to_owned())},5678),"a torn first read hid a held lock");
+        assert_eq!(reads,2,"the first read listing the lock settles it");
+        let mut reads=0;
+        assert!(!flock_observed(||{reads+=1;Ok(OTHER.to_owned())},5678));
+        assert_eq!(reads,LOCK_ABSENT_READS,"idle needs every read to lack the lock");
+        let mut reads=0;
+        assert!(flock_observed(||{reads+=1;if reads==1 {Ok(OTHER.to_owned())} else {Err(std::io::ErrorKind::PermissionDenied.into())}},5678),
+            "an unreadable lock table counts as running");
+        assert_eq!(reads,2);
     }
     #[test]
     fn proc_locks_flock_entries_mark_only_their_inode_running() {
