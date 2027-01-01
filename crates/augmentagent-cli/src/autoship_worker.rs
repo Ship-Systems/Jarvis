@@ -288,6 +288,24 @@ fn process_birth(stat: &Path) -> Result<String> {
         .to_string())
 }
 
+const SCRATCH_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Reap build sessions left by a killed bridge, at start and hourly. The daemon
+/// does this too, but a worker-only host runs no daemon: dead sessions there
+/// used up the scratch budget until every build was refused.
+async fn sweep_scratch_hourly(sweep: fn(), shutdown: tokio_util::sync::CancellationToken) {
+    let mut interval = tokio::time::interval(SCRATCH_SWEEP_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = interval.tick() => if let Err(error) = tokio::task::spawn_blocking(sweep).await {
+                tracing::warn!("build scratch sweep failed; retrying next hour: {error}");
+            },
+        }
+    }
+}
+
 pub async fn run(repo: PathBuf, dry_run: bool) -> Result<()> {
     if let Err(error)=crate::autoship_deployment::record("worker", dry_run, true).await {
         tracing::warn!("worker configuration receipt unavailable; productive preflight remains blocked: {error:#}");
@@ -313,6 +331,12 @@ pub async fn run(repo: PathBuf, dry_run: bool) -> Result<()> {
         let _ = tokio::signal::ctrl_c().await;
         cancelled.cancel();
     });
+    if !dry_run {
+        tokio::spawn(sweep_scratch_hourly(
+            augmentagent_channel_core::build_scratch::sweep_and_log,
+            shutdown.clone(),
+        ));
+    }
     let result = worker
         .with_upgrade_watch(UpgradeWatch::current()?)
         .run(shutdown)
@@ -329,6 +353,34 @@ pub async fn run(repo: PathBuf, dry_run: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn the_worker_reaps_dead_build_sessions_at_start_and_hourly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SWEEPS: AtomicUsize = AtomicUsize::new(0);
+        async fn settle(expected: usize) {
+            // The sweep runs on the blocking pool, outside the paused clock.
+            for _ in 0..2_000 {
+                if SWEEPS.load(Ordering::SeqCst) >= expected { break; }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(SWEEPS.load(Ordering::SeqCst), expected);
+        }
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(sweep_scratch_hourly(
+            || { SWEEPS.fetch_add(1, Ordering::SeqCst); },
+            shutdown.clone(),
+        ));
+        settle(1).await;
+        tokio::time::advance(SCRATCH_SWEEP_INTERVAL).await;
+        settle(2).await;
+        shutdown.cancel();
+        task.await.unwrap();
+
+        let source = include_str!("autoship_worker.rs");
+        let run = source.split("pub async fn run(").nth(1).unwrap().split("#[cfg(test)]").next().unwrap();
+        assert!(run.contains("sweep_scratch_hourly("), "the worker must start the sweep");
+    }
     #[tokio::test]
     async fn disabled_worker_exits_cleanly_even_when_receipt_storage_is_unavailable() {
         const CHILD:&str="AUTOSHIP_DISABLED_RECEIPT_FIXTURE";
