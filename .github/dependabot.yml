@@ -14,11 +14,15 @@ updates:
       interval: monthly
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 3
     groups:
-      all:
+      # Major versions come one per PR, so a breaking one cannot hold back the rest.
+      compatible:
         patterns:
           - "*"
+        update-types:
+          - minor
+          - patch
   - package-ecosystem: pip
     directories:
       - "/crates/augmentagent-docs/python"
@@ -37,11 +41,15 @@ updates:
       interval: monthly
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 3
     groups:
-      all:
+      # Major versions come one per PR, so a breaking one cannot hold back the rest.
+      compatible:
         patterns:
           - "*"
+        update-types:
+          - minor
+          - patch
   - package-ecosystem: gomod
     directory: "/sidecars/wa-sidecar"
     schedule:
