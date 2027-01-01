@@ -320,6 +320,26 @@ impl Prefilter {
         Some(assess(set, query, &self.thresholds, None))
     }
 
+    /// Distil a successful teacher call without waiting for the corpus refresh.
+    pub fn learn(&self, message_id: &str, query: &[f32], label: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !query.is_empty() && query.iter().all(|v| v.is_finite()),
+            "invalid teacher vector"
+        );
+        let mut guard = self.set.write()
+            .map_err(|_| anyhow::anyhow!("prefilter lock poisoned"))?;
+        let set = guard.get_or_insert_with(|| LabelledSet::from_parts(vec![], query.len(), vec![]));
+        anyhow::ensure!(set.dim == query.len(), "teacher vector dimension changed");
+        if let Some(i) = set.items.iter().position(|item| item.message_id == message_id) {
+            set.items[i].label = label.to_owned();
+            set.data[i * set.dim..(i + 1) * set.dim].copy_from_slice(query);
+        } else {
+            set.items.push(Labelled { message_id: message_id.to_owned(), label: label.to_owned(), first_seen_ms: now_ms() });
+            set.data.extend_from_slice(query);
+        }
+        Ok(())
+    }
+
     /// Env switch on and not auto-disabled.
     pub fn enabled(&self, c: &Connection) -> bool {
         enabled_from(std::env::var(ENV_ENABLED).ok().as_deref()) && !auto_disabled(c)
@@ -551,6 +571,30 @@ pub fn calibrate(
     }
 }
 
+/// Replay the existing labelled set in timestamp order. Neighbours and router
+/// updates contain only earlier teacher verdicts; evaluation never mutates the
+/// serving router. Contexts must correspond one-to-one with the labelled rows.
+pub fn evaluate_router(set: &LabelledSet, contexts: &[crate::triage_router::Context], thresholds: &Thresholds,
+    config: &crate::triage_router::Config) -> anyhow::Result<crate::triage_router::Report> {
+    use crate::triage_router;
+    anyhow::ensure!(set.len() == contexts.len(), "router context count mismatch");
+    anyhow::ensure!(
+        set.items.windows(2).all(|w| w[0].first_seen_ms <= w[1].first_seen_ms),
+        "router replay requires timestamp order"
+    );
+    let c = Connection::open_in_memory()?;
+    let mut past = LabelledSet::from_parts(vec![], set.dim, vec![]);
+    for (i, context) in contexts.iter().enumerate() {
+        let a = assess(&past, set.vector(i), thresholds, None);
+        let item = &set.items[i];
+        let plan = triage_router::decide(&c, context, &a, &item.message_id, config)?;
+        triage_router::observe(&c, &item.message_id, &plan, &item.label, config)?;
+        past.items.push(item.clone());
+        past.data.extend_from_slice(set.vector(i));
+    }
+    triage_router::report(&c, config)
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -590,6 +634,45 @@ mod tests {
             data.extend(unit(&[0.0, 1.0, 0.02 * i as f32]));
         }
         LabelledSet::from_parts(items, 3, data)
+    }
+
+    #[test]
+    fn router_replay_is_chronological_and_rejects_critical_regressions() {
+        use crate::triage_router::{Config, Context};
+        let mut s = set(0, 0);
+        for (i, label) in ["flag", "reply"].iter().enumerate() {
+            s.items.push(Labelled {
+                message_id: format!("protected-{i}"), label: (*label).into(), first_seen_ms: i as i64 - 2,
+            });
+            s.data.extend(unit(&[-1.0, 0.0, 0.0]));
+        }
+        let skips = set(200, 0);
+        s.items.extend(skips.items);
+        s.data.extend(skips.data);
+        let cfg = Config { call_cost: 0.5, min_samples: 4, window: 8, ..Default::default() };
+        let t = Thresholds { k: 1, ..Default::default() };
+        let mut contexts = vec![Context {
+            sender_tier: "ordinary".into(), thread_state: "new".into(), channel: "gmail".into(),
+        }; s.len()];
+        let report = evaluate_router(&s, &contexts, &t, &cfg).unwrap();
+        assert!(report.qualified);
+        assert!(report.skip_rate >= cfg.target_skip_rate);
+        assert_eq!((report.flag_examples, report.reply_examples), (1, 1));
+        assert!(report.projected_cost < report.observed_cost && !report.curve.is_empty());
+        let impossible = Config { target_skip_rate: 1.0, ..cfg.clone() };
+        assert!(!evaluate_router(&s, &contexts, &t, &impossible).unwrap().qualified);
+        s.items.push(Labelled {
+            message_id: (0..100).map(|i| format!("critical-{i}")).find(|id| !is_spot_check(id, cfg.exploration_pct)).unwrap(), label: "flag".into(), first_seen_ms: 2000,
+        });
+        s.data.extend(unit(&[1.0, 0.0, 0.0]));
+        contexts.push(contexts[0].clone());
+        let report = evaluate_router(&s, &contexts, &t, &cfg).unwrap();
+        assert_eq!(report.flag_misses, 1, "future teacher labels cannot leak into neighbours");
+        assert!(!report.qualified);
+        s.items.last_mut().unwrap().label = "reply".into();
+        let report = evaluate_router(&s, &contexts, &t, &cfg).unwrap();
+        assert_eq!(report.reply_misses, 1);
+        assert!(!report.qualified);
     }
 
     #[test]
