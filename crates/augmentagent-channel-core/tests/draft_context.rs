@@ -1,6 +1,92 @@
 use augmentagent_channel_core::draft_context::load_seed;
 use augmentagent_store::{Email, Store};
 
+#[test]
+fn versioned_seed_projects_before_budget_and_preserves_guards() {
+    use augmentagent_channel_core::draft_context::load_latest_seed;
+    use sha2::{Digest, Sha256};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            std::env::remove_var("AUGMENTAGENT_WIKI_FACT_VERSIONS");
+        }
+    }
+    let _reset = Reset;
+    std::env::remove_var("AUGMENTAGENT_WIKI_FACT_VERSIONS");
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("data.db")).unwrap();
+    let root = dir.path().join("wiki");
+    std::fs::create_dir_all(root.join("about")).unwrap();
+    std::fs::create_dir_all(root.join("people")).unwrap();
+    let old = "- Old employer <!-- fact: fact_id=a; fact_key=employer; valid_from=2025-01-01; source=record -->\n";
+    let new = "- New employer [record](https://records.example/fact) <!-- fact: fact_id=b; fact_key=employer; valid_from=2026-01-01; source=record; supersedes=a -->\n";
+    let body = format!("## History\n{old}{}\n## Current\n{new}", "historical padding\n".repeat(900));
+    let owner = root.join("about/me.md");
+    let person = root.join("people/peer.md");
+    let person_body = format!("---\nidentities:\n  imessage: [peer@example.invalid]\n---\n{body}");
+    std::fs::write(&owner, &body).unwrap();
+    std::fs::write(&person, &person_body).unwrap();
+    let raw_seed = load_seed(&store, &message(1), Some(&root)).unwrap();
+    assert_eq!(raw_seed.person_slug.as_deref(), Some("peer"));
+    assert!(raw_seed.wiki.iter().all(|p| p.text.contains("Old employer")));
+    assert!(raw_seed.wiki.iter().all(|p| p.truncated));
+    std::env::set_var("AUGMENTAGENT_WIKI_FACT_VERSIONS", "1");
+    let select_stale = |seed: &augmentagent_channel_core::draft_context::ContextSeed| {
+        seed.wiki.iter().filter(|page| {
+            page.text.lines().find(|line| line.contains("employer"))
+                .is_some_and(|line| line.contains("Old employer"))
+        }).count()
+    };
+    for loader in [load_seed, load_latest_seed] {
+        let seed = loader(&store, &message(1), Some(&root)).unwrap();
+        assert_eq!(seed.person_slug, raw_seed.person_slug);
+        assert_eq!(seed.wiki.len(), 2);
+        assert_eq!(select_stale(&seed), 0, "offline stale selector: enabled");
+        assert_eq!(select_stale(&raw_seed), 2, "offline stale selector: disabled");
+        for page in &seed.wiki {
+            assert!(page.text.contains("New employer"));
+            assert!(!page.text.contains("## History"));
+            assert!(!page.truncated);
+            let raw = std::fs::read(root.join(&page.path)).unwrap();
+            assert_eq!(page.sha256, format!("{:x}", Sha256::digest(&raw)));
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&owner).unwrap(), body);
+    assert_eq!(std::fs::read_to_string(&person).unwrap(), person_body);
+    let invalid = new.replace("supersedes=a", "supersedes=missing");
+    std::fs::write(&owner, format!("## History\n{old}## Current\n{invalid}")).unwrap();
+    for loader in [load_seed, load_latest_seed] {
+        let seed = loader(&store, &message(1), Some(&root)).unwrap();
+        assert!(seed.gaps.iter().any(|g| g.contains("fact")));
+        let owner_page = seed.wiki.iter().find(|p| p.path == "about/me.md").unwrap();
+        assert!(!owner_page.text.contains("employer"));
+    }
+    std::fs::write(root.join("people/duplicate.md"), &person_body).unwrap();
+    let seed = load_seed(&store, &message(1), Some(&root)).unwrap();
+    assert!(seed.person_slug.is_none());
+    assert!(seed.gaps.iter().any(|g| g.contains("Ambiguous person")));
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&owner).unwrap();
+        let outside = dir.path().join("outside.md");
+        std::fs::write(&outside, &person_body).unwrap();
+        std::fs::remove_file(root.join("people/duplicate.md")).unwrap();
+        std::fs::remove_file(&person).unwrap();
+        std::os::unix::fs::symlink(&outside, &person).unwrap();
+        std::os::unix::fs::symlink(&outside, &owner).unwrap();
+        for loader in [load_seed, load_latest_seed] {
+            let seed = loader(&store, &message(1), Some(&root)).unwrap();
+            assert!(seed.wiki.is_empty());
+            assert!(seed.gaps.iter().any(|g| g.contains("unavailable")));
+        }
+    }
+    std::env::set_var("AUGMENTAGENT_WIKI_FACT_VERSIONS", "0");
+    std::fs::remove_file(&owner).unwrap();
+    std::fs::write(&owner, &body).unwrap();
+    let seed = load_seed(&store, &message(1), Some(&root)).unwrap();
+    assert!(seed.wiki[0].text.contains("Old employer"));
+}
+
 fn message(i: usize) -> Email {
     Email {
         message_id: format!("m{i:02}"),
