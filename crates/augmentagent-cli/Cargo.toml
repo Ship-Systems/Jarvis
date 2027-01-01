@@ -142,7 +142,7 @@ rusqlite = { workspace = true }
 mockito = "1"
 # #1287 — the serve end-to-end test plays Slack's Socket Mode WebSocket.
 # Same version the workspace already resolves (serenity, the Slack crate).
-tokio-tungstenite = "0.21"
+tokio-tungstenite = "0.29"
 # Phone callback signatures in the offline daemon adapter test.
 hmac = "0.12"
 sha1 = "0.10"
