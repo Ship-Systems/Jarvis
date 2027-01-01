@@ -3873,7 +3873,7 @@ async fn caller_evidence(worktree: &Path, diff: &str) -> String {
 /// (no preset may inherit an interactive default); the codex adapter derives
 /// its own id from `model_for(Codex, tier_of(opts))`, and a non-`haiku` pin
 /// maps to the Quality tier.
-const AUTOPR_CODEX_MODEL: &str = "gpt-5.6-terra";
+const AUTOPR_CODEX_MODEL: &str = augmentagent_channel_core::providers::CODEX_QUALITY_MODEL;
 
 fn codex_model() -> String {
     resolve_model(
@@ -15393,6 +15393,9 @@ for tool, arguments in [
         // #448 — model: None inherits the owner's interactive model; both
         // stages must pin. Defaults hold when the env is unset/blank.
         assert_eq!(resolve_model(None, AUTOPR_SCOPE_MODEL), "claude-fable-5");
+        // The review stage follows the shared Codex default, so a retired
+        // model is replaced in one place.
+        assert_eq!(AUTOPR_CODEX_MODEL, augmentagent_channel_core::providers::CODEX_QUALITY_MODEL);
         assert_eq!(resolve_model(Some("  "), AUTOPR_BUILD_MODEL), "claude-opus-5");
         assert_eq!(
             resolve_model(Some("claude-sonnet-5"), AUTOPR_BUILD_MODEL),
