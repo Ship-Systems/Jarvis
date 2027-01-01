@@ -848,9 +848,16 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         // type cannot express anything but Skip.
         let mut spot_check: Option<crate::prefilter::PrefilterDecision> = None;
         let priority_sender=self.store.owner_alert_priority(&extract_bare_email(&email.from))?.is_some();
-        if let Some(pf) = self.prefilter.as_ref().filter(|pf| pf.enabled() && !priority_sender) {
-            if let Some(decision) = pf.assess(&email).await {
-                if pf.is_spot_check(&email.message_id) {
+        if let Some(pf) = self.prefilter.as_ref().filter(|pf| pf.enabled() && (!priority_sender || pf.shadow_mode())) {
+            let existing_thread = self.store.with_conn(|c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM emails WHERE threadId = ?1 AND messageId <> ?2 AND agentProcessedAt IS NOT NULL)",
+                    augmentagent_store::rusqlite::params![email.thread_id, email.message_id],
+                    |r| r.get::<_, bool>(0),
+                )
+            }).unwrap_or(true);
+            if let Some(decision) = pf.assess_with_context(&email, priority_sender, existing_thread).await {
+                if pf.shadow_mode() || pf.is_spot_check(&email.message_id) {
                     spot_check = Some(decision);
                 } else {
                     self.store.record_email_guard(&email.message_id, retry.map(|r| r.0), augmentagent_store::email_guards::EmailGuard::PrefilterSkip)?;
@@ -6150,6 +6157,7 @@ Where: Microsoft Teams
             enabled: bool,
             opinion: bool,
             spot: bool,
+            shadow: bool,
             recorded: Mutex<Vec<(String, Option<DecisionKind>)>>,
         }
         #[async_trait]
@@ -6163,6 +6171,9 @@ Where: Microsoft Teams
                     reason: "k=8 unanimous skip sim=0.97".into(),
                     audit: serde_json::json!({"k": 8}),
                 })
+            }
+            fn shadow_mode(&self) -> bool {
+                self.shadow
             }
             fn is_spot_check(&self, _m: &str) -> bool {
                 self.spot
@@ -6240,10 +6251,12 @@ Where: Microsoft Teams
 
         #[tokio::test]
         async fn spot_check_still_runs_the_reasoner_and_records_both_sides() {
+            for shadow in [false, true] {
             let pf = Arc::new(StubPrefilter {
                 enabled: true,
                 opinion: true,
-                spot: true,
+                spot: !shadow,
+                shadow,
                 ..Default::default()
             });
             let (reasoner, ch, _f) = channel(Arc::clone(&pf));
@@ -6260,6 +6273,7 @@ Where: Microsoft Teams
                 Some(DecisionKind::Reply),
                 "the reasoner's decision is recorded"
             );
+            }
         }
 
         #[tokio::test]
