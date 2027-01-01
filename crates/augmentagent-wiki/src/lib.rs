@@ -11,6 +11,9 @@ pub mod crm;
 pub mod crm_contacts;
 pub mod crm_mcp;
 pub mod duplicates;
+pub mod fact_versions;
+#[cfg(test)]
+mod fact_versions_tests;
 pub mod freshness;
 pub mod gaps;
 pub mod graph;
