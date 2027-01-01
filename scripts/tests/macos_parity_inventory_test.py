@@ -12,6 +12,7 @@ from macos_parity_inventory import MANIFEST, discover, validate  # noqa: E402
 
 class ParityInventoryTests(unittest.TestCase):
     def test_every_discovered_capability_has_an_owned_row(self):
+        self.assertIn("cli:quality-cusum", {row["id"] for row in json.loads(MANIFEST.read_text())})
         self.assertEqual(validate(json.loads(MANIFEST.read_text()), discover()), [])
 
     def test_account_management_routes_have_parity_rows(self):

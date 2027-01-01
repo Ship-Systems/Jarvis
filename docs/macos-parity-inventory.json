@@ -1,4 +1,5 @@
 [
+  {"id":"cli:quality-cusum","source":"crates/augmentagent-cli/src/main.rs","linux_baseline":"Offline CUSUM replay of quality outcomes.","macos_target":"Matching offline replay and alerts.","prerequisites":["Rust CLI"],"owner_issue":"#3788","test_plan":"Run cargo test -p augmentagent-cli quality_cusum on Linux and macOS.","status":"unverified","evidence":null},
   {
     "id": "channel:apple-notes",
     "source": "crates/augmentagent-channel-apple-notes/Cargo.toml",
