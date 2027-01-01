@@ -194,7 +194,16 @@ impl Reasoner for BindingAdjudicator {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert!(opts.allowed_tools.is_empty() && opts.restrict_env);
         let input: serde_json::Value = serde_json::from_str(prompt)?;
-        let findings: Vec<Finding> = serde_json::from_value(input["findings"].clone())?;
+        // Prompt evidence intentionally omits controller-only repair history;
+        // it is not the persisted Finding schema.
+        #[derive(serde::Deserialize)]
+        struct PromptFinding {
+            id: String,
+        }
+        for finding in input["findings"].as_array().unwrap() {
+            assert!(finding.get("repair_rounds").is_none());
+        }
+        let findings: Vec<PromptFinding> = serde_json::from_value(input["findings"].clone())?;
         let rulings:BTreeMap<_,_>=findings.iter().map(|f|(f.id.clone(),Ruling::Dismiss {
             evidence:"Exact source returns one and the registered criterion requires one".into(),
             rationale:"Neither contradictory scope instruction can require an unrelated builder edit".into()
