@@ -90,7 +90,7 @@ fn bounded(text: &str, limit: usize) -> (String, bool) {
     (value, truncated)
 }
 
-fn read_page(root: &Path, path: &Path, seed: &mut ContextSeed) {
+fn read_page(root: &Path, path: &Path, seed: &mut ContextSeed, fact_versions: bool) {
     let relative = path
         .strip_prefix(root)
         .unwrap_or(path)
@@ -109,7 +109,16 @@ fn read_page(root: &Path, path: &Path, seed: &mut ContextSeed) {
     }
     match std::fs::read_to_string(path) {
         Ok(raw) => {
-            let (text, truncated) = bounded(&raw, PAGE_CHAR_BUDGET);
+            let projected = if fact_versions {
+                let projection = augmentagent_wiki::fact_versions::project_current(&raw);
+                for diagnostic in projection.diagnostics {
+                    seed.gaps.push(format!("Wiki fact uncertainty: {relative}: {diagnostic}"));
+                }
+                projection.text
+            } else {
+                raw.clone()
+            };
+            let (text, truncated) = bounded(&projected, PAGE_CHAR_BUDGET);
             if truncated {
                 seed.gaps.push(format!(
                     "Wiki source truncated; retrieve relevant remainder: {relative}"
@@ -273,7 +282,10 @@ fn load_seed_at(
         seed.gaps.push("Knowledge base not configured".into());
         return Ok(seed);
     };
-    read_page(root, &root.join("about/me.md"), &mut seed);
+    // Default-off, immediate seed evidence only; no writes or broader retrieval.
+    let fact_versions = std::env::var("AUGMENTAGENT_WIKI_FACT_VERSIONS")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    read_page(root, &root.join("about/me.md"), &mut seed, fact_versions);
     let index = IdentityIndex::build(&WikiLayout::new(root))?;
     let platform = if current.platform == "gmail" {
         "email"
@@ -301,7 +313,7 @@ fn load_seed_at(
     match matches.as_slice() {
         [person] => {
             seed.person_slug = Some(person.slug.clone());
-            read_page(root, &person.path, &mut seed);
+            read_page(root, &person.path, &mut seed, fact_versions);
         }
         [] => seed.gaps.push("No verified person identity; do not guess a cross-platform identity from a display name".into()),
         _ => seed.gaps.push("Ambiguous person identity; resolve before joining cross-platform evidence".into()),
