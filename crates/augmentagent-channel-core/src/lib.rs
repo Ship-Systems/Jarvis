@@ -32,6 +32,7 @@ pub mod crm_tags;
 pub mod decision;
 // #2422 — default-off, per-platform "a new DM arrived" owner-alert policy.
 pub mod dm_alert;
+pub mod draft_rubrics;
 pub mod draft_context;
 pub mod draft_evidence;
 pub mod draft_workflow;

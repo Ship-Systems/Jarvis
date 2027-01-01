@@ -39,8 +39,20 @@ pub struct PrefilterDecision {
 pub trait TriagePrefilter: Send + Sync {
     /// `false` when switched off (env) or self-disabled (disagreement bound).
     fn enabled(&self) -> bool;
+    /// Shadow decisions always go to the teacher, including priority senders.
+    fn shadow_mode(&self) -> bool {
+        false
+    }
     /// A confident opinion about this message, or `None` for normal triage.
     async fn assess(&self, email: &Email) -> Option<PrefilterDecision>;
+    async fn assess_with_context(
+        &self,
+        email: &Email,
+        _priority_sender: bool,
+        _existing_thread: bool,
+    ) -> Option<PrefilterDecision> {
+        self.assess(email).await
+    }
     /// Deterministic per message: should this one go to the reasoner anyway?
     fn is_spot_check(&self, message_id: &str) -> bool;
     /// Record what happened. `reasoner` is `Some` for spot-checks (what
