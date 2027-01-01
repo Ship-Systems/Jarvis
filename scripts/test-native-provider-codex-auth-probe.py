@@ -64,7 +64,7 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(second[:2],['exec','resume'])
         self.assertIn('real-session',second)
         self.assertNotIn('--ephemeral',first)
-        self.assertIn('gpt-5.6-terra',first)
+        self.assertIn('gpt-6.1-terra',first)
         self.assertNotIn('-C',second)
         self.assertIn('features.shell_tool=false',first)
         self.assertIn('mcp_servers={}',first)
