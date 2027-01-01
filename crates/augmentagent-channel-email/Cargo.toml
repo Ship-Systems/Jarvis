@@ -26,7 +26,7 @@ tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
-md-5 = "0.10"
+md-5 = "0.11"
 # #2388 — compose idempotency keys are sha256 over the compose identity.
 sha2 = { workspace = true }
 hex = { workspace = true }
