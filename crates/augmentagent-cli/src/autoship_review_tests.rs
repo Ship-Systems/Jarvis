@@ -42,6 +42,28 @@ fn finding(id: &str) -> Finding {
         repair_target: Some(crate::autoship_review::RepairTarget::Candidate { paths: BTreeSet::from(["source.rs".into()]) }), repair_rounds: 2,
     }
 }
+#[test]
+fn finding_prompt_evidence_omits_repair_history() {
+    let mut prior = finding("finding.test");
+    prior.repair_rounds = 7;
+    let evidence = prompt_findings(&[prior.clone()]);
+    assert_eq!(evidence[0]["claim"], prior.claim);
+    assert_eq!(evidence[0]["requested_change"], prior.requested_change);
+    assert!(evidence[0].get("repair_rounds").is_none());
+    assert_eq!(prior.repair_rounds, 7);
+    let request = |item: Finding| review_request(
+        &binding(), "synthetic issue", &criteria(), "diff",
+        BTreeSet::from(["source.rs".into()]),
+        &BTreeMap::from([("source.rs".into(), "fn example() {}".into())]),
+        &[item],
+    ).unwrap().0;
+    let before = request(prior.clone());
+    let judge_bytes = adjudication_prompt_bytes(&binding(), &criteria(), &[prior.clone()], "evidence").unwrap();
+    prior.repair_rounds = 0;
+    assert_eq!(before, request(prior.clone()));
+    assert_eq!(judge_bytes, adjudication_prompt_bytes(&binding(), &criteria(), &[prior], "evidence").unwrap());
+}
+
 fn coverage() -> CoverageReceipt {
     review_request(
         &binding(),
