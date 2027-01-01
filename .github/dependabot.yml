@@ -15,6 +15,12 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 3
+    ignore:
+      # From 0.21 these pull in a tar release with open advisories, which fails npm audit.
+      - dependency-name: "@openai/agents"
+        versions: [">=0.21.0"]
+      - dependency-name: "@openai/agents-extensions"
+        versions: [">=0.21.0"]
     groups:
       # Major versions come one per PR, so a breaking one cannot hold back the rest.
       compatible:
@@ -42,6 +48,13 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 3
+    ignore:
+      # 1.55 pulls in parking_lot 0.13, which needs Rust 1.95; the repo pins 1.94.1.
+      - dependency-name: "tokio"
+        versions: [">=1.55.0"]
+      # 0.23.49 deprecates the ring provider the phone connection uses, which fails its lint.
+      - dependency-name: "rustls"
+        versions: [">=0.23.47"]
     groups:
       # Major versions come one per PR, so a breaking one cannot hold back the rest.
       compatible:
