@@ -1,3 +1,6 @@
+#[path = "scoped_repairs.rs"]
+mod scoped_repairs;
+pub use scoped_repairs::*;
 #[path = "loop_memory.rs"]
 mod loop_memory;
 pub use loop_memory::{LoopFinding, LoopOccurrence};
@@ -1823,6 +1826,7 @@ impl Store {
         wiki_touches::migrate(conn)?;
         crate::ingest_jobs::migrate(conn)?;
         crm_strength::migrate(conn)?;
+        scoped_repairs::migrate(conn)?;
         crate::email_triage_retry::migrate(conn)?;
         crate::follow_ups::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
