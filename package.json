@@ -30,7 +30,7 @@
   },
   "homepage": "https://github.com/nolanmak/Jarvis#readme",
   "dependencies": {
-    "@ai-sdk/groq": "^3.0.31",
+    "@ai-sdk/groq": "^4.0.102",
     "@ai-sdk/provider": "^3.0.8",
     "@composio/client": "^0.1.0-alpha.62",
     "@openai/agents": "^0.20.0",
