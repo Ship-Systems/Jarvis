@@ -1,5 +1,8 @@
 //! `augmentagent` binary.
 
+#[cfg(test)]
+mod quality_cusum_tests;
+mod quality_cusum;
 mod approval_context;
 mod contacts_snapshot;
 mod crm_cmd;
@@ -888,6 +891,11 @@ enum Cmd {
         /// Re-fetch the cached issue text from GitHub, then exit.
         #[arg(long, default_value_t = false)]
         refresh: bool,
+    },
+    /// Offline aggregate quality change-point replay.
+    QualityCusum {
+        #[command(subcommand)]
+        op: quality_cusum::Op,
     },
     /// Health watchdog for the auto-PR loop (#997). Reads the same evidence
     /// a human would — the daemon log, the baseline cache, free disk, open
@@ -3996,6 +4004,9 @@ fn daemon_db_path() -> PathBuf {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::QualityCusum { ref op } = cli.cmd {
+        return quality_cusum::run(op);
+    }
     if let Cmd::Recall { op: RecallOp::Guide } = cli.cmd {
         return print_recall_guide(std::io::stdout().lock());
     }
@@ -7232,6 +7243,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::QualityCusum { .. } => unreachable!("offline replay dispatched before bootstrap"),
         Cmd::AutoprHealth { notify, json } => {
             let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let code = autopr_health::run(&root, notify, json).await?;
