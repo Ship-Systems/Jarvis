@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod quality_cusum_tests;
 mod quality_cusum;
+mod retry_calibration;
 mod approval_context;
 mod contacts_snapshot;
 mod crm_cmd;
@@ -1084,6 +1085,13 @@ enum Cmd {
     /// a stub that refuses on quota and watch the call get served by the
     /// next provider.
     ReasonerSelftest {
+        /// Read local retry evidence without bootstrapping or calling providers.
+        #[arg(long, conflicts_with_all = ["prompt", "profile", "tool_probe"])]
+        retry_calibration: bool,
+        #[arg(long, default_value_t = 0.01, requires = "retry_calibration")]
+        retry_risk_target: f64,
+        #[arg(long, default_value_t = 30, requires = "retry_calibration")]
+        retry_window_days: u32,
         /// Prompt to send (default asks for a one-word reply).
         #[arg(long, default_value = "Reply with exactly one word: PONG")]
         prompt: String,
@@ -4004,6 +4012,9 @@ fn daemon_db_path() -> PathBuf {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::ReasonerSelftest { retry_calibration: true, retry_risk_target, retry_window_days, .. } = &cli.cmd {
+        return retry_calibration::run(*retry_risk_target, *retry_window_days);
+    }
     if let Cmd::QualityCusum { ref op } = cli.cmd {
         return quality_cusum::run(op);
     }
@@ -7278,7 +7289,7 @@ async fn main() -> Result<()> {
         Cmd::IngestIdentityCheck { .. } => unreachable!("handled before database initialization"),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
         Cmd::StalePrSweep { .. } => unreachable!("sweep dispatch precedes database initialization"),
-        Cmd::ReasonerSelftest { ref prompt, ref profile, tool_probe } =>
+        Cmd::ReasonerSelftest { ref prompt, ref profile, tool_probe, .. } =>
             run_reasoner_selftest(prompt, profile.as_deref(), tool_probe).await,
         Cmd::Install { component } => installers::run_install(component).await,
         Cmd::Logs {

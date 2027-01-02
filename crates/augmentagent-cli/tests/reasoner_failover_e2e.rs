@@ -156,6 +156,91 @@ impl Rig {
     }
 }
 
+#[test]
+fn offline_retry_calibration_receipts_are_private_and_uncertified() {
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let dir = rig.path("state/augmentagent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("retry-calibration.json");
+    let now = Utc::now().timestamp();
+    let pair = json!({"group":"synthetic-private-marker","family":"reply_dispatch",
+        "original":"o","replacement":"r","complete":true,"redacted":false,
+        "later_facts":false,"provenance":"paired_adjudication","label":"fixed",
+        "original_guard":"passed","replacement_guard":"failed",
+        "policy":"policy-v1","model":"model-v1","partition":"calibration","timestamp":now});
+    let base = json!({"version":1,"policy":"policy-v1","model":"model-v1",
+        "window_start":now-60,"window_end":now,"receipts":[pair.clone()]});
+    let mut cases = vec![(None, 0, 0, 0, false), (Some(base.clone()), 1, 0, 1, false)];
+    for field in ["complete","redacted","later_facts","provenance","policy","model","timestamp","label"] {
+        let mut doc = base.clone();
+        doc["receipts"][0][field] = match field {
+            "complete" => json!(false), "redacted" | "later_facts" => json!(true),
+            "timestamp" => json!(now-86400*40), _ => json!("unknown"),
+        };
+        cases.push((Some(doc), 0, 1, 1, false));
+    }
+    let mut duplicate = base.clone();
+    duplicate["receipts"] = json!([pair.clone(),pair.clone()]);
+    cases.push((Some(duplicate.clone()),1,0,1,false));
+    duplicate["receipts"][1]["label"] = json!("spoiled");
+    cases.push((Some(duplicate.clone()),0,1,1,false));
+    duplicate["receipts"][1]["label"] = json!("fixed");
+    duplicate["receipts"][1]["partition"] = json!("selection");
+    cases.push((Some(duplicate),0,1,1,false));
+    let mut stale = base.clone();
+    stale["window_start"] = json!(now-86400*41);
+    stale["window_end"] = json!(now-86400*40);
+    cases.push((Some(stale),0,1,1,false));
+    let mut unsupported = base.clone();
+    unsupported["version"] = json!(2);
+    cases.push((Some(unsupported),0,0,0,true));
+    for (doc, fixed, uncertain, guards, rejected) in cases {
+        if let Some(doc) = doc {
+            std::fs::write(&path, doc.to_string()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let out = rig.cmd_with("claude,codex", &[("CLAUDE_CLI","claude-ok.sh")],
+            &["reasoner-selftest","--retry-calibration"]).output().unwrap();
+        assert!(out.status.success(), "offline report must succeed");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["families"].as_array().unwrap().len(),4);
+        for family in report["families"].as_array().unwrap() {
+            assert!(family["certified_depth"].is_null());
+            assert!(family["risk_bound"].is_null());
+        }
+        assert_eq!(report["families"][0]["fixed"],fixed);
+        assert_eq!(report["families"][0]["uncertain"],uncertain);
+        assert_eq!(report["families"][0]["spoiled_guard"],guards);
+        assert_eq!(report["evidence_status"] == "rejected",rejected);
+        assert!(!stdout_of(&out).contains("synthetic-private-marker"));
+        assert!(!rig.path("data.db").exists());
+        assert!(!rig.path("cooldowns.json").exists());
+        assert_eq!(rig.spawns("claude"),0);
+        assert_eq!(rig.spawns("codex"),0);
+    }
+    for mode in ["malformed","oversized","permissions","symlink"] {
+        std::fs::remove_file(&path).unwrap();
+        match mode {
+            "malformed" => std::fs::write(&path,b"{").unwrap(),
+            "oversized" => std::fs::write(&path,vec![b' ';1_048_577]).unwrap(),
+            "symlink" => std::os::unix::fs::symlink("absent",&path).unwrap(),
+            _ => std::fs::write(&path,base.to_string()).unwrap(),
+        }
+        if mode != "symlink" {
+            std::fs::set_permissions(&path,std::fs::Permissions::from_mode(
+                if mode == "permissions" {0o644} else {0o600})).unwrap();
+        }
+        let out = rig.cmd_with("claude", &[], &["reasoner-selftest","--retry-calibration"]).output().unwrap();
+        assert!(out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["evidence_status"],"rejected");
+        assert!(!rig.path("data.db").exists());
+        assert!(!rig.path("cooldowns.json").exists());
+    }
+}
+
 fn stdout_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
